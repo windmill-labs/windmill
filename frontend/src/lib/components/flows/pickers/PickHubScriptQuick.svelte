@@ -72,6 +72,7 @@
 
 	interface Props {
 		kind: HubScriptKind
+		appMode?: boolean
 		aiLanguages: ('bun' | 'python3')[]
 		onGenerate: (language: 'bun' | 'python3', instructions: string) => void
 		integrationKinds: HubScriptKind[]
@@ -88,6 +89,7 @@
 
 	let {
 		kind,
+		appMode = false,
 		aiLanguages,
 		onGenerate,
 		integrationKinds,
@@ -200,7 +202,7 @@
 	}
 
 	const status = $derived((browsing ? catalog : results).status)
-	const resultKind = $derived(headings[kind].toLowerCase())
+	const resultKind = $derived(appMode ? 'scripts' : headings[kind].toLowerCase())
 	const failed = $derived(status === 'error' && (browsing ? 'integrations' : resultKind))
 	const pending = $derived(status === 'loading' || status === 'idle')
 	$effect(() => {
@@ -226,7 +228,7 @@
 {#snippet rows(group: (typeof groups)[number])}
 	<ul
 		class="gap-1 flex flex-col [@media(max-height:544px)]:gap-0"
-		aria-label={headings[group.kind]}
+		aria-label={appMode ? 'Scripts' : headings[group.kind]}
 	>
 		{#each group.rows as item (item.path)}
 			{@const app = integrationDisplayName(item.app)}
@@ -257,7 +259,7 @@
 		<h3 class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint">
 			{browsing ? 'Integrations' : 'Matching integrations'}
 			{#if showCatalogStatus && visibleApps.length}
-				<HubApproval />
+				<HubApproval compact={appMode} />
 			{/if}
 		</h3>
 	{/if}
@@ -301,7 +303,7 @@
 			>
 				{grouped ? headings[group.kind] : `Integration ${resultKind}`}
 				{#if showCatalogStatus && !visibleApps.length && i === 0}
-					<HubApproval />
+					<HubApproval compact={appMode} />
 				{/if}
 			</div>
 		{/if}

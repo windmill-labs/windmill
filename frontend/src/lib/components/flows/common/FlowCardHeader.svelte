@@ -2,26 +2,14 @@
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import LanguageIcon from '$lib/components/common/languageIcons/LanguageIcon.svelte'
 	import MetadataGen from '$lib/components/copilot/MetadataGen.svelte'
-	import IconedPath from '$lib/components/IconedPath.svelte'
+	import RunnableReferenceHeader from './RunnableReferenceHeader.svelte'
 	import { ScriptService, type FlowModuleValue } from '$lib/gen'
-	import {
-		ArrowUpCircle,
-		Flag,
-		GitFork,
-		Lock,
-		Pen,
-		RefreshCw,
-		Settings,
-		Unlock
-	} from 'lucide-svelte'
+	import { ArrowUpCircle, Lock, RefreshCw, Unlock } from 'lucide-svelte'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import FlowPanelChrome from './FlowPanelChrome.svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
-	import DropdownV2 from '$lib/components/DropdownV2.svelte'
-	import { hubBaseUrlStore } from '$lib/stores'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
-	import { DEFAULT_HUB_BASE_URL, PRIVATE_HUB_MIN_VERSION } from '$lib/hub'
 	import { getLatestHashForScript } from '$lib/scripts'
 	import { sendUserToast, type Item } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
@@ -79,8 +67,8 @@
 	const scriptPath = $derived(flowModuleValue?.type === 'script' ? flowModuleValue.path : undefined)
 	const pinnedHash = $derived(flowModuleValue?.type === 'script' ? flowModuleValue.hash : undefined)
 	const isHub = $derived(scriptPath?.startsWith('hub/') ?? false)
-	// Version id out of a hub path: hub/{version_id}/{app}/{summary}
-	const hubVersionId = $derived(isHub ? scriptPath?.split('/')[1] : undefined)
+	const canEditScript = $derived(!isHub && customUi?.scriptEdit !== false && $roleCaps.code)
+	const canForkScript = $derived(customUi?.scriptFork !== false && !composeOnlyFlows)
 
 	let latestHash: string | undefined = $state(undefined)
 	$effect(() => {
@@ -91,78 +79,32 @@
 		})
 	})
 
-	function reportIssueHref(): string {
-		const targetHubBaseUrl =
-			Number(hubVersionId) < PRIVATE_HUB_MIN_VERSION ? DEFAULT_HUB_BASE_URL : $hubBaseUrlStore
-		return `${targetHubBaseUrl}/from_version/${hubVersionId}?report_issue=${hubVersionId}`
+	async function editScript() {
+		if (!scriptPath) return
+		const hash = pinnedHash ?? (await getLatestHashForScript(scriptPath, opWs))
+		// Local-dev editors provide the context store without mounting the drawer.
+		const drawer = $scriptEditorDrawer
+		if (!drawer) return
+		logFeatureUsage('flow_step', 'script_edit', { key: 'opened' })
+		drawer.openDrawer(hash, () => {
+			logFeatureUsage('flow_step', 'script_edit', { key: 'saved' })
+			dispatch('reload')
+			sendUserToast('Script has been updated')
+		})
 	}
 
-	// Every one of these acts on the referenced script rather than the step, so they share
-	// a single menu instead of a row of icon buttons.
-	const scriptItems: Item[] = $derived.by(() => {
-		if (flowModuleValue?.type !== 'script') return []
+	function editSettings() {
+		if (!scriptPath) return
+		$workspaceScriptSettingsDrawer?.openDrawer(scriptPath, pinnedHash, () => dispatch('reload'))
+	}
+
+	const versionItems: Item[] = $derived.by(() => {
 		const items: Item[] = []
-		// Editing deploys a new version of the workspace script, which the server allows to any
-		// role with code, whatever its flows level.
-		if (!isHub && customUi?.scriptEdit != false && $roleCaps.code) {
-			items.push({
-				displayName: "Edit the script's code",
-				icon: Pen,
-				disabled: pinnedHash != undefined,
-				tooltip: pinnedHash != undefined ? 'Unlock the hash to edit' : undefined,
-				action: async () => {
-					if (flowModuleValue?.type !== 'script') return
-					const hash =
-						flowModuleValue.hash ?? (await getLatestHashForScript(flowModuleValue.path, opWs))
-					// Same reason the settings item below is gated: the local-dev editors publish
-					// the context store but never render the drawer, so an unmounted one makes
-					// this a no-op — and a no-op must not be counted as an editor open.
-					const drawer = $scriptEditorDrawer
-					if (!drawer) return
-					logFeatureUsage('flow_step', 'script_edit', { key: 'opened' })
-					// The drawer only runs this callback once a new version is deployed, so it is
-					// what separates opening the editor from actually editing the script here.
-					drawer.openDrawer(hash, () => {
-						logFeatureUsage('flow_step', 'script_edit', { key: 'saved' })
-						dispatch('reload')
-						sendUserToast('Script has been updated')
-					})
-				}
-			})
-			// Only when the settings drawer is actually mounted (not in the local-dev
-			// editors, which provide the context store but never render it).
-			if ($workspaceScriptSettingsDrawer) {
-				items.push({
-					displayName: 'Runtime settings',
-					icon: Settings,
-					disabled: pinnedHash != undefined,
-					tooltip: 'Concurrency, cache, timeout, …',
-					action: () => {
-						if (flowModuleValue?.type !== 'script') return
-						$workspaceScriptSettingsDrawer?.openDrawer(
-							flowModuleValue.path,
-							flowModuleValue.hash,
-							() => dispatch('reload')
-						)
-					}
-				})
-			}
-		}
-		// Forking adds inline code to the flow, which a compose role cannot author.
-		if (customUi?.scriptFork != false && !composeOnlyFlows) {
-			items.push({
-				displayName: 'Fork into a new script',
-				tooltip: 'Edit a copy in this step without changing the original script.',
-				icon: GitFork,
-				action: () => dispatch('fork')
-			})
-		}
 		if (pinnedHash) {
 			if (latestHash && latestHash !== pinnedHash) {
 				items.push({
 					displayName: 'Update to latest hash',
 					icon: ArrowUpCircle,
-					separatorTop: items.length > 0,
 					action: () => {
 						dispatch('setHash', latestHash)
 						dispatch('reload')
@@ -173,7 +115,6 @@
 				displayName: 'Unlock hash',
 				icon: Unlock,
 				tooltip: 'Always use the latest deployed version at that path',
-				separatorTop: items.length > 0 && !items.at(-1)?.separatorTop,
 				action: () => dispatch('setHash', undefined)
 			})
 		} else if (latestHash) {
@@ -181,22 +122,12 @@
 				displayName: 'Lock hash',
 				icon: Lock,
 				tooltip: 'Always use this specific version',
-				separatorTop: items.length > 0,
 				action: () => dispatch('setHash', latestHash)
 			})
 			items.push({
 				displayName: 'Reload latest hash',
 				icon: RefreshCw,
 				action: () => dispatch('reload')
-			})
-		}
-		if (hubVersionId) {
-			items.push({
-				displayName: 'Report issue',
-				icon: Flag,
-				separatorTop: items.length > 0,
-				href: reportIssueHref(),
-				hrefTarget: '_blank'
 			})
 		}
 		return items
@@ -236,18 +167,18 @@
 							{siblingToolNames}
 						/>
 					{:else if flowModuleValue.type === 'script' && 'path' in flowModuleValue && flowModuleValue.path}
-						<IconedPath
+						<RunnableReferenceHeader
 							path={flowModuleValue.path}
 							hash={flowModuleValue.hash}
-							class="!w-auto shrink min-w-0"
-						/>
-						{#if scriptItems.length > 0}
-							<DropdownV2 size="sm" placement="bottom-end" items={scriptItems} />
-						{/if}
-
-						<div class="flex min-w-[8rem] flex-1">
+							onEdit={canEditScript ? editScript : undefined}
+							onSettings={canEditScript && $workspaceScriptSettingsDrawer
+								? editSettings
+								: undefined}
+							onFork={canForkScript ? () => dispatch('fork') : undefined}
+							extraItems={versionItems}
+						>
 							{@render summaryInput()}
-						</div>
+						</RunnableReferenceHeader>
 					{:else if flowModuleValue.type === 'flow'}
 						<Badge color="indigo" capitalize>flow</Badge>
 						{@render summaryInput()}

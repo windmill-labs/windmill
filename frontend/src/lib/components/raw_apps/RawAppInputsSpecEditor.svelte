@@ -1,20 +1,19 @@
 <script lang="ts">
-	import { run } from 'svelte/legacy'
-
-	import { addWhitespaceBeforeCapitals, capitalize, classNames } from '$lib/utils'
-	import Tooltip from '$lib/components/Tooltip.svelte'
-
-	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
-	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
-	import { Loader2, Pen, User, Shield, Lock } from 'lucide-svelte'
-
-	import Toggle from '$lib/components/Toggle.svelte'
-	import StaticInputEditor from '../apps/editor/settingsPanel/inputEditor/StaticInputEditor.svelte'
-	import { fieldTypeToTsType } from '../apps/utils'
-	import type { InputType } from '../apps/inputType'
+	import type { Schema, SchemaProperty } from '$lib/common'
+	import type { RunnableWithFields } from '../apps/inputType'
+	import FieldHeader from '../FieldHeader.svelte'
+	import InputTransformForm from '../InputTransformForm.svelte'
+	import InputTransformPickers from '../InputTransformPickers.svelte'
+	import { useWorkspaceStorageConfigured } from '../inputTransformEnv.svelte'
+	import type ItemPicker from '../ItemPicker.svelte'
+	import type VariableEditor from '../VariableEditor.svelte'
+	import Tooltip from '../Tooltip.svelte'
+	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
+	import { Shield, Lock } from 'lucide-svelte'
+	import Toggle from '../Toggle.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import { Alert } from '$lib/components/common'
-	import { userStore } from '$lib/stores'
 	import {
 		useOperatingUser,
 		useOperatingWorkspace
@@ -25,14 +24,13 @@
 	const actingUser = $derived(operatingUser.current)
 	let opWs = $derived($operatingWorkspace)
 
-	// Build ctx properties with current user's actual values
 	let ctxProperties = $derived([
 		{
 			value: 'username',
 			label: 'Username',
-			subtitle: `string — "${$userStore?.username ?? 'unknown'}"`
+			subtitle: `string — "${actingUser?.username ?? 'unknown'}"`
 		},
-		{ value: 'email', label: 'Email', subtitle: `string — "${$userStore?.email ?? 'unknown'}"` },
+		{ value: 'email', label: 'Email', subtitle: `string — "${actingUser?.email ?? 'unknown'}"` },
 		{
 			value: 'groups',
 			label: 'Groups',
@@ -43,206 +41,225 @@
 			label: 'Workspace',
 			subtitle: `string — "${opWs ?? 'unknown'}"`
 		},
-		{ value: 'author', label: 'Author', subtitle: `string — "${$userStore?.email ?? 'unknown'}"` }
+		{ value: 'author', label: 'Author', subtitle: `string — "${actingUser?.email ?? 'unknown'}"` }
 	])
 
-	// Raw app input type that includes ctx inputs
-	// Using a looser type to avoid TypeScript narrowing issues in Svelte templates
-	// The 'any' binding allows compatibility with both StaticInputEditor and raw app field types
-	type RawAppInput = any
+	type Field = NonNullable<RunnableWithFields['fields']>[string] & {
+		fieldType?: string
+		format?: string
+		customTitle?: string
+		tooltip?: string
+		allowTypeChange?: boolean
+	}
 
 	interface Props {
-		id: string
-		componentInput: RawAppInput
-		key: string
-		shouldCapitalize?: boolean
-		resourceOnly?: boolean
-		tooltip?: string | undefined
-		fieldType: InputType
-		subFieldType: InputType | undefined
-		format: string | undefined
-		selectOptions: string[] | undefined
-		placeholder: string | undefined
-		customTitle?: string | undefined
-		displayType?: boolean
+		fields: Record<string, Field>
+		schema?: Schema
 		allowTypeChange?: boolean
-		loading?: boolean
-		documentationLink?: string | undefined
-		/** Warn that this input, left as a frontend input, is open to any value a viewer sends. */
-		suggestCtx?: boolean
+		suggestContextFor?: string[]
 	}
 
 	let {
-		id,
-		componentInput = $bindable(),
-		key,
-		shouldCapitalize = true,
-		resourceOnly = false,
-		tooltip = undefined,
-		fieldType,
-		subFieldType,
-		format,
-		selectOptions,
-		placeholder,
-		customTitle = undefined,
-		displayType = false,
+		fields = $bindable(),
+		schema,
 		allowTypeChange = true,
-		loading = false,
-		documentationLink = undefined,
-		suggestCtx = false
+		suggestContextFor = []
 	}: Props = $props()
+	let pickForField = $state<string>()
+	let itemPicker = $state<ItemPicker>()
+	let variableEditor = $state<VariableEditor>()
+	const s3Storage = useWorkspaceStorageConfigured(() => opWs)
 
-	run(() => {
-		if (componentInput == undefined) {
-			//@ts-ignore
-			componentInput = {
-				type: 'user',
-				fieldType
+	function propertyFor(key: string, field: Field): SchemaProperty {
+		const property = schema?.properties?.[key]
+		// Visibility is evaluated on actual arguments in Test. A viewer-supplied argument
+		// is unknown here, and a false showExpr would erase a saved static value.
+		if (property) {
+			// ArgInput follows a changing default if it equals the old value. An explicit
+			// static value must stay fixed even if it happens to match that default.
+			return {
+				...property,
+				showExpr: undefined,
+				default: field.type === 'static' && field.value !== undefined ? undefined : property.default
 			}
-		} else if (componentInput.fieldType == undefined && fieldType) {
-			// Ensure fieldType is set on existing inputs
-			componentInput = { ...componentInput, fieldType }
 		}
+		return {
+			type: field.fieldType === 'select' || field.fieldType === 'text' ? 'string' : field.fieldType,
+			format: field.format,
+			enum: 'selectOptions' in field ? field.selectOptions?.slice() : undefined
+		}
+	}
+
+	let inputSchema = $derived.by(() => {
+		const editable = $state({
+			required: schema?.required,
+			properties: Object.fromEntries(
+				Object.entries(fields).map(([key, field]) => [key, propertyFor(key, field)])
+			)
+		})
+		return editable
 	})
+
+	function changeSource(field: Field, type: Field['type']) {
+		if (field.type === 'ctx' && type !== 'ctx') Reflect.deleteProperty(field, 'ctx')
+		field.type = type
+	}
+
+	function staticValueError(value: unknown, choices: SchemaProperty['enum']) {
+		if (value == null || !choices?.length) return
+		if (typeof value === 'string' && /^\$(?:var|res|jsonvar):/.test(value)) return
+		if (!choices.some((item) => (typeof item === 'object' ? item.value : item) === value)) {
+			return 'This fixed value is no longer available. Choose a new value.'
+		}
+	}
 </script>
 
-{#if !(resourceOnly && (fieldType !== 'object' || !format?.startsWith('resource-')))}
-	<div class={classNames('flex gap-1', 'flex-col')}>
-		<div class="flex justify-between items-end">
-			<div class="flex flex-row gap-4 items-center">
-				<div class="flex items-center">
-					<span class="!text-2xs font-semibold text-ellipsis text-primary">
-						{customTitle
-							? customTitle
-							: shouldCapitalize
-								? capitalize(addWhitespaceBeforeCapitals(key))
-								: key}
-					</span>
-					{#if loading}
-						<Loader2 size={14} class="animate-spin ml-2" />
-					{/if}
-					{#if tooltip}
-						<Tooltip small {documentationLink}>
-							{@html tooltip}
-						</Tooltip>
-					{/if}
-				</div>
-				{#if displayType}
-					<div class="text-xs text-primary mr-1">
-						{fieldType === 'array' && subFieldType
-							? `${fieldTypeToTsType(subFieldType)}[]`
-							: fieldTypeToTsType(fieldType)}
-					</div>
-				{/if}
-			</div>
-
-			<div class={classNames('flex gap-x-2 gap-y-1 justify-end items-center')}>
-				{#if componentInput?.type && allowTypeChange !== false}
+<div class="flex flex-col gap-6">
+	{#each Object.entries(fields) as [key, field] (key)}
+		{@const property = inputSchema.properties[key]}
+		{#snippet header()}
+			<div class="flex w-full min-w-0 flex-wrap items-center justify-between gap-2">
+				<FieldHeader
+					label={field.customTitle ?? key}
+					type={property.type}
+					format={property.format}
+					contentEncoding={property.contentEncoding}
+					required={schema?.required?.includes(key)}
+					simpleTooltip={field.tooltip}
+				/>
+				{#if allowTypeChange && field.allowTypeChange !== false}
 					<ToggleButtonGroup
-						selected={componentInput.type}
-						onSelected={(newType) => {
-							// Preserve fieldType and other properties when changing type
-							componentInput = {
-								...componentInput,
-								type: newType,
-								fieldType: componentInput.fieldType ?? fieldType
-							}
-							// Clear ctx when switching away from ctx type
-							if (newType !== 'ctx') {
-								delete componentInput.ctx
-							}
-						}}
+						noWFull
+						class="h-5"
+						selected={field.type}
+						onSelected={(type) => changeSource(field, type)}
 					>
 						{#snippet children({ item })}
-							<ToggleButton {item} value="user" icon={User} iconOnly tooltip="User Input" />
-							<ToggleButton {item} value="static" icon={Pen} iconOnly tooltip="Static" />
 							<ToggleButton
 								{item}
+								size="sm"
+								class="h-full"
+								value="user"
+								label="Frontend"
+								tooltip="Supplied by the app when it calls this function"
+							/>
+							<ToggleButton
+								{item}
+								size="sm"
+								class="h-full"
+								value="static"
+								label="Static"
+								tooltip="Use a fixed value"
+							/>
+							<ToggleButton
+								{item}
+								size="sm"
+								class="h-full"
 								value="ctx"
-								icon={Shield}
-								iconOnly
-								tooltip="Context (secure backend value)"
+								label="Context"
+								tooltip="Set by the server from the viewer’s context"
 							/>
 						{/snippet}
 					</ToggleButtonGroup>
 				{/if}
 			</div>
-		</div>
+		{/snippet}
 
-		{#if componentInput?.type === 'static'}
-			<div class={'w-full flex flex-row-reverse'}>
-				<StaticInputEditor
-					{id}
-					{fieldType}
-					{subFieldType}
-					{selectOptions}
-					{format}
-					{placeholder}
-					bind:componentInput
+		<div class="flex flex-col gap-1">
+			{#if field.type === 'static'}
+				<InputTransformForm
+					{header}
+					error={staticValueError(field.value, property.enum)}
+					indentUnderHeader={false}
+					bind:schema={inputSchema}
+					argName={key}
+					argExtra={property}
+					bind:arg={fields[key]}
+					previousModuleId={undefined}
+					noConnect
+					noDynamicToggle
+					noJavascript
+					workspace={opWs}
+					{itemPicker}
+					{variableEditor}
+					bind:pickForField
+					s3StorageConfigured={s3Storage.current}
 				/>
-			</div>
-		{:else if componentInput?.type === 'ctx'}
-			<div class="w-full">
-				<Select
-					items={ctxProperties}
-					bind:value={componentInput.ctx}
-					placeholder="Select context property"
-				/>
-				{#if componentInput.ctx}
-					<span class="text-2xs italic text-tertiary mt-1 flex items-center gap-1">
-						<Shield size={12} />
-						Securely resolved by the backend (cannot be altered by users)
-					</span>
+			{:else}
+				{@render header()}
+				{#if property.description}
+					<p class="text-xs text-secondary">{property.description}</p>
 				{/if}
-			</div>
-		{:else if componentInput?.type === 'user' || componentInput?.type == undefined}
-			<span class="text-2xs italic text-primary">Field's value is a frontend input</span>
-			{#if suggestCtx}
-				<Alert type="warning" size="xs" title="A viewer can send any value">
-					If this identifies the viewer, switch it to context so the server fills it.
-				</Alert>
 			{/if}
-		{/if}
-		{#if componentInput?.type === 'user' && ((fieldType == 'object' && format?.startsWith('resource-') && format !== 'resource-s3_object') || fieldType == 'resource')}
-			<div class="flex flex-row items-center">
-				<Toggle
-					size="xs"
-					bind:checked={componentInput.allowUserResources}
-					options={{
-						left: 'static resource select only',
-						right: 'resources from users allowed'
-					}}
-				/>
-				<Tooltip
-					>Apps are executed on behalf of publishers. If you want to accept resources from user, you
-					need to enable this (potentially dangerous!)</Tooltip
-				>
-			</div>
-		{/if}
-		{#if componentInput?.type === 'user'}
-			<div class="flex flex-row items-center gap-1">
-				<Toggle
-					size="xs"
-					checked={Boolean(componentInput.sensitive)}
-					on:change={(e) => {
-						if (e.detail) {
-							componentInput.sensitive = true
-						} else {
-							delete componentInput.sensitive
-						}
-					}}
-					textClass="!text-tertiary"
-					options={{
-						right: 'sensitive'
-					}}
-				/>
-				<Lock size={12} class="text-tertiary" />
-				<Tooltip
-					>The value is encrypted before being stored in the job's args, so it is not exposed in
-					plaintext to anyone with read access to the job. The script still receives the decrypted
-					value at runtime.</Tooltip
-				>
-			</div>
-		{/if}
-	</div>
-{/if}
+			{#if field.type === 'ctx'}
+				<div class="w-full">
+					<Select
+						items={ctxProperties}
+						bind:value={field.ctx}
+						placeholder="Select context property"
+					/>
+					{#if field.ctx}
+						<span class="text-2xs italic text-tertiary mt-1 flex items-center gap-1">
+							<Shield size={12} />
+							The backend supplies this value. Viewers can’t change it.
+						</span>
+					{/if}
+				</div>
+			{:else if field.type === 'user'}
+				{#if suggestContextFor.includes(key)}
+					<Alert type="warning" size="xs" title="A viewer can send any value">
+						If this identifies the viewer, switch it to context so the server fills it.
+					</Alert>
+				{/if}
+			{/if}
+			{#if field.type === 'user' && ((property.type === 'object' && property.format?.startsWith('resource-') && property.format !== 'resource-s3_object') || field.fieldType === 'resource')}
+				<div class="flex flex-row items-center">
+					<Toggle
+						size="xs"
+						bind:checked={field.allowUserResources}
+						options={{
+							left: 'Fixed resources only',
+							right: 'Allow user resources'
+						}}
+					/>
+					<Tooltip
+						>Enable only if this function can safely use resources supplied by the viewer.</Tooltip
+					>
+				</div>
+			{/if}
+			{#if field.type === 'user'}
+				<div class="flex flex-row items-center gap-1">
+					<Toggle
+						size="xs"
+						checked={Boolean(field.sensitive)}
+						on:change={(e) => {
+							if (e.detail) {
+								field.sensitive = true
+							} else {
+								delete field.sensitive
+							}
+						}}
+						textClass="!text-tertiary"
+						options={{
+							right: 'Sensitive'
+						}}
+					/>
+					<Lock size={12} class="text-tertiary" />
+					<Tooltip
+						>The value is encrypted before being stored in the job's args, so it is not exposed in
+						plaintext to anyone with read access to the job. The script still receives the decrypted
+						value at runtime.</Tooltip
+					>
+				</div>
+			{/if}
+		</div>
+	{/each}
+</div>
+
+<InputTransformPickers
+	args={fields}
+	{pickForField}
+	workspace={opWs}
+	bind:itemPicker
+	bind:variableEditor
+/>

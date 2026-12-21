@@ -6,16 +6,24 @@
 	const operatingWorkspace = useOperatingWorkspace()
 	let opWs = $derived($operatingWorkspace)
 
+	export type RunnableTestState = { args: Record<string, any>; selectedTab: string }
+
 	interface Props {
 		runnables: Record<string, Runnable>
 		selectedRunnable: string | undefined
+		testState: RunnableTestState
+		onEdit: (id: string) => void
+		onDelete: (id: string) => void
 		appPath: string
 		previewOnBehalfOf?: string
 	}
 
 	let {
 		runnables = $bindable(),
-		selectedRunnable = $bindable(),
+		selectedRunnable,
+		testState = $bindable(),
+		onEdit,
+		onDelete,
 		appPath,
 		previewOnBehalfOf
 	}: Props = $props()
@@ -27,21 +35,20 @@
 	</div>
 {:else if runnables?.[selectedRunnable]}
 	{#key selectedRunnable}
+		{@const id = selectedRunnable}
 		<RawAppInlineScripRunnable
 			{appPath}
+			{id}
 			{runnables}
 			{previewOnBehalfOf}
+			bind:args={testState.args}
+			bind:selectedTab={testState.selectedTab}
+			bind:runnable={runnables[id]}
+			onEdit={() => onEdit(id)}
+			on:delete={() => onDelete(id)}
 			on:createScriptFromInlineScript={(e) => {
-				createScriptFromInlineScript(selectedRunnable ?? '', e.detail, opWs ?? '', appPath)
+				createScriptFromInlineScript(id, e.detail, opWs ?? '', appPath)
 			}}
-			on:delete={() => {
-				if (selectedRunnable) {
-					delete runnables[selectedRunnable]
-				}
-				selectedRunnable = undefined
-			}}
-			id={selectedRunnable}
-			bind:runnable={runnables[selectedRunnable]}
 		/>{/key}
 {:else}
 	<div class="text-sm text-primary text-center py-8 px-2">

@@ -3,7 +3,7 @@
 
 	import NodeWrapper from './NodeWrapper.svelte'
 	import TriggersWrapper from '../triggers/TriggersWrapper.svelte'
-	import type { FlowModule, TriggersCount } from '$lib/gen'
+	import type { TriggersCount } from '$lib/gen'
 	import { getContext } from 'svelte'
 	import { Maximize2, Minimize2, Calendar } from 'lucide-svelte'
 	import { getNodeColorClasses } from '../../util'
@@ -11,28 +11,18 @@
 	import VirtualItemWrapper from '$lib/components/flows/map/VirtualItemWrapper.svelte'
 	import { type Trigger, type TriggerType } from '$lib/components/triggers/utils'
 	import { tick } from 'svelte'
-	import type { GraphEventHandlers, SimplifiableFlow } from '../../graphBuilder.svelte'
+	import type { TriggerN } from '../../graphBuilder.svelte'
 	import { getGraphContext } from '../../graphContext'
 
 	interface Props {
-		data: {
-			path: string
-			isEditor: boolean
-			newFlow: boolean
-			extra_perms: Record<string, any>
-			eventHandlers: GraphEventHandlers
-			modules: FlowModule[]
-			index: number
-			disableAi: boolean
-			simplifiableFlow: SimplifiableFlow
-		}
+		data: TriggerN['data']
 	}
 
 	let { data }: Props = $props()
 
 	const { selectionManager } = getGraphContext()
 
-	const { triggersCount, triggersState } = $state(getContext<TriggerContext>('TriggerContext'))
+	const { triggersCount, triggersState } = getContext<TriggerContext>('TriggerContext')
 
 	function getScheduleCfg(primary: Trigger | undefined, triggersCount: TriggersCount | undefined) {
 		return primary?.draftConfig
@@ -55,7 +45,17 @@
 
 <NodeWrapper>
 	{#snippet children({ darkMode })}
-		{#if data.simplifiableFlow?.simplifiedFlow != true}
+		{#if data.content}
+			<VirtualItemWrapper
+				label="Flow entry"
+				id="Trigger"
+				selectable={false}
+				className="cursor-default"
+				{colorClasses}
+			>
+				{@render data.content()}
+			</VirtualItemWrapper>
+		{:else if data.simplifiableFlow?.simplifiedFlow != true}
 			<TriggersWrapper
 				disableAi={data.disableAi}
 				isEditor={data.isEditor}
@@ -133,7 +133,7 @@
 				{/if}
 			</VirtualItemWrapper>
 		{/if}
-		{#if data.simplifiableFlow != undefined}
+		{#if !data.content && data.simplifiableFlow != undefined}
 			<button
 				class="absolute -top-[10px] -right-[10px] rounded-full h-[20px] w-[20px] trash center-center text-secondary
 outline-[1px] outline dark:outline-gray-500 outline-gray-300 bg-surface duration-0 hover:bg-nord-950 hover:text-white"

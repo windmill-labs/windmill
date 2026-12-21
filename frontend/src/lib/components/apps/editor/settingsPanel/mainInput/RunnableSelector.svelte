@@ -13,8 +13,9 @@
 	import WorkspaceScriptList from './WorkspaceScriptList.svelte'
 	import WorkspaceFlowList from './WorkspaceFlowList.svelte'
 	import WorkspaceAgentList from './WorkspaceAgentList.svelte'
-	import { createEventDispatcher, untrack } from 'svelte'
-	import type { Schema } from '$lib/common'
+	import { createEventDispatcher, onDestroy, untrack, type Snippet } from 'svelte'
+	import { getScriptByPath } from '$lib/scripts'
+	import { sendUserToast } from '$lib/toast'
 	import { emptySchema } from '$lib/utils'
 	import { loadSchema } from '$lib/infer'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -35,6 +36,14 @@
 		| 'inlinescripts'
 
 	interface Props {
+		trigger?: Snippet<
+			[
+				open: (tab: TabType | 'fork') => void,
+				pickPath: (path: string, runType: PathRunType) => Promise<void>,
+				loading: boolean,
+				cancelPick: () => void
+			]
+		>
 		defaultUserInput?: boolean
 		hideCreateScript?: boolean
 		onlyFlow?: boolean
@@ -43,6 +52,7 @@
 	}
 
 	let {
+		trigger,
 		defaultUserInput = false,
 		hideCreateScript = false,
 		onlyFlow = false,
@@ -50,7 +60,12 @@
 		unusedInlineScripts = $bindable()
 	}: Props = $props()
 
-	// const { app, workspace } = getContext<AppViewerContext>('AppViewerContext')
+	let forking = $state(false)
+	let pending = $state<symbol>()
+	function cancelPick() {
+		pending = undefined
+	}
+	onDestroy(cancelPick)
 
 	let tab: TabType = $state(
 		untrack(() => onlyFlow)
@@ -76,86 +91,48 @@
 		}
 	}>()
 
-	async function loadSchemaFromTriggerable(
+	function openDrawer(source: TabType | 'fork') {
+		forking = source === 'fork'
+		tab = source === 'fork' ? 'workspacescripts' : source
+		filter = ''
+		picker?.openDrawer()
+	}
+
+	async function loadSelection(
+		workspace: string,
 		path: string,
-		runType: PathRunType
-	): Promise<{ schema: Schema; summary: string | undefined }> {
-		const schema = await loadSchema($operatingWorkspace!, path, runType)
-		if (!schema.schema.order) {
-			schema.schema.order = Object.keys(schema.schema.properties ?? {})
+		runType: PathRunType,
+		fork: boolean
+	) {
+		if (fork) {
+			const { content, language } = await getScriptByPath(path, workspace)
+			return {
+				runnable: { type: 'inline' as const, name: path, inlineScript: { content, language } },
+				fields: {}
+			}
 		}
-		return schema ?? { schema: emptySchema(), summary: undefined }
+
+		const loaded = await loadSchema(workspace, path, runType)
+		loaded.schema ??= emptySchema()
+		loaded.schema.order ??= Object.keys(loaded.schema.properties ?? {})
+		return buildPathRunnableSelection(path, runType, loaded, defaultUserInput, rawApps)
 	}
 
-	async function pickScript(path: string) {
-		const selection = buildPathRunnableSelection(
-			path,
-			'script',
-			await loadSchemaFromTriggerable(path, 'script'),
-			defaultUserInput,
-			rawApps
-		)
-		dispatch('pick', {
-			runnable: selection.runnable,
-			fields: selection.fields
-		})
-	}
-
-	async function pickFlow(path: string) {
-		const selection = buildPathRunnableSelection(
-			path,
-			'flow',
-			await loadSchemaFromTriggerable(path, 'flow'),
-			defaultUserInput,
-			rawApps
-		)
-		dispatch('pick', {
-			runnable: selection.runnable,
-			fields: selection.fields
-		})
-	}
-
-	async function pickAgent(path: string) {
-		const selection = buildPathRunnableSelection(
-			path,
-			'agent',
-			await loadSchemaFromTriggerable(path, 'agent'),
-			defaultUserInput,
-			rawApps
-		)
-		dispatch('pick', {
-			runnable: selection.runnable,
-			fields: selection.fields
-		})
-	}
-
-	async function pickHubScript(path: string) {
-		const selection = buildPathRunnableSelection(
-			path,
-			'hubscript',
-			await loadSchemaFromTriggerable(path, 'hubscript'),
-			defaultUserInput,
-			rawApps
-		)
-		dispatch('pick', {
-			runnable: selection.runnable,
-			fields: selection.fields
-		})
-	}
-
-	async function pickHubFlow(item: { flow_id: number }) {
-		const path = `hub/flows/${item.flow_id}`
-		const selection = buildPathRunnableSelection(
-			path,
-			'flow',
-			await loadSchemaFromTriggerable(path, 'flow'),
-			defaultUserInput,
-			rawApps
-		)
-		dispatch('pick', {
-			runnable: selection.runnable,
-			fields: selection.fields
-		})
+	async function pickPath(path: string, runType: PathRunType, fork = false) {
+		const workspace = $operatingWorkspace
+		if (pending || !workspace || (fork && $roleCaps.apps !== 'full')) return
+		const request = Symbol()
+		pending = request
+		try {
+			const selection = await loadSelection(workspace, path, runType, fork)
+			if (pending !== request || workspace !== $operatingWorkspace) return
+			dispatch('pick', selection)
+			picker?.closeDrawer()
+		} catch (error) {
+			if (pending === request) sendUserToast(`Could not load ${path}: ${error}`, true)
+		} finally {
+			if (pending === request) cancelPick()
+		}
 	}
 
 	function pickInlineScript(name: string) {
@@ -188,8 +165,8 @@
 	}
 </script>
 
-<Drawer bind:this={picker} size="1000px">
-	<DrawerContent title={selectLabel} on:close={picker.closeDrawer}>
+<Drawer bind:this={picker} size="1000px" on:close={cancelPick}>
+	<DrawerContent title={forking ? 'Fork a script' : selectLabel} on:close={picker.closeDrawer}>
 		<div>
 			<div class="max-w-6xl">
 				<Tabs bind:selected={tab}>
@@ -199,14 +176,16 @@
 						{/if}
 						<Tab value="workspacescripts" label="Workspace scripts" icon={Building} />
 					{/if}
-					<Tab value="workspaceflows" label="Workspace flows" icon={Building} />
-					{#if rawApps && !onlyFlow}
+					{#if !forking}
+						<Tab value="workspaceflows" label="Workspace flows" icon={Building} />
+					{/if}
+					{#if rawApps && !onlyFlow && !forking}
 						<Tab value="workspaceagents" label="AI agents" icon={Bot} />
 					{/if}
 					{#if $hubPicks.hub && !onlyFlow}
 						<Tab value="hubscripts" label="Hub scripts" icon={Globe2} />
 					{/if}
-					{#if $roleCaps.code}
+					{#if $roleCaps.code && !forking}
 						<Tab value="hubflows" label="Hub flows" icon={Globe2} />
 					{/if}
 				</Tabs>
@@ -221,15 +200,21 @@
 									: []}
 							/>
 						{:else if tab == 'workspacescripts'}
-							<WorkspaceScriptList on:pick={(e) => pickScript(e.detail)} />
+							<WorkspaceScriptList on:pick={(e) => pickPath(e.detail, 'script', forking)} />
 						{:else if tab == 'workspaceflows'}
-							<WorkspaceFlowList on:pick={(e) => pickFlow(e.detail)} />
+							<WorkspaceFlowList on:pick={(e) => pickPath(e.detail, 'flow')} />
 						{:else if tab == 'workspaceagents'}
-							<WorkspaceAgentList on:pick={(e) => pickAgent(e.detail)} />
+							<WorkspaceAgentList on:pick={(e) => pickPath(e.detail, 'agent')} />
 						{:else if tab == 'hubscripts'}
-							<PickHubScript bind:filter on:pick={(e) => pickHubScript(e.detail.path)} />
+							<PickHubScript
+								bind:filter
+								on:pick={(e) => pickPath(e.detail.path, 'hubscript', forking)}
+							/>
 						{:else if tab == 'hubflows'}
-							<PickHubFlow bind:filter on:pick={(e) => pickHubFlow(e.detail)} />
+							<PickHubFlow
+								bind:filter
+								on:pick={(e) => pickPath(`hub/flows/${e.detail.flow_id}`, 'flow')}
+							/>
 						{/if}
 					</div>
 				</div>
@@ -238,26 +223,30 @@
 	</DrawerContent>
 </Drawer>
 
-<div class="flex flex-col gap-2">
-	{#if !hideCreateScript}
+{#if trigger}
+	{@render trigger(openDrawer, pickPath, !!pending, cancelPick)}
+{:else}
+	<div class="flex flex-col gap-2">
+		{#if !hideCreateScript}
+			<Button
+				on:click={createScript}
+				unifiedSize="md"
+				variant="default"
+				startIcon={{ icon: Plus }}
+				btnClasses="truncate w-full"
+				id="app-editor-create-inline-script"
+			>
+				Create an inline script
+			</Button>
+		{/if}
 		<Button
-			on:click={createScript}
+			on:click={() => picker?.openDrawer()}
 			unifiedSize="md"
-			variant="default"
-			startIcon={{ icon: Plus }}
+			variant={rawApps ? 'contained' : 'border'}
+			startIcon={{ icon: MousePointer }}
 			btnClasses="truncate w-full"
-			id="app-editor-create-inline-script"
 		>
-			Create an inline script
+			{selectLabel}
 		</Button>
-	{/if}
-	<Button
-		on:click={() => picker?.openDrawer()}
-		unifiedSize="md"
-		variant={rawApps ? 'contained' : 'border'}
-		startIcon={{ icon: MousePointer }}
-		btnClasses="truncate w-full"
-	>
-		{selectLabel}
-	</Button>
-</div>
+	</div>
+{/if}

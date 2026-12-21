@@ -206,7 +206,7 @@
 	<PanelSection
 		fullHeight={false}
 		size="sm"
-		title="data"
+		title="Data"
 		titleClass={SUBTLE_PANEL_TITLE}
 		id="app-editor-data-panel"
 		tooltip="Data tables to use in the app. Adding some here does not change the behavior of the app, since they can be used in code directly regardless. But it allows AI to always keep their schema in context as well as allowing quick access and clear view of the app's data layer."

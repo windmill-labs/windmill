@@ -48,7 +48,6 @@
 	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
 	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 	const roleCaps = useRoleCapabilities()
-	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 	const hubPicks = useHubPicks()
 	const approvalId = $props.id()
 
@@ -59,6 +58,7 @@
 		disableAi?: boolean
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
 		toolMode?: boolean
+		appMode?: boolean
 		/** Picking a tool for an agent that is itself a tool, which cannot run agent or decision
 		 *  tools: the server drops them from its roster. */
 		nestedAgent?: boolean
@@ -72,10 +72,12 @@
 		disableAi = false,
 		kind = 'script',
 		toolMode = false,
+		appMode = false,
 		nestedAgent = false,
 		small: smallProp = undefined
 	}: Props = $props()
 
+	const canAuthor = $derived(appMode ? $roleCaps.apps === 'full' : $roleCaps.flows !== 'compose')
 	let customUi: undefined | FlowBuilderWhitelabelCustomUi = getContext('customUi')
 	type PageName =
 		| 'home'
@@ -118,13 +120,13 @@
 	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
 	const source = $derived.by((): StepSource => {
 		if (groupEntries || ['home', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
-		if (page.name === 'approval' && !page.tab && (hasHub || !composeOnlyFlows)) return 'quick'
+		if (page.name === 'approval' && !page.tab && (hasHub || canAuthor)) return 'quick'
 		if (page.name === 'workspace' || page.tab === 'workspace') return 'workspace'
-		if ((page.name === 'inline' || page.tab === 'inline') && !composeOnlyFlows) return 'inline'
+		if ((page.name === 'inline' || page.tab === 'inline') && canAuthor) return 'inline'
 		if (hasHub) return 'hub'
-		return composeOnlyFlows ? 'workspace' : 'inline'
+		return canAuthor ? 'inline' : 'workspace'
 	})
-	const browseSteps = $derived(!toolMode && selectedKind === 'script')
+	const browseSteps = $derived(!appMode && !toolMode && selectedKind === 'script')
 	const includeTriggers = $derived(browseSteps && customUi?.triggers !== false)
 	const includeFailures = $derived(
 		browseSteps && !!flowEditorContext && !flowEditorContext.flowStore.val.value.failure_module
@@ -142,10 +144,7 @@
 	let workspacePicker = $state<WorkspaceScriptPickerQuick>()
 	const folder = $derived(workspacePicker?.getBreadcrumb())
 	const showSourceTabs = $derived(
-		selectedKind !== 'script' &&
-			selectedKind !== 'approval' &&
-			!page.app &&
-			(hasHub || !composeOnlyFlows)
+		selectedKind !== 'script' && selectedKind !== 'approval' && !page.app && (hasHub || canAuthor)
 	)
 	const atRoot = $derived(page.name === 'home')
 	const funcDesc = $derived(searchText ?? '')
@@ -169,8 +168,7 @@
 				kind: 'agent' as const,
 				path,
 				summary: '',
-				description:
-					description || 'Use this saved agent’s model, instructions and tools in the flow.'
+				description: description || 'Use this saved agent’s model, instructions and tools.'
 			}))
 		},
 		{ loadInit: false }
@@ -403,6 +401,7 @@
 		dispatch('new', { kind: 'aiagent' })
 	}
 	function newLinkedAgent(agentPath: string) {
+		if (appMode) return dispatch('pickAgent', { path: agentPath })
 		dispatch('close')
 		logReusableAgentUsage('linked')
 		dispatch('new', { kind: 'aiagent', agentPath })
@@ -429,6 +428,7 @@
 
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
+		| { browse: 'hubflows' | 'fork' }
 		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
 		| {
 				tool:
@@ -448,7 +448,7 @@
 		{ label: 'Branch to all', insert: 'branchall' }
 	]
 	const sandboxEntry = $derived<Entry | undefined>(
-		customUi?.aiSandbox !== false && !composeOnlyFlows
+		customUi?.aiSandbox !== false && canAuthor
 			? { label: 'AI Sandbox', page: 'aisandbox' }
 			: undefined
 	)
@@ -480,7 +480,12 @@
 			hint: ['Scripts', showFlows && 'flows', showAgents && 'AI agents'].filter(Boolean).join(', '),
 			page: 'workspace'
 		})
-		if (!composeOnlyFlows) actions.push({ label: 'New script', page: 'inline' })
+		if (canAuthor) actions.push({ label: 'New script', page: 'inline' })
+		if (appMode) {
+			if ($roleCaps.code) actions.push({ label: 'Hub flows', browse: 'hubflows' })
+			if (canAuthor) actions.push({ label: 'Fork script', browse: 'fork' })
+			return [{ label: 'Add to backend', items: actions }]
+		}
 		const entries: Entry[] = []
 		if (toolMode) {
 			entries.push(
@@ -522,7 +527,7 @@
 	const entries = $derived.by(() => {
 		const items = groupEntries ?? homeSections.flatMap((section) => section.items)
 		if (!query) return items
-		if (atRoot && !toolMode) {
+		if (atRoot && browseSteps) {
 			if (includeTriggers)
 				items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
 			items.push(...loopEntries, ...branchEntries, ...aiEntries)
@@ -553,6 +558,7 @@
 
 	function choose(entry: Entry) {
 		if ('page' in entry) open({ name: entry.page })
+		else if ('browse' in entry) dispatch('browse', entry.browse)
 		else if ('tool' in entry) {
 			dispatch(entry.tool)
 			dispatch('close')
@@ -597,9 +603,11 @@
 	const placeholder = $derived.by(() => {
 		if (atRoot) {
 			if (toolMode) return 'Search tools and scripts'
+			if (appMode) return 'Search scripts, flows and agents'
 			return hubEnabled ? 'Search steps, scripts and integrations' : 'Search steps and scripts'
 		}
 		if (page.app) {
+			if (appMode) return `Search ${title} scripts`
 			if (selectedKind === 'approval') return `Search ${title} approvals`
 			if (selectedKind === 'failure') return `Search ${title} error handlers`
 			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
@@ -612,13 +620,13 @@
 			if (workspaceFilter === 'trigger') return 'Search workspace triggers'
 			if (workspaceFilter === 'approval') return 'Search workspace approval scripts'
 			if (workspaceFilter === 'agent') return 'Search saved agents'
-			if (workspaceFilter === 'all') return 'Search workspace steps by name or path'
+			if (workspaceFilter === 'all') return 'Search workspace by name or path'
 			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
 		}
 		if (source === 'inline') return 'Search languages'
 		if (page.name === 'approval') return 'Search approval steps'
 		if (page.name === 'trigger') return 'Search triggers and integrations'
-		return 'Search integrations and steps'
+		return appMode ? 'Search integrations and scripts' : 'Search integrations and steps'
 	})
 </script>
 
@@ -628,7 +636,7 @@
 			<TopLevelNode
 				label={entry.label}
 				hint={('page' in entry && hints[entry.page]) || entry.hint}
-				chevron={'page' in entry}
+				chevron={'page' in entry || 'browse' in entry}
 				selected={selected === entry.label}
 				onSelect={() => choose(entry)}
 			/>
@@ -758,7 +766,7 @@
 						<span dir="ltr">{breadcrumb}</span>
 					</span>
 					{#if hubPage}
-						<span class="ml-auto flex" id={approvalId}><HubApproval /></span>
+						<span class="ml-auto flex" id={approvalId}><HubApproval compact={appMode} /></span>
 					{/if}
 				</Button>
 			{:else}
@@ -800,7 +808,7 @@
 							<ToggleButton size="xs" value="hub" label="Integrations" {item} />
 						{/if}
 						<ToggleButton size="xs" value="workspace" label="Workspace" {item} />
-						{#if !composeOnlyFlows}
+						{#if canAuthor}
 							<ToggleButton size="xs" value="inline" label="New script" {item} />
 						{/if}
 					{/snippet}
@@ -905,9 +913,11 @@
 			<div class="flex flex-col grow min-h-0 min-w-0">
 				{#key `${selectedKind}-${source}`}
 					<FlowInputsQuick
+						{appMode}
+						{canAuthor}
 						{selectedKind}
 						{source}
-						disableAi={disableAi || toolMode || !flowEditorContext?.canWriteFlow?.()}
+						disableAi={disableAi || appMode || toolMode || !flowEditorContext?.canWriteFlow?.()}
 						navigation={atRoot && entries.length ? navigation : undefined}
 						onHighlight={(row) => {
 							inspect(row)

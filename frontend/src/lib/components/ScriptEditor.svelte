@@ -1,7 +1,7 @@
 <script lang="ts">
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { MultiplayerConnection } from '$lib/multiplayerConnection'
-	import { paneMinPercent } from '$lib/utils/splitpaneSizing'
+	import ScriptEditorPanes from './scriptEditor/ScriptEditorPanes.svelte'
 	import { processSecretArgs } from './secretArgUtils'
 	import type { Schema, SupportedLanguage } from '$lib/common'
 	import {
@@ -13,6 +13,7 @@
 	} from '$lib/gen'
 	import { enterpriseLicense, userStore } from '$lib/stores'
 	import { copyToClipboard, emptySchema, sendUserToast } from '$lib/utils'
+	import { resolve } from '$app/paths'
 	import Editor from './Editor.svelte'
 	import { inferArgs, inferAssets, inferAnsibleExecutionMode } from '$lib/infer'
 	import { injectPartitionArg } from '$lib/scriptEditorSchema'
@@ -32,7 +33,7 @@
 	import { createEventDispatcher, getContext, onDestroy, onMount, untrack } from 'svelte'
 	import { Button } from './common'
 	import SplitPanesWrapper from './splitPanes/SplitPanesWrapper.svelte'
-	import WindmillIcon from './icons/WindmillIcon.svelte'
+	import TestButton from './scriptEditor/TestButton.svelte'
 	import * as Y from 'yjs'
 	import { scriptLangToEditorLang } from '$lib/scripts'
 	import { langToExt } from '$lib/editorLangUtils'
@@ -131,6 +132,15 @@
 		lang: Preview['language']
 		/** Identity the test runs as instead of the user (see `previewOnBehalfOf`). */
 		previewOnBehalfOf?: string
+		/** Full-code apps own their runnable's inputs, preview dependencies and AI context. */
+		rawApp?: {
+			path: string
+			id: string
+			disabledArgs: ReadonlyMap<string, string>
+			viewerDataAccess?: boolean
+			previewModules: () => Record<string, ScriptModule> | undefined
+			onSchema: (schema: Schema) => void
+		}
 		kind?: string | undefined
 		autoKind?: string | undefined
 		template?:
@@ -189,12 +199,6 @@
 		modules?: { [key: string]: ScriptModule } | null
 		editorBarRight?: import('svelte').Snippet
 		enablePreprocessorSnippet?: boolean
-		/**
-		 * Layout for the test/preview panel relative to the code editor.
-		 * `right` (default) splits horizontally with the test panel on the
-		 * right; `bottom` splits vertically with the test panel below — same
-		 * orientation the flow editor uses for module step editing.
-		 */
 		previewLayout?: 'right' | 'bottom'
 		/**
 		 * Fires whenever the test/preview run state changes — used by the
@@ -206,12 +210,7 @@
 		// Fired whenever a test run is started from this editor, with the
 		// preview job id. Used by whitelabel embedders to track test jobs.
 		onTestJob?: (e: { jobId: string }) => void
-		// Drives the right-hand test/run pane collapsed state. Seeds the pane
-		// collapsed at mount when true, and is edge-triggered afterwards: a later
-		// change collapses/expands the pane (but the user's own toggles in between
-		// are preserved — the effect only acts on a transition). Defaults to false
-		// so the regular /scripts/edit route keeps its open-by-default UX; the
-		// session preview collapses it to save space and reopens it in full screen.
+		/** A session preview changes this when entering or leaving full screen. */
 		testPanelCollapsed?: boolean
 		// Lets the AI toolbar button open the script in a fresh AI session
 		// instead of the inline chat panel (see OpenInSessionButton for gating).
@@ -232,6 +231,7 @@
 		path,
 		lang,
 		previewOnBehalfOf,
+		rawApp,
 		kind = undefined,
 		autoKind = undefined,
 		template = 'script',
@@ -279,7 +279,9 @@
 	// ancestor's hand-off deliberately: ScriptEditorDrawer mounts this without a
 	// `sessionOpen`, and falling through to FlowBuilder's would answer "fix this
 	// script" by opening the flow and abandoning the drawer's unsaved content.
-	setOpenInSessionHandoff({ source: () => (disableAi ? undefined : sessionOpen) })
+	if (!untrack(() => rawApp)) {
+		setOpenInSessionHandoff({ source: () => (disableAi ? undefined : sessionOpen) })
+	}
 
 	$effect(() => {
 		onTestStateChange?.(testIsLoading)
@@ -396,7 +398,7 @@
 			mainCode.includes('task')
 		return isTsWac || isPyWac
 	})
-	let supportsModules = $derived((lang === 'bun' || lang === 'python3') && isWacV2)
+	let supportsModules = $derived(!rawApp && (lang === 'bun' || lang === 'python3') && isWacV2)
 	let mainFileName = $derived('script.' + langToExt(scriptLangToEditorLang(lang)))
 
 	// A module path always ends in a file extension, so this id can't collide with one.
@@ -779,6 +781,7 @@
 	let jobLoader: JobLoader | undefined = $state(undefined)
 
 	let isValid: boolean = $state(true)
+	let testAttempted = $state(false)
 	// Mirror the test-form validity out to an optional host callback.
 	$effect(() => {
 		onIsValidChange?.(isValid)
@@ -896,7 +899,7 @@
 			runTest()
 		} else if ((event.ctrlKey || event.metaKey) && event.key == 'u') {
 			event.preventDefault()
-			toggleTestPanel()
+			panes?.toggleTestPanel()
 		}
 	}
 
@@ -924,6 +927,10 @@
 		// UI. The caller is welcome to bump the signal repeatedly; we just
 		// keep the latest choice as the active mode.
 		if (opts?.cascade !== undefined) cascadeDownstream = opts.cascade
+		if (rawApp) {
+			testAttempted = true
+			panes?.expandTestPanel()
+		}
 		// Discard any previous recording when running a normal test
 		if (!recordingArmed) {
 			lastRecordingJobId = undefined
@@ -988,10 +995,10 @@
 			},
 			undefined,
 			// A `__mod` helper is tested alone, so its siblings are left out.
-			onModule ? undefined : modules,
+			onModule ? undefined : rawApp ? rawApp.previewModules() : modules,
 			undefined,
 			timeout,
-			{ onBehalfOf: previewOnBehalfOf }
+			{ onBehalfOf: previewOnBehalfOf, viewerDataAccess: rawApp?.viewerDataAccess }
 		)
 		if (job) {
 			onTestJob?.({ jobId: job })
@@ -1093,11 +1100,15 @@
 			if (resetArgs) {
 				args = {}
 			}
-			if (applyInitialArgs) {
+			if (applyInitialArgs && !rawApp) {
 				// we reapply initial args as the schema form might have cleared them between mount and the schema inference
 				args = initialArgs
 			}
-			injectPartitionArg(nschema, args, nlang ?? lang, code)
+			if (rawApp) {
+				rawApp.onSchema(nschema)
+			} else {
+				injectPartitionArg(nschema, args, nlang ?? lang, code)
+			}
 			schema = nschema
 		} catch (e) {
 			validCode = false
@@ -1368,9 +1379,7 @@
 			// AI sessions. Must stay a one-shot expand at the toggle, not a reactive
 			// effect: an effect would reopen the pane whenever the user collapsed it
 			// while debugging.
-			if (testPanelSize === 0) {
-				expandTestPanel()
-			}
+			panes?.expandTestPanel()
 		}
 	}
 
@@ -1648,7 +1657,7 @@
 	let workflowAsCodeAiContext = $derived(
 		activeModuleTab === null && isWac && WAC_CONTEXT_LANGUAGES.includes(lang ?? '')
 	)
-	let showTabs = $derived(hasPreprocessor || isWac)
+	let showTabs = $derived(!rawApp && (hasPreprocessor || isWac))
 	$effect(() => {
 		!hasPreprocessor && (selectedTab = 'main')
 	})
@@ -1685,75 +1694,8 @@
 
 	setContext('disableTooltips', untrack(() => customUi)?.disableTooltips === true)
 
-	// Pixel minimum size for the test pane while open. The pane's `minSize`
-	// is a percentage of the *split axis* (width for `right` layout, height
-	// for `bottom`), so we derive it from whichever container dimension the
-	// splitter actually distributes. Without this layout switch, the bottom
-	// layout would translate a 400px width-fraction into a height-fraction,
-	// which on wide screens is far too tall and on tall narrow screens far
-	// too short.
-	let splitContainerWidth = $state(0)
-	let splitContainerHeight = $state(0)
-	const testPaneMinPx = $derived(previewLayout === 'bottom' ? 220 : 400)
-	const splitAxisExtent = $derived(
-		previewLayout === 'bottom' ? splitContainerHeight : splitContainerWidth
-	)
-	const testPaneMinPercent = $derived(paneMinPercent(splitAxisExtent, testPaneMinPx))
-
-	// Raw user-controlled test size (what the splitter wrote, or what the
-	// toggle set). The size we actually pass to <Pane> is clamped to the
-	// dynamic minimum below — so when the editor shrinks, the displayed test
-	// pane grows to honor the new minimum without needing an effect. The code
-	// pane's size is purely derived from it (100 - test).
-	// `testPanelCollapsed` seeds the raw value at 0 (collapsed) while
-	// keeping the "remembered" size at 30, so the user's first toggle expands
-	// the pane to a sensible width rather than 0.
-	let rawTestPanelSize = $state(untrack(() => (testPanelCollapsed ? 0 : 30)))
-	let storedTestPanelSize = 30
-	const testPanelSize = $derived(
-		rawTestPanelSize === 0 ? 0 : Math.max(rawTestPanelSize, testPaneMinPercent)
-	)
-	const codePanelSize = $derived(100 - testPanelSize)
-
-	function expandTestPanel() {
-		// Restore the remembered *intent* only. `testPanelSize` clamps up to the
-		// dynamic pixel-min reactively, so we must NOT bake `testPaneMinPercent`
-		// into the raw size here: when the container is still narrow (e.g. the
-		// frame the session preview enters full screen, before the pane widens),
-		// that min is a huge fraction and would stick as an oversized pane.
-		rawTestPanelSize = storedTestPanelSize
-	}
-
-	function collapseTestPanel() {
-		// Store the raw (unclamped) preference so reopening on a wider screen
-		// restores the user's intent, not the pixel-min that inflated the pane.
-		storedTestPanelSize = rawTestPanelSize
-		rawTestPanelSize = 0
-	}
-
-	function toggleTestPanel() {
-		if (testPanelSize > 0) {
-			collapseTestPanel()
-		} else {
-			expandTestPanel()
-		}
-	}
-
-	// React to an external `testPanelCollapsed` change (e.g. the session preview
-	// entering/leaving full screen) without clobbering the user's own toggles:
-	// only act on a genuine transition, reading the live size untracked so a drag
-	// never re-runs this. The mount seed already matches `testPanelCollapsed`, so
-	// the initial run is a no-op.
-	$effect(() => {
-		const collapsed = testPanelCollapsed
-		untrack(() => {
-			if (collapsed && testPanelSize > 0) {
-				collapseTestPanel()
-			} else if (!collapsed && testPanelSize === 0) {
-				expandTestPanel()
-			}
-		})
-	})
+	let panes = $state<ScriptEditorPanes>()
+	let rawTestPanelSize = $state(30)
 
 	// When the compact preview shows a SchemaForm above the logs
 	// (`argsAboveLogs`), give the preview pane extra height so the args
@@ -1773,13 +1715,7 @@
 		untrack(() => {
 			const delta = want - argsHeightBonus
 			if (delta === 0) return
-			if (testPanelSize > 0) {
-				rawTestPanelSize += delta
-			} else {
-				// preview collapsed — bake the bonus into the size it
-				// restores to so it lands correctly on expand.
-				storedTestPanelSize += delta
-			}
+			rawTestPanelSize += delta
 			argsHeightBonus = want
 		})
 	})
@@ -1808,7 +1744,9 @@
 	bind:job={testJob}
 />
 
-<HostWindow onkeydown={onKeyDown} />
+{#if !rawApp}
+	<HostWindow onkeydown={onKeyDown} />
+{/if}
 
 <Modal title="Invite others" bind:open={showCollabPopup}>
 	<div>Have others join by sharing the following url:</div>
@@ -1824,77 +1762,80 @@
 	</div>
 </Modal>
 
-<div class="border-b shadow-sm px-1 pr-4" bind:clientWidth={width}>
-	<div class="flex justify-between space-x-2">
-		{#if args}
-			<EditorBar
-				workspace={opWs}
-				scriptPath={edit ? path : undefined}
-				on:toggleCollabMode={() => {
-					if (collab) {
-						disableCollaboration()
-					} else {
-						setCollaborationMode()
-					}
-				}}
-				on:showDiffMode={showDiffMode}
-				on:hideDiffMode={hideDiffMode}
-				customUi={customUi?.editorBar}
-				collabLive={collab !== undefined}
-				{collabMode}
-				{validCode}
-				{validAssets}
-				iconOnly={width < EDITOR_BAR_WIDTH_THRESHOLD}
-				compactHelpers={width < EDITOR_BAR_HELPERS_COMPACT_THRESHOLD}
-				on:collabPopup={() => (showCollabPopup = true)}
-				{editor}
-				{lang}
-				on:createScriptFromInlineScript
-				{websocketAlive}
-				collabUsers={peers}
-				kind={asKind(kind)}
-				{template}
-				{args}
-				{noHistory}
-				{saveToWorkspace}
-				lastDeployedCode={lastDeployedCode && lastDeployedCode !== code
-					? lastDeployedCode
-					: undefined}
-				{diffMode}
-				bind:showHistoryDrawer
-			>
-				{#snippet right()}
-					{@render editorBarRight?.()}
-				{/snippet}
-			</EditorBar>
-		{/if}
-		{#if !noSyncFromGithub && customUi?.editorBar?.useVsCode != false && !inSessionPane}
-			<div class="py-1">
-				<Button
-					target="_blank"
-					href="https://www.windmill.dev/docs/cli_local_dev/vscode-extension"
-					variant="subtle"
-					unifiedSize="md"
-					iconOnly={width < EDITOR_BAR_WIDTH_THRESHOLD}
-					title="Use VS Code"
-					startIcon={{
-						icon: Github
+<SplitPanesWrapper class="flex flex-col">
+	<div class="shrink-0 border-b shadow-sm px-1 pr-4" bind:clientWidth={width}>
+		<div class="flex justify-between space-x-2">
+			{#if args}
+				<EditorBar
+					workspace={opWs}
+					scriptPath={edit ? path : undefined}
+					on:toggleCollabMode={() => {
+						if (collab) {
+							disableCollaboration()
+						} else {
+							setCollaborationMode()
+						}
 					}}
+					on:showDiffMode={showDiffMode}
+					on:hideDiffMode={hideDiffMode}
+					customUi={customUi?.editorBar}
+					collabLive={collab !== undefined}
+					{collabMode}
+					{validCode}
+					{validAssets}
+					iconOnly={width < EDITOR_BAR_WIDTH_THRESHOLD}
+					compactHelpers={width < EDITOR_BAR_HELPERS_COMPACT_THRESHOLD}
+					on:collabPopup={() => (showCollabPopup = true)}
+					{editor}
+					{lang}
+					on:createScriptFromInlineScript
+					{websocketAlive}
+					collabUsers={peers}
+					kind={asKind(kind)}
+					{template}
+					{args}
+					{noHistory}
+					{saveToWorkspace}
+					lastDeployedCode={lastDeployedCode && lastDeployedCode !== code
+						? lastDeployedCode
+						: undefined}
+					{diffMode}
+					bind:showHistoryDrawer
 				>
-					VScode
-				</Button>
-			</div>
-		{/if}
+					{#snippet right()}
+						{@render editorBarRight?.()}
+					{/snippet}
+				</EditorBar>
+			{/if}
+			{#if !noSyncFromGithub && customUi?.editorBar?.useVsCode != false && !inSessionPane}
+				<div class="py-1">
+					<Button
+						target="_blank"
+						href="https://www.windmill.dev/docs/cli_local_dev/vscode-extension"
+						variant="subtle"
+						unifiedSize="md"
+						iconOnly={width < EDITOR_BAR_WIDTH_THRESHOLD}
+						title="Use VS Code"
+						startIcon={{
+							icon: Github
+						}}
+					>
+						VScode
+					</Button>
+				</div>
+			{/if}
+		</div>
 	</div>
-</div>
-<SplitPanesWrapper>
-	<div
-		bind:clientWidth={splitContainerWidth}
-		bind:clientHeight={splitContainerHeight}
-		class="h-full"
-	>
-		<Splitpanes class="!overflow-visible" horizontal={previewLayout === 'bottom'}>
-			<Pane size={codePanelSize} minSize={0} class="!overflow-visible">
+	<div class="flex-1 min-h-0">
+		<ScriptEditorPanes
+			bind:this={panes}
+			{previewLayout}
+			{testPanelCollapsed}
+			collapseWhenNarrow={!!rawApp}
+			bind:preferredSize={rawTestPanelSize}
+			overflowVisible={customUi?.previewPanel?.hideArgs}
+		>
+			{#snippet codePane()}
 				{#if lang === 'ansible' && ansibleAlternativeExecutionMode != null}
 					<!-- Vertical split for ansible with assets -->
 					<Splitpanes horizontal class="!overflow-visible h-full">
@@ -1921,12 +1862,8 @@
 					<!-- Original single editor layout -->
 					{@render editorContent()}
 				{/if}
-			</Pane>
-			<Pane
-				bind:size={() => testPanelSize, (v) => (rawTestPanelSize = v)}
-				minSize={testPaneMinPercent}
-				class={customUi?.previewPanel?.hideArgs ? '!overflow-visible' : ''}
-			>
+			{/snippet}
+			{#snippet testPane()}
 				<div
 					data-test-panel
 					class={customUi?.previewPanel?.hideArgs
@@ -1984,28 +1921,19 @@
 										panelName="Test"
 										shortcut="U"
 										size="md"
-										on:click={() => {
-											toggleTestPanel()
-										}}
+										on:click={() => panes?.toggleTestPanel()}
 									/>
 								</div>
 								{#if !(debugMode && isDebuggableScript)}
+									{@const showCapture =
+										!testIsLoading && customUi?.previewPanel?.disableTriggerButton !== true}
 									<div class="flex flex-row gap-2">
 										<div
 											class="flex flex-row divide-x divide-gray-800 dark:divide-gray-300 items-stretch"
 										>
-											{#if testIsLoading}
-												{@render cancelTestButton('md', 'w-full')}
-											{:else}
-												{@const disableTriggerButton =
-													customUi?.previewPanel?.disableTriggerButton === true}
-												{@render runTestButton(
-													'md',
-													`w-full ${!disableTriggerButton ? 'rounded-r-none' : ''}`
-												)}
-												{#if !disableTriggerButton}
-													<CaptureButton on:openTriggers />
-												{/if}
+											{@render testButton('md', showCapture ? 'w-full rounded-r-none' : 'w-full')}
+											{#if showCapture}
+												<CaptureButton on:openTriggers />
 											{/if}
 										</div>
 										{#if lastRecordingJobId}
@@ -2047,9 +1975,7 @@
 								<!-- Test sits at the top right, the last run's link under it. -->
 								<div class="shrink-0 flex flex-col items-end gap-1 px-2 pt-2 pb-1">
 								<div>
-									{#if testIsLoading}
-										{@render cancelTestButton('sm', 'shadow-md')}
-									{:else if (customUi?.previewPanel?.downstreamSubscribers ?? 0) > 0 || customUi?.previewPanel?.onBoundedRun}
+									{#if !testIsLoading && ((customUi?.previewPanel?.downstreamSubscribers ?? 0) > 0 || customUi?.previewPanel?.onBoundedRun)}
 										<!-- Split button: primary "Test" runs just this step
 									     (skips the asset-trigger cascade); the caret
 									     opens a popover with the cascade option labelled
@@ -2177,7 +2103,7 @@
 											</Popover>
 										</div>
 									{:else}
-										{@render runTestButton('sm', 'shadow-md')}
+										{@render testButton('sm', 'shadow-md')}
 									{/if}
 								</div>
 								{#if testJob?.id && testJob.type === 'CompletedJob' && opWs}
@@ -2191,7 +2117,9 @@
 									<div class="flex items-center gap-2">
 										<a
 											class="text-3xs text-blue-600 hover:underline font-mono"
-											href={`/run/${testJob.id}?workspace=${opWs}`}
+											href={resolve(`/(root)/(logged)/run/[...run=itemPath]?workspace=${opWs}`, {
+												run: testJob.id
+											})}
 											target="_blank"
 											rel="noopener noreferrer"
 											title="Open this run"
@@ -2212,6 +2140,9 @@
 										{#key argsRender}
 											<SchemaForm
 												workspace={opWs}
+												disabledArgs={rawApp?.disabledArgs}
+												deferRequiredErrors={!!rawApp && !testAttempted}
+												on:keydownCmdEnter={() => rawApp && runTest()}
 												helperScript={{
 													source: 'inline',
 													code,
@@ -2241,11 +2172,7 @@
 									<Pane size={previewLayout === 'bottom' ? 40 : 33}>
 										{#if previewLayout === 'bottom' && !(debugMode && isDebuggableScript)}
 											<div class="px-3 pt-2 pb-1 flex items-center gap-2">
-												{#if testIsLoading}
-													{@render cancelTestButton('sm', 'w-full')}
-												{:else}
-													{@render runTestButton('sm', 'w-full')}
-												{/if}
+												{@render testButton('sm', 'w-full')}
 											</div>
 										{/if}
 										{#if jsonView}
@@ -2300,6 +2227,9 @@
 														{:else}
 															<SchemaForm
 																workspace={opWs}
+																disabledArgs={rawApp?.disabledArgs}
+																deferRequiredErrors={!!rawApp && !testAttempted}
+																on:keydownCmdEnter={() => rawApp && runTest()}
 																helperScript={{
 																	source: 'inline',
 																	code,
@@ -2333,37 +2263,19 @@
 						{/if}
 					{/if}
 				</div>
-			</Pane>
-		</Splitpanes>
+			{/snippet}
+		</ScriptEditorPanes>
 	</div>
 </SplitPanesWrapper>
 
-{#snippet cancelTestButton(size: 'sm' | 'md', btnClasses: string)}
-	<Button on:click={() => jobLoader?.cancelJob()} unifiedSize={size} {btnClasses}>
-		<WindmillIcon
-			white={true}
-			class="mr-2 text-white"
-			height={size === 'md' ? '16px' : '14px'}
-			width={size === 'md' ? '20px' : '16px'}
-			spin="fast"
-		/>
-		Cancel
-	</Button>
-{/snippet}
-
-{#snippet runTestButton(size: 'sm' | 'md', btnClasses: string)}
-	<Button
-		on:click={() => runTest()}
-		unifiedSize={size}
+{#snippet testButton(size: 'sm' | 'md', btnClasses: string)}
+	<TestButton
+		{size}
 		{btnClasses}
-		variant="accent-secondary"
-		startIcon={{ icon: Play, classes: 'animate-none' }}
-		shortCut={{ Icon: CornerDownLeft }}
-	>
-		<!-- Named, because a run that silently narrowed to whichever file happens to
-		     be open is the kind of surprise a warehouse bill discovers. -->
-		Test
-	</Button>
+		isLoading={testIsLoading}
+		onTest={() => runTest()}
+		onCancel={() => jobLoader?.cancelJob()}
+	/>
 {/snippet}
 
 <!-- Single source of truth for the preview LogPanel — rendered by both the
@@ -2636,23 +2548,21 @@
 						Delegating to git repo
 					</Button>
 				{/if}
-				{#if testPanelSize === 0}
+				{#if panes?.isCollapsed()}
 					<HideButton
 						hidden={true}
 						direction="right"
 						unifiedSize="sm"
 						variant="accent-secondary"
-						panelName="test"
+						panelName="Test"
 						shortcut="U"
 						customHiddenIcon={{
 							icon: PlayIcon
 						}}
-						on:click={() => {
-							toggleTestPanel()
-						}}
+						on:click={() => panes?.toggleTestPanel()}
 					/>
 				{/if}
-				{#if !disableAi && !inSessionPane}
+				{#if !rawApp && !disableAi && !inSessionPane}
 					{#if customUi?.editorBar?.aiGen != false && SUPPORTED_CHAT_SCRIPT_LANGUAGES.includes(lang ?? '')}
 						<OpenInSessionButton source={sessionOpen} deferToHeader />
 					{/if}
@@ -2691,10 +2601,13 @@
 			lineNumbersMinChars={4}
 			folding
 			{path}
-			codeSource={customUi?.editorBar?.aiGen != false &&
-			(inSessionPane || SUPPORTED_CHAT_SCRIPT_LANGUAGES.includes(lang ?? ''))
-				? { kind: 'script', path: path ?? '', part: activeModuleTab ?? undefined }
-				: undefined}
+			rawAppRunnableKey={rawApp?.id}
+			codeSource={rawApp
+				? { kind: 'raw_app', path: rawApp.path, part: rawApp.id }
+				: customUi?.editorBar?.aiGen != false &&
+					  (inSessionPane || SUPPORTED_CHAT_SCRIPT_LANGUAGES.includes(lang ?? ''))
+					? { kind: 'script', path: path ?? '', part: activeModuleTab ?? undefined }
+					: undefined}
 			bind:code={editorCode}
 			bind:websocketAlive
 			bind:this={editor}
@@ -2722,7 +2635,7 @@
 				}
 			}}
 			on:saveDraft
-			on:toggleTestPanel={toggleTestPanel}
+			on:toggleTestPanel={() => panes?.toggleTestPanel()}
 			cmdEnterAction={async () => {
 				if (activeModuleTab === null) {
 					await inferSchema(editorCode)
@@ -2788,9 +2701,9 @@
 	on:addInventories={handleAddInventories}
 />
 
-<style global>
+<style>
 	/* Debug breakpoint glyph - red circle in the glyph margin */
-	.debug-breakpoint-glyph {
+	:global(.debug-breakpoint-glyph) {
 		background-color: #e51400;
 		border-radius: 50%;
 		width: 10px !important;
@@ -2800,7 +2713,7 @@
 	}
 
 	/* Ghost breakpoint shown on gutter hover before the user clicks */
-	.debug-breakpoint-glyph-hover {
+	:global(.debug-breakpoint-glyph-hover) {
 		background-color: #e51400;
 		opacity: 0.35;
 		border-radius: 50%;
@@ -2812,12 +2725,12 @@
 	}
 
 	/* Current execution line - yellow background */
-	.debug-current-line {
+	:global(.debug-current-line) {
 		background-color: rgba(255, 238, 0, 0.2);
 	}
 
 	/* Current execution line glyph - yellow arrow in the glyph margin */
-	.debug-current-line-glyph {
+	:global(.debug-current-line-glyph) {
 		background-color: #ffcc00;
 		clip-path: polygon(0 0, 100% 50%, 0 100%);
 		width: 10px !important;

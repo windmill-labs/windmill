@@ -10,27 +10,26 @@
 		type UserAppInput,
 		type CtxAppInput
 	} from '../apps/inputType'
-	import { createEventDispatcher } from 'svelte'
+	import { createEventDispatcher, type Snippet } from 'svelte'
 	import RawAppInlineScriptEditor from './RawAppInlineScriptEditor.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
-	import Tabs from '../common/tabs/Tabs.svelte'
-	import { Tab } from '../common'
+	import ScriptEditorPanes from '../scriptEditor/ScriptEditorPanes.svelte'
+	import HideButton from '../apps/editor/settingsPanel/HideButton.svelte'
+	import { Tab, TabContent, Tabs, CopyButton } from '../common'
+	import { LanguageIcon } from '../common/languageIcons'
+	import DropdownV2 from '../DropdownV2.svelte'
+	import { Pencil, Play, Trash } from 'lucide-svelte'
 	import { SQL_LANGUAGES } from '$lib/infer'
 	import RawAppInputsSpecEditor from './RawAppInputsSpecEditor.svelte'
-	import SplitPanesWrapper from '../splitPanes/SplitPanesWrapper.svelte'
 	import SchemaForm from '../SchemaForm.svelte'
 	import RunnableJobPanelInner from '../apps/editor/RunnableJobPanelInner.svelte'
 	import JobLoader from '../JobLoader.svelte'
+	import JobProgressBar from '../jobs/JobProgressBar.svelte'
 	import { FlowService, JobService, type Job, type OpenFlow, type ScriptLang } from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
-	import { slide } from 'svelte/transition'
-	import { DebugToolbar, DebugPanel, debugState } from '$lib/components/debug'
-	import LogViewer from '$lib/components/LogViewer.svelte'
-	import DisplayResult from '$lib/components/DisplayResult.svelte'
-	import RunButton from '$lib/components/RunButton.svelte'
-	import { isHubFlowPath } from '$lib/utils'
+	import TestButton from '../scriptEditor/TestButton.svelte'
+	import { isHubFlowPath, type Item } from '$lib/utils'
 	import { sendUserToast } from '$lib/toast'
-	import { rawAppPreviewModules } from './utils'
 	import {
 		useOperatingUser,
 		useOperatingWorkspace
@@ -51,6 +50,9 @@
 		runnable: Runnable
 		id: string
 		appPath: string
+		onEdit: () => void
+		args: Record<string, any>
+		selectedTab: string
 		/** All of the app's runnables, which a test run ships as modules for `./<id>` imports */
 		runnables?: Record<string, Runnable>
 		/** Identity the test runs as instead of the user (see `appPreviewOnBehalfOf`). */
@@ -58,12 +60,27 @@
 		lastDeployedCode?: string | undefined
 	}
 
-	let { runnable = $bindable(), id, appPath, runnables, previewOnBehalfOf }: Props = $props()
+	let {
+		runnable = $bindable(),
+		id,
+		appPath,
+		onEdit,
+		args = $bindable(),
+		selectedTab = $bindable(),
+		runnables,
+		previewOnBehalfOf
+	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
 
-	async function fork(nrunnable: Runnable) {
-		runnable = nrunnable == undefined ? undefined : { ...runnable, ...nrunnable }
+	function fork(inline: Runnable) {
+		if (!isRunnableByPath(runnable) || !isRunnableByName(inline)) return
+		runnable = {
+			...inline,
+			name: runnable.name,
+			fields: runnable.fields,
+			delete_after_secs: runnable.delete_after_secs
+		}
 	}
 
 	function onPick(o: { runnable: Runnable; fields: Record<string, StaticAppInput> }) {
@@ -84,8 +101,29 @@
 		isRunnableByName(runnable) && SQL_LANGUAGES.includes(runnable.inlineScript?.language ?? '')
 	)
 
-	let selectedTab = $state('test')
-	let args = $state({})
+	const kind = $derived(isRunnableByPath(runnable) ? runnable.runType : 'script')
+	const isScript = $derived(kind === 'script' || kind === 'hubscript')
+	const sourceLabel = $derived(
+		kind === 'flow' ? 'Graph' : kind === 'agent' ? 'Details' : 'Code & Test'
+	)
+	const inputKeys = $derived(Object.keys(runnable?.fields ?? {}))
+	const testFormSize = $derived(inputKeys.length ? 40 : 16)
+	let panes = $state<ScriptEditorPanes>()
+	const reference = $derived(`backend.${id}`)
+	const disabledArgs = $derived(
+		new Map(
+			Object.entries(runnable?.fields ?? {})
+				.filter(([, field]) => field.type !== 'user')
+				.map(([key, field]) => {
+					if (field.type !== 'ctx') return [key, 'Static value']
+					return [
+						key,
+						VIEWER_IDENTITY_ARGS.includes(field.ctx) ? 'From viewer context' : 'From app context'
+					]
+				})
+		)
+	)
+
 	let hubFlowPreview: OpenFlow | undefined = $state(undefined)
 
 	function getSchema(runnable: RunnableWithFields) {
@@ -100,39 +138,8 @@
 	let jobLoader: JobLoader | undefined = $state()
 	let testJob: Job | undefined = $state()
 	let testIsLoading = $state(false)
+	let testAttempted = $state(false)
 	let scriptProgress = $state(0)
-
-	// Reference to the inline script editor for debug functions
-	let inlineScriptEditor: RawAppInlineScriptEditor | undefined = $state()
-
-	// Get debug state from the editor
-	const editorDebugState = $derived(
-		inlineScriptEditor?.getDebugState?.() ?? {
-			debugMode: false,
-			isDebuggableScript: false,
-			showDebugPanel: false,
-			hasDebugResult: false,
-			dapClient: null,
-			selectedDebugFrameId: null,
-			debugSessionJobId: null,
-			debugBreakpoints: new Set()
-		}
-	)
-
-	// Reactive debug state values
-	const debugMode = $derived(editorDebugState.debugMode)
-	const isDebuggableScript = $derived(editorDebugState.isDebuggableScript)
-	const showDebugPanel = $derived(editorDebugState.showDebugPanel)
-	const hasDebugResult = $derived(editorDebugState.hasDebugResult)
-	const dapClient = $derived(editorDebugState.dapClient)
-	let selectedDebugFrameId: number | null = $state(null)
-
-	// Auto-switch to test tab when debug mode is enabled
-	$effect(() => {
-		if (debugMode) {
-			selectedTab = 'test'
-		}
-	})
 
 	// Helper to get actual ctx value for testing
 	function getCtxValue(expr: string): any {
@@ -152,289 +159,226 @@
 		}
 	}
 
+	let fixedArgs: string[] = []
 	function onFieldsChange(fields: Record<string, StaticAppInput | UserAppInput | CtxAppInput>) {
-		if (args == undefined) {
-			args = {}
+		for (const key of fixedArgs) {
+			if (!fields[key] || fields[key].type === 'user') delete args[key]
 		}
-		Object.entries(fields ?? {}).forEach(([k, v]) => {
-			if (v.type == 'static') {
-				args[k] = v.value
-			} else if (v.type == 'ctx' && v.ctx) {
-				// For test preview, use actual user values
-				args[k] = getCtxValue(v.ctx)
-			}
-		})
+		fixedArgs = []
+		for (const [key, field] of Object.entries(fields)) {
+			if (field.type === 'user') continue
+			fixedArgs.push(key)
+			args[key] =
+				field.type === 'static' ? field.value : field.ctx ? getCtxValue(field.ctx) : undefined
+		}
 	}
 
 	async function testPreview() {
-		selectedTab = 'test'
-		if (isRunnableByName(runnable)) {
-			await jobLoader?.runPreview(
-				appPath + '/' + id,
-				runnable.inlineScript?.content ?? '',
-				runnable.inlineScript?.language,
-				args,
-				undefined,
-				undefined,
-				undefined,
-				undefined,
-				undefined,
-				runnables ? rawAppPreviewModules(runnables, id) : undefined,
-				undefined,
-				undefined,
-				{ onBehalfOf: previewOnBehalfOf, viewerDataAccess: runnable.viewer_data_access }
-			)
-		} else if (isRunnableByPath(runnable)) {
-			if (jobLoader && isRunnableByPath(runnable)) {
-				if (runnable.runType == 'flow') {
-					if (isHubFlowPath(runnable.path)) {
-						if (!hubFlowPreview) {
-							sendUserToast('Hub flow preview is still loading', true)
-							return
-						}
-						await jobLoader.runFlowPreview(
-							args,
-							hubFlowPreview,
-							undefined,
-							runnable.path,
-							previewOnBehalfOf
-						)
-					} else if (previewOnBehalfOf) {
-						// The deployed app runs a path runnable as the app's identity, which a run
-						// by path cannot ask for: preview the deployed definition instead.
-						const flow = await FlowService.getFlowByPath({ workspace: opWs!, path: runnable.path })
-						await jobLoader.runFlowPreview(args, flow, undefined, runnable.path, previewOnBehalfOf)
-					} else {
-						await jobLoader.runFlowByPath(runnable.path, args)
-					}
-				} else if (runnable.runType == 'agent') {
-					// A turn of the agent as it is deployed, as the editor: the direct run has no way
-					// to ask for the app's identity.
-					const path = runnable.path
-					const { user_message, user_attachments, previous_messages } = args as Record<string, any>
-					await jobLoader.abstractRun(() =>
-						JobService.runAgent({
-							workspace: opWs!,
-							path,
-							requestBody: { user_message, user_attachments, previous_messages }
-						})
-					)
-				} else if (runnable.runType == 'script' || runnable.runType == 'hubscript') {
-					if (previewOnBehalfOf) {
-						const script = await getScriptByPath(runnable.path, opWs)
-						await jobLoader.runPreview(
-							runnable.path,
-							script.content,
-							script.language,
-							args,
-							script.tag,
-							script.lock,
-							script.hash,
-							undefined,
-							undefined,
-							undefined,
-							undefined,
-							undefined,
-							{ onBehalfOf: previewOnBehalfOf }
-						)
-					} else {
-						await jobLoader.runScriptByPath(runnable.path, args)
-					}
+		if (!jobLoader || !isRunnableByPath(runnable)) return
+		testAttempted = true
+		if (runnable.runType == 'flow') {
+			if (isHubFlowPath(runnable.path)) {
+				if (!hubFlowPreview) {
+					sendUserToast('Hub flow preview is still loading', true)
+					return
 				}
+				await jobLoader.runFlowPreview(
+					args,
+					hubFlowPreview,
+					undefined,
+					runnable.path,
+					previewOnBehalfOf
+				)
+			} else if (previewOnBehalfOf) {
+				// The deployed app runs a path runnable as the app's identity, which a run
+				// by path cannot ask for: preview the deployed definition instead.
+				const flow = await FlowService.getFlowByPath({ workspace: opWs!, path: runnable.path })
+				await jobLoader.runFlowPreview(args, flow, undefined, runnable.path, previewOnBehalfOf)
+			} else {
+				await jobLoader.runFlowByPath(runnable.path, args)
+			}
+		} else if (runnable.runType == 'agent') {
+			// A turn of the agent as it is deployed, as the editor: the direct run has no way
+			// to ask for the app's identity.
+			const path = runnable.path
+			const { user_message, user_attachments, previous_messages } = args as Record<string, any>
+			await jobLoader.abstractRun(() =>
+				JobService.runAgent({
+					workspace: opWs!,
+					path,
+					requestBody: { user_message, user_attachments, previous_messages }
+				})
+			)
+		} else if (runnable.runType == 'script' || runnable.runType == 'hubscript') {
+			if (previewOnBehalfOf) {
+				const script = await getScriptByPath(runnable.path, opWs)
+				await jobLoader.runPreview(
+					runnable.path,
+					script.content,
+					script.language,
+					args,
+					script.tag,
+					script.lock,
+					script.hash,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					{ onBehalfOf: previewOnBehalfOf }
+				)
+			} else {
+				await jobLoader.runScriptByPath(runnable.path, args)
 			}
 		}
 	}
+
 	$effect(() => {
 		onFieldsChange(runnable?.fields ?? {})
 	})
 </script>
 
-<JobLoader
-	noCode={true}
-	workspaceOverride={opWs}
-	bind:scriptProgress
-	bind:this={jobLoader}
-	bind:isLoading={testIsLoading}
-	bind:job={testJob}
-/>
-
 {#if isRunnableByPath(runnable) || (isRunnableByName(runnable) && runnable.inlineScript)}
-	<Splitpanes>
-		<Pane size={55}>
-			{#if isRunnableByName(runnable)}
-				<RawAppInlineScriptEditor
-					bind:this={inlineScriptEditor}
-					on:createScriptFromInlineScript={() => dispatch('createScriptFromInlineScript', runnable)}
-					{id}
-					bind:inlineScript={runnable.inlineScript}
-					bind:name={runnable.name}
-					bind:fields={runnable.fields}
-					bind:delete_after_secs={runnable.delete_after_secs}
-					bind:viewer_data_access={runnable.viewer_data_access}
-					onRun={testPreview}
-					on:delete
-					path={appPath}
-				/>
-			{:else if isRunnableByPath(runnable)}
-				<InlineScriptRunnableByPath
-					rawApps
-					bind:runnable
-					bind:fields={runnable.fields}
-					bind:hubFlowPreview
-					on:fork={(e) => fork(e.detail)}
-					on:delete
-					{id}
-					isLoading={testIsLoading}
-					onRun={testPreview}
-					onCancel={async () => {
-						if (jobLoader) {
-							await jobLoader.cancelJob()
-						}
-					}}
-				/>
-			{/if}
-		</Pane>
-		<Pane size={45}>
-			<Tabs bind:selected={selectedTab}>
-				<Tab value="test" label="Test" />
-				<Tab value="inputs" label="Inputs" />
-				{#snippet content()}
-					{#if selectedTab == 'inputs'}
-						{#if runnable?.fields}
-							<div class="w-full flex flex-col gap-4 p-2">
-								{#each Object.keys(runnable.fields) as k}
-									{@const meta = runnable.fields[k]}
-									<RawAppInputsSpecEditor
-										key={k}
-										bind:componentInput={runnable.fields[k]}
-										{id}
-										shouldCapitalize
-										fieldType={meta?.['fieldType']}
-										subFieldType={meta?.['subFieldType']}
-										format={meta?.['format']}
-										selectOptions={meta?.['selectOptions']}
-										tooltip={meta?.['tooltip']}
-										placeholder={meta?.['placeholder']}
-										customTitle={meta?.['customTitle']}
-										loading={meta?.['loading']}
-										documentationLink={meta?.['documentationLink']}
-										allowTypeChange={meta?.['allowTypeChange']}
-										displayType
-										suggestCtx={isSql && VIEWER_IDENTITY_ARGS.includes(k)}
-									/>
-								{/each}
-							</div>
-						{:else}
-							<div class="text-primary text-xs">No inputs</div>
-						{/if}
-					{:else if selectedTab == 'test'}
-						{#if debugMode && isDebuggableScript}
-							<div transition:slide={{ duration: 200 }}>
-								<DebugToolbar
-									connected={$debugState.connected}
-									running={$debugState.running}
-									stopped={$debugState.stopped}
-									breakpointCount={editorDebugState.debugBreakpoints?.size ?? 0}
-									onStart={() => inlineScriptEditor?.startDebugging() ?? Promise.resolve()}
-									onStop={() => inlineScriptEditor?.stopDebugging() ?? Promise.resolve()}
-									onContinue={() => inlineScriptEditor?.continueExecution() ?? Promise.resolve()}
-									onStepOver={() => inlineScriptEditor?.stepOver() ?? Promise.resolve()}
-									onStepIn={() => inlineScriptEditor?.stepIn() ?? Promise.resolve()}
-									onStepOut={() => inlineScriptEditor?.stepOut() ?? Promise.resolve()}
-									onClearBreakpoints={() => inlineScriptEditor?.clearAllBreakpoints()}
-									onExitDebug={() => inlineScriptEditor?.toggleDebugMode()}
-								/>
-							</div>
-						{/if}
-						<SplitPanesWrapper>
-							<Splitpanes horizontal class="grow">
-								<Pane size={50}>
-									<div class="px-2 py-3 h-full overflow-auto">
-										<div class="mx-auto w-fit">
-											<RunButton
-												isLoading={testIsLoading}
-												onRun={testPreview}
-												onCancel={async () => {
-													if (jobLoader) {
-														await jobLoader.cancelJob()
-													}
-												}}
-												size="md"
-											/>
-										</div>
-										<SchemaForm
-											on:keydownCmdEnter={testPreview}
-											workspace={opWs}
-											disabledArgs={Object.entries(runnable?.fields ?? {})
-												.filter(([_, v]) => v.type == 'static')
-												.map(([k]) => k)}
-											schema={runnable ? getSchema(runnable) : {}}
-											bind:args
-										/>
-									</div>
-								</Pane>
-								<Pane size={50}>
-									{#if showDebugPanel || hasDebugResult}
-										<Splitpanes horizontal class="h-full">
-											<Pane size={50} minSize={15}>
-												<Splitpanes horizontal class="h-full">
-													<Pane size={50} minSize={10}>
-														<LogViewer
-															small
-															content={$debugState.logs}
-															isLoading={$debugState.running && !$debugState.stopped}
-															tag={undefined}
-														/>
-													</Pane>
-													<Pane size={50} minSize={10}>
-														{#if hasDebugResult}
-															<div class="h-full p-2 overflow-auto">
-																<DisplayResult
-																	result={$debugState.result}
-																	language={runnable?.inlineScript?.language}
-																/>
-															</div>
-														{:else}
-															<div
-																class="h-full flex items-center justify-center text-sm text-tertiary"
-															>
-																{#if $debugState.running && !$debugState.stopped}
-																	Running...
-																{:else if $debugState.stopped}
-																	Paused at breakpoint
-																{:else}
-																	Waiting for debug session
-																{/if}
-															</div>
-														{/if}
-													</Pane>
-												</Splitpanes>
-											</Pane>
-											<Pane size={50} minSize={15}>
-												<DebugPanel
-													stackFrames={$debugState.stackFrames}
-													scopes={$debugState.scopes}
-													variables={$debugState.variables}
-													client={dapClient}
-													bind:selectedFrameId={selectedDebugFrameId}
-												/>
-											</Pane>
-										</Splitpanes>
-									{:else if debugMode && isDebuggableScript}
-										<div class="h-full flex items-center justify-center text-sm text-tertiary">
-											Click "Debug" in the toolbar to start debugging
-										</div>
-									{:else}
-										<RunnableJobPanelInner frontendJob={false} {testJob} {testIsLoading} />
-									{/if}
-								</Pane>
-							</Splitpanes>
-						</SplitPanesWrapper>
+	{#snippet tabs(
+		source: Snippet,
+		toolbar: Snippet,
+		actions: Item[] = [],
+		linkedLanguage?: ScriptLang,
+		tools?: Snippet
+	)}
+		{@const language = isRunnableByName(runnable)
+			? runnable.inlineScript?.language
+			: linkedLanguage}
+		<div class="flex shrink-0 flex-col px-3 pt-2">
+			<div class="flex items-center gap-1 min-w-0">
+				{#if language}
+					<div class="mr-1.5 shrink-0">
+						<LanguageIcon lang={language} width={16} height={16} />
+					</div>
+				{/if}
+				<span class="truncate text-sm font-medium text-emphasis" title={reference}>
+					<span class="font-normal text-secondary">backend.</span>{id}
+				</span>
+				<CopyButton value={reference} title="Copy reference to {reference}" />
+				{#if runnable?.name && runnable.name !== id}
+					<span class="truncate text-xs text-secondary ml-1" title="Display name: {runnable.name}">
+						{runnable.name}
+					</span>
+				{/if}
+				<div class="ml-auto flex shrink-0 items-center gap-1">
+					{#if isRunnableByName(runnable)}
+						<div role="group" aria-label="Runtime settings" class="flex items-center gap-1">
+							{@render toolbar()}
+						</div>
 					{/if}
+					<DropdownV2
+						size="sm"
+						placement="bottom-end"
+						triggerLabel="Function actions"
+						items={[
+							{ displayName: 'Edit function details', icon: Pencil, action: onEdit },
+							...actions,
+							{
+								displayName: 'Remove from app',
+								icon: Trash,
+								type: 'delete',
+								separatorTop: true,
+								action: () => dispatch('delete')
+							}
+						]}
+					/>
+				</div>
+			</div>
+			{#if isRunnableByPath(runnable)}
+				{@const scope = runnable.path.startsWith('hub/') ? 'Hub' : 'Linked workspace'}
+				<div class="flex items-center gap-2 min-w-0 min-h-5 text-xs text-secondary">
+					<span class="shrink-0">{scope} {kind === 'hubscript' ? 'script' : kind}</span>
+					{@render toolbar()}
+				</div>
+			{/if}
+		</div>
+		<div class="flex flex-col flex-1 min-h-0">
+			<Tabs bind:selected={selectedTab} wrapperClass="shrink-0">
+				<Tab value="source" label={sourceLabel} />
+				<Tab value="inputs" label="Inputs" />
+				{#if !isScript}
+					<Tab value="test" label="Test" />
+				{/if}
+				{#if selectedTab === 'source'}
+					{@render tools?.()}
+					{#if panes?.isCollapsed()}
+						<div class="mr-2 self-center">
+							{@render testToggle(true)}
+						</div>
+					{/if}
+				{/if}
+				{#snippet content()}
+					<TabContent value="source" alwaysMounted class="flex flex-col flex-1 min-h-0">
+						{#if isScript && isRunnableByPath(runnable)}
+							<ScriptEditorPanes
+								bind:this={panes}
+								collapseWhenNarrow
+								codePane={source}
+								testPane={testPanel}
+							/>
+						{:else}
+							{@render source()}
+						{/if}
+					</TabContent>
+					{#if !isScript}
+						<TabContent value="test" class="flex-1 min-h-0">
+							{@render testPanel()}
+						</TabContent>
+					{/if}
+					<TabContent value="inputs" class="flex-1 min-h-0 overflow-y-auto p-3">
+						{#if runnable?.fields && inputKeys.length}
+							<RawAppInputsSpecEditor
+								bind:fields={runnable.fields}
+								schema={getSchema(runnable)}
+								allowTypeChange={kind !== 'agent'}
+								suggestContextFor={isSql ? VIEWER_IDENTITY_ARGS : []}
+							/>
+						{:else}
+							<div class="text-secondary text-xs">No inputs</div>
+						{/if}
+					</TabContent>
 				{/snippet}
 			</Tabs>
-		</Pane>
-	</Splitpanes>
+		</div>
+	{/snippet}
+	{#if isRunnableByName(runnable) && runnable.inlineScript}
+		<RawAppInlineScriptEditor
+			{tabs}
+			on:createScriptFromInlineScript={() => dispatch('createScriptFromInlineScript', runnable)}
+			{id}
+			{runnables}
+			{previewOnBehalfOf}
+			{disabledArgs}
+			bind:args
+			bind:inlineScript={runnable.inlineScript}
+			bind:fields={runnable.fields}
+			bind:delete_after_secs={runnable.delete_after_secs}
+			bind:viewer_data_access={runnable.viewer_data_access}
+			path={appPath}
+		/>
+	{:else if isRunnableByPath(runnable)}
+		<JobLoader
+			noCode={true}
+			workspaceOverride={opWs}
+			bind:scriptProgress
+			bind:this={jobLoader}
+			bind:isLoading={testIsLoading}
+			bind:job={testJob}
+		/>
+		<InlineScriptRunnableByPath
+			rawAppTabs={tabs}
+			bind:runnable
+			bind:fields={runnable.fields}
+			bind:hubFlowPreview
+			on:fork={(e) => fork(e.detail)}
+			{id}
+		/>
+	{/if}
 {:else}
 	<EmptyInlineScript
 		unusedInlineScripts={[]}
@@ -452,3 +396,59 @@
 		}}
 	/>
 {/if}
+
+{#snippet testToggle(hidden: boolean)}
+	<HideButton
+		{hidden}
+		panelName="Test"
+		variant={hidden ? 'accent-secondary' : 'subtle'}
+		customHiddenIcon={{ icon: Play }}
+		usePopoverOverride
+		on:click={() => panes?.toggleTestPanel()}
+	>
+		{#snippet popoverOverride()}
+			{hidden ? 'Show' : 'Hide'} the Test panel
+		{/snippet}
+	</HideButton>
+{/snippet}
+
+{#snippet testPanel()}
+	<Splitpanes horizontal class="h-full">
+		<Pane size={testFormSize}>
+			<div class="px-4 pt-1 h-full overflow-auto">
+				<div class="mx-auto flex items-center justify-center flex-wrap gap-x-3 min-h-9">
+					{#if isScript}
+						{@render testToggle(false)}
+					{/if}
+					<TestButton
+						isLoading={testIsLoading}
+						onTest={testPreview}
+						onCancel={() => jobLoader?.cancelJob()}
+					/>
+					{#if isRunnableByPath(runnable) && !runnable.path.startsWith('hub/')}
+						<span class="text-2xs text-secondary">Runs the deployed {kind}</span>
+					{/if}
+				</div>
+				<SchemaForm
+					on:keydownCmdEnter={testPreview}
+					workspace={opWs}
+					{disabledArgs}
+					deferRequiredErrors={!testAttempted}
+					compact
+					schema={runnable ? getSchema(runnable) : {}}
+					bind:args
+				/>
+			</div>
+		</Pane>
+		<Pane size={100 - testFormSize}>
+			<div class="flex flex-col h-full min-h-0">
+				{#if scriptProgress}
+					<JobProgressBar job={testJob} {scriptProgress} compact />
+				{/if}
+				<div class="min-h-0 grow">
+					<RunnableJobPanelInner frontendJob={false} {testJob} {testIsLoading} />
+				</div>
+			</div>
+		</Pane>
+	</Splitpanes>
+{/snippet}

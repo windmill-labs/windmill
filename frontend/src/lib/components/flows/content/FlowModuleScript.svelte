@@ -16,10 +16,10 @@
 <script lang="ts">
 	import HighlightCode from '$lib/components/HighlightCode.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
-	import { ScriptService, type ScriptLang } from '$lib/gen'
+	import { ScriptService, type Script, type ScriptLang } from '$lib/gen'
 	import { getScriptByPath, scriptLangToEditorLang } from '$lib/scripts'
 	import { Loader2 } from 'lucide-svelte'
-	import { getContext, untrack } from 'svelte'
+	import { getContext, untrack, type Snippet } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
@@ -27,6 +27,8 @@
 
 	interface Props {
 		path: string
+		preloadedScript?: Script
+		renderLockfile?: Snippet<[string]>
 		hash?: string | undefined
 		previousHash?: string | undefined
 		showDate?: boolean
@@ -40,6 +42,8 @@
 
 	let {
 		path,
+		preloadedScript,
+		renderLockfile,
 		hash = undefined,
 		previousHash = undefined,
 		showDate = false,
@@ -99,14 +103,16 @@
 		showAllCode = !showAllCode
 	}
 
-	async function loadCode(path: string, hash: string | undefined) {
+	async function loadCode(path: string, hash: string | undefined, preloaded?: Script) {
 		try {
 			notFound = false
-			const script = path.startsWith('hub/')
-				? await getScriptByPath(path!)
-				: hash
-					? await ScriptService.getScriptByHash({ workspace: opWs!, hash })
-					: await getScriptByPath(path!, opWs)
+			const script =
+				preloaded ??
+				(path.startsWith('hub/')
+					? await getScriptByPath(path!)
+					: hash
+						? await ScriptService.getScriptByHash({ workspace: opWs!, hash })
+						: await getScriptByPath(path!, opWs))
 			code = script.content
 
 			language = script.language
@@ -130,7 +136,8 @@
 
 	$effect.pre(() => {
 		hash
-		path && untrack(() => loadCode(path, hash))
+		preloadedScript
+		path && untrack(() => loadCode(path, hash, preloadedScript))
 	})
 	$effect.pre(() => {
 		path && previousHash && untrack(() => loadPreviousCode(previousHash))
@@ -171,7 +178,12 @@
 					{/await}
 				{/key}
 			{:else}
-				<HighlightCode {language} {code} className="!max-h-none" />
+				<HighlightCode
+					{language}
+					{code}
+					className="whitespace-pre-wrap break-words !max-h-none"
+					buttonsOnHover
+				/>
 			{/if}
 		{:else}
 			<div class="code-container h-full">
@@ -181,8 +193,14 @@
 		{/if}
 
 		{#if lock}
-			<h3 class="mb-2 mt-6">Lock</h3>
-			<pre class="shrink-0 bg-surface-secondary text-xs p-2 overflow-x-auto w-full">{lock}</pre>
+			{#if renderLockfile}
+				{@render renderLockfile(lock)}
+			{:else}
+				<h3 class="mb-1 mt-6 text-xs font-semibold text-emphasis">Lockfile</h3>
+				<pre class="bg-surface-secondary rounded-md text-xs p-2 overflow-x-auto w-full shrink-0"
+					>{lock}</pre
+				>
+			{/if}
 		{/if}
 	</div>
 {/if}

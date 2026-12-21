@@ -1,122 +1,88 @@
 <script lang="ts">
-	import { Badge, Button } from '$lib/components/common'
-	import { Ellipsis, Pencil } from 'lucide-svelte'
+	import { Button, CopyButton } from '$lib/components/common'
+	import { Code2, Ellipsis, Pencil } from 'lucide-svelte'
+	import LanguageIcon from '../common/languageIcons/LanguageIcon.svelte'
+	import RunnableIcon from '../RunnableIcon.svelte'
+	import { isRunnableByPath } from '../apps/inputType'
 	import DropdownV2 from '../DropdownV2.svelte'
-	import { twMerge } from 'tailwind-merge'
-	import type { Runnable } from '../apps/inputType'
-	import TextInput from '../text_input/TextInput.svelte'
-	import { tick, untrack } from 'svelte'
+	import type { Runnable } from './utils'
 
 	interface Props {
 		id: string
-		runnable: Runnable
+		runnable: NonNullable<Runnable>
 		isSelected: boolean
-		isEditing: boolean
 		onSelect: () => void
 		onDelete: () => void
-		onRename: (newId: string) => void
-		onRequestEdit: () => void
-		onCancelEdit: () => void
+		onEdit: () => void
 	}
 
-	let {
-		id,
-		runnable,
-		isSelected,
-		isEditing,
-		onSelect,
-		onDelete,
-		onRename,
-		onRequestEdit,
-		onCancelEdit
-	}: Props = $props()
+	let { id, runnable, isSelected, onSelect, onEdit, onDelete }: Props = $props()
 
+	const source = $derived(isRunnableByPath(runnable) ? runnable : undefined)
+	const reference = $derived(`backend.${id}`)
+	const title = $derived(
+		source
+			? `${reference} · Linked ${source.runType === 'hubscript' ? 'Hub script' : source.runType}\n${source.path}`
+			: `${reference} · Inline script${runnable.name && runnable.name !== id ? '\n' + runnable.name : ''}`
+	)
 	let dropdownOpen = $state(false)
-	let editValue = $state(untrack(() => id))
-	let textInputElement: TextInput | undefined = $state()
-
-	function finishEdit() {
-		const trimmed = editValue.trim()
-		if (trimmed && trimmed !== id) {
-			onRename(trimmed)
-		} else {
-			onCancelEdit()
-		}
-	}
-
-	function handleInputKeydown(e: KeyboardEvent) {
-		if (e.key === 'Enter') {
-			finishEdit()
-		} else if (e.key === 'Escape') {
-			editValue = id
-			onCancelEdit()
-		}
-	}
-
-	$effect(() => {
-		if (isEditing && textInputElement) {
-			editValue = id
-			tick().then(() => {
-				textInputElement?.focus()
-				textInputElement?.select()
-			})
-		}
-	})
 </script>
 
-{#if isEditing}
-	<div
-		class="w-full flex items-center gap-1 h-6 rounded-md px-1
-		{isSelected ? 'bg-surface-accent-selected text-accent' : ''}"
-	>
-		<TextInput
-			bind:this={textInputElement}
-			bind:value={editValue}
-			inputProps={{
-				onkeydown: handleInputKeydown,
-				onblur: () => finishEdit(),
-				type: 'text'
-			}}
-			size="xs"
-		/>
-	</div>
-{:else}
-	<button
+<div class="relative w-full group">
+	<Button
 		{id}
-		class="relative w-full gap-1 flex items-center h-6 rounded-md px-1 group
-		{isSelected ? 'bg-surface-accent-selected text-accent' : 'hover:bg-surface-hover'}"
-		onclick={onSelect}
+		{title}
+		variant="subtle"
+		unifiedSize="sm"
+		selected={isSelected}
+		btnClasses="w-full justify-start gap-1.5 px-1.5 h-6 group-hover:pr-11 group-focus-within:pr-11 {dropdownOpen
+			? 'pr-11'
+			: ''}"
+		aria-current={isSelected}
+		onClick={onSelect}
 	>
-		<Badge color="indigo" class={isSelected ? 'bg-surface-tertiary' : ''}>{id}</Badge>
-		<span class="text-xs truncate font-normal pr-6">{runnable?.name}</span>
+		<span class="flex shrink-0 items-center justify-center w-4">
+			{#if source}
+				<RunnableIcon kind={source.runType} path={source.path} size={14} />
+			{:else if runnable.inlineScript?.language}
+				<LanguageIcon lang={runnable.inlineScript.language} width={14} height={14} />
+			{:else}
+				<Code2 size={14} />
+			{/if}
+		</span>
+		<span class="truncate text-xs font-normal text-left">{id}</span>
+		{#if source}
+			<span class="sr-only">Linked {source.runType} {source.path}</span>
+		{/if}
+	</Button>
+	<div
+		class="absolute inset-y-0 right-0 flex items-center {dropdownOpen
+			? ''
+			: 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'}"
+	>
+		<CopyButton value={reference} title="Copy reference to {reference}" />
 		<DropdownV2
+			triggerLabel={`Actions for ${id}`}
+			fixedHeight={false}
 			items={[
 				{
-					displayName: 'Rename',
+					displayName: 'Edit function details',
 					icon: Pencil,
-					action: () => onRequestEdit()
+					action: onEdit
 				},
 				{
-					displayName: 'Delete',
+					displayName: 'Remove from app',
 					action: onDelete,
 					type: 'delete'
 				}
 			]}
-			class={twMerge(
-				'absolute -translate-y-1/2 top-1/2 right-1 hidden group-hover:block',
-				dropdownOpen ? 'block' : ''
-			)}
 			bind:open={dropdownOpen}
 		>
 			{#snippet buttonReplacement()}
-				<Button
-					iconOnly
-					unifiedSize="xs"
-					variant="subtle"
-					startIcon={{ icon: Ellipsis }}
-					nonCaptureEvent
-				/>
+				<span class="flex items-center justify-center rounded-md h-6 w-6 hover:bg-surface-hover">
+					<Ellipsis size={15} />
+				</span>
 			{/snippet}
 		</DropdownV2>
-	</button>
-{/if}
+	</div>
+</div>

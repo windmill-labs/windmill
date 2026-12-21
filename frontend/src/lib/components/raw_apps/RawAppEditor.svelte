@@ -3,8 +3,11 @@
 	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { paneMinPercent } from '$lib/utils/splitpaneSizing'
-	import RawAppInlineScriptsPanel from './RawAppInlineScriptsPanel.svelte'
+	import RawAppInlineScriptsPanel, {
+		type RunnableTestState
+	} from './RawAppInlineScriptsPanel.svelte'
 	import type { JobById } from '../apps/types'
+	import { isRunnableByPath } from '../apps/inputType'
 	import type { AppIcon } from '../apps/appIcon'
 	import RawAppEditorHeader from './RawAppEditorHeader.svelte'
 	import RawAppYamlEditor, { type RawAppYamlUpdate } from './RawAppYamlEditor.svelte'
@@ -48,6 +51,8 @@
 	import DarkModeObserver from '../DarkModeObserver.svelte'
 	import { getAppliedDarkModeVariant, type DarkModeVariant } from '$lib/darkModeVariant'
 	import RawAppSidebar from './RawAppSidebar.svelte'
+	import RawAppRunnableDetails from './RawAppRunnableDetails.svelte'
+	import { workspaceItemIcons } from '../WorkspaceItemKindIcon.svelte'
 	import type { Modules } from './RawAppModules.svelte'
 	import { getContext, onMount, onDestroy, untrack } from 'svelte'
 	import { registerPendingEditor } from '../pendingEditorFlush'
@@ -72,6 +77,7 @@
 		Columns2,
 		ChevronDown,
 		Eye,
+		Globe2,
 		SquareArrowOutUpRight
 	} from 'lucide-svelte'
 	import DraggableTabs, { type TabItem } from '$lib/components/common/tabs/DraggableTabs.svelte'
@@ -525,6 +531,9 @@ addEventListener('message', function (e) {
 		pinned: 'right'
 	}
 	let tabs: TabItem[] = $state([previewTab])
+	// Test arguments belong to the open tab, never to the saved app or its history.
+	const runnableTests = $state<Record<string, RunnableTestState>>({})
+	let runnableDetails: RawAppRunnableDetails
 	let activeTabId: string = $state(PREVIEW_TAB_ID)
 	// Seed from the prop, then own the state locally so the user's toggle
 	// after mount sticks even if the prop reference changes.
@@ -546,13 +555,23 @@ addEventListener('message', function (e) {
 				? 'file'
 				: 'runnable'
 	)
-	// Tint the Preview tab red so the error is visible when Preview isn't active.
-	function tintPreviewOnError(t: TabItem): TabItem {
+	function decorateTab(t: TabItem): TabItem {
+		if (t.id.startsWith(RUNNABLE_PREFIX)) {
+			const source = runnables[t.id.slice(RUNNABLE_PREFIX.length)]
+			if (!isRunnableByPath(source)) {
+				return { ...t, icon: undefined, iconClass: undefined, title: `backend.${t.label}` }
+			}
+			const { icon, classes } =
+				source.runType === 'hubscript'
+					? { icon: Globe2, classes: workspaceItemIcons.script.classes }
+					: workspaceItemIcons[source.runType]
+			return { ...t, icon, iconClass: classes, title: `backend.${t.label} · ${source.path}` }
+		}
 		if (t.id !== PREVIEW_TAB_ID || !buildError) return t
 		const errClass = 'text-red-600 dark:text-red-400'
 		return { ...t, iconClass: errClass, labelClass: errClass }
 	}
-	const tintTabs = (ts: TabItem[]) => ts.map(tintPreviewOnError)
+	const tintTabs = (ts: TabItem[]) => ts.map(decorateTab)
 	// Single mode: both bars mirror the full list (the visible pane carries
 	// every tab). Split mode: left = files/runnables, right = Preview only.
 	const leftPaneTabs = $derived<TabItem[]>(
@@ -680,12 +699,43 @@ addEventListener('message', function (e) {
 		select(selectionOfTab(id), opts)
 	}
 
-	// Closing the tab moves the selection off the runnable in the same tick. The
-	// stale-tab effect would get there too, but a frame later — long enough for
-	// the pane to render "No runnable at id …".
+	function updateRunnableDetails(key: string, newId: string, name: string) {
+		const runnable = runnables[key]
+		if (!runnable || (newId !== key && newId in runnables)) return
+		runnable.name = name
+		if (key === newId) return
+		runnables[newId] = runnable
+		delete runnables[key]
+		const oldTab = runnableTabId(key)
+		const tab = tabs.find((t) => t.id === oldTab)
+		if (tab) {
+			tab.id = runnableTabId(newId)
+			tab.label = newId
+			runnableTests[tab.id] = runnableTests[oldTab]
+			delete runnableTests[oldTab]
+		}
+		if (selectedRunnable === key) select({ kind: 'runnable', key: newId })
+	}
+
 	function deleteRunnable(key: string) {
+		const removed = runnables[key]
+		if (!removed) return
+		const wasSelected = selectedRunnable === key
 		delete runnables[key]
 		closeTab(runnableTabId(key))
+		sendUserToast(`Removed backend.${key} from the app`, false, [
+			{
+				label: 'Undo',
+				callback: () => {
+					if (key in runnables) {
+						sendUserToast(`Cannot restore backend.${key} because that ID is in use`, true)
+						return
+					}
+					runnables[key] = removed
+					if (wasSelected) select({ kind: 'runnable', key })
+				}
+			}
+		])
 	}
 
 	// Ask the UI Builder iframe to open a document, taking the keyboard only when
@@ -731,6 +781,7 @@ addEventListener('message', function (e) {
 	function ensureRunnableTab(key: string): string {
 		const id = runnableTabId(key)
 		if (!tabs.some((t) => t.id === id)) {
+			runnableTests[id] = { args: {}, selectedTab: 'source' }
 			const insertAt = tabs.findIndex((t) => t.pinned === 'right')
 			const newTab: TabItem = {
 				id,
@@ -751,6 +802,7 @@ addEventListener('message', function (e) {
 		const tab = tabs[idx]
 		if (!tab || tab.closable === false) return
 		const wasActive = activeTabId === id
+		if (id.startsWith(RUNNABLE_PREFIX)) delete runnableTests[id]
 		tabs = tabs.filter((t) => t.id !== id)
 		if (wasActive) {
 			// Fall back to the previous tab (force, in case it's Preview in split).
@@ -2272,6 +2324,7 @@ addEventListener('message', function (e) {
 
 <svelte:window onmessage={listener} onpagehide={closeExternalPreview} />
 <HostWindow onkeydown={handleKeydown} />
+<RawAppRunnableDetails bind:this={runnableDetails} {runnables} onSave={updateRunnableDetails} />
 <DarkModeObserver
 	bind:darkMode
 	on:change={() => {
@@ -2372,6 +2425,7 @@ addEventListener('message', function (e) {
 						bind:files
 						onSelectPath={handleSelectPath}
 						onSelectRunnable={(key) => select({ kind: 'runnable', key })}
+						onEditRunnable={(id) => runnableDetails.open(id)}
 						onDeleteRunnable={deleteRunnable}
 						{selectedRunnable}
 						{selectedDocument}
@@ -2394,7 +2448,7 @@ addEventListener('message', function (e) {
 							data.roles = roles
 							if (schemaStale) data.schema = undefined
 						}}
-						{runnables}
+						bind:runnables
 						{modules}
 						{historyManager}
 						historySelectedId={historyManager.selectedEntryId}
@@ -2423,13 +2477,8 @@ addEventListener('message', function (e) {
 				keeps every tab accessible, fixing the bug where activating
 				Preview previously hid every tab.
 			-->
-				<div
-					bind:clientWidth={editorAreaWidth}
-					class="h-full w-full min-h-0 {splitWithPreview && activeTabKind !== 'preview'
-						? 'tabs-content-split'
-						: 'tabs-content-single'}"
-				>
-					<Splitpanes>
+				<div bind:clientWidth={editorAreaWidth} class="h-full w-full min-h-0">
+					<Splitpanes class={splitWithPreview && activeTabKind !== 'preview' ? '' : 'splitter-off'}>
 						<Pane bind:size={() => paneALeftSize, (v) => rememberPaneDrag(v)} minSize={0}>
 							<div class="flex flex-col h-full w-full min-h-0">
 								<DraggableTabs
@@ -2457,7 +2506,7 @@ addEventListener('message', function (e) {
 										</div>
 									{/snippet}
 								</DraggableTabs>
-								<div class="flex-1 min-h-0 relative">
+								<div class="flex-1 min-h-0 relative overflow-clip">
 									<!--
 									Keep the UI Builder iframe mounted at a real (non-zero) size even
 									when it isn't the active tab: a hidden 0×0 mount crashes the VS
@@ -2491,6 +2540,9 @@ addEventListener('message', function (e) {
 													appPath={path}
 													{previewOnBehalfOf}
 													{selectedRunnable}
+													bind:testState={runnableTests[runnableTabId(selectedRunnable)]}
+													onEdit={(id) => runnableDetails.open(id)}
+													onDelete={deleteRunnable}
 													bind:runnables
 												/>
 											{/if}
@@ -2729,17 +2781,6 @@ addEventListener('message', function (e) {
 {/if}
 
 <style>
-	/* Remove the splitter from the inner content-area Splitpanes when we're
-	   not actually in split-with-preview mode (one pane is at 0%). The user
-	   uses the explicit Split toggle in the tab bar to flip modes; a
-	   visible-but-non-functional drag handle would be confusing. We use
-	   `display: none` rather than `width: 0` because svelte-splitpanes' own
-	   splitter-width rule otherwise wins and leaves a 1px sliver beside the
-	   preview content. */
-	:global(.tabs-content-single .splitpanes__splitter) {
-		display: none;
-	}
-
 	/* Logs overlay scrollbar — small, themed, matching the previous in-iframe
 	   panel's look. */
 	.logs-scroll::-webkit-scrollbar {

@@ -8,6 +8,7 @@
 	interface Props {
 		label: string
 		card?: boolean
+		appMode?: boolean
 		kind?: string
 		lang: SupportedLanguage | 'docker' | 'javascript' | 'claudesandbox' | 'pisandbox'
 		selected?: boolean
@@ -18,6 +19,7 @@
 	let {
 		label,
 		card = false,
+		appMode = false,
 		kind = 'script',
 		lang,
 		selected = false,
@@ -34,6 +36,7 @@
 	})
 	const description = $derived.by(() => {
 		if (eeRestricted) return 'This language requires Windmill Enterprise Edition.'
+		if (appMode) return `Write a ${label} script and call it from your app’s frontend.`
 		if (lang === 'claudesandbox' || lang === 'pisandbox')
 			return `Run ${label} in a sandbox with the files and instructions you provide.`
 		switch (kind) {

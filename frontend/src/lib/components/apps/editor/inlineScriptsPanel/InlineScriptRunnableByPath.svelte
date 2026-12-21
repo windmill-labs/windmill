@@ -2,13 +2,26 @@
 	import { createBubbler, stopPropagation } from 'svelte/legacy'
 
 	const bubble = createBubbler()
-	import { Alert, Button, Drawer, DrawerContent } from '$lib/components/common'
-	import FlowGraphViewer from '$lib/components/FlowGraphViewer.svelte'
+	import { Alert, Button, CopyButton, Drawer, DrawerContent } from '$lib/components/common'
+	import IconedPath from '$lib/components/IconedPath.svelte'
+	import WorkspaceItemKindIcon from '$lib/components/WorkspaceItemKindIcon.svelte'
+	import RunnableReferenceHeader from '$lib/components/flows/common/RunnableReferenceHeader.svelte'
+	import WorkspaceScriptSettingsDrawer from '$lib/components/flows/content/WorkspaceScriptSettingsDrawer.svelte'
+	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
+	import FlowStepCode from '$lib/components/flows/content/FlowStepCode.svelte'
+	import FlowGraphViewer, { type FlowStepSelection } from '$lib/components/FlowGraphViewer.svelte'
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import FlowModuleScript from '$lib/components/flows/content/FlowModuleScript.svelte'
 	import FlowPathViewer from '$lib/components/flows/content/FlowPathViewer.svelte'
-	import { emptySchema, getHubFlowIdFromPath, isHubFlowPath, sendUserToast } from '$lib/utils'
-	import { getContext, tick, untrack } from 'svelte'
+	import {
+		copyToClipboard,
+		emptySchema,
+		getHubFlowIdFromPath,
+		isHubFlowPath,
+		sendUserToast,
+		type Item
+	} from '$lib/utils'
+	import { getContext, type Snippet, untrack } from 'svelte'
 	import type {
 		ConnectedAppInput,
 		RowAppInput,
@@ -22,17 +35,18 @@
 	import { createEventDispatcher } from 'svelte'
 	import { deepEqual } from 'fast-equals'
 	import { computeFields } from './utils'
+	import type { Schema } from '$lib/common'
 	import { inferArgs, loadSchema } from '$lib/infer'
 	import AppRunButton from './AppRunButton.svelte'
-	import { getScriptByPath } from '$lib/scripts'
+	import { flowPathToHref, getScriptByPath, scriptPathToHref } from '$lib/scripts'
+	import { hubBaseUrlStore } from '$lib/stores'
 	import { autoPlacement } from '@floating-ui/core'
-	import { ExternalLink, Eye, GitFork, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { Copy, Expand, ExternalLink, Eye, GitFork, Pen, RefreshCw, Trash } from 'lucide-svelte'
 	import { get } from 'svelte/store'
-	import RunButton from '$lib/components/RunButton.svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import ScriptEditorDrawer from '$lib/components/flows/content/ScriptEditorDrawer.svelte'
 	import FlowEditorDrawer from '$lib/components/flows/content/FlowEditorDrawer.svelte'
-	import { FlowService, ResourceService, ScriptService, type OpenFlow } from '$lib/gen'
+	import { FlowService, ResourceService, ScriptService, type OpenFlow, type Script } from '$lib/gen'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import { summarizeAgentBrain, type AgentTool } from '$lib/components/flows/agentResourceUtils'
 	import { agentRunnableSchema } from '$lib/components/raw_apps/agentRunnable'
@@ -52,10 +66,15 @@
 			  >
 			| undefined
 		id: string
-		rawApps?: boolean
-		isLoading?: boolean
-		onRun?: any
-		onCancel?: any
+		rawAppTabs?: Snippet<
+			[
+				source: Snippet,
+				reference: Snippet,
+				actions: Item[],
+				language?: Script['language'],
+				tools?: Snippet
+			]
+		>
 		hubFlowPreview?: OpenFlow | undefined
 	}
 
@@ -63,10 +82,7 @@
 		runnable = $bindable(),
 		fields = $bindable(),
 		id,
-		rawApps = false,
-		isLoading = false,
-		onRun = async () => {},
-		onCancel = async () => {},
+		rawAppTabs,
 		hubFlowPreview = $bindable(undefined)
 	}: Props = $props()
 
@@ -74,9 +90,34 @@
 
 	let drawerFlowViewer: Drawer | undefined = $state(undefined)
 	let flowPath: string = $state('')
+	let expandedStep = $state<FlowStepSelection>({})
 	let drawerShowsHubFlow = $state(false)
 	let notFound = $state(false)
 	let hubFlowId = $derived(getHubFlowIdFromPath(runnable.path))
+	let workspaceScript = $state.raw<Script>()
+	let scriptViewer = $state<FlowStepCode>()
+	let scriptSettingsDrawer: WorkspaceScriptSettingsDrawer | undefined = $state()
+	const kind = $derived(runnable.runType === 'hubscript' ? 'script' : runnable.runType)
+	const rawApps = $derived(rawAppTabs !== undefined)
+	const triggerNode = $derived(rawApps ? appCall : true)
+	const graphProps = $derived({
+		fillAvailableHeight: true,
+		closableDetails: rawApps,
+		noBorder: rawApps,
+		onExpand: rawApps ? expandSelectedStep : undefined,
+		capToAvailableHeight: rawApps,
+		minHeight: rawApps ? 0 : undefined
+	})
+	const fromHub = $derived(runnable.path.startsWith('hub/'))
+	const isWorkspaceScript = $derived(rawApps && runnable.runType === 'script' && !fromHub)
+	const canEditScript = $derived(isWorkspaceScript && $roleCaps.code && !notFound)
+	const sourceHref = $derived(
+		fromHub
+			? kind === 'flow'
+				? flowPathToHref(runnable.path, $hubBaseUrlStore)
+				: scriptPathToHref(runnable.path, $hubBaseUrlStore)
+			: `/${kind}s/get/${runnable.path}?workspace=${$operatingWorkspace}`
+	)
 
 	// Key to force re-mounting of viewer components (bypasses FlowModuleScript cache)
 	let refreshKey = $state(0)
@@ -86,19 +127,32 @@
 
 	const dispatch = createEventDispatcher()
 
+	function syncFields(schema: Schema) {
+		fields = computeFields(schema, rawApps, fields ?? {}, { preserveSources: rawApps })
+	}
+
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
 		try {
-			const loaded = await getScriptByPath(runnable.path)
+			const script = isWorkspaceScript
+				? await ScriptService.getScriptByPath({
+						workspace: $operatingWorkspace!,
+						path: runnable.path
+					})
+				: undefined
+			const loaded = script ?? (await getScriptByPath(runnable.path, $operatingWorkspace))
+			if (lastRunnable !== runnable) return
+			workspaceScript = script
 			const schema = loaded.schema ?? emptySchema()
 			if (!deepEqual(runnable.schema, schema)) {
 				runnable.schema = schema
 				if (!runnable.schema.order) {
 					runnable.schema.order = Object.keys(runnable.schema.properties ?? {})
 				}
-				fields = computeFields(schema, false, fields ?? {})
+				syncFields(schema)
 			}
 		} catch (e) {
+			if (lastRunnable !== runnable) return
 			notFound = true
 			console.error(e)
 		}
@@ -133,7 +187,7 @@
 					if (!runnable.schema.order) {
 						runnable.schema.order = Object.keys(runnable.schema.properties ?? {})
 					}
-					fields = computeFields(schema, false, fields ?? {})
+					syncFields(schema)
 				}
 				return
 			}
@@ -145,7 +199,7 @@
 				if (!runnable.schema.order) {
 					runnable.schema.order = Object.keys(runnable.schema.properties ?? {})
 				}
-				fields = computeFields(schema, false, fields ?? {})
+				syncFields(schema)
 			}
 		} catch (e) {
 			notFound = true
@@ -194,22 +248,50 @@
 		}
 	}
 
+	let converting = $state(false)
 	async function fork(path: string) {
-		let { content, language, schema } = await getScriptByPath(path)
-		if (!schema || typeof schema == 'string' || Object.keys(schema).length == 0) {
-			schema = emptySchema()
-			await inferArgs(language, content, schema)
-		}
-		dispatch('fork', {
-			type: 'inline',
-			name: path,
-			inlineScript: {
-				content,
-				language,
-				schema,
-				path
+		if (converting) return
+		converting = true
+		try {
+			let { content, language, schema } = await getScriptByPath(path, $operatingWorkspace)
+			if (!schema || typeof schema == 'string' || Object.keys(schema).length == 0) {
+				schema = emptySchema()
+				await inferArgs(language, content, schema)
 			}
-		})
+			if (runnable.path !== path) return
+			dispatch('fork', {
+				type: 'inline',
+				name: path,
+				inlineScript: { content, language, schema, path }
+			})
+		} catch (e) {
+			sendUserToast(`Failed to copy script: ${e}`, true)
+		} finally {
+			converting = false
+		}
+	}
+
+	function expandSelectedStep(selection: FlowStepSelection) {
+		expandedStep = selection
+		expandFlow()
+	}
+
+	function expandFlow() {
+		flowPath = runnable.path
+		drawerShowsHubFlow = isHubFlowPath(runnable.path)
+		drawerFlowViewer?.openDrawer()
+	}
+
+	function reloadPreview() {
+		refreshKey++
+		lastRunnable = undefined
+		refresh(runnable)
+	}
+
+	function refreshSource() {
+		sendUserToast('Refreshing source…')
+		reloadPreview()
+		viewerContext?.stateId.update((x) => x + 1)
 	}
 
 	async function openScriptEditor(path: string) {
@@ -218,26 +300,51 @@
 				workspace: $operatingWorkspace!,
 				path
 			})
-			scriptEditorDrawer?.openDrawer(script.hash, () => {
-				// Increment refreshKey to force re-mounting of FlowModuleScript (bypasses cache)
-				refreshKey++
-				// Refresh the schema
-				lastRunnable = undefined
-				refresh(runnable)
-			})
+			scriptEditorDrawer?.openDrawer(script.hash, reloadPreview)
 		} catch (e) {
 			sendUserToast(`Failed to load script: ${e}`, true)
 		}
 	}
 
+	function openScriptSettings() {
+		scriptSettingsDrawer?.openDrawer(runnable.path, undefined, reloadPreview)
+	}
+
+	const sourceItems: Item[] = $derived.by(() => {
+		const items: Item[] = []
+		if (kind !== 'script' && !fromHub && $roleCaps.flows !== 'none') {
+			items.push({
+				displayName: kind === 'flow' ? 'Edit shared flow' : 'Edit shared agent',
+				icon: Pen,
+				disabled: notFound,
+				...(kind === 'flow'
+					? { action: () => openFlowEditor(runnable.path) }
+					: {
+							href: `/agents/edit/${runnable.path}?workspace=${$operatingWorkspace}`,
+							hrefTarget: '_blank' as const
+						})
+			})
+		} else if (hubFlowId && $roleCaps.flows === 'full') {
+			items.push({
+				displayName: 'Fork to workspace',
+				icon: GitFork,
+				href: `/flows/add?hub=${hubFlowId}`,
+				hrefTarget: '_blank'
+			})
+		}
+		return [
+			...items,
+			{ displayName: 'Refresh source', icon: RefreshCw, action: refreshSource },
+			{
+				displayName: 'Copy source path',
+				icon: Copy,
+				action: () => copyToClipboard(runnable.path)
+			}
+		]
+	})
+
 	function openFlowEditor(path: string) {
-		flowEditorDrawer?.openDrawer(path, () => {
-			// Increment refreshKey to force re-mounting of FlowPathViewer (bypasses cache)
-			refreshKey++
-			// Refresh the schema
-			lastRunnable = undefined
-			refresh(runnable)
-		})
+		flowEditorDrawer?.openDrawer(path, reloadPreview)
 	}
 
 	let lastRunnable: RunnableByPath | undefined = undefined
@@ -246,6 +353,7 @@
 			return
 		}
 		notFound = false
+		workspaceScript = undefined
 		if (runnable.runType == 'script') {
 			refreshScript(runnable)
 		} else if (runnable.runType == 'flow') {
@@ -265,11 +373,26 @@
 	})
 </script>
 
+{#snippet appCall()}
+	{@const reference = `backend.${id}`}
+	{@const call = `${reference}(${Object.keys(runnable.schema?.properties ?? {}).length ? '…' : ''})`}
+	<div class="relative flex w-full min-w-0 items-center gap-2 px-2 text-2xs">
+		<WorkspaceItemKindIcon kind="app" />
+		<span class="flex-1 truncate text-center text-emphasis" title={call}>{call}</span>
+		<CopyButton
+			class="nodrag nopan pointer-events-auto"
+			value={reference}
+			title="Copy reference to {reference}"
+		/>
+	</div>
+{/snippet}
+
 <Drawer bind:this={drawerFlowViewer} size="1200px">
 	<DrawerContent
 		title="Flow {flowPath}"
 		on:close={() => {
 			flowPath = ''
+			expandedStep = {}
 			drawerShowsHubFlow = false
 			drawerFlowViewer?.closeDrawer()
 		}}
@@ -278,9 +401,10 @@
 			<div class="flex flex-col flex-1 h-full min-h-0 overflow-auto">
 				{#if hubFlowPreview}
 					<FlowGraphViewer
-						triggerNode
+						{triggerNode}
 						provideTriggerContext
 						fillAvailableHeight
+						{...expandedStep}
 						flow={{ ...hubFlowPreview, path: flowPath }}
 					/>
 				{:else if notFound}
@@ -292,56 +416,27 @@
 				{/if}
 			</div>
 		{:else if flowPath}
-			<FlowPathViewer path={flowPath} fillAvailableHeight />
+			<FlowPathViewer path={flowPath} {triggerNode} fillAvailableHeight {...expandedStep} />
 		{/if}
 	</DrawerContent>
 </Drawer>
 
-<ScriptEditorDrawer
-	bind:this={scriptEditorDrawer}
-	on:save={() => {
-		// Increment refreshKey to force re-mounting of FlowModuleScript (bypasses cache)
-		refreshKey++
-		// Refresh the schema
-		lastRunnable = undefined
-		refresh(runnable)
-	}}
-/>
+<ScriptEditorDrawer bind:this={scriptEditorDrawer} />
+{#if canEditScript}
+	<WorkspaceScriptSettingsDrawer bind:this={scriptSettingsDrawer} />
+{/if}
 
-<FlowEditorDrawer
-	bind:this={flowEditorDrawer}
-	on:save={() => {
-		// Increment refreshKey to force re-mounting of FlowPathViewer (bypasses cache)
-		refreshKey++
-		// Refresh the schema
-		lastRunnable = undefined
-		refresh(runnable)
-	}}
-/>
+<FlowEditorDrawer bind:this={flowEditorDrawer} on:save={reloadPreview} />
 
-<div class="p-2 h-full flex flex-col gap-2">
+{#snippet lowCodeToolbar()}
 	<div class="flex flex-row-reverse w-full gap-2">
-		{#if !rawApps}
-			<AppRunButton hideShortcut {id} />
-		{:else}
-			<RunButton {isLoading} {onRun} {onCancel} />
-		{/if}
+		<AppRunButton hideShortcut {id} />
 
 		<Button
 			variant="default"
-			size="xs"
+			unifiedSize="sm"
 			startIcon={{ icon: RefreshCw }}
-			on:click={async () => {
-				sendUserToast('Getting latest runnable version at that path')
-				// Increment refreshKey to force re-mounting of viewer components (bypasses cache)
-				refreshKey++
-				lastRunnable = undefined
-				refresh(runnable)
-				if (viewerContext) {
-					viewerContext.stateId.update((x) => x + 1)
-				}
-				await tick()
-			}}
+			onClick={refreshSource}
 		/>
 		<Button
 			size="xs"
@@ -354,16 +449,7 @@
 			Clear
 		</Button>
 		{#if runnable.runType == 'flow'}
-			<Button
-				variant="default"
-				size="xs"
-				startIcon={{ icon: Eye }}
-				on:click={() => {
-					flowPath = runnable.path
-					drawerShowsHubFlow = isHubFlowPath(runnable.path)
-					drawerFlowViewer?.openDrawer()
-				}}
-			>
+			<Button variant="default" size="xs" startIcon={{ icon: Eye }} on:click={expandFlow}>
 				Expand
 			</Button>
 			{#if hubFlowId}
@@ -486,17 +572,83 @@
 			class="!text-xs !rounded-xs"
 		/>
 	</div>
-	<div class="w-full grow min-h-0 overflow-y-auto">
+{/snippet}
+
+{#if rawAppTabs}
+	<div class="h-full w-full min-w-0 flex flex-col">
+		<RunnableReferenceHeader
+			{kind}
+			path={runnable.path}
+			href={sourceHref}
+			onEdit={canEditScript ? () => openScriptEditor(runnable.path) : undefined}
+			onSettings={canEditScript ? openScriptSettings : undefined}
+			onFork={kind === 'script' && $roleCaps.apps !== 'compose'
+				? () => fork(runnable.path)
+				: undefined}
+			forkDisabled={notFound || converting}
+			extraItems={sourceItems}
+		>
+			{#snippet layout(reference, actions)}
+				{@render rawAppTabs?.(source, reference, actions, scriptViewer?.getLanguage(), scriptTools)}
+			{/snippet}
+		</RunnableReferenceHeader>
+	</div>
+{:else}
+	<div class="h-full flex flex-col gap-2 p-2">
+		{@render lowCodeToolbar()}
+		{@render source()}
+	</div>
+{/if}
+
+{#snippet scriptTools()}
+	{#if scriptViewer}
+		<div class="ml-auto flex items-center gap-2 px-2">
+			{#if workspaceScript}
+				<ScriptSettingsBadges
+					settings={workspaceScript}
+					onclick={canEditScript ? openScriptSettings : undefined}
+				/>
+			{/if}
+			<Button
+				unifiedSize="sm"
+				variant="subtle"
+				onClick={() => scriptViewer?.expand()}
+				startIcon={{ icon: Expand }}>Expand</Button
+			>
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet source()}
+	<div
+		class="w-full flex-1 min-h-0 overflow-auto {rawApps && kind === 'script'
+			? 'flex flex-col p-2'
+			: ''}"
+	>
 		{#key `${viewerContext?.stateId ? get(viewerContext.stateId) : 0}-${refreshKey}`}
 			{#if notFound}
-				<div class="text-red-400">
+				<div class="text-red-400" class:p-2={rawApps && kind !== 'script'}>
 					{#if runnable.runType == 'flow' && isHubFlowPath(runnable.path)}
 						Hub flow not found at {runnable.path}
 					{:else}
 						{runnable.runType} not found at {runnable.path} in workspace {$operatingWorkspace}
 					{/if}
 				</div>
-			{:else if runnable.runType == 'script' || runnable.runType == 'hubscript'}
+			{:else if isWorkspaceScript && !workspaceScript}
+				<Skeleton layout={[[40]]} />
+			{:else if rawApps && kind === 'script'}
+				<FlowStepCode
+					bind:this={scriptViewer}
+					showHeader={false}
+					collapseLockfile
+					script={{ type: 'script', path: runnable.path }}
+					preloadedScript={workspaceScript}
+				>
+					{#snippet expandedHeader()}
+						<IconedPath path={runnable.path} />
+					{/snippet}
+				</FlowStepCode>
+			{:else if kind === 'script'}
 				<div class="border">
 					<FlowModuleScript path={runnable.path} />
 				</div>
@@ -505,9 +657,9 @@
 					{#if hubFlowPreview}
 						<div class="flex flex-col flex-1 h-full min-h-0 overflow-auto">
 							<FlowGraphViewer
-								triggerNode
+								{triggerNode}
 								provideTriggerContext
-								fillAvailableHeight
+								{...graphProps}
 								flow={{ ...hubFlowPreview, path: runnable.path }}
 							/>
 						</div>
@@ -515,7 +667,7 @@
 						<Skeleton layout={[[40]]} />
 					{/if}
 				{:else}
-					<FlowPathViewer path={runnable.path} fillAvailableHeight />
+					<FlowPathViewer path={runnable.path} {triggerNode} {...graphProps} />
 				{/if}
 			{:else if runnable.runType == 'agent'}
 				<div class="flex flex-col gap-2 p-2">
@@ -552,4 +704,4 @@
 			{/if}
 		{/key}
 	</div>
-</div>
+{/snippet}

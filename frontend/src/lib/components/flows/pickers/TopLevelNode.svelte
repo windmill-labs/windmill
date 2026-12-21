@@ -6,6 +6,7 @@
 		Building,
 		Code,
 		GitBranch,
+		GitFork,
 		Globe,
 		Hand,
 		MessageCircleQuestion,
@@ -42,11 +43,19 @@
 		},
 		'New script': {
 			icon: Code,
-			description: 'Choose a language and write a script directly in this flow.'
+			description: 'Choose a language and write an inline script.'
+		},
+		'Hub flows': {
+			icon: Globe,
+			description: 'Browse flows from the Hub.'
+		},
+		'Fork script': {
+			icon: GitFork,
+			description: 'Copy a script into this app to edit it independently.'
 		},
 		Workspace: {
 			icon: Building,
-			description: 'Reuse a deployed step from this workspace.'
+			description: 'Reuse an item from this workspace.'
 		},
 		'Workspace scripts': {
 			icon: Code,
