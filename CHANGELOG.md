@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.918.0](https://github.com/windmill-labs/windmill/compare/v1.917.0...v1.918.0) (2026-12-21)
+
+
+### Features
+
+* make integrations easier to find in the flow step picker ([#13289](https://github.com/windmill-labs/windmill/issues/13289)) ([4dc8ca0](https://github.com/windmill-labs/windmill/commit/4dc8ca0517b5d4179a67e63ffb2ad36a69e79885))
+* Slack Socket Mode for instances Slack cannot reach ([#13353](https://github.com/windmill-labs/windmill/issues/13353)) ([ed7e7c5](https://github.com/windmill-labs/windmill/commit/ed7e7c50fe74d0e1ae3c4d542522c125b4603e8d))
+
+
+### Bug Fixes
+
+* apply token path scope when toggling the error handler ([#13364](https://github.com/windmill-labs/windmill/issues/13364)) ([05eca87](https://github.com/windmill-labs/windmill/commit/05eca878d4fdf94f7a6fb9abde61f2517e386556))
+* check named scripts against their live version ([#13367](https://github.com/windmill-labs/windmill/issues/13367)) ([b555fab](https://github.com/windmill-labs/windmill/commit/b555fab70c961b7da4557d6c1626ac73ae7a8606))
+* **cli:** keep colons in HEADERS env var values ([#13345](https://github.com/windmill-labs/windmill/issues/13345)) ([ae8da34](https://github.com/windmill-labs/windmill/commit/ae8da349d200bb5c976fa7570f0ee32206a0185e))
+* **cli:** validate amqp and azure trigger files ([#13341](https://github.com/windmill-labs/windmill/issues/13341)) ([486e96c](https://github.com/windmill-labs/windmill/commit/486e96c7974e877565d398214e7fc09f9902a81c))
+* commit typed text that matches a select option when focus leaves ([#13357](https://github.com/windmill-labs/windmill/issues/13357)) ([0aa32ac](https://github.com/windmill-labs/windmill/commit/0aa32acfcc1f53db40728223434faf46bc54e150))
+* **go-client:** avoid nil dereference in SetVariable when update fails ([#13344](https://github.com/windmill-labs/windmill/issues/13344)) ([b1c8bdf](https://github.com/windmill-labs/windmill/commit/b1c8bdf020e42bcfd82177c2b1de4e2947264bfa))
+* hold token expiration edits to the calling token's own expiry ([#13360](https://github.com/windmill-labs/windmill/issues/13360)) ([2755b5e](https://github.com/windmill-labs/windmill/commit/2755b5ea0200f395b22b3cba5bcb5a4c5496aea8))
+* keep the loaded user when a background user refresh fails transiently ([#13352](https://github.com/windmill-labs/windmill/issues/13352)) ([6e9b945](https://github.com/windmill-labs/windmill/commit/6e9b945d1aaf654ff81ce45caecddf87fe989a2e))
+* keep the proxy route literal in remote deploy requests ([#13368](https://github.com/windmill-labs/windmill/issues/13368)) ([949ebc5](https://github.com/windmill-labs/windmill/commit/949ebc511e423f20015ef82f150d82411d395506))
+* **powershell-client:** repair GetIdToken request and default job timeout ([#13342](https://github.com/windmill-labs/windmill/issues/13342)) ([a14f8bd](https://github.com/windmill-labs/windmill/commit/a14f8bd4d2b31e6abff0019f54b48c0ae1e701d3))
+* read default schedule handlers through a workspace route ([#13362](https://github.com/windmill-labs/windmill/issues/13362)) ([7702925](https://github.com/windmill-labs/windmill/commit/770292543a59bb83f9b986024cc0489ccf95d847))
+* require aud on external MCP tokens when an audience is set ([#13361](https://github.com/windmill-labs/windmill/issues/13361)) ([bcfef6d](https://github.com/windmill-labs/windmill/commit/bcfef6ddc29ac7e26e491a8a6a6742bcb05c9565))
+* retry SAML metadata URL in the background ([#13372](https://github.com/windmill-labs/windmill/issues/13372)) ([b98099d](https://github.com/windmill-labs/windmill/commit/b98099d1968028987a49efcb917e24556998bc76))
+* tie asset materialization state to the script that records it ([#13363](https://github.com/windmill-labs/windmill/issues/13363)) ([c195001](https://github.com/windmill-labs/windmill/commit/c1950012bf22c29408e5ad11cb754ea82bffdafa))
+* **wm-ts-nav:** key the index by full-precision mtime ([#13340](https://github.com/windmill-labs/windmill/issues/13340)) ([9017ca4](https://github.com/windmill-labs/windmill/commit/9017ca4e7483979798125c50c0796039443756e9))
+
 ## [1.917.0](https://github.com/windmill-labs/windmill/compare/v1.916.0...v1.917.0) (2026-12-19)
 
 
