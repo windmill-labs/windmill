@@ -6,7 +6,7 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3766,44 +3766,11 @@ pub struct Iter {
 
 #[derive(FromRow)]
 pub struct ResumeRow {
-    pub id: Uuid,
-    pub job: Uuid,
     pub value: Json<Box<RawValue>>,
     pub approver: Option<String>,
     pub approved: bool,
     pub resume_id: i32,
     pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// The flow-level answers (`job = flow_id`) the step whose job is `step_job` uses, among `rows`
-/// ordered by age. A denial denies one step; approvals fill what the step still needs, one per
-/// named approver. The others stay for later approval steps.
-///
-/// `answered` says the flow was resumed because its `suspend` counter reached 0. A server of an
-/// earlier version counts every flow-level answer there, repeated approvers included, so those
-/// are taken too: too few answers would read as a timeout.
-fn flow_level_claims(
-    rows: &[ResumeRow],
-    step_job: Uuid,
-    flow_id: Uuid,
-    required: usize,
-    answered: bool,
-) -> Vec<Uuid> {
-    let on_step = || rows.iter().filter(|r| r.job == step_job);
-    let on_flow = || rows.iter().filter(|r| r.job == flow_id);
-    if on_step().any(|r| !r.approved) {
-        return vec![];
-    }
-    if let Some(denial) = on_flow().find(|r| !r.approved) {
-        return vec![denial.id];
-    }
-    let named = |r: &ResumeRow| r.approver.clone().filter(|a| !a.is_empty());
-    let mut approvers: HashSet<String> = on_step().filter_map(named).collect();
-    on_flow()
-        .filter(|r| answered || named(r).is_none_or(|a| approvers.insert(a)))
-        .take(required.saturating_sub(on_step().count()))
-        .map(|r| r.id)
-        .collect()
 }
 
 impl ResumeRow {
@@ -4390,8 +4357,8 @@ async fn push_next_flow_job(
              * if a resume message arrives after we fetch and count them here.
              *
              * This only works because jobs::resume_job does the same thing. */
-            let suspend_count = sqlx::query_scalar!(
-                "SELECT suspend FROM v2_job_queue WHERE id = $1 FOR UPDATE",
+            sqlx::query_scalar!(
+                "SELECT null FROM v2_job_queue WHERE id = $1 FOR UPDATE",
                 flow_job.id
             )
             .fetch_one(&mut *tx)
@@ -4399,13 +4366,10 @@ async fn push_next_flow_job(
             .await
             .context("lock flow in queue")?;
 
-            let required_events = suspend.required_events.unwrap() as u16;
-
             // Query for both step-level resumes (job = step_id) and flow-level resumes (job = flow_id)
-            // Flow-level resumes allow pre-approvals that can be consumed by any suspend step.
-            // A step's job is not unique to the flow: an empty branch or loop has the nil one.
-            let mut resumes = sqlx::query_as::<_, ResumeRow>(
-                 "SELECT id, job, value, approver, resume_id, approved, created_at FROM resume_job WHERE (job = $1 AND flow = $2) OR job = $2 ORDER BY created_at ASC",
+            // Flow-level resumes allow pre-approvals that can be consumed by any suspend step
+            let resumes = sqlx::query_as::<_, ResumeRow>(
+                 "SELECT value, approver, resume_id, approved, created_at FROM resume_job WHERE job = $1 OR job = $2 ORDER BY created_at ASC",
              )
              .bind(last)
              .bind(flow_job.id)
@@ -4415,29 +4379,6 @@ async fn push_next_flow_job(
              ?
              .into_iter()
              .collect::<Vec<_>>();
-
-            // Moved to the step's job, so each flow-level resume counts for exactly one step.
-            let answered = suspend_count <= 0
-                && matches!(&status_module, FlowStatusModule::WaitingForEvents { .. });
-            let claims = flow_level_claims(
-                &resumes,
-                last,
-                flow_job.id,
-                required_events as usize,
-                answered,
-            );
-            if !claims.is_empty() {
-                sqlx::query!(
-                    "UPDATE resume_job SET job = $1, flow = $2 WHERE id = ANY($3)",
-                    last,
-                    flow_job.id,
-                    &claims
-                )
-                .execute(&mut *tx)
-                .warn_after_seconds(3)
-                .await?;
-            }
-            resumes.retain(|r| r.job == last || claims.contains(&r.id));
 
             resume_messages.extend(resumes.iter().map(|r| to_raw_value(&r.value)));
             approvers.extend(resumes.iter().map(|r| {
@@ -4449,6 +4390,7 @@ async fn push_next_flow_job(
             }));
 
             // Persist approval user groups conditions, if any. Requires runnning the InputTransform
+            let required_events = suspend.required_events.unwrap() as u16;
             let user_auth_required = suspend.user_auth_required.unwrap_or(false);
             let self_approval_disabled = suspend.self_approval_disabled.unwrap_or(false);
             // self_approval_disabled must be persisted even without user_auth_required, otherwise
@@ -7973,51 +7915,13 @@ pub async fn get_previous_job_result(
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_flow_step_timeout, extract_chat_message_from_flow_result, flow_level_claims,
-        is_simple_modules, FlowEnvSecrets, ResumeRow, Uuid,
+        effective_flow_step_timeout, extract_chat_message_from_flow_result, is_simple_modules,
+        FlowEnvSecrets, ResumeRow,
     };
-
-    #[test]
-    fn flow_level_answers_fill_what_one_step_needs() {
-        let (step, flow) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let row = |id: u128, job: Uuid, approver: Option<&str>, approved: bool| ResumeRow {
-            id: Uuid::from_u128(id),
-            job,
-            value: sqlx::types::Json(to_raw_value(&json!(null)).unwrap()),
-            approver: approver.map(str::to_string),
-            approved,
-            resume_id: 0,
-            created_at: chrono::Utc::now(),
-        };
-        let claims = |rows: &[ResumeRow], required: usize, answered: bool| -> Vec<u128> {
-            flow_level_claims(rows, step, flow, required, answered)
-                .iter()
-                .map(|id| id.as_u128())
-                .collect()
-        };
-
-        let mut rows = vec![
-            row(10, step, Some("ann"), true),
-            row(11, flow, Some("ann"), true),
-            row(12, flow, None, true),
-            row(13, flow, Some("bob"), true),
-        ];
-        assert_eq!(claims(&rows, 1, false), Vec::<u128>::new());
-        assert_eq!(claims(&rows, 2, false), vec![12]);
-        assert_eq!(claims(&rows, 5, false), vec![12, 13]);
-        assert_eq!(claims(&rows, 2, true), vec![11]);
-
-        rows.push(row(14, flow, Some("cat"), false));
-        assert_eq!(claims(&rows, 1, false), vec![14]);
-        rows.push(row(15, step, Some("dan"), false));
-        assert_eq!(claims(&rows, 1, false), Vec::<u128>::new());
-    }
 
     #[test]
     fn disapproval_error_carries_the_deny_reason() {
         let denial = |value: serde_json::Value| ResumeRow {
-            id: Uuid::nil(),
-            job: Uuid::nil(),
             value: sqlx::types::Json(to_raw_value(&value).unwrap()),
             approver: Some("ann".to_string()),
             approved: false,

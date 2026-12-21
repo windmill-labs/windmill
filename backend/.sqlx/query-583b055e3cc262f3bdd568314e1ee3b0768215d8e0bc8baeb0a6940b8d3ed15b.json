@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT EXISTS (\n            SELECT 1 FROM resume_job WHERE flow = $1 AND job = $2 AND approver = $3\n        ) AS \"e!\"",
+  "query": "SELECT EXISTS (\n            SELECT 1 FROM resume_job\n            WHERE ((flow = $1 AND job = $2) OR job = $1) AND approver = $3\n        ) AS \"e!\"",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       null
     ]
   },
-  "hash": "e7352093ddfaad5e53f89b2309b400a3c3a05c46bc0c79002c64934fca93bdac"
+  "hash": "583b055e3cc262f3bdd568314e1ee3b0768215d8e0bc8baeb0a6940b8d3ed15b"
 }

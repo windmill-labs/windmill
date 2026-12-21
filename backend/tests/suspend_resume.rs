@@ -457,17 +457,29 @@ mod suspend_resume {
         .unwrap()
     }
 
+    /// Each answer recorded on the finished flow's steps, in step order.
+    #[cfg(feature = "deno_core")]
+    async fn recorded_answers(db: &Pool<Postgres>, flow: Uuid) -> Vec<Option<bool>> {
+        sqlx::query_scalar(
+            "SELECT (a->>'approved')::bool FROM v2_job_completed,
+                    jsonb_path_query(flow_status, '$.modules[*].approvers[*]') a WHERE id = $1",
+        )
+        .bind(flow)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
     #[cfg(feature = "deno_core")]
     #[sqlx::test(fixtures("base"))]
-    async fn answers_count_for_one_step_only(db: Pool<Postgres>) -> anyhow::Result<()> {
+    async fn step_link_is_refused_once_its_step_has_passed(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
         initialize_tracing().await;
         let server = ApiServer::start(db.clone()).await?;
         let port = server.addr.port();
 
         let flow = RunJob::from(two_approvals_flow(1)).push(&db).await;
-        // Sent before the flow starts: the worker gives it to `a`.
-        assert_eq!(201, answer_link(port, "resume", flow, 1, None).await);
-
         let mut completed = listen_for_completed_jobs(&db).await;
         let queue = listen_for_queue(&db).await;
         let db_ = db.clone();
@@ -477,15 +489,18 @@ mod suspend_resume {
                 let db = db_;
                 wait_until_flow_suspends(flow, queue, &db).await;
                 let a = completed.next().await.unwrap();
+                assert_eq!(201, answer_link(port, "resume", a, 1, None).await);
+
                 let b = completed.next().await.unwrap();
                 let waiting_on_b = (1, Some(b.to_string()));
-                assert_eq!(waiting_on_b, pending_approval(&db, flow).await);
-
+                while pending_approval(&db, flow).await != waiting_on_b {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
                 assert_eq!(400, answer_link(port, "cancel", a, 2, None).await);
                 assert_eq!(400, answer_link(port, "resume", a, 3, None).await);
                 assert_eq!(waiting_on_b, pending_approval(&db, flow).await);
 
-                assert_eq!(201, answer_link(port, "cancel", flow, 4, None).await);
+                assert_eq!(201, answer_link(port, "cancel", b, 1, None).await);
                 completed.find(&flow).await.unwrap();
             },
             port,
@@ -493,15 +508,38 @@ mod suspend_resume {
         .await;
         server.close().await.unwrap();
 
-        // Each step holds its own answer: `a` the pre-approval, `b` the denial.
-        let approved: Vec<Option<bool>> = sqlx::query_scalar(
-            "SELECT (a->>'approved')::bool FROM v2_job_completed,
-                    jsonb_path_query(flow_status, '$.modules[*].approvers[*]') a WHERE id = $1",
+        assert_eq!(
+            vec![Some(true), Some(false)],
+            recorded_answers(&db, flow).await
+        );
+        Ok(())
+    }
+
+    /// A pre-approval is for the run: it counts for each of its approval steps.
+    #[cfg(feature = "deno_core")]
+    #[sqlx::test(fixtures("base"))]
+    async fn flow_level_approval_counts_for_every_step(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+
+        let flow = RunJob::from(two_approvals_flow(1)).push(&db).await;
+        assert_eq!(201, answer_link(port, "resume", flow, 1, None).await);
+        let completed = listen_for_completed_jobs(&db).await;
+        in_test_worker(
+            &db,
+            async move {
+                completed.find(&flow).await.unwrap();
+            },
+            port,
         )
-        .bind(flow)
-        .fetch_all(&db)
-        .await?;
-        assert_eq!(vec![Some(true), Some(false)], approved);
+        .await;
+        server.close().await.unwrap();
+
+        assert_eq!(
+            vec![Some(true), Some(true)],
+            recorded_answers(&db, flow).await
+        );
         Ok(())
     }
 
