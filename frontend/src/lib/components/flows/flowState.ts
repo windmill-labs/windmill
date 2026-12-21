@@ -105,7 +105,11 @@ async function mapFlowModule(
 			const tools = Array.isArray(value.tools) ? value.tools : []
 			await Promise.all(
 				tools.filter(isFlowModuleTool).map(async (tool) => {
-					modulesState[tool.id] = await loadFlowModuleState(agentToolToFlowModule(tool), workspace)
+					modulesState[tool.id] = await loadFlowModuleState(
+						agentToolToFlowModule(tool),
+						workspace,
+						drafted
+					)
 				})
 			)
 		}

@@ -109,6 +109,7 @@
 	import {
 		LinkedDrafts,
 		draftableScriptPath,
+		draftedScriptPaths,
 		linkedDraftCandidates,
 		setLinkedDraftsContext
 	} from './flows/linkedDrafts.svelte'
@@ -1145,10 +1146,12 @@
 			const loads: Promise<void>[] = []
 			for (const mod of mods) {
 				const state = flowStateStore.val[mod.id]
+				if (!state) continue
 				const draft = linkedDrafts.has('script', draftableScriptPath(mod))
-				if (!state || (!draft && !state.schemaFromDraft)) continue
+				// Supersedes a pending load even when none starts, as on a discard before it answered.
 				const seq = (draftLoadSeq.get(mod.id) ?? 0) + 1
 				draftLoadSeq.set(mod.id, seq)
+				if (!draft && !state.schemaFromDraft) continue
 				const load = loadSchemaFromModule(mod, ws, draft)
 					.then(({ schema }) => {
 						const current = flowStateStore.val[mod.id]
@@ -1267,17 +1270,16 @@
 		const restoredModules = newModules?.filter(
 			(node) => !currentModules?.some((currentNode) => currentNode?.id === node?.id)
 		)
-		for (const mod of restoredModules) {
-			if (mod) {
-				try {
-					loadFlowModuleState(mod, opWorkspace).then(
-						(state) => (flowStateStore.val[mod.id] = state)
-					)
-				} catch (e) {
-					console.error('Error loading state for restored node', e)
-				}
+		// Asked again: the restored steps' drafts left the badges' answer when they were deleted.
+		const ws = opWorkspace
+		void draftedScriptPaths(flowStore.val.value, ws).then((drafted) => {
+			for (const mod of restoredModules) {
+				if (!mod) continue
+				loadFlowModuleState(mod, ws, drafted)
+					.then((state) => (flowStateStore.val[mod.id] = state))
+					.catch((e) => console.error('Error loading state for restored node', e))
 			}
-		}
+		})
 		// Undo restores a selection as a side effect; it is not a request to see Input.
 		selectionManager.selectId('Input', { openPanel: false })
 	}

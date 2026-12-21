@@ -426,6 +426,8 @@
 				}
 			}
 			await tick()
+			// A draft discarded or made while this loaded: the badge's own load has the right schema.
+			if (fromDraft !== untrack(() => usesDraft)) return
 			if (!deepEqual(schema, flowStateStore.val[flowModule.id]?.schema)) {
 				if (!flowStateStore.val[flowModule.id]) {
 					flowStateStore.val[flowModule.id] = { schema }
