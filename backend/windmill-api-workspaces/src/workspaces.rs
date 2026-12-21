@@ -8969,9 +8969,9 @@ async fn clone_variables(
     target_workspace_id: &str,
 ) -> Result<()> {
     // Dispatch markers are not copied, so the fork re-arms its own handler. A sealed value is
-    // bound to its secret id, not to a workspace, so the fork's copy opens with the same shares;
-    // join requests stay with the source. One statement, so the rows and their shares come from
-    // one snapshot: a rotation or a new sealed variable can't land between two copies.
+    // bound to its vault, not to a workspace, so the fork gets the same vaults and opens it with
+    // the same members. One statement, so the values and the vault keys come from one snapshot:
+    // a rotation can't land between the two copies.
     sqlx::query!(
         "WITH copied AS (
              INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)
@@ -8979,11 +8979,16 @@ async fn clone_variables(
              FROM variable
              WHERE workspace_id = $1
              RETURNING path
+         ), vaults AS (
+             INSERT INTO sealed_vault (workspace_id, scope, vault_id, key_version, public_key, created_by, created_at)
+             SELECT $2, scope, vault_id, key_version, public_key, created_by, created_at
+             FROM sealed_vault WHERE workspace_id = $1
+             RETURNING scope
          )
-         INSERT INTO sealed_secret_share (workspace_id, path, email, key_version, wrapped_key, shared_by, created_at)
-         SELECT $2, s.path, s.email, s.key_version, s.wrapped_key, s.shared_by, s.created_at
-         FROM sealed_secret_share s JOIN copied c ON c.path = s.path
-         WHERE s.workspace_id = $1",
+         INSERT INTO sealed_vault_member (workspace_id, scope, email, key_version, wrapped_key, added_by, created_at)
+         SELECT $2, m.scope, m.email, m.key_version, m.wrapped_key, m.added_by, m.created_at
+         FROM sealed_vault_member m JOIN vaults v ON v.scope = m.scope
+         WHERE m.workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
     )

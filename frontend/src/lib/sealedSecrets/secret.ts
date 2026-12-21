@@ -1,109 +1,118 @@
-// A sealed secret's value and shares (docs/sealed-secrets.md). The value is encrypted under a
-// random data key; each holder gets the data key encrypted (HPKE) to their public key. All of it
-// runs in the browser: the server stores the envelope and the shares, and never the data key.
+// Sealed values and vault keys (docs/sealed-secrets.md). A value is encrypted (HPKE) to the public
+// key of its folder's or user's vault, so writing one takes no private key. The vault's key pair is
+// held only as copies encrypted (HPKE) to each member's own public key. The server stores
+// ciphertext and copies, never a private key.
 
 import {
 	b64urlDecode,
 	b64urlEncode,
+	concat,
+	generateX25519,
 	hpkeOpen,
 	hpkeSeal,
-	open,
-	randomBytes,
-	seal,
 	type X25519KeyPair
 } from './crypto'
-import { randomUUID } from '$lib/utils/uuid'
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
 const PREFIX = '$sealed:v1:'
 
-export type Envelope = { secretId: string; keyVersion: number; ciphertext: Uint8Array }
+export type Envelope = { vaultId: string; keyVersion: number; ciphertext: Uint8Array }
 export type Recipient = { email: string; public_key: string }
-export type Share = { email: string; wrapped_key: string }
+export type VaultCopy = { email: string; wrapped_key: string }
+export type VaultKey = { vaultId: string; keyVersion: number; keyPair: X25519KeyPair }
+export type PublicVault = { vault_id: string; key_version: number; public_key: string }
 
 export function isSealed(value: string | undefined | null): boolean {
 	return !!value && value.startsWith('$sealed:')
 }
 
+/** The vault scope of a path: `f/<folder>` or `u/<user>`. */
+export function vaultScope(path: string): string | undefined {
+	const [kind, name, ...rest] = path.split('/')
+	return (kind == 'f' || kind == 'u') && name && rest.length ? `${kind}/${name}` : undefined
+}
+
 export function parseEnvelope(value: string): Envelope {
 	if (!value.startsWith(PREFIX)) throw new Error('Not a sealed value')
-	const [secretId, version, ct] = value.slice(PREFIX.length).split(':')
-	return { secretId, keyVersion: parseInt(version), ciphertext: b64urlDecode(ct) }
+	const [vaultId, version, ct] = value.slice(PREFIX.length).split(':')
+	return { vaultId, keyVersion: parseInt(version), ciphertext: b64urlDecode(ct) }
 }
 
-function formatEnvelope(e: Envelope): string {
-	return `${PREFIX}${e.secretId}:${e.keyVersion}:${b64urlEncode(e.ciphertext)}`
+// A value is bound to its vault and key version, and a copy to its vault, key version and member,
+// so the server cannot pass one vault's data off as another's. The CLI's `wmill variable seal`
+// must build the same info.
+const valueInfo = (vaultId: string, keyVersion: number) =>
+	enc.encode(`windmill/sealed-secrets/v1/value\0${vaultId}\0${keyVersion}`)
+const copyInfo = (vaultId: string, keyVersion: number) =>
+	enc.encode(`windmill/sealed-secrets/v1/vault\0${vaultId}\0${keyVersion}`)
+
+/** Encrypts `plaintext` to a vault's public key: what any writer of the path can do. */
+export async function sealValue(plaintext: string, vault: PublicVault): Promise<string> {
+	const ct = await hpkeSeal(
+		b64urlDecode(vault.public_key),
+		valueInfo(vault.vault_id, vault.key_version),
+		new Uint8Array(0),
+		enc.encode(plaintext)
+	)
+	return `${PREFIX}${vault.vault_id}:${vault.key_version}:${b64urlEncode(ct)}`
 }
 
-// The ciphertext is bound to its secret and key version, and each share to its secret, key
-// version and recipient, so the server cannot pass one secret's data off as another's.
-const valueAad = (secretId: string, keyVersion: number) =>
-	enc.encode(`windmill/sealed-secrets/v1/value\0${secretId}\0${keyVersion}`)
-const shareInfo = (secretId: string, keyVersion: number) =>
-	enc.encode(`windmill/sealed-secrets/v1/share\0${secretId}\0${keyVersion}`)
+export async function openValue(value: string, vault: VaultKey): Promise<string> {
+	const e = parseEnvelope(value)
+	if (e.vaultId != vault.vaultId || e.keyVersion != vault.keyVersion) {
+		throw new Error('This value is sealed to another vault key: seal it again')
+	}
+	return dec.decode(
+		await hpkeOpen(
+			vault.keyPair,
+			valueInfo(e.vaultId, e.keyVersion),
+			new Uint8Array(0),
+			e.ciphertext
+		)
+	)
+}
 
-export async function wrapDataKey(
-	dataKey: Uint8Array,
-	recipient: Recipient,
-	secretId: string,
-	keyVersion: number
-): Promise<Share> {
-	const pk = b64urlDecode(recipient.public_key)
+export async function newVaultKey(vaultId: string, keyVersion: number): Promise<VaultKey> {
+	return { vaultId, keyVersion, keyPair: await generateX25519() }
+}
+
+export function publicVault(vault: VaultKey): PublicVault {
 	return {
-		email: recipient.email,
-		wrapped_key: b64urlEncode(await hpkeSeal(pk, shareInfo(secretId, keyVersion), pk, dataKey))
+		vault_id: vault.vaultId,
+		key_version: vault.keyVersion,
+		public_key: b64urlEncode(vault.keyPair.publicKey)
 	}
 }
 
-export async function unwrapDataKey(
+/** The vault's key pair encrypted to a member. It carries the public key, so a member can tell
+ * that the vault's published key is the one they hold. */
+export async function wrapVaultKey(vault: VaultKey, member: Recipient): Promise<VaultCopy> {
+	const pk = b64urlDecode(member.public_key)
+	const kp = vault.keyPair
+	const sealed = await hpkeSeal(
+		pk,
+		copyInfo(vault.vaultId, vault.keyVersion),
+		pk,
+		concat(kp.privateKey, kp.publicKey)
+	)
+	return { email: member.email, wrapped_key: b64urlEncode(sealed) }
+}
+
+export async function unwrapVaultKey(
 	identity: X25519KeyPair,
-	wrappedKey: string,
-	secretId: string,
-	keyVersion: number
-): Promise<Uint8Array> {
-	return hpkeOpen(
+	vault: PublicVault,
+	wrappedKey: string
+): Promise<VaultKey> {
+	const raw = await hpkeOpen(
 		identity,
-		shareInfo(secretId, keyVersion),
+		copyInfo(vault.vault_id, vault.key_version),
 		identity.publicKey,
 		b64urlDecode(wrappedKey)
 	)
-}
-
-async function encryptValue(plaintext: string, dataKey: Uint8Array, secretId: string, v: number) {
-	return formatEnvelope({
-		secretId,
-		keyVersion: v,
-		ciphertext: await seal(dataKey, enc.encode(plaintext), valueAad(secretId, v))
-	})
-}
-
-export async function decryptValue(value: string, dataKey: Uint8Array): Promise<string> {
-	const e = parseEnvelope(value)
-	return dec.decode(await open(dataKey, e.ciphertext, valueAad(e.secretId, e.keyVersion)))
-}
-
-/**
- * A value under a new data key, shared with `holders`. Without `previous`, a new secret; with it,
- * the next key version of that secret, which is how holders are removed.
- */
-export async function sealNew(
-	plaintext: string,
-	holders: Recipient[],
-	previous?: { secretId: string; keyVersion: number }
-): Promise<{ value: string; shares: Share[]; dataKey: Uint8Array }> {
-	const secretId = previous?.secretId ?? randomUUID()
-	const keyVersion = (previous?.keyVersion ?? 0) + 1
-	const dataKey = randomBytes(32)
-	const value = await encryptValue(plaintext, dataKey, secretId, keyVersion)
-	const shares = await Promise.all(
-		holders.map((h) => wrapDataKey(dataKey, h, secretId, keyVersion))
-	)
-	return { value, shares, dataKey }
-}
-
-/** A new value under the current data key: holders keep their shares. */
-export async function reseal(current: string, plaintext: string, dataKey: Uint8Array) {
-	const e = parseEnvelope(current)
-	return encryptValue(plaintext, dataKey, e.secretId, e.keyVersion)
+	const keyPair = { privateKey: raw.slice(0, 32), publicKey: raw.slice(32) }
+	if (b64urlEncode(keyPair.publicKey) != vault.public_key) {
+		throw new Error("The vault's published key is not the one its members hold")
+	}
+	return { vaultId: vault.vault_id, keyVersion: vault.key_version, keyPair }
 }

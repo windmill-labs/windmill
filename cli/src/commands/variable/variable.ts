@@ -20,6 +20,9 @@ import { sep as SEP } from "node:path";
 import * as wmill from "../../../gen/services.gen.ts";
 import { ListableVariable } from "../../../gen/types.gen.ts";
 import { applyExtraPermsDiff } from "../../core/extra_perms.ts";
+import { Secret } from "@cliffy/prompt/secret";
+import { yamlParseFile } from "../../utils/yaml.ts";
+import { sealValue, vaultScope } from "../../utils/sealed_secrets.ts";
 
 async function list(opts: GlobalOptions & { json?: boolean }) {
   if (opts.json) log.setSilent(true);
@@ -365,6 +368,95 @@ async function add(
   log.info(colors.bold.underline.green(`Variable ${remotePath} pushed`));
 }
 
+async function readSecretInput(): Promise<string> {
+  if (process.stdin.isTTY) {
+    return await Secret.prompt("Value to seal");
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf-8").replace(/\r?\n$/, "");
+}
+
+// Sealing takes only the vault's public key, so the value is never readable back from here, and
+// is read from stdin or a prompt rather than the command line, which shells and CI logs keep.
+async function seal(
+  opts: GlobalOptions & { push?: boolean; description?: string },
+  remotePath: string
+) {
+  const workspace = await resolveWorkspace(opts);
+  await requireLogin(opts);
+  if (!validatePath(remotePath)) {
+    return;
+  }
+  const scope = vaultScope(remotePath);
+  if (!scope) {
+    throw new Error(
+      `${remotePath}: a sealed secret must be in a folder (f/<name>/...) or a user path (u/<name>/...)`
+    );
+  }
+  const vault = await wmill.getSealedVaultPublicKey({
+    workspace: workspace.workspaceId,
+    path: scope,
+  });
+  if (!vault) {
+    throw new Error(
+      `${scope} has no vault yet: create its first sealed secret from the variables page`
+    );
+  }
+  const value = sealValue(await readSecretInput(), vault);
+
+  if (opts.push) {
+    const exists = await wmill.existsVariable({
+      workspace: workspace.workspaceId,
+      path: remotePath,
+    });
+    if (exists) {
+      await wmill.updateVariable({
+        workspace: workspace.workspaceId,
+        path: remotePath,
+        requestBody: {
+          value,
+          is_secret: true,
+          ...(opts.description !== undefined
+            ? { description: opts.description }
+            : {}),
+        },
+      });
+    } else {
+      await wmill.createVariable({
+        workspace: workspace.workspaceId,
+        requestBody: {
+          path: remotePath,
+          value,
+          is_secret: true,
+          description: opts.description ?? "",
+        },
+      });
+    }
+    log.info(colors.bold.underline.green(`Sealed ${remotePath} pushed`));
+    return;
+  }
+
+  const filePath = remotePath + ".variable.yaml";
+  let file: Record<string, any> = { value: "", is_secret: true, description: "" };
+  try {
+    await stat(filePath);
+    file = (await yamlParseFile(filePath)) as Record<string, any>;
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") throw e;
+  }
+  file.value = value;
+  file.is_secret = true;
+  if (opts.description !== undefined) file.description = opts.description;
+  await mkdir(dirname(filePath), { recursive: true });
+  await writeFile(filePath, yamlStringify(file), "utf-8");
+  log.info(
+    colors.green(
+      `Sealed ${remotePath} to the vault of ${scope} (key version ${vault.key_version}) in ${filePath}`
+    )
+  );
+}
+
 const command = new Command()
   .description("variable related commands")
   .option("--json", "Output as JSON (for piping to jq)")
@@ -410,6 +502,17 @@ const command = new Command()
   .option("--plain-secrets", "Push secrets as plain text")
   .option("--public", "Legacy option, use --no-secret instead")
 
-  .action(add as any);
+  .action(add as any)
+  .command(
+    "seal",
+    "Seal a value to the vault of its folder or user, reading it from stdin or a prompt. Writes it to the local <path>.variable.yaml for sync, or with --push to the remote. Only vault members can read it back, in the browser."
+  )
+  .arguments("<remote_path:string>")
+  .option("--push", "Create or update the remote variable instead of the local file")
+  .option(
+    "--description <description:string>",
+    "Set the variable description"
+  )
+  .action(seal as any);
 
 export default command;

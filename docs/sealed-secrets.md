@@ -1,11 +1,11 @@
 # Sealed secrets
 
-A sealed secret is a secret variable the server cannot decrypt. Its value is encrypted in a
-member's browser, and only members who hold it can read it, each time approving the read with a
-passkey. Enterprise only: a CE build serves none of its routes. A lapsed license freezes
-sealed secrets rather than locking anyone out: setting up keys, adding passkeys, sealing,
-sharing and asking to join are refused, while holders still reveal, unseal, remove holders and
-reset their keys.
+A sealed secret is a secret variable the server cannot decrypt. Its value is encrypted to the
+vault of its folder or user, and only the vault's members can read it, each time approving the
+read with a passkey. Enterprise only: a CE build serves none of its routes. A lapsed license
+freezes sealed secrets rather than locking anyone out: setting up keys, adding passkeys, sealing
+and adding members are refused, while members still reveal, unseal, remove members and reset
+their keys.
 
 ## What the server holds, and what it never does
 
@@ -18,7 +18,7 @@ reset their keys.
 A database dump, a leaked workspace key, an admin or superadmin acting through the API, and the
 AI and MCP tools therefore cannot read a sealed secret. What it does not protect against: a server
 that is actively malicious (it serves the frontend's code, and could swap the keys it relays,
-which is why members compare fingerprints), and the code a holder approves, which sees the value
+which is why members compare fingerprints), and the code a member approves, which sees the value
 by design.
 
 ## A member's keys (`users/encryption_keys`)
@@ -29,50 +29,61 @@ by design.
   is bound to the public key next to it.
 - `windmill-api-users/src/encryption_keys_ee.rs` stores those blobs and checks only shapes and
   ownership. Its writes refuse jobs, read-only and scoped tokens: whoever controls a member's key
-  controls what later shares to that member are encrypted to. Every change is mailed to the
+  controls what later vault copies for that member are encrypted to. Every change is mailed to the
   member.
 - Keys are instance-wide and keyed by the account (`password.email`, cascading on rename and
-  delete). `reset` drops them; a member then has to be shared every sealed secret again.
+  delete). `reset` drops them with every vault copy; a member then has to be added to each vault
+  again.
 - Passkeys are bound to the hostname the instance is reached at (the WebAuthn relying party).
   An instance reached under several hostnames needs a passkey per hostname.
 
-## Sealed variables (`variables/sealed`)
+## Vaults and sealed variables (`variables/sealed`)
 
-- The value is `$sealed:v1:<secret id>:<key version>:<base64url(nonce ‖ AES-256-GCM ct)>`, under a
-  random 32-byte data key, with the secret id and key version as associated data. Each holder's
-  share is the data key HPKE-sealed to their public key (`sealed_secret_share`), with the secret
-  id and key version in the HPKE info. Neither names the workspace, so a fork's copy, which
-  copies the shares, opens the same way.
-- Read access to the variable is what lets a member see it, ask to hold it
-  (`sealed_secret_join_request`) and, later, run jobs that ask for it. Holding it takes a share,
-  which only a holder's browser can make: an admin who grants themselves read access still
-  cannot read the value. A share stays until the holder is removed, but is served only under
-  read access.
-- Removing a holder re-encrypts the value under a new data key at the next key version, shared
-  with everyone else: the removed member may have kept the old one. A write of a sealed value is
-  checked in `sealed_secrets_ee::check_write`: the same key version only from a holder, a higher
-  one only with the full set of shares including the writer's, never from a job.
+- A vault (`sealed_vault`) belongs to a folder (`f/<name>`) or a user (`u/<name>`) of a workspace,
+  and every sealed variable under that path is encrypted to it. It is an X25519 key pair: the
+  public key is served to whoever can read the scope, and the private key exists only as copies
+  HPKE-sealed in a member's browser to each member's own key (`sealed_vault_member`).
+- A value is `$sealed:v1:<vault id>:<key version>:<base64url(HPKE enc ‖ ct)>`, HPKE-sealed to
+  the vault's public key with the vault id and key version in the info. Sealing takes no private
+  key, so any writer of the variable can set a value they cannot read, and a value is
+  self-contained: git sync and `wmill sync` carry it as is, and it opens wherever the same vault
+  is. A fork copies the vaults with their members, in the statement that copies the variables.
+  Within a vault, nothing binds a value to its path: whoever can write the database can swap two
+  of its values.
+- Who may hold a vault follows read access to its scope (the folder's owners and `extra_perms`,
+  directly or through a group, the user of a user vault, and the workspace's admins), and only
+  members of the workspace with keys qualify. Access to a single variable does not make anyone a
+  member. Those who qualify and hold no copy are listed as waiting; only a member's browser can
+  give them the key, after comparing fingerprints, since the server cannot make a copy.
+- The first sealed value of a scope sets up its vault (`create_vault`, writers only), with its
+  creator as the only member: that takes their public key, no passkey.
+- Removing a member rotates the vault (`rotate`): a new key pair at the next key version, copies
+  for everyone kept, and every sealed value of the scope decrypted and sealed again, all in one
+  request that the server applies only if it covers every sealed variable of the scope. A member
+  who lost read access keeps their copy until then, and is flagged to the others. Git history
+  keeps the values sealed to the old key, which a removed member can still open: rotating the
+  vault does not rotate the credentials themselves.
+- A write of a sealed value is checked in `sealed_secrets_ee::check_write`: it must be a secret,
+  under a folder or user path, sealed to the current key of that scope's vault, and not from a
+  job. Moving a sealed variable to another scope is refused: it would need sealing again.
 - Every server-side decrypt (`get_secret_value`, `get_value`, `$var:` in a job's arguments,
   exports, key rotation, secret-backend migrations) refuses or skips a sealed value through
   `sealed_secrets::is_sealed_value`; `resolves_externally` counts it as not workspace ciphertext.
   A sealed value is never written to an external secret backend.
-- Git sync and `wmill sync` carry the envelope as the value. Pushing it back unchanged leaves
-  the value alone, so metadata edits sync; creating it elsewhere is refused, since the shares do
-  not travel with it.
-- `wmill instance push` of users replaces every account; the keys, passkeys and shares of the
-  accounts it reinstates are kept (`overwrite_global_users`).
+- `wmill instance push` of users replaces every account; the keys, passkeys and vault copies of
+  the accounts it reinstates are kept (`overwrite_global_users`).
 - Sealing a secret an external backend (Vault, AWS, Azure) held deletes its entry there, in the
   sealing transaction under the row lock: if the delete fails, the seal does not happen. Such a
   seal cannot rename the variable in the same update.
-- Deleting a sealed variable deletes its shares: restored from the trash, it opens for no one.
 - The UI has its own drawer (`variables/SealedSecretDrawer.svelte`) rather than the variable
   editor, whose drafts are saved to the server.
 
 ## Cryptography
 
 - HPKE is RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. The browser
-  implements it on WebCrypto (`sealedSecrets/crypto.ts`, tested against the RFC's A.1.1 vector);
-  the worker implements the same suite in Rust. Change both together.
+  implements it on WebCrypto (`sealedSecrets/crypto.ts`, tested against the RFC's A.1.1 vector),
+  with the info strings of `sealedSecrets/secret.ts`. Anything else that seals or opens a value
+  must use the same suite and info.
 - Fingerprints are the first 10 bytes of the SHA-256 of a public key, in hex groups.
 
 ## Testing locally

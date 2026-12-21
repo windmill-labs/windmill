@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT s.email, s.key_version, s.wrapped_key, s.shared_by, s.created_at, k.public_key\n         FROM sealed_secret_share s JOIN user_encryption_key k ON k.email = s.email\n         WHERE s.workspace_id = $1 AND s.path = $2 ORDER BY s.created_at",
+  "query": "SELECT m.email, m.wrapped_key, m.added_by, m.created_at, k.public_key\n         FROM sealed_vault_member m JOIN user_encryption_key k ON k.email = m.email\n         WHERE m.workspace_id = $1 AND m.scope = $2 ORDER BY m.created_at",
   "describe": {
     "columns": [
       {
@@ -10,26 +10,21 @@
       },
       {
         "ordinal": 1,
-        "name": "key_version",
-        "type_info": "Int4"
-      },
-      {
-        "ordinal": 2,
         "name": "wrapped_key",
         "type_info": "Bytea"
       },
       {
-        "ordinal": 3,
-        "name": "shared_by",
+        "ordinal": 2,
+        "name": "added_by",
         "type_info": "Varchar"
       },
       {
-        "ordinal": 4,
+        "ordinal": 3,
         "name": "created_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "public_key",
         "type_info": "Bytea"
       }
@@ -45,9 +40,8 @@
       false,
       false,
       false,
-      false,
       false
     ]
   },
-  "hash": "e7cf7b31304156d9462af5052b04d9c48837e76e3b854e0ec1892931441ea390"
+  "hash": "f05a346348f76aae519b9f08a8507d5a6ddeb01d2374cdf3efded086a7917430"
 }

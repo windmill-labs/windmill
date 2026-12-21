@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT email FROM sealed_secret_share\n         WHERE workspace_id = $1 AND path = $2 AND key_version = $3",
+  "query": "SELECT email FROM sealed_vault_member\n         WHERE workspace_id = $1 AND scope = $2 AND key_version = $3",
   "describe": {
     "columns": [
       {
@@ -20,5 +20,5 @@
       false
     ]
   },
-  "hash": "5c9207f395782664a20905142bb2c35769e9d99cdf62b3a7c8939a2533ff8726"
+  "hash": "12da6dac3a3e63e2c0995c272ed045afb160002857d9b300925bbcc23906f205"
 }

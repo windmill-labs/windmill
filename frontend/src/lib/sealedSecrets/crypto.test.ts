@@ -34,18 +34,23 @@ describe('hpke', () => {
 })
 
 describe('sealed values', () => {
-	it('round-trips through a share and rejects another secret id', async () => {
+	it('opens through a member copy of the vault key, and only under that key', async () => {
 		const { generateX25519, b64urlEncode } = await import('./crypto')
-		const { sealNew, unwrapDataKey, decryptValue, parseEnvelope } = await import('./secret')
+		const secret = await import('./secret')
 		const id = await generateX25519()
-		const sealed = await sealNew('hunter2', [
-			{ email: 'a@x', public_key: b64urlEncode(id.publicKey) }
-		])
-		const e = parseEnvelope(sealed.value)
-		const dk = await unwrapDataKey(id, sealed.shares[0].wrapped_key, e.secretId, e.keyVersion)
-		expect(await decryptValue(sealed.value, dk)).toBe('hunter2')
+		const vk = await secret.newVaultKey('6f1c1f6e-6a43-4d2b-9a07-6a3c2b1d0e9f', 1)
+		const pub = secret.publicVault(vk)
+		const value = await secret.sealValue('hunter2', pub)
+		const copy = await secret.wrapVaultKey(vk, {
+			email: 'a@x',
+			public_key: b64urlEncode(id.publicKey)
+		})
+		const opened = await secret.unwrapVaultKey(id, pub, copy.wrapped_key)
+		expect(await secret.openValue(value, opened)).toBe('hunter2')
 		await expect(
-			unwrapDataKey(id, sealed.shares[0].wrapped_key, e.secretId, e.keyVersion + 1)
+			secret.unwrapVaultKey(id, { ...pub, key_version: 2 }, copy.wrapped_key)
 		).rejects.toThrow()
+		const next = await secret.newVaultKey(vk.vaultId, 2)
+		await expect(secret.openValue(value, next)).rejects.toThrow()
 	})
 })

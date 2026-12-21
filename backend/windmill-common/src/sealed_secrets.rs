@@ -1,7 +1,8 @@
-//! Sealed secrets (`docs/sealed-secrets.md`): secret variables encrypted in a member's browser
-//! under a data key the server never holds. The stored value is an envelope,
-//! `$sealed:v1:<secret_id>:<key_version>:<base64url(nonce ‖ ciphertext)>`, that no server code can
-//! decrypt; the data key reaches a reader only through a holder's passkey.
+//! Sealed secrets (`docs/sealed-secrets.md`): secret variables encrypted to the vault of their
+//! folder or user namespace, whose private key the server never holds. The stored value is an
+//! envelope, `$sealed:v1:<vault_id>:<key_version>:<base64url(enc ‖ ciphertext)>` (HPKE to the
+//! vault's public key), that no server code can decrypt; the vault key reaches a member only
+//! through their passkey.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use uuid::Uuid;
@@ -15,11 +16,20 @@ pub fn is_sealed_value(value: &str) -> bool {
     value.starts_with(SEALED_PREFIX)
 }
 
+/// The vault scope of a variable path: its folder (`f/<name>`) or user namespace (`u/<name>`).
+pub fn vault_scope(path: &str) -> Option<&str> {
+    let mut parts = path.splitn(3, '/');
+    let kind = parts.next()?;
+    let name = parts.next().filter(|n| !n.is_empty())?;
+    parts.next()?;
+    matches!(kind, "f" | "u").then(|| &path[..kind.len() + 1 + name.len()])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedEnvelope {
-    /// Stable across value changes and renames, and bound into the ciphertext.
-    pub secret_id: Uuid,
-    /// Bumped each time the data key is replaced, which is when holders are removed.
+    /// The vault the value is encrypted to, bound into the ciphertext.
+    pub vault_id: Uuid,
+    /// The vault's key version, bumped when its key pair is replaced.
     pub key_version: i32,
     pub ciphertext: Vec<u8>,
 }
@@ -29,7 +39,7 @@ impl SealedEnvelope {
         let invalid = || Error::BadRequest(format!("Variable {path} has an invalid sealed value"));
         let rest = value.strip_prefix(SEALED_V1).ok_or_else(invalid)?;
         let mut parts = rest.splitn(3, ':');
-        let secret_id = parts
+        let vault_id = parts
             .next()
             .and_then(|s| Uuid::parse_str(s).ok())
             .ok_or_else(invalid)?;
@@ -41,17 +51,16 @@ impl SealedEnvelope {
         let ciphertext = parts
             .next()
             .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
-            // A 12-byte nonce and a 16-byte tag around at least an empty plaintext.
-            .filter(|c| c.len() >= 28)
+            // A 32-byte encapsulated key and a 16-byte tag around at least an empty plaintext.
+            .filter(|c| c.len() >= 48)
             .ok_or_else(invalid)?;
-        Ok(Self { secret_id, key_version, ciphertext })
+        Ok(Self { vault_id, key_version, ciphertext })
     }
 }
 
-/// The data key of a sealed secret, encrypted (HPKE) in a holder's browser to `email`'s public
-/// key. Its key version is the envelope's.
+/// A vault's private key, encrypted (HPKE) in a member's browser to `email`'s public key.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct SealedShare {
+pub struct VaultCopy {
     pub email: String,
     #[serde(with = "b64")]
     pub wrapped_key: Vec<u8>,
@@ -78,7 +87,7 @@ pub mod b64 {
 /// it could decrypt it with.
 pub fn sealed_read_refused(path: &str) -> Error {
     Error::BadRequest(format!(
-        "Variable {path} is a sealed secret: it is encrypted to the members who hold it, and is \
+        "Variable {path} is a sealed secret: it is encrypted to the members of its vault, and is \
          read only by a job one of them approves with their passkey"
     ))
 }
@@ -90,11 +99,11 @@ mod tests {
     #[test]
     fn parses_v1_envelopes() {
         let id = Uuid::new_v4();
-        let ct = URL_SAFE_NO_PAD.encode([7u8; 40]);
+        let ct = URL_SAFE_NO_PAD.encode([7u8; 60]);
         let env = SealedEnvelope::parse("u/a/b", &format!("$sealed:v1:{id}:3:{ct}")).unwrap();
-        assert_eq!(env.secret_id, id);
+        assert_eq!(env.vault_id, id);
         assert_eq!(env.key_version, 3);
-        assert_eq!(env.ciphertext, vec![7u8; 40]);
+        assert_eq!(env.ciphertext, vec![7u8; 60]);
         for bad in [
             format!("$sealed:v2:{id}:1:{ct}"),
             format!("$sealed:v1:{id}:0:{ct}"),
@@ -103,5 +112,14 @@ mod tests {
         ] {
             assert!(SealedEnvelope::parse("u/a/b", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn vault_scopes() {
+        assert_eq!(vault_scope("f/payments/stripe"), Some("f/payments"));
+        assert_eq!(vault_scope("u/alice/a/b"), Some("u/alice"));
+        assert_eq!(vault_scope("f/payments"), None);
+        assert_eq!(vault_scope("g/x/y"), None);
+        assert_eq!(vault_scope("f//y"), None);
     }
 }

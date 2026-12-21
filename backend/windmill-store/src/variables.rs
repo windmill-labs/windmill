@@ -15,14 +15,15 @@ use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCh
 
 use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::{
-    check_external_ref, delete_secret_from_backend, get_secret_value, http_store_rename_error,
-    get_secret_backend, is_external_ref_value, is_http_store_stored_value, is_vault_backend_configured, is_vault_stored_value, parse_external_ref,
-    rename_vault_secret, resolves_externally, store_managed_secret_value, store_secret_value,
+    check_external_ref, delete_secret_from_backend, get_secret_backend, get_secret_value,
+    http_store_rename_error, is_external_ref_value, is_http_store_stored_value,
+    is_vault_backend_configured, is_vault_stored_value, parse_external_ref, rename_vault_secret,
+    resolves_externally, store_managed_secret_value, store_secret_value,
 };
+use windmill_common::sealed_secrets::is_sealed_value;
 use windmill_common::utils::{
     check_proper_path, escape_ilike_pattern, sanitize_db_error, BulkDeleteRequest,
 };
-use windmill_common::sealed_secrets::is_sealed_value;
 use windmill_common::webhook::{WebhookMessage, WebhookShared};
 
 use axum::{
@@ -1061,11 +1062,10 @@ pub async fn create_variable_with_account(
     let authed = maybe_refresh_folders(&variable.path, &w_id, authed, &db).await;
 
     check_path_conflict(&db, &w_id, &variable.path).await?;
-    let sealed_shares = variable.sealed_shares.take();
     let sealed = is_sealed_value(&variable.value);
-    if (sealed || sealed_shares.is_some()) && (already_encrypted || account.is_some()) {
+    if sealed && account.is_some() {
         return Err(Error::BadRequest(
-            "A sealed secret is created only from a holder's browser".to_string(),
+            "A sealed secret cannot be refreshed through an OAuth account".to_string(),
         ));
     }
     // A secret is inserted empty and stored once the row is in: the insert is what shows the
@@ -1103,7 +1103,7 @@ pub async fn create_variable_with_account(
     .await
     .map_err(sanitize_db_error)?;
 
-    if sealed || sealed_shares.is_some() {
+    if sealed {
         crate::sealed_secrets::check_write(
             &mut tx,
             &w_id,
@@ -1111,7 +1111,6 @@ pub async fn create_variable_with_account(
             None,
             secret_value.as_deref().unwrap_or(&value),
             variable.is_secret,
-            sealed_shares.as_deref(),
             &authed,
         )
         .await?;
@@ -1570,9 +1569,6 @@ struct EditVariable {
     /// comes from it.
     #[serde(default)]
     unlink_account: bool,
-    /// With a sealed value under a new key version, the data key encrypted to each holder.
-    #[serde(default)]
-    sealed_shares: Option<Vec<windmill_common::sealed_secrets::SealedShare>>,
 }
 
 #[derive(Deserialize)]
@@ -1691,8 +1687,24 @@ async fn update_variable(
     let unchanged_sealed = old.is_secret
         && is_sealed_value(&old.value)
         && ns.value.as_deref() == Some(old.value.as_str())
-        && ns.sealed_shares.is_none()
         && ns.is_secret != Some(false);
+    // A sealed value is encrypted to its folder's or user's vault, so moving it keeps it there.
+    if old.is_secret
+        && is_sealed_value(&old.value)
+        && (ns.value.is_none() || unchanged_sealed)
+        && target_path != path
+    {
+        crate::sealed_secrets::check_write(
+            &mut tx,
+            &w_id,
+            target_path,
+            Some(old.value.as_str()),
+            &old.value,
+            true,
+            &authed,
+        )
+        .await?;
+    }
     // Sealing a secret an external backend held leaves its plaintext there: it is deleted under
     // the row lock before the seal commits.
     let mut sealed_over_backend_entry = false;
@@ -1703,12 +1715,7 @@ async fn update_variable(
 
         let old_sealed = old.is_secret && is_sealed_value(&old.value);
         let new_sealed = is_sealed_value(&nvalue);
-        if old_sealed || new_sealed || ns.sealed_shares.is_some() {
-            if new_sealed && already_encrypted.unwrap_or(false) {
-                return Err(Error::BadRequest(
-                    "A sealed secret is written only from a holder's browser".to_string(),
-                ));
-            }
+        if old_sealed || new_sealed {
             if new_sealed {
                 // Replacing a reference is an admin's call, whatever replaces it.
                 check_external_ref_change(authed.is_admin, old_ref, None)?;
@@ -1737,15 +1744,13 @@ async fn update_variable(
                     sealed_over_backend_entry = true;
                 }
             }
-            // Shares are keyed by the current path and follow a rename by cascade.
             crate::sealed_secrets::check_write(
                 &mut tx,
                 &w_id,
-                path,
+                target_path,
                 old.is_secret.then_some(old.value.as_str()),
                 &nvalue,
                 is_secret,
-                ns.sealed_shares.as_deref(),
                 &authed,
             )
             .await?;

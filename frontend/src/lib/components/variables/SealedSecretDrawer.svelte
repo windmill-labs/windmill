@@ -1,14 +1,15 @@
 <script lang="ts">
-	// A sealed secret is encrypted and decrypted here, in the browser: the server stores the
-	// envelope and each holder's share, never the data key or the value
-	// (docs/sealed-secrets.md). It has no drafts, since a draft would store the value in clear.
+	// A sealed secret is encrypted to its folder's or user's vault, and decrypted here, in the
+	// browser, by a member of that vault: the server stores the ciphertext and each member's copy
+	// of the vault key, never the key or the value (docs/sealed-secrets.md). It has no drafts,
+	// since a draft would store the value in clear.
 	import { Alert, Badge, Button, Drawer, DrawerContent } from '$lib/components/common'
 	import Path from '$lib/components/Path.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
-	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
-	import { UserService, VariableService, type SealedSecret } from '$lib/gen'
+	import { UserService, VariableService, type SealedVault } from '$lib/gen'
 	import { userStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
+	import { randomUUID } from '$lib/utils/uuid'
 	import { b64urlDecode, fingerprint } from '$lib/sealedSecrets/crypto'
 	import {
 		passkeysSupported,
@@ -17,20 +18,20 @@
 		type StoredKeys
 	} from '$lib/sealedSecrets/identity'
 	import {
-		decryptValue,
-		parseEnvelope,
-		reseal,
-		sealNew,
-		unwrapDataKey,
-		wrapDataKey,
-		type Recipient
+		newVaultKey,
+		openValue,
+		publicVault,
+		sealValue,
+		unwrapVaultKey,
+		vaultScope,
+		wrapVaultKey,
+		type Recipient,
+		type VaultKey
 	} from '$lib/sealedSecrets/secret'
-	import { Eye, KeyRound, Lock, Save, Trash, UserPlus } from 'lucide-svelte'
+	import { Eye, Lock, RefreshCw, Save, Trash, UserPlus } from 'lucide-svelte'
 
 	// The operating workspace: a fork's when the page is hosted in a session on one.
 	let { workspace, onChange }: { workspace: string; onChange?: () => void } = $props()
-
-	type Member = Recipient & { username: string; fingerprint: string }
 
 	let drawer: Drawer | undefined = $state()
 	let mode: 'create' | 'open' = $state('create')
@@ -39,44 +40,24 @@
 	let pathError = $state('')
 	let description = $state('')
 	let value = $state('')
+	let stored = $state('')
 	let revealed = $state(false)
 	let keys: StoredKeys | undefined = $state()
-	let members: Member[] = $state([])
-	let holders: string[] = $state([])
-	let toAdd: string[] = $state([])
-	let secret: SealedSecret | undefined = $state()
+	let vault: SealedVault | undefined = $state()
+	let vaultKey: VaultKey | undefined = $state()
 	let busy = $state(false)
 	let error = $state('')
 
 	const me = $derived($userStore?.email ?? '')
-	const holding = $derived(!!secret?.wrapped_key)
-	const memberByEmail = $derived(Object.fromEntries(members.map((m) => [m.email, m])))
-	const currentHolders = $derived(secret?.holders.filter((h) => h.current) ?? [])
-	const addable = $derived(
-		members.filter((m) => m.email != me && !currentHolders.some((h) => h.email == m.email))
-	)
-	const joinRequested = $derived(!!secret?.join_requests.some((r) => r.email == me))
-
-	async function load() {
-		const [k, pks] = await Promise.all([
-			UserService.getEncryptionKeys(),
-			VariableService.listSealedSecretPublicKeys({ workspace })
-		])
-		keys = (k ?? undefined) as StoredKeys | undefined
-		// A superadmin acting in a workspace they are not a member of is not listed.
-		if (keys && !pks.some((m) => m.email == me)) {
-			pks.push({ email: me, username: me, public_key: keys.public_key })
-		}
-		members = await Promise.all(
-			pks.map(async (m) => ({ ...m, fingerprint: await fingerprint(b64urlDecode(m.public_key)) }))
-		)
-	}
+	const member = $derived(!!vault?.wrapped_key)
+	const scope = $derived(vaultScope(mode == 'create' ? path : initialPath))
+	const lostAccess = $derived(vault?.members.filter((m) => !m.has_access) ?? [])
 
 	export async function initNew() {
 		mode = 'create'
 		reset()
 		drawer?.openDrawer()
-		await run(load)
+		await run(loadKeys)
 	}
 
 	export async function open(p: string) {
@@ -86,8 +67,9 @@
 		initialPath = p
 		drawer?.openDrawer()
 		await run(async () => {
-			await load()
-			await refresh()
+			await loadKeys()
+			stored = await storedValue(p)
+			await loadVault()
 		})
 	}
 
@@ -96,15 +78,25 @@
 		initialPath = ''
 		description = ''
 		value = ''
+		stored = ''
 		revealed = false
-		holders = []
-		toAdd = []
-		secret = undefined
+		vault = undefined
+		vaultKey = undefined
 		error = ''
 	}
 
-	async function refresh() {
-		secret = await VariableService.getSealedSecret({ workspace: workspace, path })
+	async function loadKeys() {
+		keys = ((await UserService.getEncryptionKeys()) ?? undefined) as StoredKeys | undefined
+	}
+
+	async function storedValue(p: string) {
+		return (await VariableService.getVariable({ workspace, path: p })).value ?? ''
+	}
+
+	async function loadVault() {
+		if (!scope) throw new Error('A sealed secret must be in a folder or a user path')
+		vault = await VariableService.getSealedVault({ workspace, path: scope })
+		if (vaultKey && vaultKey.keyVersion != vault.vault?.key_version) vaultKey = undefined
 	}
 
 	async function run(f: () => Promise<void>) {
@@ -119,36 +111,47 @@
 		}
 	}
 
-	async function identity() {
+	function requireKeys(): StoredKeys {
 		if (!keys) throw new Error('Set up your sealed secret keys in your user settings first')
-		return unlockedIdentity(keys.public_key) ?? (await unlockWithPasskey(keys)).identity
+		return keys
 	}
 
-	async function dataKey() {
-		const e = parseEnvelope(secret!.value)
-		return unwrapDataKey(await identity(), secret!.wrapped_key!, e.secretId, e.keyVersion)
+	async function unlockVault(): Promise<VaultKey> {
+		if (vaultKey) return vaultKey
+		const k = requireKeys()
+		const id = unlockedIdentity(k.public_key) ?? (await unlockWithPasskey(k)).identity
+		vaultKey = await unwrapVaultKey(id, vault!.vault!, vault!.wrapped_key!)
+		return vaultKey
 	}
 
-	function recipient(email: string): Recipient {
-		if (email == me && keys) return { email, public_key: keys.public_key }
-		const m = memberByEmail[email]
-		if (!m) throw new Error(`${email} has no sealed secret keys`)
-		return m
+	// The first secret of a folder or user sets up its vault, with its creator as the only member:
+	// that takes their public key only, no passkey.
+	async function ensureVault(s: string) {
+		const v = await VariableService.getSealedVault({ workspace, path: s })
+		if (v.vault) return v.vault
+		const k = requireKeys()
+		const vk = await newVaultKey(randomUUID(), 1)
+		const copy = await wrapVaultKey(vk, { email: me, public_key: k.public_key })
+		const pub = publicVault(vk)
+		await VariableService.createSealedVault({
+			workspace,
+			path: s,
+			requestBody: {
+				vault_id: pub.vault_id,
+				public_key: pub.public_key,
+				wrapped_key: copy.wrapped_key
+			}
+		})
+		return pub
 	}
 
 	const create = () =>
 		run(async () => {
-			if (!keys) throw new Error('Set up your sealed secret keys in your user settings first')
-			const sealed = await sealNew(value, [me, ...holders.filter((h) => h != me)].map(recipient))
+			if (!scope) throw new Error('A sealed secret must be in a folder or a user path')
+			const pub = await ensureVault(scope)
 			await VariableService.createVariable({
-				workspace: workspace,
-				requestBody: {
-					path,
-					value: sealed.value,
-					is_secret: true,
-					description,
-					sealed_shares: sealed.shares
-				}
+				workspace,
+				requestBody: { path, value: await sealValue(value, pub), is_secret: true, description }
 			})
 			sendUserToast(`Sealed secret ${path} created`)
 			onChange?.()
@@ -157,75 +160,66 @@
 
 	const reveal = () =>
 		run(async () => {
-			value = await decryptValue(secret!.value, await dataKey())
+			value = await openValue(stored, await unlockVault())
 			revealed = true
 		})
 
+	// Sealing takes only the vault's public key: a writer who is not a member can replace the value
+	// without being able to read it.
 	const saveValue = () =>
 		run(async () => {
-			const v = await reseal(secret!.value, value, await dataKey())
-			await VariableService.updateVariable({
-				workspace: workspace,
-				path,
-				requestBody: { value: v }
-			})
+			const v = await sealValue(value, vault!.vault!)
+			await VariableService.updateVariable({ workspace, path, requestBody: { value: v } })
+			stored = v
 			sendUserToast('Value updated')
-			await refresh()
 			onChange?.()
 		})
 
-	// Shared to the key whose fingerprint was shown, not to one looked up again.
-	async function shareWith(recipients: Recipient[]) {
-		const e = parseEnvelope(secret!.value)
-		const dk = await dataKey()
-		const shares = await Promise.all(
-			recipients.map((r) => wrapDataKey(dk, r, e.secretId, e.keyVersion))
-		)
-		const emails = recipients.map((r) => r.email)
-		await VariableService.shareSealedSecret({
-			workspace: workspace,
-			path,
-			requestBody: { key_version: e.keyVersion, shares }
-		})
-		sendUserToast(`Shared with ${emails.join(', ')}`)
-		toAdd = []
-		await refresh()
-	}
-
-	// A removed holder may have kept the data key, so removal re-encrypts the value under a new
-	// one, shared with everyone else.
-	const removeHolder = (email: string) =>
+	// Given to the key whose fingerprint was shown, not to one looked up again.
+	const addMembers = (recipients: Recipient[]) =>
 		run(async () => {
-			const e = parseEnvelope(secret!.value)
-			const plaintext = await decryptValue(secret!.value, await dataKey())
-			// Holders who left the workspace cannot be shared with again, and lose it here too.
-			const remaining = currentHolders.filter(
-				(h) => h.email != email && (h.email == me || memberByEmail[h.email])
-			)
-			const sealed = await sealNew(plaintext, remaining, {
-				secretId: e.secretId,
-				keyVersion: e.keyVersion
+			const vk = await unlockVault()
+			await VariableService.addSealedVaultMembers({
+				workspace,
+				path: scope!,
+				requestBody: {
+					key_version: vk.keyVersion,
+					copies: await Promise.all(recipients.map((r) => wrapVaultKey(vk, r)))
+				}
 			})
-			await VariableService.updateVariable({
-				workspace: workspace,
-				path,
-				requestBody: { value: sealed.value, sealed_shares: sealed.shares }
+			sendUserToast(`Added ${recipients.map((r) => r.email).join(', ')}`)
+			await loadVault()
+		})
+
+	// One who held the vault key can open what is sealed to it, so removing a member replaces the
+	// key and seals every secret of the vault again. Members who lost read access go too.
+	const rotate = (remove: string[] = []) =>
+		run(async () => {
+			const vk = await unlockVault()
+			const next = await newVaultKey(vk.vaultId, vk.keyVersion + 1)
+			const pub = publicVault(next)
+			const values: Record<string, string> = {}
+			for (const p of vault!.sealed_paths) {
+				values[p] = await sealValue(await openValue(await storedValue(p), vk), pub)
+			}
+			const remaining = vault!.members.filter((m) => m.has_access && !remove.includes(m.email))
+			await VariableService.rotateSealedVault({
+				workspace,
+				path: scope!,
+				requestBody: {
+					key_version: next.keyVersion,
+					public_key: pub.public_key,
+					copies: await Promise.all(remaining.map((m) => wrapVaultKey(next, m))),
+					values
+				}
 			})
-			sendUserToast(`${email} no longer holds ${path}`)
-			await refresh()
+			vaultKey = next
+			sendUserToast(`Rotated the vault of ${scope}`)
+			await loadVault()
+			stored = await storedValue(initialPath)
 		})
 
-	const askToJoin = () =>
-		run(async () => {
-			await VariableService.requestSealedSecretJoin({ workspace: workspace, path })
-			await refresh()
-		})
-
-	const dismissJoin = (email?: string) =>
-		run(async () => {
-			await VariableService.dismissSealedSecretJoin({ workspace: workspace, path, email })
-			await refresh()
-		})
+	const fp = (publicKey: string) => fingerprint(b64urlDecode(publicKey))
 </script>
 
 <Drawer bind:this={drawer} size="50rem">
@@ -235,15 +229,15 @@
 	>
 		<div class="flex flex-col gap-6">
 			<Alert type="info" title="Encrypted end to end" size="xs">
-				The value is encrypted in your browser to the members who hold it. Windmill stores only the
-				ciphertext: no admin, export or API call can read it. A holder unlocks it with their
-				passkey.
+				The value is encrypted in your browser to the vault of its folder or user, which only its
+				members open, each with their passkey. Windmill stores only the ciphertext: no admin, export
+				or API call can read it, and git sync carries it as it is.
 			</Alert>
 			{#if !passkeysSupported()}
 				<Alert type="error" title="Passkeys are not available in this browser" size="xs" />
 			{:else if keys === undefined && !busy}
 				<Alert type="warning" title="No sealed secret keys" size="xs">
-					Set up your sealed secret keys in your user settings to create or hold sealed secrets.
+					Set up your sealed secret keys in your user settings to create or open sealed secrets.
 				</Alert>
 			{/if}
 			{#if error}
@@ -261,6 +255,11 @@
 						kind="variable"
 						workspaceOverride={workspace}
 					/>
+					{#if scope}
+						<span class="text-2xs text-secondary">
+							Sealed to the vault of {scope}: whoever can read {scope} can be given its key by a member.
+						</span>
+					{/if}
 				</div>
 				<div class="flex flex-col gap-1">
 					<span class="text-xs font-semibold text-emphasis">Description</span>
@@ -268,148 +267,127 @@
 				</div>
 			{/if}
 
-			{#if mode == 'create' || revealed}
+			{#if mode == 'create' || revealed || (vault?.vault && !member && vault.can_write)}
 				<div class="flex flex-col gap-1">
-					<span class="text-xs font-semibold text-emphasis">Value</span>
+					<span class="text-xs font-semibold text-emphasis">
+						{mode == 'open' && !member ? 'Replace the value' : 'Value'}
+					</span>
 					<TextInput bind:value inputProps={{ type: 'password', autocomplete: 'off' }} />
 				</div>
 			{/if}
 
-			{#if mode == 'create'}
-				<div class="flex flex-col gap-1">
-					<span class="text-xs font-semibold text-emphasis">Other holders</span>
-					<span class="text-2xs text-secondary">
-						Only members who set up sealed secret keys are listed. Anyone who can read the variable
-						can ask to hold it later.
-					</span>
-					<MultiSelect
-						items={members
-							.filter((m) => m.email != me)
-							.map((m) => ({ label: `${m.email} (${m.fingerprint})`, value: m.email }))}
-						bind:value={holders}
-						placeholder="Only you"
-					/>
-				</div>
-			{:else if secret}
+			{#if mode == 'open' && vault?.vault}
 				<div class="flex flex-row gap-2 items-center">
-					<Badge color="blue">Key version {secret.key_version}</Badge>
-					{#if holding}
-						<Badge color="green">You hold it</Badge>
+					<Badge color="blue">Vault {vault.scope}</Badge>
+					<Badge color="gray">Key version {vault.vault.key_version}</Badge>
+					{#if member}
+						<Badge color="green">You are a member</Badge>
 					{/if}
 				</div>
-				{#if holding}
-					<div class="flex flex-row gap-2">
-						{#if !revealed}
-							<Button unifiedSize="sm" startIcon={{ icon: Eye }} loading={busy} onClick={reveal}>
-								Reveal with passkey
-							</Button>
-						{:else}
-							<Button
-								unifiedSize="sm"
-								startIcon={{ icon: Save }}
-								loading={busy}
-								onClick={saveValue}
-							>
-								Save value
-							</Button>
-						{/if}
-					</div>
-				{:else}
-					<div class="flex flex-row gap-2 items-center">
-						{#if joinRequested}
-							<span class="text-xs text-secondary">You asked the holders for access.</span>
-							<Button unifiedSize="sm" variant="subtle" onClick={() => dismissJoin()}>
-								Withdraw
-							</Button>
-						{:else}
-							<Button
-								unifiedSize="sm"
-								startIcon={{ icon: KeyRound }}
-								loading={busy}
-								disabled={!keys}
-								onClick={askToJoin}
-							>
-								Ask to hold it
-							</Button>
-						{/if}
-					</div>
+				<div class="flex flex-row gap-2">
+					{#if member && !revealed}
+						<Button unifiedSize="sm" startIcon={{ icon: Eye }} loading={busy} onClick={reveal}>
+							Reveal with passkey
+						</Button>
+					{:else if revealed || vault.can_write}
+						<Button
+							unifiedSize="sm"
+							startIcon={{ icon: Save }}
+							loading={busy}
+							disabled={value == ''}
+							onClick={saveValue}
+						>
+							Save value
+						</Button>
+					{/if}
+				</div>
+				{#if !member}
+					<span class="text-xs text-secondary">
+						A member of the vault adds you from here: they see you as waiting once you can read
+						{vault.scope} and have set up your keys.
+					</span>
 				{/if}
 
 				<div class="flex flex-col gap-2">
-					<span class="text-xs font-semibold text-emphasis">Holders</span>
-					{#each currentHolders as h (h.email)}
+					<span class="text-xs font-semibold text-emphasis">Members</span>
+					{#each vault.members as m (m.email)}
 						<div class="flex flex-row items-center gap-2 text-xs">
 							<Lock size={12} />
-							<span>{h.email}</span>
-							<span class="font-mono text-2xs text-secondary">
-								{memberByEmail[h.email]?.fingerprint ?? ''}
-							</span>
-							{#if holding && h.email != me}
+							<span>{m.email}</span>
+							{#await fp(m.public_key) then f}
+								<span class="font-mono text-2xs text-secondary">{f}</span>
+							{/await}
+							{#if !m.has_access}
+								<Badge color="red">No longer reads {vault.scope}</Badge>
+							{/if}
+							{#if member && m.email != me}
 								<Button
 									unifiedSize="xs"
 									variant="subtle"
 									startIcon={{ icon: Trash }}
 									iconOnly
-									title="Remove: re-encrypts the value under a new key"
-									onClick={() => removeHolder(h.email)}
+									title="Remove: replaces the vault key and seals its secrets again"
+									onClick={() => rotate([m.email])}
 								/>
 							{/if}
 						</div>
 					{/each}
 				</div>
 
-				{#if secret.join_requests.length}
+				{#if member && lostAccess.length}
+					<Alert type="warning" title="Members without access still hold the key" size="xs">
+						{lostAccess.map((m) => m.email).join(', ')} can no longer read {vault.scope} but kept the
+						vault key. Rotate it to remove them and seal the {vault.sealed_paths.length}
+						secrets of the vault again.
+					</Alert>
+				{/if}
+
+				{#if vault.pending.length}
 					<div class="flex flex-col gap-2">
-						<span class="text-xs font-semibold text-emphasis">Asking to hold it</span>
+						<span class="text-xs font-semibold text-emphasis">Waiting for the vault key</span>
 						<span class="text-2xs text-secondary">
-							Compare the fingerprint with the one the member sees in their user settings before you
-							share.
+							They can read {vault.scope}. Compare each fingerprint with the one the member sees in
+							their user settings before you add them.
 						</span>
-						{#each secret.join_requests as r (r.email)}
+						{#each vault.pending as p (p.email)}
 							<div class="flex flex-row items-center gap-2 text-xs">
-								<span>{r.email}</span>
-								{#await fingerprint(b64urlDecode(r.public_key)) then f}
+								<span>{p.email}</span>
+								{#await fp(p.public_key) then f}
 									<span class="font-mono text-2xs text-secondary">{f}</span>
 								{/await}
-								{#if holding}
-									<Button
-										unifiedSize="xs"
-										loading={busy}
-										onClick={() => run(() => shareWith([r]))}
-									>
-										Share
-									</Button>
-									<Button unifiedSize="xs" variant="subtle" onClick={() => dismissJoin(r.email)}>
-										Decline
+								{#if member}
+									<Button unifiedSize="xs" loading={busy} onClick={() => addMembers([p])}>
+										Add
 									</Button>
 								{/if}
 							</div>
 						{/each}
+						{#if member && vault.pending.length > 1}
+							<div class="flex">
+								<Button
+									unifiedSize="sm"
+									startIcon={{ icon: UserPlus }}
+									loading={busy}
+									onClick={() => addMembers(vault!.pending)}
+								>
+									Add all {vault.pending.length}
+								</Button>
+							</div>
+						{/if}
 					</div>
 				{/if}
 
-				{#if holding && addable.length}
-					<div class="flex flex-col gap-1">
-						<span class="text-xs font-semibold text-emphasis">Share with</span>
-						<div class="flex flex-row gap-2">
-							<MultiSelect
-								items={addable.map((m) => ({
-									label: `${m.email} (${m.fingerprint})`,
-									value: m.email
-								}))}
-								bind:value={toAdd}
-								class="flex-1"
-							/>
-							<Button
-								unifiedSize="md"
-								startIcon={{ icon: UserPlus }}
-								disabled={toAdd.length == 0}
-								loading={busy}
-								onClick={() => run(() => shareWith(toAdd.map(recipient)))}
-							>
-								Share
-							</Button>
-						</div>
+				{#if member}
+					<div class="flex">
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							startIcon={{ icon: RefreshCw }}
+							loading={busy}
+							onClick={() => rotate()}
+						>
+							Rotate the vault key
+						</Button>
 					</div>
 				{/if}
 			{/if}
@@ -421,7 +399,7 @@
 					unifiedSize="md"
 					startIcon={{ icon: Lock }}
 					loading={busy}
-					disabled={!keys || !path || pathError != '' || value == ''}
+					disabled={!keys || !path || pathError != '' || value == '' || !scope}
 					onClick={create}
 				>
 					Seal and save

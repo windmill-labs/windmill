@@ -1,8 +1,5 @@
 #[cfg(not(feature = "private"))]
-use windmill_common::{
-    error::{Error, Result},
-    sealed_secrets::SealedShare,
-};
+use windmill_common::error::{Error, Result};
 
 #[cfg(not(feature = "private"))]
 pub fn service() -> axum::Router {
@@ -18,7 +15,6 @@ pub async fn check_write(
     _old_value: Option<&str>,
     _new_value: &str,
     _is_secret: bool,
-    _shares: Option<&[SealedShare]>,
     _authed: &windmill_api_auth::ApiAuthed,
 ) -> Result<()> {
     Err(Error::BadRequest(

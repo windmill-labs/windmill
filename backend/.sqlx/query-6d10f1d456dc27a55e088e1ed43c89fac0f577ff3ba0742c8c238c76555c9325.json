@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "DELETE FROM sealed_secret_join_request WHERE workspace_id = $1 AND path = $2",
+  "query": "DELETE FROM sealed_vault_member WHERE workspace_id = $1 AND scope = $2",
   "describe": {
     "columns": [],
     "parameters": {
@@ -11,5 +11,5 @@
     },
     "nullable": []
   },
-  "hash": "df8c5e642297aaba69b2b15bbb103e1b0ec05143433483789011bf35d1cb6144"
+  "hash": "6d10f1d456dc27a55e088e1ed43c89fac0f577ff3ba0742c8c238c76555c9325"
 }
