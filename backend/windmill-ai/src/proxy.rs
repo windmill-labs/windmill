@@ -187,21 +187,31 @@ pub fn needs_unavailable_oauth_exchange(
 /// request another way (its own header, mTLS, or no auth), and an empty credential
 /// must not go out in its place. This applies `credential_header`'s rule to headers a
 /// query builder already built from `credentials.api_key`, so the agent step and the
-/// proxy send the same credential. (An OAuth `access_token` never reaches a query
-/// builder: only the API resolves one.) Non-credential headers always stay.
+/// proxy send the same credential: an `access_token` replaces the built-in header with a
+/// bearer one, whatever header the provider's keys use. Non-credential headers always stay.
 pub fn retain_effective_credentials(
     credentials: &ProviderCredentials,
     auth_headers: Vec<(&'static str, String)>,
 ) -> Vec<(&'static str, String)> {
     auth_headers
         .into_iter()
-        .filter(|(header_name, _)| {
+        .filter_map(|(header_name, value)| {
             let carries_credential = CREDENTIAL_HEADERS
                 .iter()
                 .any(|name| header_name.eq_ignore_ascii_case(name));
-            !carries_credential
-                || (credentials.api_key.is_some()
-                    && !resource_replaces_credential(credentials, header_name))
+            if !carries_credential {
+                return Some((header_name, value));
+            }
+            if resource_replaces_credential(credentials, header_name) {
+                return None;
+            }
+            match &credentials.access_token {
+                Some(token) => Some(("Authorization", format!("Bearer {token}"))),
+                None => credentials
+                    .api_key
+                    .is_some()
+                    .then_some((header_name, value)),
+            }
         })
         .collect()
 }
