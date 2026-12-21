@@ -45,7 +45,9 @@
 
 	function addRunnable(runnable: NonNullable<Runnable>) {
 		const linked = isRunnableByPath(runnable)
-		const id = runnableIdFromPath(linked ? runnable.path : runnable.name, runnables)
+		const id = linked
+			? runnableIdFromPath(runnable.path, runnables, runnable.name)
+			: runnableIdFromPath(runnable.name, runnables)
 		runnables[id] = linked ? runnable : { ...runnable, name: id }
 		onSelect?.(id)
 	}

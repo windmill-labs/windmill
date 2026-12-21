@@ -46,12 +46,12 @@
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import ScriptEditorDrawer from '$lib/components/flows/content/ScriptEditorDrawer.svelte'
 	import FlowEditorDrawer from '$lib/components/flows/content/FlowEditorDrawer.svelte'
-	import { FlowService, ResourceService, ScriptService, type OpenFlow, type Script } from '$lib/gen'
+	import { ResourceService, ScriptService, type OpenFlow, type Script } from '$lib/gen'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import { summarizeAgentBrain, type AgentTool } from '$lib/components/flows/agentResourceUtils'
 	import { agentRunnableSchema } from '$lib/components/raw_apps/agentRunnable'
 	import { agentMemoryMode } from '$lib/components/flows/agentFormFields'
-	import { replaceScriptPlaceholderWithItsValues } from '$lib/hub'
+	import { loadHubFlowPreview } from '$lib/hub'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -163,25 +163,14 @@
 		try {
 			const hubFlowId = getHubFlowIdFromPath(runnable.path)
 			if (hubFlowId !== undefined) {
-				const hub = await FlowService.getHubFlowById({ id: hubFlowId })
-				const flow = hub.flow ? structuredClone(hub.flow) : undefined
-				if (flow?.value.preprocessor_module?.value.type === 'rawscript') {
-					flow.value.preprocessor_module.value.content = replaceScriptPlaceholderWithItsValues(
-						String(hubFlowId),
-						flow.value.preprocessor_module.value.content
-					)
-				}
-
+				const flow = await loadHubFlowPreview(hubFlowId)
 				if (!flow) {
 					notFound = true
 					return
 				}
 
 				hubFlowPreview = flow
-				const schema =
-					flow.schema && typeof flow.schema === 'object' && Object.keys(flow.schema).length > 0
-						? (flow.schema as any)
-						: emptySchema()
+				const { schema } = flow
 				if (!deepEqual(runnable.schema, schema)) {
 					runnable.schema = schema
 					if (!runnable.schema.order) {

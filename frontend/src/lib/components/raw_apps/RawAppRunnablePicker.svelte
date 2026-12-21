@@ -9,10 +9,14 @@
 	import { emptySchema } from '$lib/utils'
 	import { onDestroy } from 'svelte'
 	import Popover from '../meltComponents/Popover.svelte'
-	import { buildPathRunnableSelection } from '../apps/editor/settingsPanel/mainInput/runnableSelectorUtils'
+	import {
+		buildPathRunnableSelection,
+		type LoadedRunnableSchema
+	} from '../apps/editor/settingsPanel/mainInput/runnableSelectorUtils'
 	import InsertModuleInner from '../flows/map/InsertModuleInner.svelte'
 	import type { PathRunType } from '../apps/inputType'
 	import type { Runnable } from './utils'
+	import HubFlowPreview from './HubFlowPreview.svelte'
 
 	let {
 		id,
@@ -44,13 +48,13 @@
 		})
 	}
 
-	async function pickPath(path: string, runType: PathRunType) {
+	async function pickPath(path: string, runType: PathRunType, preview?: LoadedRunnableSchema) {
 		const workspace = $operatingWorkspace
 		if (pending || !workspace) return
 		const request = Symbol()
 		pending = request
 		try {
-			const loaded = await loadSchema(workspace, path, runType)
+			const loaded = preview ?? (await loadSchema(workspace, path, runType))
 			if (pending !== request || workspace !== $operatingWorkspace) return
 			loaded.schema ??= emptySchema()
 			loaded.schema.order ??= Object.keys(loaded.schema.properties ?? {})
@@ -73,6 +77,8 @@
 		}
 	}
 	usePointerDownOutside
+	excludeSelectors=".windmill-drawer-hub-flow-preview"
+	escapeBehavior="ignore"
 	closeFocus={`#${id}`}
 	floatingConfig={{
 		placement: 'right-start',
@@ -81,7 +87,7 @@
 		flip: true,
 		fitViewport: true
 	}}
-	contentClasses="p-2 h-[480px] has-[[data-step-home]]:h-auto max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] flex flex-col bg-surface"
+	contentClasses="p-2 h-[480px] has-[[data-step-home]]:h-auto has-[[data-flow-expanded]]:hidden max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] flex flex-col bg-surface"
 >
 	{#snippet triggerButton(props)}
 		<Button
@@ -109,7 +115,11 @@
 				pickPath(path, path.startsWith('hub/') ? 'hubscript' : 'script')}
 			on:pickFlow={({ detail }) => pickPath(detail.path, 'flow')}
 			on:pickAgent={({ detail }) => pickPath(detail.path, 'agent')}
-		/>
+		>
+			{#snippet hubFlowPreview(id, summary, back)}
+				<HubFlowPreview {id} {summary} {back} onAdd={(flow) => pickPath(flow.path, 'flow', flow)} />
+			{/snippet}
+		</InsertModuleInner>
 		{#if pending}
 			<div class="px-3 py-1 text-xs text-secondary" role="status">Loading source…</div>
 		{/if}

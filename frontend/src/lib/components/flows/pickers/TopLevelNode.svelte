@@ -40,6 +40,10 @@
 			icon: Puzzle,
 			description: 'Browse integrations to send a message, upload a file or call an API.'
 		},
+		'Hub flows': {
+			icon: BarsStaggered as unknown as ComponentType,
+			description: 'Preview a flow from the Hub and add it to this app.'
+		},
 		'New script': {
 			icon: Code,
 			description: 'Choose a language and write an inline script.'

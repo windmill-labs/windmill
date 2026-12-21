@@ -49,6 +49,7 @@
 		showWorkspace: () => void
 		openIntegration: (app: string) => void
 		navigation?: Snippet<[{ hub: Snippet; inline: string }]>
+		hubFlows?: Snippet
 		onHighlight: (row: HTMLElement) => void
 		funcDesc: string
 		workspace: string
@@ -74,6 +75,7 @@
 		showWorkspace,
 		openIntegration,
 		navigation,
+		hubFlows,
 		onHighlight,
 		funcDesc,
 		workspace,
@@ -398,6 +400,7 @@
 		{@render workspaceResults()}
 	{/if}
 	{#if hub && selectedKind !== 'preprocessor'}
+		{@render hubFlows?.()}
 		<PickHubScriptQuick
 			{appMode}
 			aiLanguages={canGenerate && !mixed ? aiLanguages : []}
