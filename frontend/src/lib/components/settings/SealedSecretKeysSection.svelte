@@ -15,7 +15,13 @@
 	let action = $state<SealedKeysAction | undefined>(undefined)
 
 	async function load() {
-		keys = await UserService.getEncryptionKeys().catch(() => undefined)
+		try {
+			keys = await UserService.getEncryptionKeys()
+		} catch (e) {
+			// Only a build without the routes hides the section; any other failure is reported.
+			if ((e as { status?: number })?.status != 404) sendUserToast(`${e}`, true)
+			keys = undefined
+		}
 		keyFingerprint = keys ? await fingerprint(b64urlDecode(keys.public_key)) : undefined
 	}
 

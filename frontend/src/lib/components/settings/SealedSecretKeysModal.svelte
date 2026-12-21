@@ -42,10 +42,11 @@
 
 	function defaultPasskeyName() {
 		const ua = typeof navigator !== 'undefined' ? navigator.userAgent : ''
-		const os = /Mac/.test(ua)
-			? 'Mac'
-			: /iPhone|iPad/.test(ua)
-				? 'iPhone'
+		// Before Mac: an iPhone's user agent says "like Mac OS X".
+		const os = /iPhone|iPad/.test(ua)
+			? 'iPhone'
+			: /Mac/.test(ua)
+				? 'Mac'
 				: /Android/.test(ua)
 					? 'Android'
 					: /Windows/.test(ua)
@@ -138,7 +139,11 @@
 
 <Modal
 	{title}
-	bind:open={() => action != undefined, (v) => !v && action != undefined && close()}
+	bind:open={
+		() => action != undefined,
+		// The old recovery code no longer works once a new one is shown, so it stays until saved.
+		(v) => !v && action != undefined && (!recoveryCode || saved) && close()
+	}
 	kind={recoveryCode ? 'X' : 'button'}
 >
 	<div class="flex flex-col gap-4">
@@ -184,11 +189,13 @@
 			<span class="text-xs text-secondary font-normal">
 				Unlock your keys first, with one of your passkeys or your recovery code.
 			</span>
-			<div class="flex">
-				<Button unifiedSize="sm" variant="accent" loading={busy} onClick={unlockPasskey}>
-					Unlock with a passkey
-				</Button>
-			</div>
+			{#if keys?.passkeys.length}
+				<div class="flex">
+					<Button unifiedSize="sm" variant="accent" loading={busy} onClick={unlockPasskey}>
+						Unlock with a passkey
+					</Button>
+				</div>
+			{/if}
 			<label class="flex flex-col gap-1">
 				<span class="text-xs text-emphasis font-semibold">Or a recovery code</span>
 				<div class="flex flex-row gap-1">
