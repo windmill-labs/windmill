@@ -141,14 +141,16 @@
 	// one item selects it; once focus has landed elsewhere the dropdown closes, which resets the
 	// field to `value`. Focus moving into the dropdown is left to the option's own click.
 	function onFocusOut(e: FocusEvent) {
-		if (!open || !filterText) return
+		if (!open) return
 		const next = e.relatedTarget as Element | null
 		if (next && (containerEl?.contains(next) || next.closest?.('.dropdown-portal'))) return
-		const typed = filterText.trim().toLowerCase()
-		const matches = processedItems.filter(
-			(item) => !item.__is_create && !item.disabled && getLabel(item)?.toLowerCase() === typed
-		)
-		if (matches.length === 1) value = matches[0].value
+		if (filterText) {
+			const typed = filterText.trim().toLowerCase()
+			const matches = processedItems.filter(
+				(item) => !item.__is_create && !item.disabled && getLabel(item)?.toLowerCase() === typed
+			)
+			if (matches.length === 1) value = matches[0].value
+		}
 		// With no focus target (a click on something unfocusable, or Safari's buttons), the click
 		// may still be on an option: clickOutside closes the dropdown if it is not.
 		if (next) open = false
