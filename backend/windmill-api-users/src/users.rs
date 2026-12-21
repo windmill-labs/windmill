@@ -4849,6 +4849,7 @@ struct UpdateTokenLimitsRequest {
 async fn update_token_limits(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    Tokened { token: caller_token }: Tokened,
     Path(token_prefix): Path<String>,
     Json(req): Json<UpdateTokenLimitsRequest>,
 ) -> Result<String> {
@@ -4903,8 +4904,26 @@ async fn update_token_limits(
                 (Some(old), Some(new)) => new > old,
             };
             let expiration = if widens {
-                cap_token_expiration(&db, &authed.email, token.workspace_id.as_deref(), requested)
-                    .await?
+                let capped = cap_token_expiration(
+                    &db,
+                    &authed.email,
+                    token.workspace_id.as_deref(),
+                    requested,
+                )
+                .await?;
+                // As on create, only a session gives a token a life longer than its own. Refused
+                // rather than shortened: the caller's expiry may be earlier than the stored one.
+                if !authed.is_session_token {
+                    let caller_expiry =
+                        windmill_api_auth::caller_credential_expiry(&db, &authed, &caller_token)
+                            .await?;
+                    if windmill_api_auth::expiry_within(capped, caller_expiry) != capped {
+                        return Err(Error::BadRequest(
+                            "a token cannot extend a token's expiration beyond its own".to_string(),
+                        ));
+                    }
+                }
+                capped
             } else {
                 requested
             };
