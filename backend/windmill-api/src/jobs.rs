@@ -5443,7 +5443,7 @@ pub async fn resume_suspended_flow_as_owner(
     let value = value.unwrap_or(serde_json::Value::Null);
 
     if !is_wac {
-        require_first_answer(&mut tx, job_id, &authed.username).await?;
+        require_first_answer(&mut tx, flow.id, job_id, &authed.username).await?;
     }
     insert_resume_job(
         resume_row_id(job_id, 0),
@@ -5627,7 +5627,7 @@ async fn resume_suspended(
 
     let approver_value = opt_authed.as_ref().map(|a| a.username.clone());
     if let Some(username) = approver_value.as_deref().filter(|_| !is_wac) {
-        require_first_answer(&mut tx, resume_job_id, username).await?;
+        require_first_answer(&mut tx, flow.id, resume_job_id, username).await?;
     }
 
     let deny_reason = (!approved).then(|| deny_reason(&value)).flatten();
@@ -6504,10 +6504,11 @@ async fn list_waiting_approvals(
                COALESCE((w.m->>'count')::bigint, 1) AS "required_approvals!",
                -- Counted as the worker counts them: a pre-approval still on the flow itself
                -- is not used by this step.
-               (SELECT count(*) FROM resume_job r WHERE r.job = (w.m->>'job')::uuid)
+               (SELECT count(*) FROM resume_job r
+                WHERE r.flow = j.id AND r.job = (w.m->>'job')::uuid)
                    AS "approvals!",
                EXISTS(SELECT 1 FROM resume_job r
-                      WHERE r.job = (w.m->>'job')::uuid AND r.approver = $2)
+                      WHERE r.flow = j.id AND r.job = (w.m->>'job')::uuid AND r.approver = $2)
                    AS "approved_by_me!"
         FROM v2_job_queue q
         JOIN v2_job j ON j.id = q.id
@@ -6966,12 +6967,14 @@ async fn resume_suspended_job_internal(
         ));
     }
 
-    // The approver a link names wins over the account that opened it, so only a link naming
-    // none identifies a signed-in approver.
-    let signed_in_approver = authed
-        .as_ref()
-        .filter(|_| approver.approver.as_deref().unwrap_or("").is_empty())
-        .map(|x| x.username.clone());
+    // The approver a link names wins over the account that opened it, so a link naming anyone
+    // else does not identify the signed-in approver.
+    let signed_in_approver = authed.as_ref().map(|x| x.username.clone()).filter(|u| {
+        approver
+            .approver
+            .as_ref()
+            .is_none_or(|a| a.is_empty() || a == u)
+    });
     let approver_value = signed_in_approver.clone().or(approver.approver);
 
     // Inside the transaction that inserts the row and moves the suspend counter:
@@ -7006,7 +7009,7 @@ async fn resume_suspended_job_internal(
         .as_deref()
         .filter(|_| classic_status.is_some() && answered_job_id != flow_info.id)
     {
-        require_first_answer(&mut tx, answered_job_id, username).await?;
+        require_first_answer(&mut tx, flow_info.id, answered_job_id, username).await?;
     }
 
     let deny_reason = (!approved).then(|| deny_reason(&value)).flatten();
@@ -7208,14 +7211,19 @@ fn step_takes_answer(status: &FlowStatus, job_id: Uuid) -> bool {
 }
 
 /// `required_events` counts approvers, so a signed-in one answers a step once. The caller holds
-/// the flow's queue row lock, without which two concurrent answers would both pass.
+/// the flow's queue row lock, without which two concurrent answers would both pass. The flow is
+/// matched too, as an empty branch or loop has the nil job, in every flow.
 async fn require_first_answer(
     tx: &mut Transaction<'_, Postgres>,
+    flow_id: Uuid,
     step_job_id: Uuid,
     username: &str,
 ) -> error::Result<()> {
     let answered = sqlx::query_scalar!(
-        r#"SELECT EXISTS (SELECT 1 FROM resume_job WHERE job = $1 AND approver = $2) AS "e!""#,
+        r#"SELECT EXISTS (
+            SELECT 1 FROM resume_job WHERE flow = $1 AND job = $2 AND approver = $3
+        ) AS "e!""#,
+        flow_id,
         step_job_id,
         username,
     )
@@ -7298,7 +7306,8 @@ struct FlowInfo {
 /// or a WAC workflow job (self-suspended for approval).
 /// Returns (FlowInfo, is_flow_level, is_wac) where:
 /// - is_flow_level: job_id was a flow job (pre-approval). A deployed branch or iteration
-///   (`flownode`) is one while it runs; once done it is a step of its parent.
+///   (`flownode`) is one only while it waits on a step of its own: it is also a step of its
+///   parent, whose approval the answer may be for.
 /// - is_wac: job_id is a WAC workflow suspended for approval (target is itself)
 async fn get_flow_info_for_resume(
     job_id: Uuid,
@@ -7313,7 +7322,9 @@ async fn get_flow_info_for_resume(
         WITH job_info AS (
             SELECT id, parent_job,
                 kind IN ('flow', 'flowpreview', 'singlestepflow')
-                    OR (kind = 'flownode' AND EXISTS (SELECT 1 FROM v2_job_queue WHERE id = $1))
+                    OR (kind = 'flownode' AND EXISTS (
+                        SELECT 1 FROM v2_job_queue WHERE id = $1 AND suspend > 0
+                    ))
                     AS is_flow
             FROM v2_job
             WHERE id = $1 AND workspace_id = $2

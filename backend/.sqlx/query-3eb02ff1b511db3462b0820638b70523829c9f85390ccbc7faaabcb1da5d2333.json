@@ -1,15 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE resume_job SET job = $1 WHERE id = ANY($2)",
+  "query": "UPDATE resume_job SET job = $1, flow = $2 WHERE id = ANY($3)",
   "describe": {
     "columns": [],
     "parameters": {
       "Left": [
+        "Uuid",
         "Uuid",
         "UuidArray"
       ]
     },
     "nullable": []
   },
-  "hash": "d4e1334a4336db38b780dd586b03c73c3174ac7cff18bdfdc98b6bb92084466b"
+  "hash": "3eb02ff1b511db3462b0820638b70523829c9f85390ccbc7faaabcb1da5d2333"
 }
