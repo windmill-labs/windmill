@@ -413,6 +413,59 @@ async fn test_flow_timeout_runs_failure_module(db: Pool<Postgres>) -> anyhow::Re
     Ok(())
 }
 
+/// A subflow can be the failure module: it gets the error, it is recorded on the flow's status, and
+/// its own early stop (here also a skip) leaves the flow failed rather than skipped.
+#[cfg(feature = "quickjs")]
+#[sqlx::test(fixtures("base"))]
+async fn test_subflow_failure_module(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+
+    let handler = json!({ "modules": [
+        {"id": "h", "value": {"type": "identity"},
+         "stop_after_if": {"expr": "true", "skip_if_stopped": true}},
+        {"id": "i", "value": {"type": "identity"}},
+    ]});
+    // A version id no other test uses: the flow cache is per process and keyed by version id.
+    sqlx::query(
+        "WITH v AS (
+             INSERT INTO flow_version (id, workspace_id, path, schema, value, created_by)
+             VALUES (2932001, 'test-workspace', 'f/system/on_error', '{}'::jsonb, $1, 'system'))
+         INSERT INTO flow (workspace_id, summary, description, path, versions, schema, value, edited_by)
+         VALUES ('test-workspace', '', '', 'f/system/on_error', ARRAY[2932001]::bigint[], '{}'::jsonb, $1, 'system')",
+    )
+    .bind(&handler)
+    .execute(&db)
+    .await?;
+
+    let flow: FlowValue = serde_json::from_value(json!({
+        "modules": [{"id": "a", "value": {
+            "type": "rawscript", "language": "bash", "content": "exit 3", "input_transforms": {},
+        }}],
+        "failure_module": {"id": "failure", "value": {
+            "type": "flow", "path": "f/system/on_error",
+            "input_transforms": {"error": {"type": "javascript", "expr": "error"}},
+        }},
+    }))
+    .unwrap();
+    let job = RunJob::from(JobPayload::RawFlow { value: flow, path: None, restarted_from: None })
+        .run_until_complete(&db, false, server.addr.port())
+        .await;
+
+    let (status, module, step_id): (String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "SELECT status::text, flow_status->'failure_module', result->'error'->'step_id'
+         FROM v2_job_completed WHERE id = $1",
+    )
+    .bind(job.id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(status, "failure");
+    assert_eq!(module["type"], "Success");
+    assert_eq!(module["parent_module"], "a");
+    assert_eq!(step_id, "a", "the subflow is given the step's error");
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base"))]
 async fn test_subflow_timeout_fails_the_calling_step(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;

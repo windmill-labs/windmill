@@ -372,7 +372,9 @@
 			flowJob={flowRunStatus?.flowJob}
 			isOwner={data.isOwner}
 			errorHandler={data.isErrorHandler}
-			maximizeSubflow={data.module?.value?.type == 'flow' && 'path' in data.module.value
+			maximizeSubflow={data.module?.value?.type == 'flow' &&
+			'path' in data.module.value &&
+			!data.isErrorHandler
 				? expandSubflow
 				: undefined}
 		/>

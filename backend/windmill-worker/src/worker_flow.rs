@@ -717,7 +717,11 @@ pub async fn update_flow_status_after_job_completion_internal(
         let is_flow_stop_early_override = stop_early_override.is_some() && {
             let step = module_step.get_step_index();
 
-            if let Some(_) = step {
+            if is_failure_step {
+                // Only a subflow error handler can stop early, and that must not turn the
+                // failure it handles into an early stop, nor a skip, of this flow.
+                true
+            } else if let Some(_) = step {
                 #[derive(Deserialize)]
                 struct GetType<'j> {
                     r#type: &'j str,
