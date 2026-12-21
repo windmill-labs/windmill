@@ -141,8 +141,9 @@
 	{title}
 	bind:open={
 		() => action != undefined,
-		// The old recovery code no longer works once a new one is shown, so it stays until saved.
-		(v) => !v && action != undefined && (!recoveryCode || saved) && close()
+		// The old recovery code stops working as soon as a new one is requested, so the dialog
+		// stays while that request runs and until the new code is saved.
+		(v) => !v && action != undefined && !busy && (!recoveryCode || saved) && close()
 	}
 	kind={recoveryCode ? 'X' : 'button'}
 >
