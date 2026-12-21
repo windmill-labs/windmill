@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE materialized_asset_schema\n            SET script_path = $3::text || substr(script_path, length($2) + 1)\n          WHERE workspace_id = $1 AND starts_with(script_path, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dd220f50676282002e80f6c1e6122886266c7256d6fe64bbc7107382149d3270"
+}

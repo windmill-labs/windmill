@@ -41,6 +41,8 @@
 		draft?: boolean
 		/** Changes when the draft may have, to read it again. */
 		draftVersion?: number
+		/** The step header still needs the worker language while the Code tab is closed. */
+		visible?: boolean
 	}
 
 	let {
@@ -51,6 +53,7 @@
 		showAllCode = $bindable(true),
 		tag = $bindable(undefined),
 		showDiff = false,
+		visible = true,
 		language = $bindable(undefined),
 		draft = false,
 		draftVersion = undefined
@@ -176,50 +179,58 @@
 	})
 </script>
 
-<div class="flex flex-col flex-1 h-full overflow-auto p-2">
-	{#if showDate && date}
-		<span class="text-xs text-primary mb-4"><TimeAgo agoOnlyIfRecent {date} /></span>
-	{/if}
-	{#if fromDraft}
-		<div class="mb-2"><Badge small color="indigo">Draft</Badge></div>
-	{/if}
-	{#if tag}
-		<div class="text-xs text-primary mb-4">tag: {tag}</div>
-	{/if}
-	{#if notFound}
-		<div class="text-red-400">script not found at {path} in workspace {opWs}</div>
-	{:else if showAllCode}
-		{#if showDiff}
-			{#key (previousCode ?? '') + (code ?? '')}
-				{#await import('$lib/components/DiffEditor.svelte')}
-					<Loader2 class="animate-spin" />
-				{:then Module}
-					<Module.default
-						open={true}
-						className="h-screen"
-						readOnly
-						automaticLayout
-						defaultLang={scriptLangToEditorLang(language)}
-						defaultOriginal={previousCode}
-						defaultModified={code}
-					/>
-				{/await}
-			{/key}
-		{:else}
-			<HighlightCode {language} {code} />
+{#if visible}
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the code and lockfile.) -->
+	<div
+		class="flex flex-col flex-1 min-h-0 min-w-0 h-full overflow-auto p-2"
+		role="region"
+		aria-label="Script code"
+		tabindex="0"
+	>
+		{#if showDate && date}
+			<span class="text-xs text-primary mb-4"><TimeAgo agoOnlyIfRecent {date} /></span>
 		{/if}
-	{:else}
-		<div class="code-container h-full">
-			<HighlightCode {language} code={code?.split('\n').slice(0, 10).join('\n')} />
-		</div>
-		<button onclick={toggleShowAll}>Show all</button>
-	{/if}
+		{#if fromDraft}
+			<div class="mb-2"><Badge small color="indigo">Draft</Badge></div>
+		{/if}
+		{#if tag}
+			<div class="text-xs text-primary mb-4">tag: {tag}</div>
+		{/if}
+		{#if notFound}
+			<div class="text-red-400">script not found at {path} in workspace {opWs}</div>
+		{:else if showAllCode}
+			{#if showDiff}
+				{#key (previousCode ?? '') + (code ?? '')}
+					{#await import('$lib/components/DiffEditor.svelte')}
+						<Loader2 class="animate-spin" />
+					{:then Module}
+						<Module.default
+							open={true}
+							className="h-screen"
+							readOnly
+							automaticLayout
+							defaultLang={scriptLangToEditorLang(language)}
+							defaultOriginal={previousCode}
+							defaultModified={code}
+						/>
+					{/await}
+				{/key}
+			{:else}
+				<HighlightCode {language} {code} className="!max-h-none" />
+			{/if}
+		{:else}
+			<div class="code-container h-full">
+				<HighlightCode {language} code={code?.split('\n').slice(0, 10).join('\n')} />
+			</div>
+			<button onclick={toggleShowAll}>Show all</button>
+		{/if}
 
-	{#if lock}
-		<h3 class="mb-2 mt-6">Lock</h3>
-		<pre class="bg-surface-secondary text-xs p-2 overflow-auto w-full">{lock}</pre>
-	{/if}
-</div>
+		{#if lock}
+			<h3 class="mb-2 mt-6">Lock</h3>
+			<pre class="shrink-0 bg-surface-secondary text-xs p-2 overflow-x-auto w-full">{lock}</pre>
+		{/if}
+	</div>
+{/if}
 
 <style>
 	.code-container {

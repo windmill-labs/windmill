@@ -93,6 +93,13 @@ mount {
     mandatory: false
 }
 
+mount {
+    src: "{JOB_DIR}/wrapper.aot"
+    dst: "/tmp/{LANG}/wrapper.aot"
+    is_bind: true
+    mandatory: false
+}
+
 
 mount {
     src: "{JOB_DIR}/loader.bun.js"

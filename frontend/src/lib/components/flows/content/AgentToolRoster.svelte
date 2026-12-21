@@ -68,7 +68,7 @@
 	 *  it is still missing instead; the rest are named by their problem, since the run cannot start
 	 *  without one. There is room here for the full wording the graph node has to abbreviate. */
 	function unnamedLabel(tool: AgentTool): string {
-		if (tool?.value?.tool_type === 'mcp') return 'No MCP server selected'
+		if (tool?.value?.tool_type === 'mcp') return 'No MCP connection selected'
 		return 'Missing tool name'
 	}
 </script>

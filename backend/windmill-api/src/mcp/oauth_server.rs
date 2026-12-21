@@ -342,6 +342,27 @@ pub async fn protected_resource_metadata_by_path(
     ))
 }
 
+/// GET /.well-known/oauth-protected-resource/api/mcp/w/:workspace_id/mcp/*path
+pub async fn protected_resource_metadata_by_toolset_path(
+    Path((workspace_id, path)): Path<(String, String)>,
+) -> Json<ProtectedResourceMetadata> {
+    let base_url = BASE_URL.load();
+    let encoded_path = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| urlencoding::encode(seg))
+        .collect::<Vec<_>>()
+        .join("/");
+    let resource_path = format!("/api/mcp/w/{}/mcp/{}", workspace_id, encoded_path);
+    let oauth_prefix = format!("/api/w/{}/mcp/oauth/server", workspace_id);
+    let mut meta = build_protected_resource_metadata(&resource_path, &oauth_prefix, &base_url);
+    if super::external_idp::configured().is_none() {
+        meta.scopes_supported = Some(vec![format!("mcp:toolset:{encoded_path}")]);
+    }
+    Json(meta)
+}
+
 /// Schemes that a browser executes as script or uses to read local content. The
 /// consent page navigates the user's browser to the registered redirect_uri
 /// (`window.location` / anchor `href`), so accepting any of these turns dynamic

@@ -45,6 +45,7 @@ fn audit_action_prefix_for_acl_kind(kind: &str) -> Option<&'static str> {
         "raw_app" => Some("raw_apps"),
         "resource" => Some("resources"),
         "variable" => Some("variables"),
+        "mcp_toolset" => Some("mcp_toolsets"),
         _ => manage_kind_for_acl_kind(kind).map(|k| k.audit_prefix()),
     }
 }
@@ -56,12 +57,14 @@ fn manage_kind_for_acl_kind(kind: &str) -> Option<ManageKind> {
         "schedule" => Some(ManageKind::Schedules),
         "http_trigger" | "websocket_trigger" | "kafka_trigger" | "nats_trigger"
         | "postgres_trigger" | "mqtt_trigger" | "amqp_trigger" | "gcp_trigger"
-        | "azure_trigger" | "sqs_trigger" | "email_trigger" => Some(ManageKind::Triggers),
+        | "azure_trigger" | "sqs_trigger" | "email_trigger" | "mcp_toolset" => {
+            Some(ManageKind::Triggers)
+        }
         _ => None,
     }
 }
 
-const KINDS: [&str; 21] = [
+const KINDS: [&str; 22] = [
     "script",
     "group_",
     "resource",
@@ -83,6 +86,7 @@ const KINDS: [&str; 21] = [
     "sqs_trigger",
     "email_trigger",
     "volume",
+    "mcp_toolset",
 ];
 
 /// Folders and groups are addressed by name here; a token scope names them as `f/<name>` and

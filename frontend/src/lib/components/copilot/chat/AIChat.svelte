@@ -95,6 +95,12 @@
 		aiChatDisplay?.flashComposer()
 	}
 
+	export function scrollToMessage(
+		matches: (message: import('./shared').DisplayMessage) => boolean
+	): boolean {
+		return aiChatDisplay?.scrollToMessage(matches) ?? false
+	}
+
 	export function openAssistantSettings(
 		section: import('./AssistantSettingsModal.svelte').AssistantSettingsSection,
 		root?: string

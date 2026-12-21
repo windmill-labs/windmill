@@ -92,7 +92,7 @@ fn env_signing_secret() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn instance_signing_secrets() -> Vec<String> {
+pub(crate) fn instance_signing_secrets() -> Vec<String> {
     #[cfg(feature = "oauth2")]
     {
         env_signing_secret()
@@ -248,8 +248,8 @@ pub async fn verify_slack_request(
             .then(|| seen_app_bot(team_id, api_app_id, body))
             .flatten();
         // Only a request a secret verified starts calls to Slack with a workspace's token.
-        let signed = instance_verified == Some(true)
-            || candidates.iter().any(|c| c.3 == Some(true));
+        let signed =
+            instance_verified == Some(true) || candidates.iter().any(|c| c.3 == Some(true));
         let channel = signed.then(|| request_channel(body)).flatten();
         windmill_common::slack_binding::confirm_soon(db, unconfirmed, seen, channel);
     }

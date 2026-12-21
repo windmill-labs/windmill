@@ -23,13 +23,13 @@ callers that already know which section they mean, such as the "+" menu's Manage
 <script lang="ts">
 	import {
 		BookOpen,
-		Boxes,
 		ExternalLink,
 		Paperclip,
 		Plug,
 		ScrollText,
 		ShieldCheck,
-		TriangleAlert
+		TriangleAlert,
+		Wrench
 	} from 'lucide-svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
@@ -149,7 +149,7 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	// `SidebarNavigation`'s item shape, which is what the instance and workspace settings
 	// navs are built from too.
 	let sections = $derived([
-		{ id: 'tools', label: 'Tools', icon: Boxes, count: tools.length + providerTools.length },
+		{ id: 'tools', label: 'Tools', icon: Wrench, count: tools.length + providerTools.length },
 		{ id: 'skills', label: 'Skills', icon: BookOpen, count: skillCount },
 		// Folder instructions only: the workspace's and yours are fixed rows, set or not.
 		{

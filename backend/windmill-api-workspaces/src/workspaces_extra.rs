@@ -314,6 +314,15 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    info!("Updating mcp_toolset table");
+    sqlx::query!(
+        "UPDATE mcp_toolset SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating websocket_trigger table");
     sqlx::query!(
         "UPDATE websocket_trigger SET workspace_id = $1 WHERE workspace_id = $2",
@@ -2482,6 +2491,7 @@ pub(crate) const WORKSPACE_ROWS: &[(&str, &str)] = &[
     ("mcp_oauth_refresh_token", "workspace_id"),
     ("mcp_oauth_server_code", "workspace_id"),
     ("http_trigger", "workspace_id"),
+    ("mcp_toolset", "workspace_id"),
     ("websocket_trigger", "workspace_id"),
     ("kafka_pending_commits", "workspace_id"),
     ("kafka_trigger", "workspace_id"),

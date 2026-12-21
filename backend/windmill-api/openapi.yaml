@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.914.0
+  version: 1.918.0
   title: Windmill API
 
   contact:
@@ -5478,6 +5478,10 @@ paths:
                     type: string
                     nullable: true
                     description: Masked with *** if set
+                  slack_app_token:
+                    type: string
+                    nullable: true
+                    description: The app-level token for Socket Mode, masked with *** if set
     post:
       summary: set workspace slack oauth config
       operationId: setWorkspaceSlackOauthConfig
@@ -5539,6 +5543,33 @@ paths:
               type: object
               properties:
                 slack_signing_secret:
+                  type: string
+                  nullable: true
+      responses:
+        "200":
+          description: status
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/workspaces/slack_app_token:
+    post:
+      summary: set the app-level token of the workspace's own slack app, for Socket Mode
+      operationId: setWorkspaceSlackAppToken
+      tags:
+        - workspace
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: The Slack app's app-level token (xapp-...), null or empty to remove it
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                slack_app_token:
                   type: string
                   nullable: true
       responses:
@@ -8357,7 +8388,8 @@ paths:
       description: |
         Tightening (an earlier expiration, a narrower IP list) is always allowed on a token you
         created. Widening is allowed only as far as the calling token could mint a new token
-        with the same rights, and a later expiration is capped by `max_token_expiration_days`.
+        with the same rights: a later expiration is capped by `max_token_expiration_days`, and
+        refused when it is past the calling token's own (a browser session has no such limit).
       operationId: updateTokenLimits
       tags:
         - user
@@ -17519,6 +17551,9 @@ paths:
                           type: string
                         content:
                           type: string
+                        hash:
+                          type: string
+                          description: The version a script runnable is locked to.
                         deployed_by:
                           type: string
                           description: Who deployed the version of a runnable named by path that would run.
@@ -18213,6 +18248,9 @@ paths:
                 #flow: flow/<path>
                 path:
                   type: string
+                hash:
+                  type: string
+                  description: "The version of a `script/<path>` runnable to run. Honored in preview only: a deployed app runs the version its policy pins."
                 version:
                   type: integer
                 args: {}
@@ -22473,6 +22511,66 @@ paths:
       responses:
         "201":
           description: default error handler set
+
+  /w/{workspace}/schedules/default_handlers:
+    get:
+      summary: get the default error, recovery and success handlers of new schedules
+      operationId: getDefaultScheduleHandlers
+      tags:
+        - schedule
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: default handlers, null where the workspace sets none
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: object
+                    nullable: true
+                    properties:
+                      wsErrorHandlerMuted:
+                        type: boolean
+                        nullable: true
+                      errorHandlerPath:
+                        type: string
+                      errorHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                      failedTimes:
+                        type: integer
+                        nullable: true
+                      failedExact:
+                        type: boolean
+                        nullable: true
+                  recovery:
+                    type: object
+                    nullable: true
+                    properties:
+                      recoveryHandlerPath:
+                        type: string
+                      recoveryHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                      recoveredTimes:
+                        type: integer
+                        nullable: true
+                  success:
+                    type: object
+                    nullable: true
+                    properties:
+                      successHandlerPath:
+                        type: string
+                      successHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                required:
+                  - error
+                  - recovery
+                  - success
 
   /w/{workspace}/openapi/generate:
     post:
@@ -30842,6 +30940,195 @@ paths:
                     parameters:
                       type: object
                       description: The JSON Schema of its arguments.
+                  required: [name, description, parameters]
+
+  /w/{workspace}/mcp_toolsets/list:
+    get:
+      summary: list defined MCP toolsets
+      operationId: listMcpToolsets
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: path_start
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: list of MCP toolsets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/McpToolset"
+
+  /w/{workspace}/mcp_toolsets/get/{path}:
+    get:
+      summary: get an MCP toolset
+      operationId: getMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: MCP toolset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpToolset"
+
+  /w/{workspace}/mcp_toolsets/exists/{path}:
+    get:
+      summary: check if an MCP toolset exists at path
+      operationId: existsMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: whether the toolset exists
+          content:
+            application/json:
+              schema:
+                type: boolean
+
+  /w/{workspace}/mcp_toolsets/create:
+    post:
+      summary: create an MCP toolset
+      operationId: createMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMcpToolset"
+      responses:
+        "200":
+          description: created toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/update/{path}:
+    post:
+      summary: update an MCP toolset
+      operationId: updateMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMcpToolset"
+      responses:
+        "200":
+          description: updated toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/set_enabled/{path}:
+    post:
+      summary: enable or disable an MCP toolset
+      operationId: setMcpToolsetEnabled
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled:
+                  type: boolean
+              required: [enabled]
+      responses:
+        "200":
+          description: updated toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/delete/{path}:
+    delete:
+      summary: delete an MCP toolset
+      operationId: deleteMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: deletion confirmation
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/preview_tools:
+    post:
+      summary: preview the runnable MCP tools matched by a script/flow selection
+      operationId: previewMcpToolsetTools
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scripts:
+                  type: array
+                  items:
+                    type: string
+                flows:
+                  type: array
+                  items:
+                    type: string
+              required: [scripts, flows]
+      responses:
+        "200":
+          description: resolved tools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    description:
+                      type: string
+                    parameters:
+                      type: object
                   required: [name, description, parameters]
 
   /mcp/gateway/oauth/server/client/{client_id}:
@@ -42770,6 +43057,9 @@ components:
         ai_review_prs:
           type: boolean
           description: review every pull request against the tracked branch with the workspace's AI
+        fail_ci_tests_check_without_workspace:
+          type: boolean
+          description: fail the "Windmill CI tests" check, instead of skipping it, on pull requests whose branch has no live fork or dev workspace (GitHub App repositories only)
         open_pr_error:
           type: string
           description: server-owned, last failure opening a PR for a deploy branch of this repo
@@ -43373,6 +43663,82 @@ components:
           type: object
           additionalProperties:
             type: boolean
+
+    McpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        workspace_id:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        edited_by:
+          type: string
+        email:
+          type: string
+        edited_at:
+          type: string
+          format: date-time
+        extra_perms:
+          type: object
+          additionalProperties:
+            type: boolean
+      required: [path, workspace_id, scripts, flows, enabled, edited_by, email, edited_at, extra_perms]
+
+    CreateMcpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+      required: [path, scripts, flows]
+
+    UpdateMcpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+      required: [scripts, flows, enabled]
 
     McpWorkspaceAccess:
       type: object

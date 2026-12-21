@@ -583,6 +583,46 @@ export function main() {
     Ok(())
 }
 
+/// A preview runs unbundled, so it reads `NODE_ENV` from its environment rather than from the
+/// value a deployed bundle inlines: both must follow `//prod`, `//dev` or the instance default.
+#[sqlx::test(fixtures("base"))]
+async fn test_bun_preview_node_env(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    for (header, expected) in [
+        ("", "development"),
+        ("//prod\n", "production"),
+        ("//dev\n", "development"),
+    ] {
+        let job = JobPayload::Code(RawCode {
+            hash: None,
+            content: format!("{header}export function main() {{ return process.env.NODE_ENV; }}"),
+            path: None,
+            language: ScriptLang::Bun,
+            lock: None,
+            concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
+            )
+            .into(),
+            debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: None,
+            modules: None,
+            tag: None,
+        });
+
+        let result = run_job_in_new_worker_until_complete(&db, false, job, port)
+            .await
+            .json_result()
+            .unwrap();
+
+        assert_eq!(result, serde_json::json!(expected), "{header:?}");
+    }
+    Ok(())
+}
+
 /// Regression test: a `//nobundling` script that pulls a package whose CJS
 /// internals do bare-specifier `require()` of a sibling dependency.
 ///
@@ -703,6 +743,26 @@ export function main() {
     .to_string();
 
     run_deployed_relative_imports(&db, content.clone(), ScriptLang::Bun).await?;
+    run_preview_relative_imports(&db, content, ScriptLang::Bun).await?;
+    Ok(())
+}
+
+/// A preview has no lock, so it runs unbundled and its imports go through the runtime
+/// loader, which must complete an import written without its extension.
+#[sqlx::test(fixtures("base", "relative_bun"))]
+async fn test_bun_unbundled_imports_without_extension(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let content = r#"
+import { main as test1 } from "/f/system/same_folder_script";
+import { main as test2 } from "./same_folder_script";
+import { main as test3 } from "/f/system_relative/different_folder_script";
+import { main as test4 } from "../system_relative/different_folder_script";
+
+export function main() {
+    return [test1(), test2(), test3(), test4()];
+}
+"#
+    .to_string();
+
     run_preview_relative_imports(&db, content, ScriptLang::Bun).await?;
     Ok(())
 }

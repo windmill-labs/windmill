@@ -1125,6 +1125,10 @@
 		})
 	})
 
+	// The edit route reuses its flow store across drafts, even after this builder unmounts.
+	let destroyed = false
+	onDestroy(() => (destroyed = true))
+
 	// A step whose test runs the user's draft takes the draft's inputs, so its missing-input
 	// warning matches what runs; re-read on each answer, for a draft edited elsewhere, and after
 	// the flow's state is loaded again, which takes every step's inputs from what is deployed.
@@ -1202,6 +1206,7 @@
 		flowStateStore: untrack(() => flowStateStore),
 		flowStore: untrack(() => flowStore),
 		pathStore,
+		getStoragePath: () => (destroyed ? undefined : (indicatorPath ?? initialPath)),
 		stepsInputArgs,
 		saveDraft,
 		initialPathStore,
@@ -1216,7 +1221,11 @@
 		savedOnBehalfOfEmail,
 		savedOnBehalfOfPermissionedAs,
 		opWorkspace: () => opWorkspace,
-		deployedPath: () => deployedRowPath
+		deployedPath: () => deployedRowPath,
+		canWriteFlow: () =>
+			deployedRowPath
+				? editRights.canDraftItem('flow', deployedRowPath, savedFlow?.extra_perms)
+				: editRights.roleCanDraft('flow')
 	})
 
 	// Set up NoteEditor context for note editing capabilities

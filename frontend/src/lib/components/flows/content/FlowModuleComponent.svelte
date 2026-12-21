@@ -24,6 +24,8 @@
 	import { getContext, tick, untrack } from 'svelte'
 	import type { FlowEditorContext, FlowGraphAssetContext } from '../types'
 	import FlowModuleScript from './FlowModuleScript.svelte'
+	import { hubStepDescription } from '../hubStepDescription'
+	import { useHubPicks } from '$lib/hubPicks'
 	import FlowRunSettings from './FlowRunSettings.svelte'
 	import { getFailureStepPropPicker, getStepPropPicker } from '../previousResults'
 	import { deepEqual } from 'fast-equals'
@@ -237,6 +239,18 @@
 	let editorScriptKind = $derived(preprocessorModule ? 'preprocessor' : scriptKind)
 
 	let selected = $state(untrack(() => preprocessorModule) ? 'test' : 'inputs')
+	const hubPicks = useHubPicks()
+	const hubPath = $derived(
+		flowModule.value.type === 'script' && flowModule.value.path?.startsWith('hub/')
+			? flowModule.value.path
+			: undefined
+	)
+	const hubDescription = $derived(
+		hubPath && customUi?.hub !== false ? hubStepDescription(hubPath, $hubPicks) : undefined
+	)
+	const canViewHubCode = $derived(
+		hubPath && !noEditor && customUi?.hubCode !== false && $roleCaps.code
+	)
 	let canShowChatTab = $derived(
 		!preprocessorModule &&
 			Boolean(flowStore.val.value?.chat_input_enabled) &&
@@ -293,7 +307,7 @@
 			? preprocessorModule
 				? 'cannot_test'
 				: 'inputs'
-			: selected === 'chat' && !canShowChatTab
+			: (selected === 'chat' && !canShowChatTab) || (selected === 'code' && !canViewHubCode)
 				? 'inputs'
 				: selected
 	)
@@ -930,9 +944,6 @@
 							$pathStore,
 							opWs
 						)
-						if (flowModule.value.type == 'rawscript') {
-							module.value.input_transforms = flowModule.value.input_transforms
-						}
 						flowModule = module
 						flowStateStore.val[module.id] = state
 					}}
@@ -965,6 +976,20 @@
 							moduleId={flowModule.id}
 						/>
 					</div>
+				{/if}
+
+				{#if hubDescription}
+					{#await hubDescription then description}
+						{#if description}
+							<div
+								class="shrink-0 px-4 pb-3 text-xs leading-5 text-secondary whitespace-pre-line break-words max-h-32 overflow-auto"
+							>
+								{description}
+							</div>
+						{/if}
+					{:catch}
+						<!-- The step summary remains available if the Hub is offline. -->
+					{/await}
 				{/if}
 
 				<div class="min-h-0 flex-grow" id="flow-editor-editor">
@@ -1130,7 +1155,7 @@
 								{/key}
 							{/if}
 						{:else if flowModule.value.type === 'script'}
-							{#if !noEditor && (customUi?.hubCode != false || !flowModule?.value?.path?.startsWith('hub/'))}
+							{#if !noEditor && !hubPath}
 								<div class="border-t">
 									{#if referencedScriptSettings.settings && getActiveScriptSettingsBadges(referencedScriptSettings.settings).length > 0}
 										<div class="flex flex-row items-center gap-2 px-2 pt-2 flex-wrap">
@@ -1219,7 +1244,19 @@
 												{/snippet}
 											</Tab>
 										{/if}
+										{#if canViewHubCode}
+											<Tab value="code" label="Code" />
+										{/if}
 									</Tabs>
+									{#if hubPath && canViewHubCode}
+										{#key hubPath}
+											<FlowModuleScript
+												path={hubPath}
+												bind:language={workspaceScriptLang}
+												visible={visibleSelected === 'code'}
+											/>
+										{/key}
+									{/if}
 									{#if visibleSelected === 'inputs' && (flowModule.value.type == 'rawscript' || flowModule.value.type == 'script' || flowModule.value.type == 'flow' || flowModule.value.type == 'aiagent' || flowModule.value.type == 'aidecision')}
 										<div class="flex-1 overflow-auto" id="flow-editor-step-input">
 											<!-- `sidePane` under `staticOnly`: that column only opens on a connect,
@@ -1642,11 +1679,7 @@
 						</Splitpanes>
 					{/snippet}
 
-					{#if flowModule.value.type === 'aiagent' || flowModule.value.type === 'aidecision' || (noEditor && flowModule.value.type !== 'flow')}
-						<!-- Top pane has no content to show (aiagent has no editor; rawscript/script
-						gate their content on !noEditor). Skip the Splitpanes wrapper entirely so
-						there's no orphan splitter. type === 'flow' still renders FlowPathViewer
-						even with noEditor, so it falls into the Splitpanes branch below. -->
+					{#if hubPath || flowModule.value.type === 'aiagent' || flowModule.value.type === 'aidecision' || (noEditor && flowModule.value.type !== 'flow')}
 						<div class="h-full">
 							{@render bottomPaneContent()}
 						</div>

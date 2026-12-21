@@ -6,6 +6,8 @@
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { createEventDispatcher, getContext, tick } from 'svelte'
 	import {
+		captureFlowTarget,
+		insertNewFailureModule,
 		insertNewPreprocessorModule,
 		createNewModule as createNewModuleIn,
 		insertNewModuleAtIndex as insertNewModuleAt,
@@ -122,8 +124,9 @@
 	const inSession = !!getContext('aiChatManager')
 	const stepGenOff = $derived(disableAi || (!inSession && !sessionOpen))
 
+	const editor = getContext<FlowEditorContext>('FlowEditorContext')
 	const { customUi, selectionManager, history, flowStateStore, flowStore, pathStore, opWorkspace } =
-		getContext<FlowEditorContext>('FlowEditorContext')
+		editor
 
 	let opWs = $derived(opWorkspace?.() ?? $operatingWorkspace)
 
@@ -638,14 +641,23 @@
 				}
 
 				// --- INSERT ---
+				if (detail.kind === 'failure') {
+					if (detail.agentId || !detail.script) return
+					if (!(await insertNewFailureModule(editor, undefined, detail.script, opWs))) return
+					selectionManager.selectId('failure')
+					refreshStateStore(flowStore)
+					dispatch('change')
+					return
+				}
+
 				if (detail.isPreprocessor) {
-					await insertNewPreprocessorModule(
-						flowStore,
-						flowStateStore,
+					const inserted = await insertNewPreprocessorModule(
+						editor,
 						detail.inlineScript,
 						detail.script,
 						opWs
 					)
+					if (!inserted) return
 					selectionManager.selectId('preprocessor')
 					if (detail.inlineScript?.instructions) {
 						dispatch('generateStep', {
@@ -665,9 +677,8 @@
 					return
 				}
 
-				push(history, flowStore.val)
-
 				// Regular module insert: create the module, then insert a leaf node via tree mutation
+				const isCurrent = captureFlowTarget(editor)
 				const module = await createNewModule(
 					detail.kind as InsertKind,
 					detail.script,
@@ -675,26 +686,30 @@
 					detail.inlineScript,
 					detail.agentPath
 				)
-				const index = detail.index ?? 0
+				if (!isCurrent()) return
 				const extraModules: FlowModule[] = [module]
 
 				// For trigger inserts, also create the forloop module
 				let loopModule: FlowModule | undefined
 				if (detail.kind == 'trigger') {
 					loopModule = await createNewModule('forloop')
+					if (!isCurrent()) return
 					setExpr(loopModule, `results.${module.id}`)
 					extraModules.push(loopModule)
 				}
 
+				push(history, flowStore.val)
 				proxy.applyTreeMutation(
 					(tree) => {
+						// Polling must precede every branch, regardless of which + opened the picker.
+						if (loopModule) {
+							tree.unshift(moduleToStructureNode(module), moduleToStructureNode(loopModule))
+							return
+						}
+
 						// Find target array in the snapshot
 						let targetArray: FlowStructureNode[] | undefined
-						if (
-							detail.sourceId == 'Input' ||
-							detail.targetId == 'Result' ||
-							detail.kind == 'trigger'
-						) {
+						if (detail.sourceId == 'Input' || detail.targetId == 'Result') {
 							targetArray = tree
 						}
 						dfsStructure(tree, (node, parentArray) => {
@@ -710,19 +725,13 @@
 						if (!targetArray) targetArray = tree
 
 						// Insert the structure node (correct kind for containers like branchone/branchall)
-						targetArray.splice(index, 0, moduleToStructureNode(module))
-
-						// For trigger: also insert the forloop node after it
-						if (loopModule) {
-							targetArray.splice(index + 1, 0, moduleToStructureNode(loopModule))
-						}
+						targetArray.splice(detail.index ?? 0, 0, moduleToStructureNode(module))
 					},
 					{ extraModules, displayState: groupDisplayState }
 				)
 
-				// Inserting is a deliberate "now edit this": in modal mode the new step's
-				// editor is otherwise hidden behind the graph.
-				selectionManager.selectId(module.id, { openPanel: true })
+				// Opening the code editor would cover the flow while the AI session opens.
+				selectionManager.selectId(module.id, { openPanel: !detail.inlineScript?.instructions })
 
 				if (detail.inlineScript?.instructions) {
 					dispatch('generateStep', {

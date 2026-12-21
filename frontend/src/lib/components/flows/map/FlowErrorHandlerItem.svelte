@@ -24,8 +24,8 @@
 		generateStep: { moduleId: string; instructions: string; lang: ScriptLang }
 	}>()
 
-	const { selectionManager, flowStateStore, flowStore, opWorkspace } =
-		getContext<FlowEditorContext>('FlowEditorContext')
+	const editor = getContext<FlowEditorContext>('FlowEditorContext')
+	const { selectionManager, flowStore, opWorkspace } = editor
 
 	async function insertFailureModule(
 		inlineScript?: {
@@ -35,7 +35,7 @@
 		},
 		wsScript?: { path: string; summary: string; hash: string | undefined }
 	) {
-		await insertNewFailureModule(flowStore, flowStateStore, inlineScript, wsScript, opWorkspace?.())
+		if (!(await insertNewFailureModule(editor, inlineScript, wsScript, opWorkspace?.()))) return
 
 		if (inlineScript?.instructions) {
 			dispatch('generateStep', {

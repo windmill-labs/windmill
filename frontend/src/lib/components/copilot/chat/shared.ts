@@ -1467,6 +1467,23 @@ export function deriveChatJobStatus(job: Job): ChatJobStatus {
 	return 'queued'
 }
 
+export type ChatJobsAttention = 'suspended' | 'running' | 'queued' | 'failure' | 'success'
+
+/** What a chat's jobs most need said about them, as one status: a job waiting on the user
+ * first, then one in progress, then an outcome the user has not looked at. Undefined when
+ * every job is finished and seen, or canceled. */
+export function chatJobsAttention(
+	jobs: readonly Pick<ChatJob, 'status' | 'reviewed'>[]
+): ChatJobsAttention | undefined {
+	if (jobs.some((j) => j.status === 'suspended')) return 'suspended'
+	if (jobs.some((j) => j.status === 'running')) return 'running'
+	if (jobs.some((j) => j.status === 'queued' || j.status === 'scheduled')) return 'queued'
+	const unseen = jobs.filter((j) => !j.reviewed)
+	if (unseen.some((j) => j.status === 'failure')) return 'failure'
+	if (unseen.some((j) => j.status === 'success')) return 'success'
+	return undefined
+}
+
 /** Strip the heavy fields from a fetched Job before storing it on a ChatJob (the
  * tray only needs the status-discriminant scalars JobStatusIcon reads).
  *

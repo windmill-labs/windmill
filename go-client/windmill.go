@@ -112,15 +112,8 @@ func SetVariable(path string, value string) error {
 	if err != nil {
 		return err
 	}
-	f := false
-	res, err := client.Client.UpdateVariableWithResponse(context.Background(), client.Workspace, path, &api.UpdateVariableParams{AlreadyEncrypted: &f}, api.EditVariable{Value: &value})
-	if err != nil {
-		f = true
-	}
-	if res.StatusCode()/100 != 2 {
-		f = true
-	}
-	if f {
+	res, err := client.Client.UpdateVariableWithResponse(context.Background(), client.Workspace, path, &api.UpdateVariableParams{AlreadyEncrypted: newBool(false)}, api.EditVariable{Value: &value})
+	if err != nil || res.StatusCode()/100 != 2 {
 		res, err := client.Client.CreateVariableWithResponse(context.Background(), client.Workspace, &api.CreateVariableParams{},
 			api.CreateVariableJSONRequestBody{
 				Path:  path,
