@@ -93,8 +93,15 @@ export function deepEqual<T>(a: T, b: T): boolean {
 export function getHeaders(): Record<string, string> | undefined {
   const headers = process.env["HEADERS"];
   if (headers) {
+    // Split on the first colon only: values such as URLs contain colons too.
     const parsedHeaders = Object.fromEntries(
-      headers.split(",").map((h) => h.split(":").map((s) => s.trim()))
+      headers
+        .split(",")
+        .filter((h) => h.includes(":"))
+        .map((h) => {
+          const i = h.indexOf(":");
+          return [h.slice(0, i).trim(), h.slice(i + 1).trim()];
+        })
     );
     log.debug(
       "Headers from env keys: " + JSON.stringify(Object.keys(parsedHeaders))

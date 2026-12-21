@@ -320,3 +320,59 @@ async fn test_delete_draft_only_schedule(db: Pool<Postgres>) -> anyhow::Result<(
 
     Ok(())
 }
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_default_handlers_are_read_by_workspace_members_only(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let api = format!("http://localhost:{}/api", server.addr.port());
+
+    // workspace-b: test3 is a member, test2 is not, and the superadmin (SECRET_TOKEN) is not
+    sqlx::raw_sql(
+        "INSERT INTO workspace (id, name, owner) VALUES ('workspace-b', 'workspace-b', 'test-user-3');
+         INSERT INTO workspace_settings (workspace_id) VALUES ('workspace-b');
+         INSERT INTO usr (workspace_id, email, username, is_admin, role)
+             VALUES ('workspace-b', 'test3@windmill.dev', 'test-user-3', false, 'User');",
+    )
+    .execute(&db)
+    .await?;
+
+    let resp = authed(client().post(format!("{api}/w/workspace-b/schedules/setdefaulthandler")))
+        .json(&json!({
+            "handler_type": "error",
+            "override_existing": false,
+            "path": "script/f/alerts/notify",
+            "extra_args": { "token": "s3cret" }
+        }))
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "{}", resp.text().await?);
+
+    let get = |path: &str, token: &str| {
+        client()
+            .get(format!("{api}/{path}"))
+            .bearer_auth(token)
+            .send()
+    };
+
+    let route = "w/workspace-b/schedules/default_handlers";
+    for token in ["SECRET_TOKEN", "SECRET_TOKEN_3"] {
+        let resp = get(route, token).await?;
+        assert_eq!(resp.status(), 200, "{token}");
+        let body = resp.json::<serde_json::Value>().await?;
+        assert_eq!(body["error"]["errorHandlerExtraArgs"]["token"], "s3cret");
+        assert!(body["recovery"].is_null() && body["success"].is_null());
+    }
+    let status = get(route, "SECRET_TOKEN_2").await?.status();
+    assert!(status == 401 || status == 403, "{status}");
+
+    for kind in ["error", "recovery", "success"] {
+        let setting = format!("settings/global/default_{kind}_handler_workspace-b");
+        let status = get(&setting, "SECRET_TOKEN_2").await?.status();
+        assert!(status == 401 || status == 403, "{kind}: {status}");
+        assert_eq!(get(&setting, "SECRET_TOKEN").await?.status(), 200);
+    }
+    Ok(())
+}

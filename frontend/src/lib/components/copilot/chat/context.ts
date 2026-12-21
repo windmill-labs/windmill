@@ -1,8 +1,5 @@
 import {
 	Code,
-	Database,
-	TriangleAlert,
-	Diff,
 	FileText,
 	Code2,
 	LayoutDashboard,
@@ -14,16 +11,10 @@ import {
 import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 import type { ScriptLang } from '$lib/gen/types.gen'
 import type { AppIcon } from '$lib/components/apps/appIcon'
-import { type DBSchema } from '$lib/stores'
-import { type Change } from 'diff'
 import type { DrillLeaf, DrillNode } from '$lib/components/drillPicker'
 import { dirKey } from '$lib/components/workspacePicker'
 
 export const ContextIconMap = {
-	code: Code,
-	error: TriangleAlert,
-	db: Database,
-	diff: Diff,
 	code_piece: Code,
 	app_dom_selector: MousePointer2,
 	workspace_script: Code2,
@@ -34,34 +25,7 @@ export const ContextIconMap = {
 	workspace_run: Play,
 	// Fallback — the badge renders attached_file with the per-extension file icon.
 	attached_file: FileText
-	// flow_module type is handled with FlowModuleIcon
-}
-
-export interface CodeElement {
-	type: 'code'
-	content: string
-	title: string
-	lang: ScriptLang | 'bunnative'
-}
-
-interface ErrorElement {
-	type: 'error'
-	content: string
-	title: 'error'
-}
-
-interface DBElement {
-	type: 'db'
-	schema?: DBSchema
-	title: string
-}
-
-interface DiffElement {
-	type: 'diff'
-	content: string
-	title: string
-	diff: Change[]
-	lang: ScriptLang | 'bunnative'
+	// flow_module_code_piece is handled with FlowModuleIcon
 }
 
 /** The workspace item whose code an editor edits. */
@@ -84,10 +48,9 @@ export interface CodePieceElement {
 	source?: CodeSource
 }
 
-export interface FlowModuleElement {
-	type: 'flow_module'
+export interface FlowModuleCodePieceElement extends Omit<CodePieceElement, 'type'> {
+	type: 'flow_module_code_piece'
 	id: string
-	title: string
 	// mimics the FlowModule type, with only the fields we need
 	value: {
 		language?: ScriptLang | 'bunnative'
@@ -95,12 +58,6 @@ export interface FlowModuleElement {
 		content?: string
 		type: string
 	}
-}
-
-export interface FlowModuleCodePieceElement extends Omit<CodePieceElement, 'type'> {
-	type: 'flow_module_code_piece'
-	id: string
-	value: FlowModuleElement['value']
 }
 
 /** Code selected in an editor and attached to a session's message. */
@@ -311,12 +268,7 @@ export function createAttachedFileContextElement(
 }
 
 export type ContextElement = (
-	| CodeElement
-	| ErrorElement
-	| DBElement
-	| DiffElement
 	| CodePieceElement
-	| FlowModuleElement
 	| FlowModuleCodePieceElement
 	| AppDomSelectorElement
 	| WorkspaceScriptElement
@@ -344,9 +296,7 @@ export function contextElementKey(c: ContextElement): string {
 	return c.type === 'app_dom_selector' ? `dom:${c.appPath}:${c.selector}` : `${c.type}:${c.title}`
 }
 
-/** An `@`-mentioned workspace item, attached to one message the way a DOM pick
- * is. Membership only: this does not gate on mode, so every caller must. Outside
- * GLOBAL these stay selected as chips the user removes by hand. */
+/** An `@`-mentioned workspace item, attached to one message the way a DOM pick is. */
 export type MentionContext = Extract<
 	ContextElement,
 	{

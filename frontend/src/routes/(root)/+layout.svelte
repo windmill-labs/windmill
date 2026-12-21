@@ -12,7 +12,7 @@
 		usersWorkspaceStore,
 		workspaceStore
 	} from '$lib/stores'
-	import { getUserExt } from '$lib/user'
+	import { getUserExt, recheckUserExt } from '$lib/user'
 	import { sendUserToast } from '$lib/toast'
 	import { loginErrorDetail, TOTP_SETUP_REQUIRED } from '$lib/loginError'
 	import { USER_SETTINGS_HASH } from '$lib/components/sidebar/settings'
@@ -325,11 +325,19 @@
 					const user = $userStore
 
 					if (workspace && user) {
-						const newUser = await getUserExt(workspace)
+						const recheck = await recheckUserExt(workspace)
+						const newUser = recheck.kind === 'user' ? recheck.user : undefined
 						// Refreshes the workspace that was active when the tick started; a
 						// switch mid-flight makes this answer describe the one we left.
 						if ($workspaceStore !== workspace) {
 							console.debug('workspace changed during user refresh, dropping')
+						} else if (recheck.kind === 'signed_out') {
+							const url = page.url
+							if (url.pathname != '/user/logout') {
+								await logoutWithRedirect(url.href.replace(url.origin, ''))
+							}
+						} else if (recheck.kind === 'failed') {
+							console.warn('Could not refresh user, keeping the current one')
 						} else if (!deepEqual(newUser, $userStore)) {
 							userStore.set(newUser)
 							console.info('refreshed user')

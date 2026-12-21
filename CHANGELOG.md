@@ -1,5 +1,149 @@
 # Changelog
 
+## [1.918.0](https://github.com/windmill-labs/windmill/compare/v1.917.0...v1.918.0) (2026-12-21)
+
+
+### Features
+
+* make integrations easier to find in the flow step picker ([#13289](https://github.com/windmill-labs/windmill/issues/13289)) ([4dc8ca0](https://github.com/windmill-labs/windmill/commit/4dc8ca0517b5d4179a67e63ffb2ad36a69e79885))
+* Slack Socket Mode for instances Slack cannot reach ([#13353](https://github.com/windmill-labs/windmill/issues/13353)) ([ed7e7c5](https://github.com/windmill-labs/windmill/commit/ed7e7c50fe74d0e1ae3c4d542522c125b4603e8d))
+
+
+### Bug Fixes
+
+* apply token path scope when toggling the error handler ([#13364](https://github.com/windmill-labs/windmill/issues/13364)) ([05eca87](https://github.com/windmill-labs/windmill/commit/05eca878d4fdf94f7a6fb9abde61f2517e386556))
+* check named scripts against their live version ([#13367](https://github.com/windmill-labs/windmill/issues/13367)) ([b555fab](https://github.com/windmill-labs/windmill/commit/b555fab70c961b7da4557d6c1626ac73ae7a8606))
+* **cli:** keep colons in HEADERS env var values ([#13345](https://github.com/windmill-labs/windmill/issues/13345)) ([ae8da34](https://github.com/windmill-labs/windmill/commit/ae8da349d200bb5c976fa7570f0ee32206a0185e))
+* **cli:** validate amqp and azure trigger files ([#13341](https://github.com/windmill-labs/windmill/issues/13341)) ([486e96c](https://github.com/windmill-labs/windmill/commit/486e96c7974e877565d398214e7fc09f9902a81c))
+* commit typed text that matches a select option when focus leaves ([#13357](https://github.com/windmill-labs/windmill/issues/13357)) ([0aa32ac](https://github.com/windmill-labs/windmill/commit/0aa32acfcc1f53db40728223434faf46bc54e150))
+* **go-client:** avoid nil dereference in SetVariable when update fails ([#13344](https://github.com/windmill-labs/windmill/issues/13344)) ([b1c8bdf](https://github.com/windmill-labs/windmill/commit/b1c8bdf020e42bcfd82177c2b1de4e2947264bfa))
+* hold token expiration edits to the calling token's own expiry ([#13360](https://github.com/windmill-labs/windmill/issues/13360)) ([2755b5e](https://github.com/windmill-labs/windmill/commit/2755b5ea0200f395b22b3cba5bcb5a4c5496aea8))
+* keep the loaded user when a background user refresh fails transiently ([#13352](https://github.com/windmill-labs/windmill/issues/13352)) ([6e9b945](https://github.com/windmill-labs/windmill/commit/6e9b945d1aaf654ff81ce45caecddf87fe989a2e))
+* keep the proxy route literal in remote deploy requests ([#13368](https://github.com/windmill-labs/windmill/issues/13368)) ([949ebc5](https://github.com/windmill-labs/windmill/commit/949ebc511e423f20015ef82f150d82411d395506))
+* **powershell-client:** repair GetIdToken request and default job timeout ([#13342](https://github.com/windmill-labs/windmill/issues/13342)) ([a14f8bd](https://github.com/windmill-labs/windmill/commit/a14f8bd4d2b31e6abff0019f54b48c0ae1e701d3))
+* read default schedule handlers through a workspace route ([#13362](https://github.com/windmill-labs/windmill/issues/13362)) ([7702925](https://github.com/windmill-labs/windmill/commit/770292543a59bb83f9b986024cc0489ccf95d847))
+* require aud on external MCP tokens when an audience is set ([#13361](https://github.com/windmill-labs/windmill/issues/13361)) ([bcfef6d](https://github.com/windmill-labs/windmill/commit/bcfef6ddc29ac7e26e491a8a6a6742bcb05c9565))
+* retry SAML metadata URL in the background ([#13372](https://github.com/windmill-labs/windmill/issues/13372)) ([b98099d](https://github.com/windmill-labs/windmill/commit/b98099d1968028987a49efcb917e24556998bc76))
+* tie asset materialization state to the script that records it ([#13363](https://github.com/windmill-labs/windmill/issues/13363)) ([c195001](https://github.com/windmill-labs/windmill/commit/c1950012bf22c29408e5ad11cb754ea82bffdafa))
+* **wm-ts-nav:** key the index by full-precision mtime ([#13340](https://github.com/windmill-labs/windmill/issues/13340)) ([9017ca4](https://github.com/windmill-labs/windmill/commit/9017ca4e7483979798125c50c0796039443756e9))
+
+## [1.917.0](https://github.com/windmill-labs/windmill/compare/v1.916.0...v1.917.0) (2026-12-19)
+
+
+### Features
+
+* add a bun production mode behind an instance setting, //prod and //dev ([#13336](https://github.com/windmill-labs/windmill/issues/13336)) ([d382703](https://github.com/windmill-labs/windmill/commit/d382703a129138a342a543cfc95f37e374006ab6))
+* run bun scripts compiled ahead of time with //aot ([#13331](https://github.com/windmill-labs/windmill/issues/13331)) ([74a39c9](https://github.com/windmill-labs/windmill/commit/74a39c9364c6db2d7e2af831f09461aff7d2057e))
+
+
+### Bug Fixes
+
+* back-compat for agent workers registered before suffix normalization ([#13338](https://github.com/windmill-labs/windmill/issues/13338)) ([7459aa3](https://github.com/windmill-labs/windmill/commit/7459aa399b11027d5f4db97a175dc5433944f6fe))
+
+## [1.916.0](https://github.com/windmill-labs/windmill/compare/v1.915.1...v1.916.0) (2026-12-19)
+
+
+### Features
+
+* upgrade bun to 1.5.0 ([#13335](https://github.com/windmill-labs/windmill/issues/13335)) ([53327d3](https://github.com/windmill-labs/windmill/commit/53327d3ed19f45341c45f0a66c5d8ccb2707e6a7))
+
+## [1.915.1](https://github.com/windmill-labs/windmill/compare/v1.915.0...v1.915.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* consistent response for unknown workspaces on public app routes ([#13328](https://github.com/windmill-labs/windmill/issues/13328)) ([b387e16](https://github.com/windmill-labs/windmill/commit/b387e16f1dcb0bc3883074fe0ef72b7d517b32ee))
+* rate limit sign-in endpoints and stop reset leaking accounts ([#13333](https://github.com/windmill-labs/windmill/issues/13333)) ([7ac07c7](https://github.com/windmill-labs/windmill/commit/7ac07c7d4f1ebd656efaedc4e2284693dc24526e))
+
+## [1.915.0](https://github.com/windmill-labs/windmill/compare/v1.914.0...v1.915.0) (2026-12-18)
+
+
+### Features
+
+* add a session panel and pinned messages to AI sessions ([#13287](https://github.com/windmill-labs/windmill/issues/13287)) ([704750b](https://github.com/windmill-labs/windmill/commit/704750bca2073f673a0e1d3b7a1d15e3f1c6f189))
+* add defined mcp servers under triggers ([#13206](https://github.com/windmill-labs/windmill/issues/13206)) ([ce211fb](https://github.com/windmill-labs/windmill/commit/ce211fbac9633551ab1bd268257735010edb2ea1))
+* fill a wm_event_meta argument from every trigger kind ([#13299](https://github.com/windmill-labs/windmill/issues/13299)) ([abe733a](https://github.com/windmill-labs/windmill/commit/abe733a7ff1fc1273e95762db21b6581dcc83ac5))
+* let a script take an AI provider as an input ([#13223](https://github.com/windmill-labs/windmill/issues/13223)) ([858bb2d](https://github.com/windmill-labs/windmill/commit/858bb2d6739865988791f629df627b8cef371291))
+* let draft-aware test runs use the caller's linked agent drafts ([#13308](https://github.com/windmill-labs/windmill/issues/13308)) ([2b5d536](https://github.com/windmill-labs/windmill/commit/2b5d5364aa803cc00c1fda787287ef4654b0d705))
+* let test runs use the caller's own script drafts ([#13296](https://github.com/windmill-labs/windmill/issues/13296)) ([82a43a6](https://github.com/windmill-labs/windmill/commit/82a43a695885149292f6879376891a6848b9b77b))
+* lock a raw app's script runnable to a version ([#13286](https://github.com/windmill-labs/windmill/issues/13286)) ([7958307](https://github.com/windmill-labs/windmill/commit/7958307d8a56765218b2c7d5eaa2b9e94c3e1328))
+* option to fail the CI tests check without a workspace ([#13324](https://github.com/windmill-labs/windmill/issues/13324)) ([a0d158f](https://github.com/windmill-labs/windmill/commit/a0d158f7f9724a2b36a09b44108cbd3a82adc700))
+* run local AI agent files in wmill flow preview ([#13318](https://github.com/windmill-labs/windmill/issues/13318)) ([30cd72e](https://github.com/windmill-labs/windmill/commit/30cd72ea630334b0a6f986b410f030e1f288b7e5))
+
+
+### Bug Fixes
+
+* accept the element picks the app preview actually sends ([#13321](https://github.com/windmill-labs/windmill/issues/13321)) ([69c217d](https://github.com/windmill-labs/windmill/commit/69c217d6e3f33e2601d17e18f2f27fd57abd93bf))
+* keep the pinned session message above result card tabs ([#13293](https://github.com/windmill-labs/windmill/issues/13293)) ([1902c19](https://github.com/windmill-labs/windmill/commit/1902c190921b933e07e08d306d2c528c7312b152))
+* load sandboxed low-code apps behind cookie-authenticated proxies ([#13327](https://github.com/windmill-labs/windmill/issues/13327)) ([e4212b3](https://github.com/windmill-labs/windmill/commit/e4212b385fa6201b8652245177b31023fdbc31fe))
+* update references when renaming an app component ([#13290](https://github.com/windmill-labs/windmill/issues/13290)) ([9dddd9d](https://github.com/windmill-labs/windmill/commit/9dddd9da4ce7bfbb410a466ce906dbf649c0c4c1))
+
+## [1.914.0](https://github.com/windmill-labs/windmill/compare/v1.913.1...v1.914.0) (2026-12-18)
+
+
+### Features
+
+* short grace period before an offline license over its CU cap stops jobs ([#13312](https://github.com/windmill-labs/windmill/issues/13312)) ([7f1b6c1](https://github.com/windmill-labs/windmill/commit/7f1b6c1993694966c1b7be6750c3350a4cf788c5))
+
+
+### Bug Fixes
+
+* **client:** read the parameter name of a bare arrow in getParamNames ([#13313](https://github.com/windmill-labs/windmill/issues/13313)) ([e0fce10](https://github.com/windmill-labs/windmill/commit/e0fce10ca81e38664aac3834858d0763939e9beb))
+* enforce the code capability for loading secret values ([#13311](https://github.com/windmill-labs/windmill/issues/13311)) ([f35de7d](https://github.com/windmill-labs/windmill/commit/f35de7d02c1b0a031b432a3f675ab45363ce78cf))
+* pass an R package's dependency libraries to its install through the environment ([#13315](https://github.com/windmill-labs/windmill/issues/13315)) ([5fdfaad](https://github.com/windmill-labs/windmill/commit/5fdfaada0fbb11d55ffe7c4bbff4cefbc8d9d3b2))
+
+## [1.913.1](https://github.com/windmill-labs/windmill/compare/v1.913.0...v1.913.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* let health checks and the debug public keys through the instance IP allowlist ([#13306](https://github.com/windmill-labs/windmill/issues/13306)) ([64119d2](https://github.com/windmill-labs/windmill/commit/64119d23a5a185e3e6fd28fcc5959dea973cff54))
+
+## [1.913.0](https://github.com/windmill-labs/windmill/compare/v1.912.0...v1.913.0) (2026-12-17)
+
+
+### Features
+
+* open the app details page after deploy, with a stay-here option ([#13056](https://github.com/windmill-labs/windmill/issues/13056)) ([b9bdbe0](https://github.com/windmill-labs/windmill/commit/b9bdbe0d411da12f8e6b695486cc7f8708c9246c))
+* query S3 table files from the AI session ([#12762](https://github.com/windmill-labs/windmill/issues/12762)) ([3ab482e](https://github.com/windmill-labs/windmill/commit/3ab482e48fc5dc7a9460de001bfbd3fbb9cf8b1e))
+
+
+### Bug Fixes
+
+* **apps:** refresh the submit form when a runnable input changes kind ([#13184](https://github.com/windmill-labs/windmill/issues/13184)) ([a7fbbea](https://github.com/windmill-labs/windmill/commit/a7fbbea9f9770096f61cebca0269bb82f0527e96))
+
+## [1.912.0](https://github.com/windmill-labs/windmill/compare/v1.911.0...v1.912.0) (2026-12-17)
+
+
+### Features
+
+* ask a viewer once per version before a viewer-mode app runs as them ([#13270](https://github.com/windmill-labs/windmill/issues/13270)) ([b51ae48](https://github.com/windmill-labs/windmill/commit/b51ae4845ef6cf8d4e943137f1619c9f2f873f24))
+* let workspace admins and wm_macros members publish DuckDB macros ([#13265](https://github.com/windmill-labs/windmill/issues/13265)) ([236ea4c](https://github.com/windmill-labs/windmill/commit/236ea4c0ae367a02d6bcd6d2932e8a817c32280a))
+* Microsoft login names its Entra tenants ([#13269](https://github.com/windmill-labs/windmill/issues/13269)) ([90d3265](https://github.com/windmill-labs/windmill/commit/90d32652723d69b6bd51fa628d167d085247eed4))
+* new apps run isolated ([#13262](https://github.com/windmill-labs/windmill/issues/13262)) ([87ea3fd](https://github.com/windmill-labs/windmill/commit/87ea3fde218aaa4b2ca80a2e07b6ed375c68da0d))
+* serve static website routes in a sandbox by default ([#13271](https://github.com/windmill-labs/windmill/issues/13271)) ([adefb14](https://github.com/windmill-labs/windmill/commit/adefb14bc64a0a1b29866d455e3432d7394f7cdf))
+* show pending diff counts in flow and script editors ([#13285](https://github.com/windmill-labs/windmill/issues/13285)) ([a9f293c](https://github.com/windmill-labs/windmill/commit/a9f293c3c31cb8f2e4704102f39cbc8e659c481e))
+
+
+### Bug Fixes
+
+* apply the superadmin tag exemption only to a superadmin acting directly ([#13272](https://github.com/windmill-labs/windmill/issues/13272)) ([9e9859e](https://github.com/windmill-labs/windmill/commit/9e9859e51ba4ea35b30da300cf2ba32dc79c8338))
+* apply the workspace tag rule to every job a member's runnable causes ([#13292](https://github.com/windmill-labs/windmill/issues/13292)) ([656429c](https://github.com/windmill-labs/windmill/commit/656429ccca2bcc28df4159b8aa44dfc118ade2d9))
+* ask in the low-code editor and credit job-deployed app versions to no one ([#13259](https://github.com/windmill-labs/windmill/issues/13259)) ([6b8dde6](https://github.com/windmill-labs/windmill/commit/6b8dde6a6bf4da4a7246c24a58c2247bd5fedc98))
+* check the run holding a flow node before serving its result ([#13264](https://github.com/windmill-labs/windmill/issues/13264)) ([d2b7abf](https://github.com/windmill-labs/windmill/commit/d2b7abf72be4f32378bfe7df1e464f10775a0b56))
+* check the runnables a trigger or eval run names as a flow save does ([#13260](https://github.com/windmill-labs/windmill/issues/13260)) ([d300af2](https://github.com/windmill-labs/windmill/commit/d300af234e7d3a32c5ba23ab80638fbf29238a71))
+* give the public and custom links of apps in the MCP and AI chat ([#13281](https://github.com/windmill-labs/windmill/issues/13281)) ([2689dd0](https://github.com/windmill-labs/windmill/commit/2689dd000761ba16a7b2560134a2e3e9957b6285))
+* ignore version_id and archived in value diffs ([#13219](https://github.com/windmill-labs/windmill/issues/13219)) ([5862170](https://github.com/windmill-labs/windmill/commit/5862170dcc84cd29c6f585a0741af21665ab89cc))
+* keep all weekdays when converting a schedule to cron v2 ([#13297](https://github.com/windmill-labs/windmill/issues/13297)) ([2f3698d](https://github.com/windmill-labs/windmill/commit/2f3698d5ca03c65f71a75037728fa75cb84f841f))
+* keep product resource types and own-run reads for run-scoped steps ([#13268](https://github.com/windmill-labs/windmill/issues/13268)) ([4f46760](https://github.com/windmill-labs/windmill/commit/4f46760652623eabd0b8544edf809a16c3a6c587))
+* let managed ducklake maintenance schedules keep their duckdb tag ([#13263](https://github.com/windmill-labs/windmill/issues/13263)) ([d32c8ed](https://github.com/windmill-labs/windmill/commit/d32c8ed4fba9b5774a41144a86534afe644be43d))
+* move flow sharing to the editor menu after deployment ([#13284](https://github.com/windmill-labs/windmill/issues/13284)) ([0978fc6](https://github.com/windmill-labs/windmill/commit/0978fc6008ee771909801d324188e6b92025a63b))
+* rewrite skip if and stop early when a flow step is renamed ([#13278](https://github.com/windmill-labs/windmill/issues/13278)) ([8cc6e99](https://github.com/windmill-labs/windmill/commit/8cc6e991a0af8a9ed5ca80e4a1a894909f4bd639))
+* route Slack requests only to connections Slack names an app for ([#13273](https://github.com/windmill-labs/windmill/issues/13273)) ([7f7b3c5](https://github.com/windmill-labs/windmill/commit/7f7b3c5880003b81b0dc1e0320189223f6276c98))
+* share parser processes by account and time, bound child output lines ([#13275](https://github.com/windmill-labs/windmill/issues/13275)) ([2b0a535](https://github.com/windmill-labs/windmill/commit/2b0a535f6d9807936b231e280b3322aea68ac4bf))
+* state the app sandbox setting and apply the isolation rule everywhere ([#13267](https://github.com/windmill-labs/windmill/issues/13267)) ([0ca6d98](https://github.com/windmill-labs/windmill/commit/0ca6d986d0aec1054fa117702cea7dc229e211f6))
+* take instance-level rights from the account, not the token's admin claim ([#13274](https://github.com/windmill-labs/windmill/issues/13274)) ([2d9e325](https://github.com/windmill-labs/windmill/commit/2d9e3254d7e4d1c45a04e44b1448496abbd7f8a6))
+
 ## [1.911.0](https://github.com/windmill-labs/windmill/compare/v1.910.1...v1.911.0) (2026-12-16)
 
 

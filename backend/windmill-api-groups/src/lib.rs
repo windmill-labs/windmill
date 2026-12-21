@@ -60,6 +60,7 @@ pub const NAME_LEFTOVER_PATH_TABLES: &[&str] = &[
     "email_trigger",
     "capture_config",
     "capture",
+    "mcp_toolset",
 ];
 
 /// Tables with an `extra_perms` column, whose keys name `g/<group>` principals.
@@ -86,6 +87,7 @@ pub const NAME_LEFTOVER_EXTRA_PERMS_TABLES: &[&str] = &[
     "gcp_trigger",
     "azure_trigger",
     "email_trigger",
+    "mcp_toolset",
 ];
 
 /// History is left out: no index serves a prefix match on its path, and `trigger_history` is

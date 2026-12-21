@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE materialized_partition\n            SET script_path = $3::text || substr(script_path, length($2) + 1)\n          WHERE workspace_id = $1 AND starts_with(script_path, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c537b4711149f620cc43892d27ba199e30bc47197246f45c8ba45e58bad92d58"
+}

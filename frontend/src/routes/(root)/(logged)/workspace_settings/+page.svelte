@@ -127,6 +127,10 @@
 	import { workspaceIsFork } from '$lib/utils/workspaceHierarchy'
 	import CollapseLink from '$lib/components/CollapseLink.svelte'
 	import SlackAppSetup from '$lib/components/common/slack/SlackAppSetup.svelte'
+	import {
+		SLACK_SOCKET_MODE_LABEL,
+		SLACK_SOCKET_MODE_TOOLTIP
+	} from '$lib/components/common/slack/slackAppManifest'
 	import { validateWebhookUrl, validateEncryptionKey } from '$lib/validators/workspaceSettings'
 	import DataTableSettings, {
 		convertDataTableSettingsFromBackend,
@@ -145,6 +149,7 @@
 	let teamsScriptPath: string = $state('')
 	let slack_team_name: string | undefined = $state()
 	let slack_connection_notice: string | undefined = $state()
+	let slack_connection_kind: string | undefined = $state()
 	let teams_team_id: string | undefined = $state()
 	let teams_team_name: string | undefined = $state()
 
@@ -220,6 +225,11 @@
 	// app the workspace connects through.
 	let slackSigningSecret: string = $state('')
 	let slackSigningSecretSet: boolean = $state(false)
+	let slackAppToken: string = $state('')
+	let slackAppTokenSet: boolean = $state(false)
+	// Socket Mode is on while an app-level token is saved, or once switched on during setup.
+	let slackSocketModeChoice: boolean | undefined = $state(undefined)
+	let slackSocketMode = $derived(slackSocketModeChoice ?? slackAppTokenSet)
 	const slackAgentsStatus = resource(
 		() => (slackAgents ? $workspaceStore : undefined),
 		async (workspace) =>
@@ -881,6 +891,7 @@
 			])
 		slack_team_name = settings.slack_name
 		slack_connection_notice = settings.slack_connection_notice
+		slack_connection_kind = settings.slack_connection_kind
 		teams_team_id = settings.teams_team_id
 		teams_team_name = settings.teams_team_name
 		const commandScript = settings.teams_command_script || settings.slack_command_script
@@ -1032,6 +1043,7 @@
 			slackOAuthClientSecret = config.slack_oauth_client_secret || ''
 			slackOAuthConfigLoaded = !!config.slack_oauth_client_id
 			slackSigningSecretSet = !!config.slack_signing_secret
+			slackAppTokenSet = !!config.slack_app_token
 		} catch (e) {
 			console.error('Failed to load Slack OAuth config:', e)
 		}
@@ -1045,6 +1057,8 @@
 			oauths = {}
 		}
 	}
+
+	let confirmSlackAppDelete = $state(false)
 
 	async function saveAndConnectSlack(): Promise<void> {
 		if (!$workspaceStore) return
@@ -1082,9 +1096,17 @@
 		}
 	}
 
-	async function saveSlackSigningSecret(): Promise<void> {
+	let confirmSigningSecretRemoval = $state(false)
+	const secretRemovalDisconnects = $derived(slack_connection_kind === 'own')
+
+	async function saveSlackSigningSecret(confirmed = false): Promise<void> {
 		if (!$workspaceStore) return
 		const secret = slackSigningSecret.trim() || null
+		if (!secret && secretRemovalDisconnects && !confirmed) {
+			confirmSigningSecretRemoval = true
+			return
+		}
+		confirmSigningSecretRemoval = false
 		try {
 			await WorkspaceService.setWorkspaceSlackSigningSecret({
 				workspace: $workspaceStore,
@@ -1092,6 +1114,9 @@
 			})
 			slackSigningSecret = ''
 			slackSigningSecretSet = !!secret
+			if (!secret && secretRemovalDisconnects) {
+				await loadSettings()
+			}
 			sendUserToast(secret ? 'Signing secret saved' : 'Signing secret removed')
 		} catch (e) {
 			sendUserToast('Failed to save the signing secret', true)
@@ -1099,8 +1124,38 @@
 		}
 	}
 
-	async function deleteSlackOAuthConfig(): Promise<void> {
+	async function saveSlackAppToken(): Promise<void> {
 		if (!$workspaceStore) return
+		const token = slackAppToken.trim() || null
+		try {
+			await WorkspaceService.setWorkspaceSlackAppToken({
+				workspace: $workspaceStore,
+				requestBody: { slack_app_token: token }
+			})
+			slackAppToken = ''
+			slackAppTokenSet = !!token
+			sendUserToast(token ? 'App-level token saved' : 'App-level token removed')
+		} catch (e) {
+			sendUserToast(`Failed to save the app-level token: ${e.body ?? e}`, true)
+			console.error(e)
+		}
+	}
+
+	async function setSlackSocketMode(on: boolean): Promise<void> {
+		slackSocketModeChoice = on
+		slackAppToken = ''
+		if (!on && slackAppTokenSet) {
+			await saveSlackAppToken()
+		}
+	}
+
+	async function deleteSlackOAuthConfig(confirmed = false): Promise<void> {
+		if (!$workspaceStore) return
+		if (!confirmed) {
+			confirmSlackAppDelete = true
+			return
+		}
+		confirmSlackAppDelete = false
 
 		try {
 			// Delete workspace OAuth config
@@ -1117,6 +1172,8 @@
 			slackOAuthClientSecret = ''
 			slackOAuthConfigLoaded = false
 			slackSigningSecretSet = false
+			slackAppTokenSet = false
+			slackSocketModeChoice = undefined
 			await loadSettings()
 			sendUserToast('Workspace Slack app deleted')
 		} catch (e) {
@@ -1669,9 +1726,11 @@
 		}))
 	)
 	const visibleSections = $derived(sectionGroups.flatMap((g) => g.items))
-	const searchableItems = $derived(buildWorkspaceSearchableItems(sectionGroups, {
+	const searchableItems = $derived(
+		buildWorkspaceSearchableItems(sectionGroups, {
 			eeFork: showDeployToTab && !!$enterpriseLicense
-		}))
+		})
+	)
 	let scrollTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlightTimeout: ReturnType<typeof setTimeout> | undefined
 	let highlighted: Element | undefined
@@ -1968,7 +2027,7 @@
 									{#if slack_connection_notice}
 										<Alert
 											type="warning"
-											title="Slack needs to be reconnected"
+											title="Slack needs attention"
 											class="mb-4"
 											actions={[
 												{
@@ -2079,7 +2138,7 @@
 														<Button
 															unifiedSize="md"
 															variant="default"
-															onclick={saveSlackSigningSecret}
+															onclick={() => saveSlackSigningSecret()}
 															disabled={!slackSigningSecret.trim() && !slackSigningSecretSet}
 														>
 															{slackSigningSecret.trim() || !slackSigningSecretSet
@@ -2092,6 +2151,46 @@
 														agents; recommended for <code>/windmill</code> commands.</div
 													>
 												</div>
+												{#if !isCloudHosted()}
+													<div class="flex flex-col gap-1">
+														<Toggle
+															bind:checked={() => slackSocketMode, setSlackSocketMode}
+															size="xs"
+															eeOnly
+															disabled={!$enterpriseLicense && !slackSocketMode}
+															options={{
+																right: SLACK_SOCKET_MODE_LABEL,
+																rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
+															}}
+														/>
+														{#if slackSocketMode}
+															<div class="text-xs text-primary font-normal">App-level token</div>
+															<div class="flex gap-2">
+																<TextInput
+																	inputProps={{
+																		type: 'password',
+																		placeholder: slackAppTokenSet
+																			? '••••••••••••••••••••••••••••••••'
+																			: 'xapp-...'
+																	}}
+																	bind:value={slackAppToken}
+																/>
+																<Button
+																	unifiedSize="md"
+																	variant="default"
+																	onclick={() => saveSlackAppToken()}
+																	disabled={!slackAppToken.trim()}
+																>
+																	Save
+																</Button>
+															</div>
+															<div class="text-2xs text-hint"
+																>Generated under Basic Information in the Slack app's settings, with
+																the <code>connections:write</code> scope.</div
+															>
+														{/if}
+													</div>
+												{/if}
 											{:else if slackAppType === 'workspace'}
 												<div class="flex flex-col gap-6">
 													<label class="flex flex-col gap-1">
@@ -2131,8 +2230,21 @@
 														>
 													</label>
 
+													{#if !isCloudHosted()}
+														<Toggle
+															bind:checked={() => slackSocketMode, setSlackSocketMode}
+															size="xs"
+															eeOnly
+															disabled={!$enterpriseLicense && !slackSocketMode}
+															options={{
+																right: SLACK_SOCKET_MODE_LABEL,
+																rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
+															}}
+														/>
+													{/if}
+
 													<CollapseLink text="Instructions">
-														<SlackAppSetup />
+														<SlackAppSetup socketMode={slackSocketMode} />
 													</CollapseLink>
 
 													<div class="pt-2">
@@ -2160,7 +2272,10 @@
 										{/snippet}
 									</ConnectionSection>
 									{#if slack_team_name && slackBotTokenReaders.current?.length}
-										<Alert type="warning" title="The Slack bot token is shared beyond Windmill's own groups">
+										<Alert
+											type="warning"
+											title="The Slack bot token is shared beyond Windmill's own groups"
+										>
 											The <a href="/folders#f/slack_bot">slack_bot</a> folder, which holds this
 											workspace's Slack bot token, is also shared with
 											{slackBotTokenReaders.current.join(', ')}. Remove them from the folder unless
@@ -3021,6 +3136,38 @@ export async function main(
 	triggerOnSearchParamsChange={true}
 	tabMode={true}
 />
+
+<ConfirmationModal
+	open={confirmSigningSecretRemoval}
+	title="Remove the signing secret"
+	confirmationText="Remove and disconnect"
+	onConfirmed={() => saveSlackSigningSecret(true)}
+	onCanceled={() => {
+		confirmSigningSecretRemoval = false
+	}}
+>
+	<span>
+		Slack is connected to {slack_team_name} through this workspace's Slack app, and that connection needs
+		the app's signing secret. Removing it disconnects Slack. You can connect again afterwards.
+	</span>
+</ConfirmationModal>
+
+<ConfirmationModal
+	open={confirmSlackAppDelete}
+	title="Delete the workspace's Slack app"
+	confirmationText="Delete and disconnect"
+	onConfirmed={() => deleteSlackOAuthConfig(true)}
+	onCanceled={() => {
+		confirmSlackAppDelete = false
+	}}
+>
+	<span>
+		This deletes this workspace's Slack app settings and disconnects Slack{slack_team_name
+			? ` from ${slack_team_name}`
+			: ''}: its command script, Slack bot token and agent channels are removed. You can connect
+		again afterwards.
+	</span>
+</ConfirmationModal>
 
 <ConfirmationModal
 	open={yamlConfirm !== undefined}

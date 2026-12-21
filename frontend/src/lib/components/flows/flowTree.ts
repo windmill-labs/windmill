@@ -430,33 +430,3 @@ export function getModuleArrayContainer(
 		modules: match.container
 	}
 }
-
-export function removeFlowModule(flow: FlowModuleTree, moduleId: string): FlowModule | null {
-	if (flow.preprocessor_module?.id === moduleId) {
-		const removed = flow.preprocessor_module
-		flow.preprocessor_module = undefined
-		return removed
-	}
-
-	if (flow.failure_module?.id === moduleId) {
-		const removed = flow.failure_module
-		flow.failure_module = undefined
-		return removed
-	}
-
-	const match = findFlowNode(flow, moduleId)
-	if (!match || !('container' in match)) {
-		return null
-	}
-
-	const [removed] = match.container.splice(match.location.index, 1)
-	return removed ?? null
-}
-
-export function replaceFlowModule(target: FlowModule, next: FlowModule): FlowModule {
-	for (const key of Object.keys(target)) {
-		delete (target as Record<string, unknown>)[key]
-	}
-	Object.assign(target, next)
-	return target
-}

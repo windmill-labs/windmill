@@ -36,12 +36,7 @@
 	let inputLabel = $derived(data.chatInputEnabled ? 'Chat message' : 'Input')
 </script>
 
-<DiffActionBar
-	moduleId="Input"
-	moduleAction={data.moduleAction}
-	{diffManager}
-	flowStore={flowEditorContext?.flowStore}
-/>
+<DiffActionBar moduleId="Input" moduleAction={data.moduleAction} {diffManager} />
 
 <NodeWrapper>
 	{#snippet children({ darkMode })}
@@ -49,7 +44,6 @@
 			<div class="absolute bottom-full left-0 right-0 center-center mb-2.5">
 				<InsertModulePopover
 					disableAi={data.disableAi}
-					allowTrigger
 					kind="preprocessor"
 					on:new={(e) => {
 						data?.eventHandlers.insert({

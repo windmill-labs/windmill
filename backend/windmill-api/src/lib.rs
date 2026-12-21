@@ -98,6 +98,7 @@ mod db;
 mod db_health;
 mod dbt;
 mod docs;
+mod draft_overlay;
 mod drafts;
 
 #[cfg(feature = "private")]
@@ -176,6 +177,8 @@ mod service_logs;
 #[cfg_attr(not(all(feature = "oauth2", feature = "private")), allow(dead_code))]
 mod slack_agents;
 mod slack_approvals;
+#[cfg(all(feature = "oauth2", feature = "websocket"))]
+mod slack_socket_mode;
 #[cfg(all(feature = "smtp", feature = "private"))]
 pub mod smtp_server_ee;
 #[cfg(feature = "smtp")]
@@ -630,6 +633,8 @@ pub async fn run_server(
 
     if !*CLOUD_HOSTED && server_mode && !mcp_mode {
         start_all_listeners(db.clone(), &killpill_rx);
+        #[cfg(all(feature = "oauth2", feature = "websocket"))]
+        slack_socket_mode::start(db.clone(), killpill_rx.resubscribe());
     }
 
     if server_mode {
@@ -1037,7 +1042,11 @@ pub async fn run_server(
                 .nest("/debug", windmill_api_debug::global_service())
                 .nest(
                     "/saml",
-                    saml_oss::global_service().layer(Extension(Arc::clone(&sp_extension))),
+                    saml_oss::global_service()
+                        .layer(Extension(Arc::clone(&sp_extension)))
+                        .layer(axum::middleware::from_fn(
+                            windmill_common::auth_rate_limit::sso_layer,
+                        )),
                 )
                 .nest(
                     "/scim",
@@ -1187,12 +1196,20 @@ pub async fn run_server(
                 })
                 .nest(
                     "/auth",
-                    users::make_unauthed_service().layer(Extension(argon2)),
+                    users::make_unauthed_service()
+                        .layer(Extension(argon2))
+                        .layer(axum::middleware::from_fn(
+                            windmill_common::auth_rate_limit::retry_after_layer,
+                        )),
                 )
                 .nest("/oauth", {
                     #[cfg(feature = "oauth2")]
                     {
-                        oauth2_oss::global_service().layer(Extension(Arc::clone(&sp_extension)))
+                        oauth2_oss::global_service()
+                            .layer(Extension(Arc::clone(&sp_extension)))
+                            .layer(axum::middleware::from_fn(
+                                windmill_common::auth_rate_limit::sso_layer,
+                            ))
                     }
 
                     #[cfg(not(feature = "oauth2"))]

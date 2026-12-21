@@ -121,6 +121,7 @@ pub fn workspaced_service() -> Router {
         .route("/slack_oauth_config", post(set_slack_oauth_config))
         .route("/slack_oauth_config", delete(delete_slack_oauth_config))
         .route("/slack_signing_secret", post(set_slack_signing_secret))
+        .route("/slack_app_token", post(set_slack_app_token))
         .route("/edit_webhook", post(edit_webhook))
         .route("/edit_auto_invite", post(edit_auto_invite))
         .route("/edit_instance_groups", post(edit_instance_groups))
@@ -314,6 +315,10 @@ pub struct WorkspaceSettings {
     /// Why Slack needs to be reconnected, until it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slack_connection_notice: Option<String>,
+    /// Which Slack app's signing secret the connection is verified with: `instance`, `own`, or
+    /// `unconfirmed` while Slack has not named its app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_connection_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub customer_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1183,6 +1188,8 @@ async fn reject_parent_only_git_sync_settings_on_fork<'a>(
             Some("Opening PRs for fork deploys")
         } else if r.ai_review_prs {
             Some("Reviewing pull requests with AI")
+        } else if r.fail_ci_tests_check_without_workspace {
+            Some("Failing the CI tests check on pull requests without a workspace")
         } else {
             None
         }
@@ -1221,6 +1228,7 @@ async fn get_settings(
             slack_oauth_client_id,
             slack_oauth_client_secret,
             slack_connection_notice,
+            slack_connection_kind,
             customer_id,
             plan,
             webhook,
@@ -1701,27 +1709,7 @@ async fn edit_slack_command(
     let mut tx = db.begin().await?;
 
     if es.slack_command_script.is_some() {
-        // One command script per Slack app in a team, as each app has its own command. A
-        // connection Slack has not confirmed yet takes no slot from a confirmed one.
-        let exists_slack_command_with_team_id = sqlx::query_scalar!(
-            r#"
-                SELECT EXISTS (SELECT 1
-                FROM workspace_settings o, workspace_settings me
-                WHERE me.workspace_id = $1
-                    AND o.workspace_id <> $1
-                    AND o.slack_command_script IS NOT NULL
-                    AND o.slack_team_id = me.slack_team_id
-                    AND (o.slack_app_id = me.slack_app_id
-                        OR (o.slack_app_id IS NOT NULL AND me.slack_app_id IS NULL)
-                        OR (o.slack_app_id IS NULL AND me.slack_app_id IS NULL)))
-            "#,
-            &w_id
-        )
-        .fetch_one(&mut *tx)
-        .await?
-        .unwrap_or(false);
-
-        if exists_slack_command_with_team_id {
+        if windmill_common::slack_binding::command_script_taken(&mut *tx, &w_id).await? {
             return Err(Error::BadRequest(
                 "A workspace connected to the same slack team already has a command script. Please remove it first."
                     .to_string(),
@@ -1829,6 +1817,7 @@ struct GetSlackOAuthConfigResponse {
     slack_oauth_client_id: Option<String>,
     slack_oauth_client_secret: Option<String>,
     slack_signing_secret: Option<String>,
+    slack_app_token: Option<String>,
 }
 
 async fn get_slack_oauth_config(
@@ -1839,7 +1828,8 @@ async fn get_slack_oauth_config(
     require_admin(authed.is_admin, &authed.username)?;
 
     let settings = sqlx::query!(
-        "SELECT slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret
+        "SELECT slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret,
+                slack_app_token
          FROM workspace_settings WHERE workspace_id = $1",
         &w_id
     )
@@ -1855,6 +1845,7 @@ async fn get_slack_oauth_config(
         slack_oauth_client_id: settings.slack_oauth_client_id,
         slack_oauth_client_secret: masked_secret,
         slack_signing_secret: settings.slack_signing_secret.map(|_| "***".to_string()),
+        slack_app_token: settings.slack_app_token.map(|_| "***".to_string()),
     }))
 }
 
@@ -1911,12 +1902,37 @@ async fn set_slack_oauth_config(
 
     let mut tx = db.begin().await?;
 
+    // Another client id is another Slack app: the connection made with the previous one goes.
+    // The same client id with a new client secret is the same app.
+    let previous = sqlx::query!(
+        "SELECT slack_oauth_client_id, slack_name,
+                slack_team_id IS NOT NULL AND slack_connection_kind IS DISTINCT FROM 'own'
+                    AS \"other_app_connection!\"
+         FROM workspace_settings WHERE workspace_id = $1 FOR UPDATE",
+        &w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let other_app_connection = previous
+        .as_ref()
+        .filter(|p| p.other_app_connection)
+        .map(|p| p.slack_name.clone().unwrap_or_else(|| "Slack".to_string()));
+    let connection_removed = match previous.and_then(|p| p.slack_oauth_client_id) {
+        Some(previous) if previous != req.slack_oauth_client_id => {
+            windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?
+        }
+        _ => false,
+    };
+
     sqlx::query!(
-        // Another app's signing secret would reject every request the new app sends.
+        // Another app's signing secret would reject every request the new app sends, and its
+        // app-level token would keep the old app's Socket Mode connection open.
         "UPDATE workspace_settings
          SET slack_oauth_client_id = $1, slack_oauth_client_secret = $2,
              slack_signing_secret = CASE WHEN slack_oauth_client_id = $1::varchar
-                 THEN slack_signing_secret END
+                 THEN slack_signing_secret END,
+             slack_app_token = CASE WHEN slack_oauth_client_id = $1::varchar
+                 THEN slack_app_token END
          WHERE workspace_id = $3",
         &req.slack_oauth_client_id,
         &req.slack_oauth_client_secret,
@@ -1949,8 +1965,63 @@ async fn set_slack_oauth_config(
         None,
     )
     .await?;
+    if connection_removed {
+        own_app_connection_removed(&authed, &db, &w_id).await?;
+        return Ok(format!(
+            "Slack OAuth config set for workspace {w_id}. {OWN_APP_CONNECTION_REMOVED}"
+        ));
+    }
+    if let Some(name) = other_app_connection {
+        return Ok(format!(
+            "Slack OAuth config set for workspace {w_id}. The workspace stays connected to {name} \
+             through the Slack app it was connected with: connect Slack again to connect through \
+             this workspace's app."
+        ));
+    }
 
     Ok(format!("Slack OAuth config set for workspace {}", &w_id))
+}
+
+const OWN_APP_CONNECTION_REMOVED: &str =
+    "The Slack connection made with the previous Slack app was removed: connect Slack again.";
+
+/// Records for git sync the bot token that went with a Slack connection made with the
+/// workspace's own Slack app.
+async fn own_app_connection_removed(authed: &ApiAuthed, db: &DB, w_id: &str) -> Result<()> {
+    use windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH as PATH;
+    for (object, message) in [
+        (
+            DeployedObject::Resource {
+                path: PATH.to_string(),
+                parent_path: Some(PATH.to_string()),
+            },
+            "Slack bot resource deleted",
+        ),
+        (
+            DeployedObject::Variable {
+                path: PATH.to_string(),
+                parent_path: Some(PATH.to_string()),
+            },
+            "Slack bot variable deleted",
+        ),
+        (
+            DeployedObject::Settings { setting_type: "slack_connection".to_string() },
+            "Slack disconnected",
+        ),
+    ] {
+        handle_deployment_metadata(
+            &authed.email,
+            &authed.username,
+            db,
+            w_id,
+            object,
+            Some(message.to_string()),
+            false,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1972,6 +2043,10 @@ async fn set_slack_signing_secret(
         .filter(|s| !s.is_empty());
 
     let mut tx = db.begin().await?;
+    // A new secret for the same app (same client id) is a rotation and keeps the connection; with
+    // no secret, nothing would tell the app's requests from another app's.
+    let connection_removed = secret.is_none()
+        && windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?;
     sqlx::query!(
         "UPDATE workspace_settings SET slack_signing_secret = $1 WHERE workspace_id = $2",
         secret,
@@ -1995,7 +2070,87 @@ async fn set_slack_signing_secret(
     .await?;
     tx.commit().await?;
 
+    if connection_removed {
+        own_app_connection_removed(&authed, &db, &w_id).await?;
+        return Ok(format!(
+            "Slack signing secret removed for workspace {w_id}. The Slack connection made with \
+             the workspace's Slack app was removed with it: connect Slack again."
+        ));
+    }
     Ok(format!("Slack signing secret updated for workspace {w_id}"))
+}
+
+#[derive(Deserialize)]
+struct SetSlackAppTokenRequest {
+    slack_app_token: Option<String>,
+}
+
+/// The app-level token of the workspace's own Slack app. With it, the servers receive what Slack
+/// sends the app over Socket Mode, so Slack does not need to reach the instance.
+async fn set_slack_app_token(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Path(w_id): Path<String>,
+    Json(req): Json<SetSlackAppTokenRequest>,
+) -> Result<String> {
+    require_admin(authed.is_admin, &authed.username)?;
+    let token = req
+        .slack_app_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if token.is_some() {
+        if *CLOUD_HOSTED {
+            return Err(Error::BadRequest(
+                "Slack Socket Mode is not available on Windmill Cloud".to_string(),
+            ));
+        }
+        if !cfg!(feature = "enterprise") {
+            return Err(Error::BadRequest(
+                "Slack Socket Mode is an Enterprise Edition feature".to_string(),
+            ));
+        }
+        if !token.as_deref().is_some_and(|t| t.starts_with("xapp-")) {
+            return Err(Error::BadRequest(
+                "An app-level token starts with xapp-: generate one with the connections:write \
+                 scope under Basic Information in the app's settings"
+                    .to_string(),
+            ));
+        }
+    }
+
+    let mut tx = db.begin().await?;
+    let updated = sqlx::query_scalar!(
+        "UPDATE workspace_settings SET slack_app_token = $1
+         WHERE workspace_id = $2 AND (slack_oauth_client_id IS NOT NULL OR $1::text IS NULL)
+         RETURNING workspace_id",
+        token,
+        &w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if updated.is_none() {
+        return Err(Error::BadRequest(
+            "Set the workspace's own Slack app first: an app-level token belongs to it".to_string(),
+        ));
+    }
+    audit_log(
+        &mut *tx,
+        &authed,
+        "workspaces.set_slack_app_token",
+        if token.is_some() {
+            ActionKind::Update
+        } else {
+            ActionKind::Delete
+        },
+        &w_id,
+        Some(&authed.email),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(format!(
+        "Slack app-level token updated for workspace {w_id}"
+    ))
 }
 
 async fn delete_slack_oauth_config(
@@ -2007,10 +2162,12 @@ async fn delete_slack_oauth_config(
 
     let mut tx = db.begin().await?;
 
+    let connection_removed =
+        windmill_common::slack_binding::remove_own_app_connection(&mut *tx, &w_id).await?;
     sqlx::query!(
         "UPDATE workspace_settings
          SET slack_oauth_client_id = NULL, slack_oauth_client_secret = NULL,
-             slack_signing_secret = NULL
+             slack_signing_secret = NULL, slack_app_token = NULL
          WHERE workspace_id = $1",
         &w_id
     )
@@ -2041,6 +2198,13 @@ async fn delete_slack_oauth_config(
         None,
     )
     .await?;
+    if connection_removed {
+        own_app_connection_removed(&authed, &db, &w_id).await?;
+        return Ok(format!(
+            "Slack OAuth config deleted for workspace {w_id}. The Slack connection made with it \
+             was removed with it."
+        ));
+    }
 
     Ok(format!(
         "Slack OAuth config deleted for workspace {}",
@@ -8589,7 +8753,7 @@ async fn update_workspace_settings(
         .filter(|r| !r.use_individual_branch.unwrap_or(false))
         .take(1)
         .map(|mut r| {
-            // Auto-pull, fork PRs and PR reviews are parent-owned and must not be inherited:
+            // Auto-pull and the pull request settings are parent-owned and must not be inherited:
             // the fork would otherwise carry the parent's webhook id (turning off
             // auto-pull on the fork would delete the parent's webhook). A fork
             // still inherits the push-direction config, the installation, and the
@@ -8599,6 +8763,7 @@ async fn update_workspace_settings(
             r.auto_pull = None;
             r.fork_open_prs = false;
             r.ai_review_prs = false;
+            r.fail_ci_tests_check_without_workspace = false;
             r.open_pr_error = None;
             r
         })
@@ -12252,6 +12417,7 @@ async fn attach_dev_workspace(
                 r.auto_pull = None;
                 r.fork_open_prs = false;
                 r.ai_review_prs = false;
+                r.fail_ci_tests_check_without_workspace = false;
                 r.open_pr_error = None;
             }
             let serialized =

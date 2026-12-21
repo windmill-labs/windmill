@@ -49,13 +49,7 @@
 	import { Expand, MousePointer, Hand, Move, Copy, Trash2, Group, X } from 'lucide-svelte'
 	import Toggle from '../Toggle.svelte'
 	import DataflowEdge from './renderers/edges/DataflowEdge.svelte'
-	import {
-		encodeState,
-		readFieldsRecursively,
-		getModifierKey,
-		isMac,
-		type Item
-	} from '$lib/utils'
+	import { encodeState, readFieldsRecursively, getModifierKey, isMac, type Item } from '$lib/utils'
 	import BranchOneStart from './renderers/nodes/BranchOneStart.svelte'
 	import NoBranchNode from './renderers/nodes/NoBranchNode.svelte'
 	import HiddenBaseEdge from './renderers/edges/HiddenBaseEdge.svelte'
@@ -208,7 +202,7 @@
 			flow?: { path: string; summary: string }
 			/** Saved `ai_agent` resource the inserted agent step links to, for `kind: 'aiagent'`. */
 			agentPath?: string
-			kind: InsertKind
+			kind: InsertKind | 'failure'
 			expandGroup?: { groupId: string; position: 'top' | 'bottom' }
 		}) => Promise<void>
 		onNewBranch?: (id: string) => Promise<void>
@@ -648,7 +642,6 @@
 
 		// Handle diff mode setup
 		if (diffBeforeFlow) {
-			diffManager.setEditMode(editMode)
 			diffManager.setBeforeFlow(diffBeforeFlow)
 			diffManager.setMarkRemovedAsShadowed(markRemovedAsShadowed)
 		} else if (moduleActions) {
@@ -669,7 +662,7 @@
 		diffManager.mergedFlow?.preprocessor_module ?? preprocessorModule
 	)
 
-	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions || editMode)
+	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions)
 
 	// Derived state for multi-select operations
 	let resolvedModuleIds = $derived(
@@ -1252,10 +1245,6 @@
 
 	export function zoomOut() {
 		viewportSynchronizer?.zoomOut()
-	}
-
-	export function getDiffManager() {
-		return diffManager
 	}
 
 	export function enableNotes() {

@@ -91,7 +91,6 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	// has to name it or it opens settings the user may not administer.
 	let aiSettingsHref = $derived(`/workspace_settings?workspace=${encodeURIComponent(ws ?? '')}&tab=ai`)
 
-	let mode = $derived(aiChatManager.mode)
 	// `actingUser?.is_admin` is the role in the nav workspace, not necessarily in `ws`, so
 	// the resolved role is keyed to the workspace it was read for, and an unresolved one
 	// reads as no admin: offering the field and taking it away on resolve would discard
@@ -260,15 +259,15 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			const resolved = await getUserExt(target).catch(() => undefined)
 			if (seq !== loadSeq) return
 			targetRole = { workspace: target, user: resolved }
-			const user = getUserCustomPrompts()[mode] ?? ''
+			const user = getUserCustomPrompts().global ?? ''
 			// Seeded from the same source `saveWorkspace` writes to (the raw workspace
 			// ai_config). Non-admins cannot read raw settings, so they get the effective prompt.
-			let workspace = aiChatManager.aiInfo?.customPrompts?.[mode] ?? ''
+			let workspace = aiChatManager.aiInfo?.customPrompts?.global ?? ''
 			let loadFailed = false
 			if (isAdmin) {
 				try {
 					const settings = await WorkspaceService.getSettings({ workspace: target })
-					workspace = settings?.ai_config?.custom_prompts?.[mode] ?? ''
+					workspace = settings?.ai_config?.custom_prompts?.global ?? ''
 				} catch (err) {
 					loadFailed = true
 					sendUserToast(`Failed to load workspace AI prompt: ${err}`, true)
@@ -562,9 +561,9 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 	function saveUser(value: string) {
 		const prompts = getUserCustomPrompts()
 		if (value) {
-			prompts[mode] = value
+			prompts.global = value
 		} else {
-			delete prompts[mode]
+			delete prompts.global
 		}
 		setUserCustomPrompts(prompts)
 		// These live in localStorage, which nothing observes, so the chat is told rather
@@ -594,9 +593,9 @@ its block on a detail page laid over the list, like a skill in the Skills sectio
 			const config = settings.ai_config ?? {}
 			const custom_prompts = { ...(config.custom_prompts ?? {}) }
 			if (value) {
-				custom_prompts[mode] = value
+				custom_prompts.global = value
 			} else {
-				delete custom_prompts[mode]
+				delete custom_prompts.global
 			}
 			const response = await WorkspaceService.editCopilotConfig({
 				workspace: target,

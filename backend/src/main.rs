@@ -41,7 +41,7 @@ use windmill_common::{
     global_settings::{
         AI_CONFIG_SETTING, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
         APP_WORKSPACED_ROUTE_SETTING, AUDIT_LOG_RETENTION_DAYS_SETTING, BASE_URL_SETTING,
-        BUNFIG_INSTALL_SCOPES_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING,
+        BUNFIG_INSTALL_SCOPES_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING, BUN_PRODUCTION_MODE_SETTING,
         CARGO_REGISTRIES_SETTING, CONCURRENCY_KEY_MAX_QUEUED_SETTING,
         CONCURRENCY_LIMIT_IN_ORDER_SETTING, CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING,
         CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING, CRITICAL_ALERT_MUTE_UI_SETTING,
@@ -145,7 +145,8 @@ use crate::monitor::{
     load_workspace_fairness_max_percent, load_workspace_fairness_min_total,
     load_workspace_max_queued_jobs, monitor_db, reload_app_workspaced_route_setting,
     reload_audit_log_retention_days_setting, reload_base_url_setting,
-    reload_bun_install_min_release_age_setting, reload_bunfig_install_scopes_setting,
+    reload_bun_install_min_release_age_setting, reload_bun_production_mode_setting,
+    reload_bunfig_install_scopes_setting,
     reload_cargo_registries_setting, reload_critical_alert_mute_ui_setting,
     reload_critical_alert_mute_zombie_job_restart_setting,
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
@@ -2111,6 +2112,7 @@ async fn process_notify_event(
                 BUN_INSTALL_MIN_RELEASE_AGE_SETTING => {
                     reload_bun_install_min_release_age_setting(conn).await
                 }
+                BUN_PRODUCTION_MODE_SETTING => reload_bun_production_mode_setting(conn).await,
                 INSTANCE_PYTHON_VERSION_SETTING => {
                     reload_instance_python_version_setting(conn).await
                 }

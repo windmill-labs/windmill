@@ -11,8 +11,14 @@
 	import { planFirst } from './artifactsState.svelte'
 
 	let {
-		readOnly
+		readOnly,
+		inline = false,
+		inlineLimit
 	}: {
+		/** A section of the session panel rather than a token with a popover. */
+		inline?: boolean
+		/** Inline, the rows shown before a "Show N more" reveals the rest. */
+		inlineLimit?: number
 		/** A transcript nobody can change: its own artifacts, opened by the caller, none deleted. */
 		readOnly?: { artifacts: PersistedArtifact[]; open: (artifact: PersistedArtifact) => void }
 	} = $props()
@@ -43,6 +49,8 @@
 	onPick={(a: PersistedArtifact) =>
 		readOnly ? readOnly.open(a) : aiChatManager.openArtifact?.(a.id, a.name, listOpenTarget(a))}
 	actions={readOnly ? undefined : deleteAction}
+	{inline}
+	{inlineLimit}
 >
 	{#snippet row(a)}
 		{@const Icon = rowIcon(a)}
@@ -55,6 +63,8 @@
 				a.role === 'plan' ? 'font-medium' : 'font-normal'
 			)}>{a.name}</span
 		>
+	{/snippet}
+	{#snippet status(a)}
 		{@const badge = planBadge(listBadge(a))}
 		<span
 			class={twMerge(
@@ -65,7 +75,7 @@
 			{badge?.label ?? a.kind}
 		</span>
 		<!-- A share made before edit times were kept has none. -->
-		{#if a.updatedAt}
+		{#if a.updatedAt && !inline}
 			<span
 				class="min-w-[4.5rem] shrink-0 text-right text-2xs font-normal text-hint"
 				title={displayDate(new Date(a.updatedAt))}

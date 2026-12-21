@@ -988,6 +988,14 @@ async fn update_username_in_workpsace<'c>(
     ).execute(&mut **tx)
     .await?;
 
+    windmill_common::materialization::move_materializations_by_prefix(
+        tx,
+        w_id,
+        &format!("u/{old_username}/"),
+        &format!("u/{new_username}/"),
+    )
+    .await?;
+
     sqlx::query!(
         r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(usage_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,
@@ -1350,6 +1358,7 @@ async fn update_username_in_workpsace<'c>(
 
 /// Reset password using a token
 async fn reset_password(
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     Json(req): Json<ResetPassword>,
@@ -1361,6 +1370,11 @@ async fn reset_password(
             "Password login is disabled on this instance".to_string(),
         ));
     }
+
+    windmill_common::auth_rate_limit::check(
+        windmill_common::auth_rate_limit::AuthLimit::TokenRedeem,
+        client_ip,
+    )?;
 
     let mut tx = db.begin().await?;
 

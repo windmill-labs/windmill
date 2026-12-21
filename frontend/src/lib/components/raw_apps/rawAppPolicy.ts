@@ -82,7 +82,8 @@ async function processRunnable(
 				static_inputs: staticInputs,
 				one_of_inputs: {},
 				allow_user_resources: allowUserResources,
-				...extraFields(runnable, fields)
+				...extraFields(runnable, fields),
+				...(runnable.runType === 'script' && runnable.hash ? { hash: runnable.hash } : {})
 			}
 		]
 	}

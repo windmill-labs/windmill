@@ -338,6 +338,10 @@ import TufinIcon from './TufinIcon.svelte'
 import ZabbixIcon from './ZabbixIcon.svelte'
 import EricssonIcon from './EricssonIcon.svelte'
 import LinkupIcon from './LinkupIcon.svelte'
+import NangoIcon from './NangoIcon.svelte'
+import SvixIcon from './SvixIcon.svelte'
+import AutumnIcon from './AutumnIcon.svelte'
+import InvopopIcon from './InvopopIcon.svelte'
 import SapIcon from './SapIcon.svelte'
 import type { Component } from 'svelte'
 /**
@@ -727,6 +731,10 @@ export const APP_TO_ICON_COMPONENT = {
 	zabbix: ZabbixIcon,
 	ericsson_ep5g: EricssonIcon,
 	linkup: LinkupIcon,
+	nango: NangoIcon,
+	svix: SvixIcon,
+	autumn: AutumnIcon,
+	invopop: InvopopIcon,
 	sap: SapIcon,
 	oauth_client_credentials: OauthIcon
 } as unknown as Record<string, Component> // to generate correct svelte package types
@@ -1065,6 +1073,10 @@ export {
 	ZabbixIcon,
 	EricssonIcon,
 	LinkupIcon,
+	NangoIcon,
+	SvixIcon,
+	AutumnIcon,
+	InvopopIcon,
 	SapIcon,
 	OauthIcon
 }

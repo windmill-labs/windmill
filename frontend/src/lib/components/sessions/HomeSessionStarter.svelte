@@ -179,7 +179,6 @@
 		<AIChat
 			bind:this={() => aiChat, bindChat}
 			hideHeader
-			hideModeSelector
 			wideLayout
 			initialInstructions={getSessionDraftPrompt(sessionId)}
 			onDraftChange={(text) => setSessionDraftPrompt(sessionId, text)}

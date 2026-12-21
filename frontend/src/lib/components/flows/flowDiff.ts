@@ -9,13 +9,8 @@ import {
 	type ModuleParentLocation
 } from './flowTree'
 
-export { findModuleInFlow, findModuleParent, type ModuleParentLocation } from './flowTree'
-
 /** Prefix added to module IDs when the original module coexists with a replacement */
 export const DUPLICATE_MODULE_PREFIX = 'old__'
-
-/** Prefix added to new module IDs when restoring original during type change rejection */
-export const NEW_MODULE_PREFIX = 'new__'
 
 /**
  * Action types for flow module changes during diff tracking
@@ -26,13 +21,9 @@ export const NEW_MODULE_PREFIX = 'new__'
  */
 export type AIModuleAction = 'added' | 'modified' | 'removed' | 'shadowed' | undefined
 
-/**
- * Tracks the action performed on a module and whether it requires user approval
- */
+/** The action performed on a module. */
 export type ModuleActionInfo = {
 	action: AIModuleAction
-	/** Whether this change is pending user approval (accept/reject) */
-	pending: boolean
 }
 
 /**
@@ -103,8 +94,7 @@ export type FlowTimeline = {
  */
 export function computeFlowModuleDiff(
 	beforeFlow: FlowValue,
-	afterFlow: FlowValue,
-	options: { markAsPending: boolean } = { markAsPending: false }
+	afterFlow: FlowValue
 ): {
 	beforeActions: Record<string, ModuleActionInfo>
 	afterActions: Record<string, ModuleActionInfo>
@@ -125,24 +115,24 @@ export function computeFlowModuleDiff(
 
 		if (!beforeEntry && afterEntry) {
 			// Module exists in after but not before -> added
-			afterActions[moduleId] = { action: 'added', pending: options.markAsPending }
+			afterActions[moduleId] = { action: 'added' }
 		} else if (beforeEntry && !afterEntry) {
 			// Module exists in before but not after -> removed
-			beforeActions[moduleId] = { action: 'removed', pending: options.markAsPending }
-			afterActions[moduleId] = { action: 'shadowed', pending: options.markAsPending }
+			beforeActions[moduleId] = { action: 'removed' }
+			afterActions[moduleId] = { action: 'shadowed' }
 		} else if (beforeEntry && afterEntry) {
 			// Module exists in both -> check location first, then type and content
 			if (!locationsEqual(beforeEntry.location, afterEntry.location)) {
 				// Location changed -> treat as removed from old + added at new
-				beforeActions[moduleId] = { action: 'removed', pending: options.markAsPending }
-				afterActions[moduleId] = { action: 'added', pending: options.markAsPending }
+				beforeActions[moduleId] = { action: 'removed' }
+				afterActions[moduleId] = { action: 'added' }
 			} else {
 				// Same location -> check type and content
 				const typeChanged = beforeEntry.module.value.type !== afterEntry.module.value.type
 				if (typeChanged) {
 					// Type changed -> treat as removed + added
-					beforeActions[moduleId] = { action: 'removed', pending: options.markAsPending }
-					afterActions[moduleId] = { action: 'added', pending: options.markAsPending }
+					beforeActions[moduleId] = { action: 'removed' }
+					afterActions[moduleId] = { action: 'added' }
 				} else if (
 					!deepEqual(
 						normalizeModuleForComparison(beforeEntry.module),
@@ -150,8 +140,8 @@ export function computeFlowModuleDiff(
 					)
 				) {
 					// Same type but different content -> modified
-					beforeActions[moduleId] = { action: 'modified', pending: options.markAsPending }
-					afterActions[moduleId] = { action: 'modified', pending: options.markAsPending }
+					beforeActions[moduleId] = { action: 'modified' }
+					afterActions[moduleId] = { action: 'modified' }
 				}
 			}
 		}
@@ -511,7 +501,7 @@ function adjustActionsForDisplay(
 	for (const [id, action] of Object.entries(afterActions)) {
 		if (!markRemovedAsShadowed && action.action === 'shadowed') {
 			// In unified mode, change 'shadowed' to 'removed' for proper coloring
-			adjusted[id] = { action: 'removed', pending: action.pending }
+			adjusted[id] = { action: 'removed' }
 		} else {
 			adjusted[id] = action
 		}
@@ -526,10 +516,7 @@ function adjustActionsForDisplay(
 			const originalId = id.substring(DUPLICATE_MODULE_PREFIX.length)
 			// Check beforeActions to see if this module was removed
 			if (beforeActions[originalId]?.action === 'removed') {
-				adjusted[id] = {
-					action: markRemovedAsShadowed ? 'shadowed' : 'removed',
-					pending: beforeActions[originalId].pending
-				}
+				adjusted[id] = { action: markRemovedAsShadowed ? 'shadowed' : 'removed' }
 			}
 		}
 	}
@@ -550,15 +537,10 @@ function adjustActionsForDisplay(
 export function buildFlowTimeline(
 	beforeFlow: FlowValue,
 	afterFlow: FlowValue,
-	options: { markRemovedAsShadowed: boolean; markAsPending: boolean } = {
-		markRemovedAsShadowed: false,
-		markAsPending: false
-	}
+	options: { markRemovedAsShadowed: boolean } = { markRemovedAsShadowed: false }
 ): FlowTimeline {
 	// Compute the diff between the two flows
-	const { beforeActions, afterActions } = computeFlowModuleDiff(beforeFlow, afterFlow, {
-		markAsPending: options.markAsPending
-	})
+	const { beforeActions, afterActions } = computeFlowModuleDiff(beforeFlow, afterFlow)
 
 	// Reconstruct merged flow with removed modules properly nested
 	const mergedFlow = reconstructMergedFlow(afterFlow, beforeFlow, beforeActions)

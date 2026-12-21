@@ -30,9 +30,11 @@ const wmBuildSourceGuard = {
 
 const p = {
   name: "windmill-relative-resolver",
-  async setup(build) {
-    const { writeFileSync, readFileSync, mkdirSync } = await import("fs");
-    const { dirname, resolve, join } = await import("node:path");
+  // Synchronous: as a runtime plugin (`bun run -r loader.bun.js`), hooks registered after an
+  // `await` in setup miss the entry's imports, which bun has already resolved by then.
+  setup(build) {
+    const { writeFileSync, readFileSync, mkdirSync } = require("fs");
+    const { dirname, resolve, join } = require("node:path");
 
     const base_internal_url = "BASE_INTERNAL_URL".replace(
       "localhost",

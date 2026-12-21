@@ -30,7 +30,7 @@ export type FlowNodeState =
 	| undefined
 
 /**
- * Convert AI module action to FlowNodeState
+ * Convert a module's diff action to FlowNodeState
  */
 export function aiActionToNodeState(action: AIModuleAction): FlowNodeState {
 	switch (action) {
@@ -140,7 +140,7 @@ export function getNodeColorClasses(state: FlowNodeState, selected: boolean): Fl
 				badge: 'bg-purple-200 text-purple-700'
 			}
 		},
-		// AI Module Action states (distinct shades from execution states)
+		// Diff action states (distinct shades from execution states)
 		_AIAdded: {
 			selected: {
 				bg: 'bg-green-300 dark:bg-green-800',

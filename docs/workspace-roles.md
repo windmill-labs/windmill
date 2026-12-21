@@ -15,7 +15,7 @@ code is `windmill_common::roles`.
 
 | Capability | Values | Enforced |
 |---|---|---|
-| `code` | bool | yes: scripts, previews, dependency jobs, dynamic selects, resolving jobs, data table migrations, eval datasets |
+| `code` | bool | yes: scripts, previews, dependency jobs, dynamic selects, resolving jobs, data table migrations, eval datasets, loading secret values |
 | `flows` | `none` / `compose` / `full` | yes; also AI agents, whose tools are checked as composed steps |
 | `apps` | `none` / `compose` / `full` | yes; low-code apps and worker-built apps need `full` |
 | `manage_schedules`, `manage_triggers` | bool | yes, see `docs/operator-write-rights.md` |
@@ -23,6 +23,12 @@ code is `windmill_common::roles`.
 | `fork` | bool | yes, at both fork routes; unset by every layer, it is granted exactly to an unrestricted role |
 | `fork_data` | bool | yes, at the fork routes' data table copy (`authorize_copies`); see [Forks](#forks) |
 | `visibility.*` | bool per page | no, UI only |
+
+Without `code`, no variable, resource or export route returns a secret's plaintext to the member's
+own credential, and the AI proxy and MCP resource routes do not send one to an address they chose;
+their runs' job tokens still read it. It is not a guarantee that such a member never sees one: a
+role that composes flows can pass a secret to a script it picks, and the trigger routes (testing a
+connection, or a trigger the member saves) connect to the host its resource names.
 
 `compose` is the former operator builder right: the composition-only checks of
 `docs/operator-builder-rights.md` run for it and are skipped only at `full`. `full` flows or apps
@@ -96,7 +102,7 @@ until a pull brings the flags.
 
 The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
 `get_hub_integration`, also return only the scripts the role allows (with `HubAllowance::allows` on
-the server, `hubPicks` in the flow, app and script chat modes), and their instructions tell such a
+the server), and their instructions tell such a
 role it may add those: the MCP access profile carries one bit for "allowed some integration", never
 the list. The server's browse of one integration sends the Hub only that integration's entry, so it
 needs no inversion; its typed search sends the list as set to Windmill's copy of the index.

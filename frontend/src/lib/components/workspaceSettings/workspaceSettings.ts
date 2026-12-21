@@ -242,9 +242,9 @@ export const WORKSPACE_SETTINGS = {
 	},
 	ai_system_prompts: {
 		section: 'ai',
-		label: 'Custom system prompts',
-		description: 'Customize AI behavior with your own system prompts.',
-		tooltip: 'These apply to all workspace members, after any instance-level prompts.'
+		label: 'Custom system prompt',
+		description: 'Customize AI behavior with your own system prompt.',
+		tooltip: 'It applies to all workspace members, after any instance-level prompt.'
 	},
 	ai_web_search: {
 		section: 'ai',
