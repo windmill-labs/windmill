@@ -412,7 +412,8 @@ mod suspend_resume {
         JobPayload::RawFlow { value, path: None, restarted_from: None }
     }
 
-    /// Answer through the signed link of `job`, which is a step's job or the flow itself.
+    /// Answer through the signed link of `job`, which is a step's job or the flow itself. Each
+    /// link names its own approver.
     #[cfg(feature = "deno_core")]
     async fn answer_link(
         port: u16,
@@ -422,9 +423,11 @@ mod suspend_resume {
         token: Option<&str>,
     ) -> reqwest::StatusCode {
         let base = format!("http://localhost:{port}/api/w/test-workspace");
+        let approver = [("approver", format!("approver-{resume_id}"))];
         let client = reqwest::Client::new();
         let secret = client
             .get(format!("{base}/jobs/job_signature/{job}/{resume_id}"))
+            .query(&approver)
             .bearer_auth("SECRET_TOKEN")
             .send()
             .await
@@ -436,6 +439,7 @@ mod suspend_resume {
             .unwrap();
         let mut request = client
             .post(format!("{base}/jobs_u/{op}/{job}/{resume_id}/{secret}"))
+            .query(&approver)
             .json(&json!({}));
         if let Some(token) = token {
             request = request.bearer_auth(token);
