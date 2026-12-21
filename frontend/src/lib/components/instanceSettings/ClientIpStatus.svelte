@@ -224,8 +224,8 @@
 				<span class="text-xs font-semibold text-emphasis">Trust Cloudflare</span>
 				<div class="text-xs text-secondary">
 					Also believe Cloudflare's published ranges, and the <code>CF-Connecting-IP</code> they send,
-					for audit entries and login rate limits. Token IP allowlists never trust them: any Cloudflare
-					customer's Worker sends from those ranges with headers of its choosing.
+					for audit entries. Token IP allowlists and sign-in rate limits never trust them: any
+					Cloudflare customer's Worker sends from those ranges with headers of its choosing.
 				</div>
 				{#if configuration.trust_cloudflare.from_env}
 					{@render fromEnv(
@@ -288,7 +288,7 @@
 							<Cell first><span class="font-mono text-xs">{f.peer}</span></Cell>
 							<Cell>
 								{#if f.attributed_only}
-									<Badge color="blue">Audit and rate limits (Cloudflare)</Badge>
+									<Badge color="blue">Audit entries (Cloudflare)</Badge>
 								{:else}
 									<Badge color="red">Nothing</Badge>
 								{/if}

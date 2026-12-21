@@ -128,3 +128,15 @@ test("a first raw-app push deploys the policy its file states", async () => {
   expect(body.policy.on_behalf_of_email).toBeUndefined();
   expect(body.preserve_on_behalf_of).toBeUndefined();
 });
+
+test("a script runnable locked to a version keeps its hash in the policy", async () => {
+  const { generatingPolicy } = await import("../src/commands/app/raw_apps.ts");
+  const runnable = { type: "path", runType: "script", path: "f/test/s", fields: {} };
+  const app: any = {
+    runnables: { a: { ...runnable, hash: "abc123" }, b: runnable },
+  };
+  await generatingPolicy(app, "f/test/raw", "publisher", undefined);
+
+  expect(app.policy.triggerables_v2["a:script/f/test/s"].hash).toBe("abc123");
+  expect(app.policy.triggerables_v2["b:script/f/test/s"].hash).toBeUndefined();
+});

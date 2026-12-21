@@ -105,10 +105,13 @@
 	}: Props = $props()
 
 	const query = $derived(filter.trim().toLowerCase())
-	const approvalHome = $derived(kind === 'approval' && !app)
+	const approvalHome = $derived(kind === 'approval' && !app && !query)
 	const browsing = $derived(approvalHome || (!app && !query))
 	const suggestIntegration = $derived(browsing && (kind === 'script' || kind === 'trigger'))
-	const appNames = $derived(query ? catalog.names : catalog.defaultNames)
+	// Windmill's own scripts are not tied to one outside app, so a plain step's Integrations page
+	// leaves Windmill out. Approval and error handler pickers list it: there its scripts (resume
+	// endpoints, error logging) are the usual choice.
+	const appNames = $derived(query || kind !== 'script' ? catalog.names : catalog.defaultNames)
 	const apps = $derived(
 		appNames.map((name) => {
 			const title = integrationDisplayName(name)
@@ -256,7 +259,9 @@
 
 {#if browsing || (!app && query && matches.length)}
 	{#if approvalHome || !browsing || (showCatalogStatus && visibleApps.length)}
-		<h3 class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint">
+		<h3
+			class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-secondary"
+		>
 			{browsing ? 'Integrations' : 'Matching integrations'}
 			{#if showCatalogStatus && visibleApps.length}
 				<HubApproval compact={appMode} />
@@ -299,7 +304,7 @@
 		{@const grouped = groups.length > 1 || group.kind !== kind}
 		{#if grouped || (!app && query)}
 			<div
-				class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-hint [@media(max-height:544px)]:h-4"
+				class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-secondary [@media(max-height:544px)]:h-4"
 			>
 				{grouped ? headings[group.kind] : `Integration ${resultKind}`}
 				{#if showCatalogStatus && !visibleApps.length && i === 0}

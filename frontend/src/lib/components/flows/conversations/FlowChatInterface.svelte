@@ -425,9 +425,7 @@
 		onTranscriptScroll={handleTranscriptScroll}
 		pastChats={[]}
 		selectedContext={[]}
-		availableContext={[]}
 		hideHeader
-		hideModeSelector
 		{wideLayout}
 		{emptyHint}
 		footerSettings={modalSchema || showModelButton || extraSettings || mcpInputs.length > 0
@@ -435,7 +433,7 @@
 			: undefined}
 		placeholder="Send a message to run the {subject}"
 		disabled={deploymentInProgress || !!modelGap || !!wrongKindReason}
-		sendBlockedReason={mcpMissing ? 'Pick your MCP server below to send' : undefined}
+		sendBlockedReason={mcpMissing ? 'Pick your MCP connection below to send' : undefined}
 		disabledMessage={deploymentInProgress
 			? 'Deployment in progress'
 			: (modelGap ?? wrongKindReason ?? '')}

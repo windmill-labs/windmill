@@ -30,6 +30,7 @@
 		AlertCircle,
 		Database,
 		MailIcon,
+		Plug,
 		Zap
 	} from 'lucide-svelte'
 	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
@@ -299,6 +300,12 @@
 	let allTriggerLinks = $derived([...defaultExtraTriggerLinks, ...nativeTriggerLinks])
 
 	let triggerMenuLinks = $derived([
+		{
+			label: 'MCP servers',
+			href: '/mcp',
+			icon: Plug,
+			disabled: !allows('triggers')
+		},
 		{
 			label: 'Schedules',
 			href: '/schedules',

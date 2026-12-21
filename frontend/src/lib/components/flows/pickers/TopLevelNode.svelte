@@ -13,8 +13,8 @@
 		Puzzle,
 		Repeat,
 		Scale,
-		Sparkles,
 		Square,
+		SquareTerminal,
 		Zap
 	} from 'lucide-svelte'
 	import type { ComponentType, Snippet } from 'svelte'
@@ -69,9 +69,10 @@
 			description:
 				'Runs first, right after Input. Checks for new items on a schedule and skips the flow if there are none.'
 		},
-		'Ask for approval': {
+		'Suspend & approval': {
 			icon: Hand,
-			description: 'Pause the flow until someone approves, rejects or submits a response.'
+			description:
+				'Suspend the flow until a person approves it or fills a form, or another system calls its resume URL.'
 		},
 		Flow: {
 			icon: BarsStaggered as unknown as ComponentType,
@@ -94,11 +95,6 @@
 			icon: GitBranch,
 			description: 'Run every branch in sequence or in parallel and collect their results.'
 		},
-		'AI steps': {
-			icon: Sparkles,
-			iconClass: 'text-ai',
-			description: 'Run an agent, classify inputs or let a coding agent work in a sandbox.'
-		},
 		'AI Agent': {
 			icon: BotIcon,
 			iconClass: 'text-ai',
@@ -111,7 +107,7 @@
 				'Ask a model to classify or score an input. You can use its answer in a branch condition.'
 		},
 		'AI Sandbox': {
-			icon: BotIcon,
+			icon: SquareTerminal,
 			iconClass: 'text-ai',
 			description: 'Run a coding agent in a sandbox where it can edit files and execute commands.'
 		},
@@ -140,7 +136,7 @@
 </script>
 
 <StepPickerRow
-	id={`flow-editor-flow-kind-${label.replaceAll(' ', '-').toLowerCase()}`}
+	id={`flow-editor-flow-kind-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`}
 	{label}
 	{hint}
 	{selected}

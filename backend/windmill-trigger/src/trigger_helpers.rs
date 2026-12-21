@@ -151,34 +151,35 @@ fn runnable_format_from_schema_without_preprocessor(
     trigger_kind: &TriggerKind,
     schema: Option<sqlx::types::Json<PartialSchema>>,
 ) -> RunnableFormat {
-    match trigger_kind {
+    let properties = schema
+        .as_ref()
+        .and_then(|schema| schema.properties.as_ref());
+    let version = match trigger_kind {
         TriggerKind::Mqtt | TriggerKind::Amqp
-            if schema.as_ref().is_some_and(|schema| {
-                schema.properties.as_ref().is_some_and(|properties| {
-                    properties.iter().any(|(key, def)| {
-                        key == "payload"
-                            && def.r#type.as_ref().is_some_and(|t| {
-                                let typ = t.get().trim();
-                                typ == "array" || (typ.starts_with('[') && typ.ends_with(']'))
-                            })
-                    })
+            if properties.is_some_and(|properties| {
+                properties.iter().any(|(key, def)| {
+                    key == "payload"
+                        && def.r#type.as_ref().is_some_and(|t| {
+                            let typ = t.get().trim();
+                            typ == "array" || (typ.starts_with('[') && typ.ends_with(']'))
+                        })
                 })
             }) =>
         {
-            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false }
+            RunnableFormatVersion::V1
         }
         TriggerKind::Kafka | TriggerKind::Nats
-            if schema.as_ref().is_some_and(|schema| {
-                schema
-                    .properties
-                    .as_ref()
-                    .is_some_and(|properties| properties.keys().any(|key| key == "msg"))
-            }) =>
+            if properties.is_some_and(|properties| properties.keys().any(|key| key == "msg")) =>
         {
-            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false }
+            RunnableFormatVersion::V1
         }
-        _ => RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: false },
-    }
+        _ => RunnableFormatVersion::V2,
+    };
+    // A runnable without a preprocessor (the only option in SQL, Bash, ...) reads the
+    // trigger's metadata (headers, topic, ...) by declaring a `wm_event_meta` argument.
+    let takes_wm_event_meta =
+        properties.is_some_and(|properties| properties.keys().any(|key| key == "wm_event_meta"));
+    RunnableFormat { version, has_preprocessor: false, takes_wm_event_meta }
 }
 
 fn runnable_format_from_preprocessor_args(
@@ -188,12 +189,24 @@ fn runnable_format_from_preprocessor_args(
         if args.iter().any(|arg| arg.name == "wm_trigger")
             || (args.len() > 0 && args.iter().all(|arg| arg.name != "event"))
         {
-            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: true }
+            RunnableFormat {
+                version: RunnableFormatVersion::V1,
+                has_preprocessor: true,
+                takes_wm_event_meta: false,
+            }
         } else {
-            RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: true }
+            RunnableFormat {
+                version: RunnableFormatVersion::V2,
+                has_preprocessor: true,
+                takes_wm_event_meta: false,
+            }
         }
     } else {
-        RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: true }
+        RunnableFormat {
+            version: RunnableFormatVersion::V2,
+            has_preprocessor: true,
+            takes_wm_event_meta: false,
+        }
     }
 }
 
@@ -509,17 +522,33 @@ pub trait TriggerJobArgs {
             tracing::debug!("Building job args for {runnable_id:?}");
             let runnable_format =
                 get_runnable_format(runnable_id, w_id, db, &Self::TRIGGER_KIND).await?;
-            let job_args = match runnable_format {
-                RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor } => {
+            let wm_event_meta = runnable_format
+                .takes_wm_event_meta
+                .then(|| Self::wm_event_meta(&trigger_info));
+            let mut job_args = match runnable_format {
+                RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor, .. } => {
                     Self::build_job_args_v1(has_preprocessor, &payload, trigger_info)
                 }
-                RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor } => {
+                RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor, .. } => {
                     Self::build_job_args_v2(has_preprocessor, &payload, trigger_info)
                 }
             };
+            if let Some(wm_event_meta) = wm_event_meta {
+                job_args.insert_wm_event_meta(wm_event_meta);
+            }
 
             Ok(job_args.omit_untrusted_interpolation())
         }
+    }
+
+    /// See [`RunnableFormat::takes_wm_event_meta`].
+    fn wm_event_meta(info: &HashMap<String, Box<RawValue>>) -> Box<RawValue> {
+        let mut event = info.clone();
+        event.insert(
+            "kind".to_string(),
+            to_raw_value(&Self::TRIGGER_KIND.to_key()),
+        );
+        to_raw_value(&event)
     }
 
     fn build_capture_payloads(
@@ -530,6 +559,49 @@ pub trait TriggerJobArgs {
         let preprocessor_args = Self::build_job_args_v2(true, payload, info);
         (main_args, preprocessor_args)
     }
+
+    /// [`Self::build_capture_payloads`], with `wm_event_meta` in the main args when the deployed
+    /// runnable declares it, so testing with the capture matches a live run.
+    fn build_capture_payloads_for(
+        db: &DB,
+        w_id: &str,
+        runnable_path: &str,
+        is_flow: bool,
+        payload: &Self::Payload,
+        info: HashMap<String, Box<RawValue>>,
+    ) -> impl Future<Output = (PushArgsOwned, PushArgsOwned)> + Send {
+        async move {
+            let wm_event_meta =
+                runnable_takes_wm_event_meta(db, w_id, runnable_path, is_flow, &Self::TRIGGER_KIND)
+                    .await
+                    .then(|| Self::wm_event_meta(&info));
+            let (mut main_args, preprocessor_args) = Self::build_capture_payloads(payload, info);
+            if let Some(wm_event_meta) = wm_event_meta {
+                main_args.insert_wm_event_meta(wm_event_meta);
+            }
+            (main_args, preprocessor_args)
+        }
+    }
+}
+
+/// Whether the deployed runnable at `runnable_path` declares `wm_event_meta` and has no
+/// preprocessor. A runnable that is not deployed (being edited) does not.
+///
+/// Reads the schema without the caller's permissions: call it only once the request is
+/// authorized for that runnable, as a capture is by its active capture config.
+pub async fn runnable_takes_wm_event_meta(
+    db: &DB,
+    w_id: &str,
+    runnable_path: &str,
+    is_flow: bool,
+    trigger_kind: &TriggerKind,
+) -> bool {
+    let Ok(runnable) = RunnableRef::from_path(runnable_path, is_flow) else {
+        return false;
+    };
+    get_runnable_format(RunnableId::from_ref(&runnable), w_id, db, trigger_kind)
+        .await
+        .is_ok_and(|format| format.takes_wm_event_meta)
 }
 
 #[allow(dead_code)]
@@ -1162,4 +1234,34 @@ pub async fn check_trigger_host(host: &str, port: u16) -> Result<()> {
                 "The host {host} cannot be used: {reason}"
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format_for(kind: TriggerKind, schema: &str) -> RunnableFormat {
+        let schema = serde_json::from_str::<PartialSchema>(schema).unwrap();
+        runnable_format_from_schema_without_preprocessor(&kind, Some(sqlx::types::Json(schema)))
+    }
+
+    #[test]
+    fn wm_event_meta_argument_is_detected_from_the_schema() {
+        let with_arg =
+            r#"{"properties":{"msg":{"type":"string"},"wm_event_meta":{"type":"object"}}}"#;
+        let without = r#"{"properties":{"msg":{"type":"string"}}}"#;
+
+        for kind in [
+            TriggerKind::Http,
+            TriggerKind::Webhook,
+            TriggerKind::Websocket,
+        ] {
+            let format = format_for(kind.clone(), with_arg);
+            assert!(format.takes_wm_event_meta && format.version == RunnableFormatVersion::V2);
+            assert!(!format_for(kind, without).takes_wm_event_meta);
+        }
+        // The legacy `msg` payload keeps its format beside `wm_event_meta`.
+        let kafka = format_for(TriggerKind::Kafka, with_arg);
+        assert!(kafka.takes_wm_event_meta && kafka.version == RunnableFormatVersion::V1);
+    }
 }

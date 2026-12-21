@@ -429,6 +429,11 @@ pub struct GitRepositorySettings {
     /// `fork_open_prs`; off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ai_review_prs: bool,
+    /// Conclude the "Windmill CI tests" check as `failure` instead of `skipped` on a pull
+    /// request whose head branch maps to no live fork or dev workspace. GitHub App
+    /// repositories only, like the check. Parent-owned like `fork_open_prs`; off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_ci_tests_check_without_workspace: bool,
     /// Server-owned: the last failure opening a PR for a deploy branch of this
     /// repo (e.g. the GitHub App installation hasn't approved the pull-request
     /// permission). Written by the deploy completion hook, cleared on the next
@@ -4241,11 +4246,22 @@ pub struct InterpolationBudget {
     resolved: std::sync::Mutex<std::collections::HashMap<String, (serde_json::Value, usize)>>,
     resolving: std::sync::Mutex<std::collections::HashSet<String>>,
     variables_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    refuse_secrets: bool,
 }
 
 impl InterpolationBudget {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// For an interpolation whose result goes back to a caller who may not load secrets: a
+    /// secret variable it references fails it, rather than resolving.
+    pub fn refusing_secrets() -> Self {
+        Self { refuse_secrets: true, ..Self::default() }
+    }
+
+    pub fn refuses_secrets(&self) -> bool {
+        self.refuse_secrets
     }
 
     /// Counts one reference.

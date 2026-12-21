@@ -212,8 +212,8 @@
 		onTestJob?: (e: { jobId: string }) => void
 		/** A session preview changes this when entering or leaving full screen. */
 		testPanelCollapsed?: boolean
-		// Lets the AI toolbar button open the script in a fresh AI session
-		// instead of the inline chat panel (see OpenInSessionButton for gating).
+		// What the AI toolbar button opens in a fresh AI session (see
+		// OpenInSessionButton for gating).
 		sessionOpen?: OpenInSessionSource
 		// Producer-side facts for the live schema-contract diagnostics
 		// (`on_schema_change=ignore` suppression + scd2 `_current` fallback),

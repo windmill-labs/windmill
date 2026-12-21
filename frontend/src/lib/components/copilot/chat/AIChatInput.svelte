@@ -10,7 +10,6 @@
 		isSameContextElement,
 		type ContextElement
 	} from './context'
-	import { AIMode } from './AIChatManager.svelte'
 	import { CHAT_INPUT_PADDING, getAiChatManager } from './aiChatManagerContext'
 	import { getChatViewHost } from './chatViewHost'
 	import {
@@ -69,7 +68,6 @@
 	const chatManager = getAiChatManager()
 
 	interface Props {
-		availableContext: ContextElement[]
 		selectedContext: ContextElement[]
 		isFirstMessage?: boolean
 		disabled?: boolean
@@ -121,7 +119,6 @@
 	}
 
 	let {
-		availableContext,
 		selectedContext = $bindable([]),
 		disabled = false,
 		sendBlockedReason = undefined,
@@ -164,7 +161,6 @@
 		globalComposerSuggestion(suggestionPick, permissions.canOpenEditor)
 	)
 
-	// Generate mode-specific placeholder
 	const modePlaceholder = $derived.by(() => {
 		// The composer unlocks by itself when the other tab's turn ends, so the
 		// placeholder names what it is waiting on (the typing indicator says
@@ -184,12 +180,7 @@
 			return placeholder
 		}
 
-		switch (chatHost.mode) {
-			case AIMode.GLOBAL:
-				return globalSuggestion
-			default:
-				return 'Ask anything'
-		}
+		return chatHost.isCopilot ? globalSuggestion : 'Ask anything'
 	})
 
 	let contextTextareaComponent: ContextTextarea | undefined = $state()
@@ -411,7 +402,7 @@
 		chatHost.setComposerHasDraft(
 			composerKey,
 			!draft.isEmpty ||
-				(chatHost.mode === AIMode.GLOBAL && selectedContext.length > 0) ||
+				(chatHost.isCopilot && selectedContext.length > 0) ||
 				pendingFiles > 0 ||
 				pendingFileBytes > 0 ||
 				pendingImages > 0 ||
@@ -597,10 +588,6 @@
 		draft.blobs = draft.blobs.filter((_, i) => i !== index)
 	}
 
-	// Modes that show the rich textarea with @-context support (workspace
-	// scripts, workspace flows, code blocks, DBs, etc.).
-	const isContextEnabledMode = $derived(chatHost.mode === AIMode.GLOBAL)
-
 	const pickChips = $derived((selectedContext ?? []).filter(isPickContext))
 
 	const contextKey = contextElementKey
@@ -648,9 +635,8 @@
 		return draft.isEmpty
 	}
 
-	// Only GLOBAL's context is chips the user added; the editors' modes seed theirs with the
-	// code being edited, which an Escape must neither count nor drop.
-	const userContext = $derived(chatHost.mode === AIMode.GLOBAL ? selectedContext : [])
+	// Only the copilot composer holds context chips.
+	const userContext = $derived(chatHost.isCopilot ? selectedContext : [])
 
 	const attachmentsInFlight = $derived(
 		pendingImages > 0 || pendingFiles > 0 || pendingBlobs > 0 || ingestionHolds > 0
@@ -672,9 +658,8 @@
 	 * clear. Returns whether it cleared. */
 	export function clearDraft(): boolean {
 		if (attachmentsInFlight) return false
-		if (chatHost.mode === AIMode.GLOBAL) {
-			// GLOBAL drops every chip below, so the per-`@`-mention removals are skipped. The
-			// editor modes keep them: they are what drops a mention's chip with its text.
+		if (chatHost.isCopilot) {
+			// Every chip is dropped below, so the per-`@`-mention removals are skipped.
 			contextTextareaComponent?.clearForSend()
 			draft.clear()
 			selectedContext = []
@@ -685,7 +670,7 @@
 	}
 
 	export function focusInput(selection?: ComposerSelection) {
-		if (isContextEnabledMode) {
+		if (chatHost.isCopilot) {
 			contextTextareaComponent?.focus(selection)
 		} else {
 			instructionsTextareaComponent?.focus()
@@ -789,8 +774,8 @@
 			// and recalling that copy would re-attach the refused image.
 			const images = chatHost.storedImages(i) ?? []
 			// Eligibility looks at the bubble, though: the last thing the user
-			// actually sent is the recall boundary, so a context-only turn (GLOBAL
-			// allows text-free sends with chips) recalls its chips, and a turn
+			// actually sent is the recall boundary, so a context-only turn (text-free
+			// sends with chips are allowed) recalls its chips, and a turn
 			// whose only image was provider-rejected recalls as empty — neither
 			// falls through and resurrects an older prompt.
 			if (
@@ -864,25 +849,16 @@
 		}
 	}
 
-	export async function addContextToSelection(contextElement: ContextElement) {
-		if (!selectedContext || !availableContext) return
+	export function addContextToSelection(contextElement: ContextElement) {
+		if (!selectedContext) return
 
 		const alreadySelected = selectedContext.find(
 			(c) => c.type === contextElement.type && c.title === contextElement.title
 		)
 		if (alreadySelected) return
 
-		// Workspace items are fetched on-demand and not in availableContext,
-		// so skip the availableContext check for them
-		const isWorkspaceItem = isMentionContext(contextElement)
-		if (
-			!isWorkspaceItem &&
-			!availableContext.find(
-				(c) => c.type === contextElement.type && c.title === contextElement.title
-			)
-		) {
-			return
-		}
+		// Only workspace references are offered; their content is fetched at send time.
+		if (!isMentionContext(contextElement)) return
 
 		selectedContext = [...selectedContext, contextElement]
 	}
@@ -891,16 +867,16 @@
 	 * awaits attachment upkeep and a session fork that can take seconds, and
 	 * consuming past them would hand this message a mention the user picked for
 	 * the next one. */
-	function consumeMentionsIfGlobal() {
-		if (chatHost.mode !== AIMode.GLOBAL) return
+	function consumeMentionsIfCopilot() {
+		if (!chatHost.isCopilot) return
 		// The mention context belongs to the copilot's own ContextManager, which only
-		// the manager has — the GLOBAL guard above means this host is always it.
+		// the manager has — the isCopilot guard above means this host is always it.
 		chatManager.contextManager?.consumeMentionContext()
 	}
 
 	/** Apart from the mentions, which an answer to a question consumes too: it carries no pick. */
-	function consumePicksIfGlobal() {
-		if (chatHost.mode !== AIMode.GLOBAL) return
+	function consumePicksIfCopilot() {
+		if (!chatHost.isCopilot) return
 		chatManager.contextManager?.consumePickContext()
 	}
 
@@ -931,7 +907,7 @@
 			// The answer carries only its choice strings, so a mention here rides
 			// nothing — but clearForSend below keeps the selection, which would hand
 			// it to the next turn.
-			consumeMentionsIfGlobal()
+			consumeMentionsIfCopilot()
 			contextTextareaComponent?.clearForSend()
 			return
 		}
@@ -940,12 +916,12 @@
 			// auto-sent when the streaming turn completes successfully.
 			// Editing-while-loading keeps the old discard behavior. Paste
 			// tokens are expanded into the queued text (the queue is plain
-			// strings), so the full content survives the auto-send. A GLOBAL
+			// strings), so the full content survives the auto-send. A
 			// context-only draft counts too (mirrors the idle send guard), and
 			// the selection is pinned to the queued entry so the flush sends the
 			// chips picked at press time.
 			if (editingMessageIndex === null) {
-				if (!draft.isEmpty || (chatHost.mode === AIMode.GLOBAL && selectedContext.length > 0)) {
+				if (!draft.isEmpty || (chatHost.isCopilot && selectedContext.length > 0)) {
 					const sent = draft.take()
 					chatHost.queueMessage(
 						expanded(chatDraft(sent.text, sent.pastes)),
@@ -955,8 +931,8 @@
 						sent.blobs
 					)
 					// Consumed at enqueue, not at flush: the entry above pinned them.
-					consumeMentionsIfGlobal()
-					consumePicksIfGlobal()
+					consumeMentionsIfCopilot()
+					consumePicksIfCopilot()
 					contextTextareaComponent?.clearForSend()
 				}
 				// With an empty composer, this marks what is already queued.
@@ -982,9 +958,9 @@
 			const sent = draft.take()
 			// Pin before consuming: the manager falls back to the live selection only
 			// when given no override, and the consume below empties it.
-			const carried = chatHost.mode === AIMode.GLOBAL ? [...selectedContext] : undefined
-			consumeMentionsIfGlobal()
-			consumePicksIfGlobal()
+			const carried = chatHost.isCopilot ? [...selectedContext] : undefined
+			consumeMentionsIfCopilot()
+			consumePicksIfCopilot()
 			// A host that refuses the turn puts the draft back itself (see AIChatManager's
 			// restoreToInput and FlowChatViewHost's upload failure): restoring here too
 			// would double the text and every attachment.
@@ -996,12 +972,8 @@
 				blobs: sent.blobs,
 				contextOverride: carried
 			})
-			// clearForSend() pre-zaps the textarea's mention-sync so the wipe doesn't
-			// drop `selectedContext` before the send has settled its context: the pin
-			// above in GLOBAL, the manager's own read of the live selection in
-			// SCRIPT/FLOW. Only mounted in SCRIPT/FLOW/GLOBAL — APP and the fallback
-			// textarea still rely on the draft reset alone (no `@`-mention state to
-			// coordinate).
+			// clearForSend() pre-zaps the textarea's mention-sync so the wipe doesn't drop
+			// `selectedContext` before the pin above has settled the send's context.
 			contextTextareaComponent?.clearForSend()
 			onSent?.()
 		}
@@ -1062,9 +1034,9 @@
 	     a typed answer would be Stop. Anything else keeps Stop. -->
 	{@const isLoading = chatHost.loading && !questionAnsweredBySend}
 	{@const emptyDraft = draft.isEmpty}
-	<!-- A text-free GLOBAL draft with context chips is a valid turn (Enter
-	     already sends it), so the button stays enabled there for pointer/touch
-	     parity — mirrors the sendRequest guard. Editor copilots need content. -->
+	<!-- A text-free draft with context chips is a valid turn (Enter already sends
+	     it), so the button stays enabled there for pointer/touch parity, as the
+	     sendRequest guard does. Other hosts need content. -->
 	{@const needsText = chatHost.requiresMessageText && draft.text.trim() === ''}
 	<!-- The wording is about the attachment, so it earns its place only once there is one:
 	     an empty composer is the idle state, not a refusal. -->
@@ -1077,7 +1049,7 @@
 		pendingBlobs > 0 ||
 		ingestionHolds > 0 ||
 		needsText ||
-		(emptyDraft && (chatHost.mode !== AIMode.GLOBAL || selectedContext.length === 0))}
+		(emptyDraft && (!chatHost.isCopilot || selectedContext.length === 0))}
 	<!-- Accent only once there is something to send, so the button lights up as the draft
 	     becomes sendable; idle and Stop stay quiet. -->
 	<div class="relative flex shrink-0">
@@ -1116,7 +1088,7 @@
 {/snippet}
 
 <!-- One wrapping row for every badge-shaped chip: selected context (or, when the
-     picker row is hidden — showContext=false in GLOBAL/session mode — the preview elements
+     picker row is hidden — showContext=false in the copilot composer — the preview elements
      and code the user picked, which always show), then message files. Only image
      thumbnails get their own row (different height). -->
 {#snippet badgeRow()}
@@ -1253,7 +1225,8 @@
 		}
 	}}
 >
-	{#if isContextEnabledMode}
+	<!-- The copilot shows the rich textarea with @-context support; other hosts a plain one. -->
+	{#if chatHost.isCopilot}
 		<div class="relative">
 			<ContextTextarea
 				bind:this={contextTextareaComponent}
@@ -1265,7 +1238,6 @@
 				onTextFiles={chatHost.supportsMessageAttachments
 					? (pasted) => void addNonImageFiles(pasted)
 					: undefined}
-				{availableContext}
 				{selectedContext}
 				placeholder={modePlaceholder}
 				hero={hero && !disabled}

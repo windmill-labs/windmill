@@ -25,7 +25,14 @@
 	import RunnableJobPanelInner from '../apps/editor/RunnableJobPanelInner.svelte'
 	import JobLoader from '../JobLoader.svelte'
 	import JobProgressBar from '../jobs/JobProgressBar.svelte'
-	import { FlowService, JobService, type Job, type OpenFlow, type ScriptLang } from '$lib/gen'
+	import {
+		FlowService,
+		JobService,
+		ScriptService,
+		type Job,
+		type OpenFlow,
+		type ScriptLang
+	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
 	import TestButton from '../scriptEditor/TestButton.svelte'
 	import { isHubFlowPath, type Item } from '$lib/utils'
@@ -199,8 +206,13 @@
 				})
 			)
 		} else if (runnable.runType == 'script' || runnable.runType == 'hubscript') {
-			if (previewOnBehalfOf) {
-				const script = await getScriptByPath(runnable.path, opWs)
+			const pinned = runnable.runType == 'script' ? runnable.hash : undefined
+			if (pinned && !previewOnBehalfOf) {
+				await jobLoader.runScriptByHash(pinned, args)
+			} else if (previewOnBehalfOf) {
+				const script = pinned
+					? await ScriptService.getScriptByHash({ workspace: opWs!, hash: pinned })
+					: await getScriptByPath(runnable.path, opWs)
 				await jobLoader.runPreview(
 					runnable.path,
 					script.content,

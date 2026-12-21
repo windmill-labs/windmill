@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { createEventDispatcher, getContext, type Component, type Snippet } from 'svelte'
-	import { Circle } from 'lucide-svelte'
+	import { Circle, ExternalLink } from 'lucide-svelte'
 
 	import type { StepSource } from '../pickers/model'
 	import { quickAccess, quickPicks } from '../pickers/quickAccess'
@@ -26,7 +26,7 @@
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import { useSessionPermissions } from '$lib/components/sessions/sessionPermissions.svelte'
-	import { Skeleton } from '$lib/components/common'
+	import { Button, Skeleton } from '$lib/components/common'
 	import {
 		canHavePreprocessor,
 		canHaveTrigger,
@@ -123,13 +123,21 @@
 	const integrationLogos = $derived.by(() => {
 		// Reserve room for the remaining count and 16px per logo plus its 6px gap.
 		const limit = Math.min(5, Math.floor((logoSpace - 40) / 22))
-		const logos: { name: string; Logo: Component }[] = []
+		const logos: { name: string; title: string; Logo: Component }[] = []
 		for (const name of catalog.defaultNames) {
 			if (logos.length >= limit) break
 			const Logo = appIconComponent(name)
-			if (Logo) logos.push({ name, Logo })
+			if (Logo) logos.push({ name, title: integrationDisplayName(name), Logo })
 		}
 		return logos
+	})
+	const integrationSummary = $derived.by(() => {
+		const total = catalog.defaultNames.length
+		if (!integrationLogos.length) return `${total} integrations available`
+		const shown = new Intl.ListFormat('en', { type: 'conjunction' }).format(
+			integrationLogos.map(({ title }) => title)
+		)
+		return `${total} integrations, including ${shown}`
 	})
 
 	function displayLang(
@@ -275,14 +283,14 @@
 	{@const total = catalog.defaultNames.length}
 	{#if total}
 		<HubApproval compact />
-		<span class="sr-only">{total} integrations available</span>
+		<span class="sr-only">{integrationSummary}</span>
 		<span
 			aria-hidden="true"
 			bind:clientWidth={logoSpace}
 			class="wm-page-in flex min-w-0 flex-1 items-center justify-end gap-1.5 text-secondary"
 		>
-			{#each integrationLogos as { name, Logo } (name)}
-				<Logo width={16} height={16} />
+			{#each integrationLogos as { name, title, Logo } (name)}
+				<span class="flex" {title}><Logo width={16} height={16} /></span>
 			{/each}
 			{#if total > integrationLogos.length}
 				<span>{integrationLogos.length ? '+' : ''}{total - integrationLogos.length}</span>
@@ -355,8 +363,23 @@
 	{/if}
 	{#if (!home || query) && (availableScripts.length || source === 'inline')}
 		{#if mixed || approvals}
-			<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-hint">
+			<h3
+				class="h-6 shrink-0 px-3 flex items-center justify-between gap-2 text-xs font-normal text-secondary"
+			>
 				{approvals ? 'New script from a template' : 'New script'}
+				{#if approvals}
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
+						btnClasses="px-1 gap-1 font-normal"
+						href="https://www.windmill.dev/docs/flows/flow_approval"
+						target="_blank"
+						rel="noopener noreferrer"
+						endIcon={{ icon: ExternalLink, props: { size: 12 } }}
+					>
+						How resuming works
+					</Button>
+				{/if}
 			</h3>
 		{/if}
 		{#if openScriptSettings}

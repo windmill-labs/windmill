@@ -41,6 +41,8 @@ export async function executeRunnable(
 	} else if (isRunnableByPath(runnable)) {
 		const { path, runType } = runnable
 		requestBody['path'] = runType !== 'hubscript' ? `${runType}/${path}` : `script/${path}`
+		// Read in preview only: a deployed app runs the version its policy pins.
+		if (runType === 'script' && runnable.hash) requestBody['hash'] = runnable.hash
 	}
 
 	if (version !== undefined) {

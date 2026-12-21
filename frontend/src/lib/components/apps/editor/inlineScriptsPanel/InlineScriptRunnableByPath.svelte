@@ -6,6 +6,7 @@
 	import IconedPath from '$lib/components/IconedPath.svelte'
 	import WorkspaceItemKindIcon from '$lib/components/WorkspaceItemKindIcon.svelte'
 	import RunnableReferenceHeader from '$lib/components/flows/common/RunnableReferenceHeader.svelte'
+	import { scriptHashItems } from '$lib/components/flows/common/scriptHashItems'
 	import WorkspaceScriptSettingsDrawer from '$lib/components/flows/content/WorkspaceScriptSettingsDrawer.svelte'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import FlowStepCode from '$lib/components/flows/content/FlowStepCode.svelte'
@@ -95,6 +96,7 @@
 	let notFound = $state(false)
 	let hubFlowId = $derived(getHubFlowIdFromPath(runnable.path))
 	let workspaceScript = $state.raw<Script>()
+	let latestHash = $state<string>()
 	let scriptViewer = $state<FlowStepCode>()
 	let scriptSettingsDrawer: WorkspaceScriptSettingsDrawer | undefined = $state()
 	const kind = $derived(runnable.runType === 'hubscript' ? 'script' : runnable.runType)
@@ -110,13 +112,14 @@
 	})
 	const fromHub = $derived(runnable.path.startsWith('hub/'))
 	const isWorkspaceScript = $derived(rawApps && runnable.runType === 'script' && !fromHub)
+	const pinnedHash = $derived(isWorkspaceScript ? runnable.hash : undefined)
 	const canEditScript = $derived(isWorkspaceScript && $roleCaps.code && !notFound)
 	const sourceHref = $derived(
 		fromHub
 			? kind === 'flow'
 				? flowPathToHref(runnable.path, $hubBaseUrlStore)
 				: scriptPathToHref(runnable.path, $hubBaseUrlStore)
-			: `/${kind}s/get/${runnable.path}?workspace=${$operatingWorkspace}`
+			: `/${kind}s/get/${pinnedHash ?? runnable.path}?workspace=${$operatingWorkspace}`
 	)
 
 	// Key to force re-mounting of viewer components (bypasses FlowModuleScript cache)
@@ -133,15 +136,19 @@
 
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
+		const hash = pinnedHash
+		const workspace = $operatingWorkspace
 		try {
-			const script = isWorkspaceScript
-				? await ScriptService.getScriptByPath({
-						workspace: $operatingWorkspace!,
-						path: runnable.path
-					})
+			const latest = isWorkspaceScript
+				? await ScriptService.getScriptByPath({ workspace: workspace!, path: runnable.path })
 				: undefined
-			const loaded = script ?? (await getScriptByPath(runnable.path, $operatingWorkspace))
-			if (lastRunnable !== runnable) return
+			const script =
+				hash && hash !== latest?.hash
+					? await ScriptService.getScriptByHash({ workspace: workspace!, hash })
+					: latest
+			const loaded = script ?? (await getScriptByPath(runnable.path, workspace))
+			if (lastRunnable !== runnable || hash !== pinnedHash) return
+			latestHash = latest?.hash
 			workspaceScript = script
 			const schema = loaded.schema ?? emptySchema()
 			if (!deepEqual(runnable.schema, schema)) {
@@ -152,7 +159,7 @@
 				syncFields(schema)
 			}
 		} catch (e) {
-			if (lastRunnable !== runnable) return
+			if (lastRunnable !== runnable || hash !== pinnedHash) return
 			notFound = true
 			console.error(e)
 		}
@@ -241,13 +248,16 @@
 	async function fork(path: string) {
 		if (converting) return
 		converting = true
+		const hash = pinnedHash
 		try {
-			let { content, language, schema } = await getScriptByPath(path, $operatingWorkspace)
+			let { content, language, schema } = hash
+				? await ScriptService.getScriptByHash({ workspace: $operatingWorkspace!, hash })
+				: await getScriptByPath(path, $operatingWorkspace)
 			if (!schema || typeof schema == 'string' || Object.keys(schema).length == 0) {
 				schema = emptySchema()
 				await inferArgs(language, content, schema)
 			}
-			if (runnable.path !== path) return
+			if (runnable.path !== path || hash !== pinnedHash) return
 			dispatch('fork', {
 				type: 'inline',
 				name: path,
@@ -299,6 +309,12 @@
 		scriptSettingsDrawer?.openDrawer(runnable.path, undefined, reloadPreview)
 	}
 
+	function setHash(hash: string | undefined) {
+		if (hash) runnable.hash = hash
+		else delete runnable.hash
+		lastRunnable = undefined
+	}
+
 	const sourceItems: Item[] = $derived.by(() => {
 		const items: Item[] = []
 		if (kind !== 'script' && !fromHub && $roleCaps.flows !== 'none') {
@@ -321,9 +337,14 @@
 				hrefTarget: '_blank'
 			})
 		}
+		const versions = isWorkspaceScript
+			? scriptHashItems({ pinnedHash, latestHash, onSetHash: setHash, onReload: reloadPreview })
+			: []
+		if (versions.length) items.push(...versions)
+		else if (!fromHub)
+			items.push({ displayName: 'Refresh source', icon: RefreshCw, action: refreshSource })
 		return [
 			...items,
-			{ displayName: 'Refresh source', icon: RefreshCw, action: refreshSource },
 			{
 				displayName: 'Copy source path',
 				icon: Copy,
@@ -342,6 +363,7 @@
 			return
 		}
 		notFound = false
+		latestHash = undefined
 		workspaceScript = undefined
 		if (runnable.runType == 'script') {
 			refreshScript(runnable)
@@ -356,6 +378,7 @@
 	}
 	$effect(() => {
 		runnable.path
+		runnable.hash
 		untrack(() => {
 			refresh(runnable)
 		})
@@ -568,13 +591,14 @@
 		<RunnableReferenceHeader
 			{kind}
 			path={runnable.path}
+			hash={pinnedHash}
 			href={sourceHref}
 			onEdit={canEditScript ? () => openScriptEditor(runnable.path) : undefined}
 			onSettings={canEditScript ? openScriptSettings : undefined}
 			onFork={kind === 'script' && $roleCaps.apps === 'full'
 				? () => fork(runnable.path)
 				: undefined}
-			forkDisabled={notFound || converting}
+			forkDisabled={notFound || converting || (isWorkspaceScript && !workspaceScript)}
 			extraItems={sourceItems}
 		>
 			{#snippet layout(reference, actions)}
@@ -595,7 +619,7 @@
 			{#if workspaceScript}
 				<ScriptSettingsBadges
 					settings={workspaceScript}
-					onclick={canEditScript ? openScriptSettings : undefined}
+					onclick={canEditScript && !pinnedHash ? openScriptSettings : undefined}
 				/>
 			{/if}
 			<Button
@@ -631,10 +655,11 @@
 					showHeader={false}
 					collapseLockfile
 					script={{ type: 'script', path: runnable.path }}
+					hash={pinnedHash}
 					preloadedScript={workspaceScript}
 				>
 					{#snippet expandedHeader()}
-						<IconedPath path={runnable.path} />
+						<IconedPath path={runnable.path} hash={pinnedHash} />
 					{/snippet}
 				</FlowStepCode>
 			{:else if kind === 'script'}

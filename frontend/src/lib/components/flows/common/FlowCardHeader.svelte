@@ -4,14 +4,14 @@
 	import MetadataGen from '$lib/components/copilot/MetadataGen.svelte'
 	import RunnableReferenceHeader from './RunnableReferenceHeader.svelte'
 	import { ScriptService, type FlowModuleValue } from '$lib/gen'
-	import { ArrowUpCircle, Lock, RefreshCw, Unlock } from 'lucide-svelte'
+	import { scriptHashItems } from './scriptHashItems'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import FlowPanelChrome from './FlowPanelChrome.svelte'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { getLatestHashForScript } from '$lib/scripts'
-	import { sendUserToast, type Item } from '$lib/utils'
+	import { sendUserToast } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import { getToolNameError } from '$lib/components/flows/agentToolUtils'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
@@ -98,40 +98,14 @@
 		$workspaceScriptSettingsDrawer?.openDrawer(scriptPath, pinnedHash, () => dispatch('reload'))
 	}
 
-	const versionItems: Item[] = $derived.by(() => {
-		const items: Item[] = []
-		if (pinnedHash) {
-			if (latestHash && latestHash !== pinnedHash) {
-				items.push({
-					displayName: 'Update to latest hash',
-					icon: ArrowUpCircle,
-					action: () => {
-						dispatch('setHash', latestHash)
-						dispatch('reload')
-					}
-				})
-			}
-			items.push({
-				displayName: 'Unlock hash',
-				icon: Unlock,
-				tooltip: 'Always use the latest deployed version at that path',
-				action: () => dispatch('setHash', undefined)
-			})
-		} else if (latestHash) {
-			items.push({
-				displayName: 'Lock hash',
-				icon: Lock,
-				tooltip: 'Always use this specific version',
-				action: () => dispatch('setHash', latestHash)
-			})
-			items.push({
-				displayName: 'Reload latest hash',
-				icon: RefreshCw,
-				action: () => dispatch('reload')
-			})
-		}
-		return items
-	})
+	const versionItems = $derived(
+		scriptHashItems({
+			pinnedHash,
+			latestHash,
+			onSetHash: (hash) => dispatch('setHash', hash),
+			onReload: () => dispatch('reload')
+		})
+	)
 </script>
 
 {#snippet summaryInput()}

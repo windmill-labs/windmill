@@ -438,14 +438,12 @@ export function setUserCustomPrompts(prompts: Record<string, string>): boolean {
 	return true
 }
 
-// The workspace and user slices of the custom instructions, kept separate so the
-// Global system prompt can label them distinctly — only the user slice is editable by the
-// update_user_instructions tool.
+// Keeps the workspace and user slices separate so the system prompt can label them
+// distinctly — only the user slice is editable by the update_user_instructions tool.
 export function getCustomPromptParts(
-	mode: string,
 	customPrompts: Record<string, string> | undefined = get(copilotInfo).customPrompts
 ): { workspace?: string; user?: string } {
-	const workspace = customPrompts?.[mode]?.trim() || undefined
-	const user = getUserCustomPrompts()[mode]?.trim() || undefined
+	const workspace = customPrompts?.global?.trim() || undefined
+	const user = getUserCustomPrompts().global?.trim() || undefined
 	return { workspace, user }
 }

@@ -14,6 +14,7 @@
 		enumLabels?: Record<string, string> | undefined
 		selectClass?: string
 		onClear?: () => void
+		ariaLabel?: string
 	}
 
 	let {
@@ -26,7 +27,8 @@
 		create,
 		enumLabels = undefined,
 		selectClass = '',
-		onClear = undefined
+		onClear = undefined,
+		ariaLabel = undefined
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
@@ -82,6 +84,7 @@
 			onFocus={() => dispatch('focus')}
 			onBlur={() => dispatch('blur')}
 			inputClass={selectClass}
+			{ariaLabel}
 		/>
 	</div>
 </div>

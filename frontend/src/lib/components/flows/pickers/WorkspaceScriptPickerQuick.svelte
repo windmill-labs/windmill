@@ -46,7 +46,12 @@
 	import { createEventDispatcher } from 'svelte'
 	import { Bot, Building, Code2, Zap } from 'lucide-svelte'
 	import DrillPicker from '../../DrillPicker.svelte'
-	import { scopeChain, type DrillNode } from '$lib/components/drillPicker'
+	import {
+		scopeChain,
+		type DrillBranch,
+		type DrillLeaf,
+		type DrillNode
+	} from '$lib/components/drillPicker'
 	import { buildWorkspaceTree, relativizeWorkspacePath } from '$lib/components/workspaceTree'
 	import SearchItems from '$lib/components/SearchItems.svelte'
 	import { Button, EmptyState } from '$lib/components/common'
@@ -165,6 +170,30 @@
 		return { scripts, flows, agents, triggers }
 	}
 
+	/** Lists, after a folder's own entries, every item of its subfolders, so a nested item is one
+	 * click from the folder. The copies share their original's key: search dedupes leaves by key,
+	 * and the counts are taken before this runs, so neither sees an item twice. */
+	function listNestedItems(branch: DrillBranch<StepItem>) {
+		const nested: DrillLeaf<StepItem>[] = []
+		function collect(nodes: DrillNode<StepItem>[], dir: string) {
+			for (const node of nodes) {
+				if (node.type === 'leaf' && dir)
+					nested.push({
+						...node,
+						secondary: node.data.summary ? dir.slice(1) : undefined,
+						section: 'In subfolders'
+					})
+			}
+			for (const node of nodes) {
+				if (node.type === 'branch') collect(node.children, `${dir}/${node.label}`)
+			}
+		}
+		const subfolders = branch.children.filter((node) => node.type === 'branch')
+		collect(subfolders, '')
+		subfolders.forEach(listNestedItems)
+		branch.children = [...branch.children, ...nested]
+	}
+
 	const tree = $derived.by(() => {
 		const folders = buildWorkspaceTree({
 			loaded: { ...items.value, agent: agentItems },
@@ -172,6 +201,7 @@
 			layout: 'flat'
 		})
 		prepareRows(folders)
+		for (const folder of folders) if (folder.type === 'branch') listNestedItems(folder)
 		return folders
 	})
 	let scope = $state<string[]>([])
@@ -253,7 +283,7 @@
 	/>
 	{#if matches?.length}
 		<div class="h-6 shrink-0 px-3 flex items-center justify-between">
-			<h3 class="text-xs font-normal text-hint">Workspace</h3>
+			<h3 class="text-xs font-normal text-secondary">Workspace</h3>
 			{#if matches.length > limit}
 				<Button unifiedSize="xs" variant="subtle" onClick={showAll}
 					>View all {matches.length}</Button

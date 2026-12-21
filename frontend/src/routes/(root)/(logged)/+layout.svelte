@@ -105,7 +105,8 @@
 	import { homeRowLearned, sidebarPrefs } from '$lib/components/sidebar/sidebarPrefs.svelte'
 	import { Button } from '$lib/components/common'
 	import { isInstanceRoute } from '$lib/instanceRoutes'
-	import { getUserExt } from '$lib/user'
+	import { getUserExt, recheckUserExt } from '$lib/user'
+	import { logoutWithRedirect } from '$lib/logoutKit'
 	import {
 		forgetLastSession,
 		optimisticUser,
@@ -1047,13 +1048,21 @@
 			const handle = setTimeout(async () => {
 				const ws = $workspaceStore
 				let user: UserExt | undefined
+				let signedOut = false
 				if (!$userStore && ws) {
-					user = await getUserExt(ws)
+					const recheck = await recheckUserExt(ws)
+					if (recheck.kind === 'user') user = recheck.user
+					signedOut = recheck.kind === 'signed_out'
 				}
 				// Superseded while awaiting: a user arrived (and may have left again, arming
 				// a newer retry) or the layout unmounted. Going on would fork a second chain
 				// or write the global store from a dead layout.
 				if (timeout !== handle) return
+				if (signedOut) {
+					timeout = undefined
+					await logoutWithRedirect(page.url.href.replace(page.url.origin, ''))
+					return
+				}
 				// Recovers the workspace that was left without a role. A switch
 				// mid-flight has already started the fetch for the new one, so this
 				// answer describes the workspace we left.
