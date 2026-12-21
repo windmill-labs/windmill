@@ -632,17 +632,6 @@ async fn refuse_sealed_rename_conflict(
     old_username: &str,
     new_username: &str,
 ) -> error::Result<()> {
-    // Sealing holds its vault row FOR SHARE: locking both rows keeps a value from being sealed
-    // under either name after this check, until the rename commits.
-    sqlx::query!(
-        "SELECT scope FROM sealed_vault WHERE workspace_id = $1 AND scope IN ('u/' || $2, 'u/' || $3)
-         FOR UPDATE",
-        w_id,
-        old_username,
-        new_username
-    )
-    .fetch_all(&mut *conn)
-    .await?;
     let conflict = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2)
             AND EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $3)

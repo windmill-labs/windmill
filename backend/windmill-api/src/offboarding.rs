@@ -818,17 +818,6 @@ async fn refuse_sealed_vault_conflict(
     username: &str,
     reassign_to: &str,
 ) -> Result<()> {
-    // Sealing holds its vault row FOR SHARE: locking both rows keeps a value from being sealed
-    // under the user after this check, until the offboarding commits.
-    sqlx::query!(
-        "SELECT scope FROM sealed_vault WHERE workspace_id = $1 AND scope IN ('u/' || $2, $3)
-         FOR UPDATE",
-        w_id,
-        username,
-        reassign_to
-    )
-    .fetch_all(&mut *conn)
-    .await?;
     let conflict = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = $3)
             AND EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
