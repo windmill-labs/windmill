@@ -620,7 +620,7 @@ lazy_static::lazy_static! {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct McpExternalIdp {
     pub issuer: String,
-    /// Checked against the token's `aud` when set. Many issuers stamp an audience the
+    /// When set, the token must carry it in `aud`. Many issuers stamp an audience the
     /// resource server cannot choose, so it is optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
@@ -664,7 +664,10 @@ pub fn parse_mcp_external_idp(
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(v) => v,
     };
-    let idp: McpExternalIdp = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    let mut idp: McpExternalIdp =
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    // A blank audience means none: kept, it would refuse every token.
+    idp.audience = idp.audience.filter(|a| !a.trim().is_empty());
     if idp.issuer.trim().is_empty() {
         return if idp.clients.is_empty() {
             Ok(None)
