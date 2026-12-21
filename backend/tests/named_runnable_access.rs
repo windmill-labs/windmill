@@ -326,6 +326,7 @@ async fn an_eval_run_refuses_a_judge_whose_tool_the_launcher_cannot_read(
     for (name, tools, refused) in [
         ("open", tool("f/open/s", None), false),
         ("closed", tool("f/closed/plain", None), true),
+        ("deleted", tool("f/closed/d", None), true),
         ("pinned", tool("f/open/s", Some("0000000000001007")), true),
     ] {
         let judge = format!("f/open/judge_{name}");
