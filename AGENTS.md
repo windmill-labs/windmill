@@ -225,12 +225,13 @@ $NAV --root backend callees "X"                           # what does X call?
   checkout under `$HOME`, or in the Playwright MCP browser caches (`~/Library/Caches/ms-playwright`
   and `ms-playwright-mcp`, `~/.cache/…` on Linux), as long as one operation stays within a single
   root — a sibling checkout is a root of its own (`tar` and `unzip` stay `/tmp`-only). Chain
-  deletes freely, each proved on its own operands, but keep writes to one per line, name the
-  destination rather than a directory to drop it in, and put anything else on its own line: a
-  command the hook does not prove drops the whole line back to the normal permission flow. A
-  leading `~/` or `$HOME/` is expanded and proved; a quoted operand, any other `$VAR`, a redirect,
-  a `$(…)`, a relative `cd`, or a wrapper like `xargs rm` cannot be, and that deferral is what
-  turns a cleanup into a prompt.
+  deletes freely, each proved on its own operands, but keep writes to one per Bash call, name the
+  destination rather than a directory to drop it in, and put anything else in a call of its own.
+  A leading `~/` or `$HOME/` is expanded and proved; a quoted operand, any other `$VAR`, a glob
+  in a checkout, a redirect, a `$(…)`, a relative `cd`, or a wrapper like `xargs rm` cannot be. A
+  line that runs `rm`, `mv` or `chmod` and cannot be proved is refused, with a reason that names
+  what failed and how to rewrite it: rewrite the command and run it again. A line proved to
+  reach a path outside those roots still asks for permission.
 - **Change files with Edit/Write, not the shell.** `sed -i`, `cat > file <<'EOF'` and inline
   `python3 - <<'PY'` scripts put an edit through the PreToolUse guards and the permission
   classifier, which match `Bash` and nothing else, so a routine edit arrives as a prompt. Bash
