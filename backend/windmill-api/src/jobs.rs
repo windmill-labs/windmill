@@ -7033,8 +7033,9 @@ async fn resume_suspended_job_internal(
         )
         .execute(&mut *tx)
         .await?;
-    } else if is_wac {
-        // WAC approval: decrement suspend counter directly on the WAC parent job.
+    } else if is_wac || (is_flow_level && classic_status.is_none()) {
+        // The job is suspended itself, with no step to match: a WAC approval, or a flow whose
+        // status cannot be read.
         decrement_suspend(flow_info.id, &mut tx).await?;
     } else {
         // Try to resume immediately if the step is waiting
