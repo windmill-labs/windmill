@@ -301,7 +301,13 @@
 						</Button>
 					{/if}
 				</div>
-				{#if !member}
+				{#if !vault.members.some((m) => m.has_access)}
+					<Alert type="warning" title="No one can read these values" size="xs">
+						None of the vault's members can still read {vault.scope}, so no one can add a member.
+						Its values can only be replaced. To start over with a vault you can read, delete every
+						sealed secret in {vault.scope}.
+					</Alert>
+				{:else if !member}
 					<span class="text-xs text-secondary">
 						A member of the vault adds you from here: they see you as waiting once you can read
 						{vault.scope} and have set up your keys.
