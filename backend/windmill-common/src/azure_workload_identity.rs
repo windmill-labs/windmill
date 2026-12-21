@@ -68,6 +68,7 @@ const AZURE_AI_HOST_SCOPES: &[(&str, &str)] = &[
         ".openai.azure.us",
         "https://cognitiveservices.azure.us/.default",
     ),
+    (".services.ai.azure.us", "https://ai.azure.us/.default"),
     (
         ".cognitiveservices.azure.us",
         "https://cognitiveservices.azure.us/.default",
@@ -381,6 +382,10 @@ mod tests {
             (
                 "https://r.openai.azure.us",
                 "https://cognitiveservices.azure.us/.default",
+            ),
+            (
+                "https://r.services.ai.azure.us/api/projects/p/openai/v1",
+                "https://ai.azure.us/.default",
             ),
         ] {
             assert_eq!(azure_ai_scope(url), Some(scope), "{url}");
