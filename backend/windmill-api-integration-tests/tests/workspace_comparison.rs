@@ -777,19 +777,18 @@ async fn test_compare_workspaces_trigger_and_schedule(db: Pool<Postgres>) -> any
     .execute(&db)
     .await?;
 
-    // ------ HTTP trigger: identical config except `mode` and the flag
-    // marking a route that predates the main-host rule. Should be filtered out.
+    // ------ HTTP trigger: identical config except `mode`. Should be filtered out.
     sqlx::query!(
         "INSERT INTO http_trigger (workspace_id, path, edited_by, edited_at, route_path,
             route_path_key, script_path, is_flow, http_method, request_type,
-            authentication_method, mode, permissioned_as, open_on_main_host)
+            authentication_method, mode, permissioned_as)
          VALUES
          ('test-workspace', 'f/rt/runtime_only', 'test-user', NOW(), 'foo', 'foo',
             'f/scripts/y', false, 'get', 'sync',
-            'none', 'enabled', 'u/test-user', true),
+            'none', 'enabled', 'u/test-user'),
          ('wm-fork-test-workspace', 'f/rt/runtime_only', 'test-user', NOW(), 'foo', 'foo',
             'f/scripts/y', false, 'get', 'sync',
-            'none', 'disabled', 'u/test-user', false)"
+            'none', 'disabled', 'u/test-user')"
     )
     .execute(&db)
     .await?;

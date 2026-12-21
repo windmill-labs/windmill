@@ -35,7 +35,6 @@
 		authentication_method?: AuthenticationMethod
 		/** The deployed route's method, undefined for a route not deployed yet. */
 		deployedAuthenticationMethod?: AuthenticationMethod
-		openOnMainHost?: boolean
 	}
 
 	let {
@@ -51,8 +50,7 @@
 		isDraftOnly = true,
 		showTestingBadge = false,
 		authentication_method = undefined,
-		deployedAuthenticationMethod = undefined,
-		openOnMainHost = false
+		deployedAuthenticationMethod = undefined
 	}: Props = $props()
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
@@ -235,20 +233,14 @@
 				{#if publicDomain && changesHost}
 					<Alert type="warning" size="xs" title="Deploying this changes the route's URL">
 						{open
-							? `Anyone can call a route without authentication or with a custom script, so it is served from ${publicDomain}.`
-							: `A route with authentication is served from ${window.location.host}.`}
+							? `Anyone can call a route without authentication or with a custom script, so its URL is on ${publicDomain}. The one on ${window.location.host} will only return data, not web pages, redirects or downloads.`
+							: `A route with authentication is served from ${window.location.host} only.`}
 						Update whatever calls this route to use the URL above.
-					</Alert>
-				{:else if publicDomain && open && openOnMainHost}
-					<Alert type="warning" size="xs" title="This route has a new URL">
-						Anyone can call this route, so it is now served from {publicDomain}. Its old URL on
-						{window.location.host} still works, but will stop serving web pages, redirects and downloads.
-						Use the URL above instead.
 					</Alert>
 				{:else if publicDomain && open}
 					<div class="text-2xs text-secondary">
-						Anyone can call this route, so it is served from {publicDomain}. A route with
-						authentication is served from {window.location.host}.
+						Anyone can call this route, so its URL is on {publicDomain}. On {window.location.host} it only
+						returns data, not web pages, redirects or downloads.
 					</div>
 				{/if}
 

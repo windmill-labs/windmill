@@ -218,7 +218,6 @@
 
 	let suspendedJobsModal = $state<TriggerSuspendedJobsModal | null>(null)
 	let originalConfig = $state<NewHttpTrigger | undefined>(undefined)
-	let openOnMainHost = $state(false)
 	let userSettings = $state<TokensDrawer | undefined>(undefined)
 
 	// If the user selects "signature" with the "custom_script" option,
@@ -399,7 +398,6 @@
 			selectedPermissionedAs = undefined
 			preservePermissionedAs = false
 			originalConfig = undefined
-			openOnMainHost = false
 		} finally {
 			clearTimeout(loader)
 			drawerLoading = false
@@ -456,7 +454,6 @@
 	async function loadTrigger(
 		defaultConfig?: Partial<HttpTrigger>
 	): Promise<{ overlay: Record<string, any> | undefined; noDeployed: boolean }> {
-		openOnMainHost = false
 		if (defaultConfig) {
 			loadTriggerConfig(defaultConfig)
 			return { overlay: undefined, noDeployed: false }
@@ -468,7 +465,6 @@
 		})
 		const { draft: draftFromBackend, ...deployedTrigger } = (s ?? {}) as any
 		loadTriggerConfig(deployedTrigger)
-		openOnMainHost = !!deployedTrigger.open_on_main_host
 		return {
 			noDeployed: !!(s as any)?.no_deployed,
 			overlay: draftFromBackend
@@ -877,7 +873,6 @@
 				isDraftOnly={trigger ? trigger.isDraft : false}
 				authentication_method={effectiveAuthMethod}
 				deployedAuthenticationMethod={edit ? originalConfig?.authentication_method : undefined}
-				{openOnMainHost}
 			/>
 
 			{#if !is_static_website}

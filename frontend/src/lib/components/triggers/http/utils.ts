@@ -166,7 +166,7 @@ export function isOpenRoute(method: AuthenticationMethod | undefined): boolean {
 	return method === 'none' || method === 'custom_script'
 }
 
-/** Where a route answers: an open one only on the instance's public app domain when it has one.
+/** The origin of a route's URL: an open one's is the instance's public app domain when it has one.
  *  Pass `ui` from a reactive read so the URL updates when the settings land. */
 export function httpRouteOrigin(
 	method: AuthenticationMethod | undefined,

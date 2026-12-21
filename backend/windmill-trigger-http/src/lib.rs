@@ -52,7 +52,6 @@ pub struct TriggerRoute {
     pub wrap_body: bool,
     pub raw_string: bool,
     pub allowed_origins: Option<Vec<String>>,
-    pub open_on_main_host: bool,
     pub error_handler_path: Option<String>,
     pub error_handler_args: Option<sqlx::types::Json<HashMap<String, serde_json::Value>>>,
     pub retry: Option<sqlx::types::Json<Retry>>,
@@ -180,10 +179,6 @@ pub struct HttpConfig {
     pub wrap_body: bool,
     pub raw_string: bool,
     pub allowed_origins: Option<Vec<String>>,
-    /// Set by the server only: an open route (`AuthenticationMethod::is_open`) that predates the
-    /// cloud serving those from the public app domain, and keeps its main-host URL as well.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub open_on_main_host: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -381,7 +376,6 @@ pub async fn refresh_routers(
                         wrap_body,
                         raw_string,
                         allowed_origins,
-                        open_on_main_host,
                         workspaced_route,
                         is_static_website,
                         error_handler_path,

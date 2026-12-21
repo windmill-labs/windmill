@@ -2423,6 +2423,23 @@ mod result_to_response_tests {
             .to_vec()
     }
 
+    #[test]
+    fn a_page_redirect_or_download_is_more_than_data() {
+        for (json, more) in [
+            (r#"{"ok":true}"#, false),
+            (r#"{"wm_content_type":"text/plain","result":"<h1>"}"#, false),
+            (r#"{"wm_headers":{"X-Custom":"1"},"result":1}"#, false),
+            (r#"{"wm_content_type":"text/html","result":"<h1>"}"#, true),
+            (r#"{"wm_headers":{"Content-Type":"TEXT/HTML"},"result":1}"#, true),
+            (r#"{"wm_content_type":"text/plain, text/html","result":"<h1>"}"#, true),
+            (r#"{"wm_status_code":302,"result":1}"#, true),
+            (r#"{"wm_headers":{"Refresh":"0;url=/x"},"result":1}"#, true),
+        ] {
+            let resp = result_to_response(raw(json), true, true).expect("response");
+            assert_eq!(serves_more_than_data(&resp), more, "{json}");
+        }
+    }
+
     #[tokio::test]
     async fn base64_result_is_decoded_to_raw_bytes() {
         // 0x00 0x01 0x02 0xFF is not valid UTF-8, so it can only survive as bytes.

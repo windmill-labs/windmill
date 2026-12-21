@@ -1247,7 +1247,7 @@ pub(crate) async fn tarball_workspace(
                 let trigger_str = &to_string_without_metadata_inner(
                     &trigger,
                     ExtraPermsBehavior::Drop,
-                    Some(vec!["open_on_main_host"]),
+                    None,
                     mode_override.as_ref(),
                 )
                 .unwrap();

@@ -699,51 +699,43 @@ async fn get_http_route_trigger(
     ))
 }
 
-lazy_static::lazy_static! {
-    /// On the cloud, refuses pages, redirects and downloads that open routes older than the public
-    /// app domain still serve from the main host. Unset, each one is logged.
-    /// Only its response says what a route serves, so the job has run by the time it is refused.
-    static ref HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST: bool =
-        std::env::var("HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST").is_ok_and(|v| v == "true" || v == "1");
-}
-
-const ROUTE_ON_OTHER_HOST: &str =
-    "This HTTP route is not served from this domain. Its URL is in the route's settings in Windmill.";
-
-/// On the cloud, an open route answers on the public app domain only, so that what anyone can
-/// publish never counts against the main host, and any other route on the main host only.
-/// `Ok(true)` for an open route that keeps its main-host URL, whose response then goes through
-/// [`check_main_host_response`].
+/// On the cloud, refuses a route with an authentication on the public app domain, where only what
+/// anyone can reach belongs. `Ok(true)` for an open route called on the main host, whose response
+/// must go through [`refuse_page_on_main_host`].
 fn check_route_host(trigger: &TriggerRoute) -> Result<bool> {
     if windmill_common::apps::anonymous_app_domain().is_none() {
         return Ok(false);
     }
     let on_public_domain = crate::public_app_layer::on_public_app_domain();
-    if trigger.authentication_method.is_open() == on_public_domain {
-        return Ok(false);
+    let open = trigger.authentication_method.is_open();
+    if on_public_domain && !open {
+        return Err(Error::NotFound(
+            "This HTTP route is not served from this domain. Its URL is in the route's settings \
+             in Windmill."
+                .to_string(),
+        ));
     }
-    if !on_public_domain && trigger.open_on_main_host {
-        return Ok(true);
-    }
-    Err(Error::NotFound(ROUTE_ON_OTHER_HOST.to_string()))
+    Ok(open && !on_public_domain)
 }
 
-fn check_main_host_response(workspace_id: &str, route: &str, response: Response) -> Response {
+/// Keeps pages anyone can publish off the main host. Only the response says what a route serves,
+/// so the job has run by the time it is refused.
+fn refuse_page_on_main_host(workspace_id: &str, route: &str, response: Response) -> Response {
     if !crate::jobs::serves_more_than_data(&response) {
         return response;
     }
-    let refused = *HTTP_ROUTE_REFUSE_PAGES_ON_MAIN_HOST;
     tracing::warn!(
         workspace_id,
         route,
-        refused,
-        "open HTTP route serves a page, redirect or download on the main host"
+        "refused a page, redirect or download of an open HTTP route on the main host"
     );
-    if refused {
-        Error::NotFound(ROUTE_ON_OTHER_HOST.to_string()).into_response()
-    } else {
-        response
-    }
+    Error::BadRequest(
+        "The route ran, but its response was refused: without authentication, web pages, \
+         redirects and downloads are not served from this domain. Use the URL shown in the \
+         route's settings in Windmill."
+            .to_string(),
+    )
+    .into_response()
 }
 
 async fn route_job(
@@ -1061,7 +1053,7 @@ async fn route_job(
             Ok((status, headers, body_stream)) => {
                 let response = (status, headers, body_stream).into_response();
                 return Ok(if open_on_main_host {
-                    check_main_host_response(&trigger.workspace_id, &trigger.path, response)
+                    refuse_page_on_main_host(&trigger.workspace_id, &trigger.path, response)
                 } else {
                     response
                 });
@@ -1231,7 +1223,7 @@ async fn route_job(
         .await
         .map(|response| {
             if open_on_main_host {
-                check_main_host_response(&trigger.workspace_id, &trigger.path, response)
+                refuse_page_on_main_host(&trigger.workspace_id, &trigger.path, response)
             } else {
                 response
             }

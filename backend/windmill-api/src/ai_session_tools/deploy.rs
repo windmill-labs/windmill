@@ -1195,7 +1195,6 @@ const TRIGGER_RUNTIME_KEYS: &[&str] = &[
     "preserve_permissioned_as",
     "subscription_id",
     "push_auth_config",
-    "open_on_main_host",
 ];
 
 struct DraftSides {
