@@ -16,6 +16,14 @@
 	let { kind = 'script', disableAi = false, trigger: triggerSnippet, gutter = 0 }: Props = $props()
 
 	const portalTarget = overlayPortalTarget('#flow-editor')
+	const triggerLabel = $derived(
+		{
+			script: 'Add step',
+			preprocessor: 'Add preprocessor step',
+			failure: 'Add error handler',
+			trigger: 'Add trigger'
+		}[kind]
+	)
 </script>
 
 <Popover
@@ -23,6 +31,7 @@
 	contentClasses="p-2 max-w-lg h-[480px] has-[[data-step-home]]:h-auto flex flex-col bg-surface"
 	class="inline-block"
 	usePointerDownOutside
+	triggerAttrs={{ 'aria-label': triggerLabel }}
 	floatingConfig={{
 		placement: 'bottom',
 		strategy: 'absolute',

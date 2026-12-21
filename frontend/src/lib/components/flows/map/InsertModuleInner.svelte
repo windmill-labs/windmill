@@ -84,7 +84,6 @@
 		| 'workspace'
 		| 'loops'
 		| 'branches'
-		| 'ai'
 		| 'trigger'
 		| 'preprocessor'
 		| 'approval'
@@ -230,18 +229,50 @@
 		highlighted = row
 	}
 
+	const words = (text: string) =>
+		text
+			.toLowerCase()
+			.split(/[^\p{L}\p{N}]+/u)
+			.filter(Boolean)
+
+	// A query naming an integration exactly already lists that integration's own steps, so
+	// only a partial name ("teams" for Microsoft Teams) sends Enter to the integration row.
+	function integrationByWord(root: HTMLElement) {
+		const rows = Array.from(root.querySelectorAll<HTMLElement>('[data-step-result^="app/"]'))
+		const queryWords = words(query)
+		if (!queryWords.length) return
+		const named = (row: HTMLElement) =>
+			row.dataset.stepTitle?.toLowerCase() === query ||
+			row.dataset.stepResult?.slice('app/'.length).toLowerCase() === query
+		if (rows.some(named)) return
+		const matches = rows.filter((row) => {
+			const title = words(row.dataset.stepTitle ?? '')
+			return title.some((_, i) => queryWords.every((word, j) => title[i + j] === word))
+		})
+		return matches.length === 1 ? matches[0] : undefined
+	}
+
 	// Async sections can load above the highlighted step. Keep Enter on the
 	// same button, and fall back to the first result if it disappears.
 	function syncSelection() {
 		if (!picker) return
 		if (highlighted && !picker.contains(highlighted)) highlighted = undefined
 		// Late results that change the flow structure must not take Enter away from an ordinary step.
+		const step =
+			atRoot && query
+				? picker.querySelector<HTMLElement>(
+						'[data-step-result]:not([data-step-secondary], [data-step-result^="app/"])'
+					)
+				: null
+		// An integration row may only displace a Hub step: a language ("ansible"), an AI sandbox
+		// ("code") or a workspace item ("chat") keeps Enter even when an integration's name has the word.
+		const app =
+			atRoot && query && (!step || step.dataset.stepResult?.startsWith('hub/'))
+				? integrationByWord(picker)
+				: undefined
 		first =
-			(atRoot &&
-				query &&
-				picker.querySelector<HTMLElement>(
-					'[data-step-result]:not([data-step-secondary], [data-step-result^="app/"])'
-				)) ||
+			app ||
+			step ||
 			picker.querySelector<HTMLElement>('[data-step-result]:not([data-step-secondary])') ||
 			picker.querySelector<HTMLElement>('[data-step-result]') ||
 			undefined
@@ -452,25 +483,13 @@
 			? { label: 'AI Sandbox', page: 'aisandbox' }
 			: undefined
 	)
-	const aiEntries = $derived.by(() => {
-		const entries: Entry[] = []
-		if (customUi?.aiAgent !== false) {
-			entries.push(
-				{ label: 'AI Agent', page: 'aiagent' },
-				{ label: 'AI Decision', insert: 'aidecision' }
-			)
-		}
-		if (sandboxEntry) entries.push(sandboxEntry)
-		return entries
-	})
-	const decisionEntry = $derived(
-		aiEntries.find((entry) => 'insert' in entry && entry.insert === 'aidecision')
+	const decisionEntry = $derived<Entry | undefined>(
+		customUi?.aiAgent !== false ? { label: 'AI Decision', insert: 'aidecision' } : undefined
 	)
 	const groupEntries = $derived.by(() => {
 		if (page.name === 'loops') return loopEntries
 		if (page.name === 'branches')
 			return decisionEntry ? [...branchEntries, decisionEntry] : branchEntries
-		if (page.name === 'ai') return aiEntries
 	})
 	const homeSections = $derived.by(() => {
 		const actions: Entry[] = []
@@ -481,6 +500,11 @@
 			page: 'workspace'
 		})
 		if (!composeOnlyFlows) actions.push({ label: 'New script', page: 'inline' })
+		if (!toolMode) {
+			if (customUi?.aiAgent !== false)
+				actions.push({ label: 'AI Agent', hint: 'Blank or saved', page: 'aiagent' })
+			if (sandboxEntry) actions.push({ ...sandboxEntry, hint: 'Claude Code or Pi' })
+		}
 		const entries: Entry[] = []
 		if (toolMode) {
 			entries.push(
@@ -493,25 +517,18 @@
 			if (!query && sandboxEntry) entries.push(sandboxEntry)
 		} else {
 			entries.push(
-				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
 				{
 					label: 'Branches',
 					hint: decisionEntry ? 'One, all or AI decision' : 'Run one or all',
 					page: 'branches'
 				},
-				{ label: 'Ask for approval', hint: 'Or collect input', page: 'approval' }
+				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
+				{
+					label: 'Suspend & approval',
+					hint: 'Resumed by a person or an API call',
+					page: 'approval'
+				}
 			)
-			if (aiEntries.length)
-				entries.push({
-					label: 'AI steps',
-					hint:
-						customUi?.aiAgent === false
-							? 'Sandboxes'
-							: aiEntries.length === 2
-								? 'Agents and decisions'
-								: 'Agents, decisions, sandboxes',
-					page: 'ai'
-				})
 			if (stop) entries.push({ label: 'End flow', page: 'home' })
 		}
 		return [
@@ -525,7 +542,8 @@
 		if (atRoot && !toolMode) {
 			if (includeTriggers)
 				items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
-			items.push(...loopEntries, ...branchEntries, ...aiEntries)
+			items.push(...loopEntries, ...branchEntries)
+			if (decisionEntry) items.push(decisionEntry)
 		}
 		return items.filter((item) => {
 			if ('page' in item && item.page === 'approval') {
@@ -535,7 +553,14 @@
 					'approve',
 					'prompt',
 					'input',
-					'request approval'
+					'request approval',
+					'suspend',
+					'resume',
+					'wait',
+					'pause',
+					'callback',
+					'webhook',
+					'human in the loop'
 				].some((term) => term.startsWith(query))
 			}
 			return (
@@ -574,14 +599,12 @@
 				return 'Loops'
 			case 'branches':
 				return 'Branches'
-			case 'ai':
-				return 'AI steps'
 			case 'aiagent':
 				return 'AI Agent'
 			case 'aisandbox':
 				return 'AI Sandbox'
 			case 'approval':
-				return source === 'workspace' ? 'Workspace approvals' : 'Ask for approval'
+				return source === 'workspace' ? 'Workspace approvals' : 'Suspend & approval'
 			case 'trigger':
 				return 'Triggers'
 			case 'failure':
@@ -605,7 +628,6 @@
 			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
 		}
 		if (page.name === 'loops' || page.name === 'branches') return `Search ${page.name}`
-		if (page.name === 'ai') return 'Search AI steps'
 		if (page.name === 'aiagent') return 'Search saved agents'
 		if (page.name === 'aisandbox') return 'Search AI sandboxes'
 		if (source === 'workspace') {
@@ -616,7 +638,7 @@
 			return workspaceFilter === 'flow' ? 'Search workspace flows' : 'Search workspace scripts'
 		}
 		if (source === 'inline') return 'Search languages'
-		if (page.name === 'approval') return 'Search approval steps'
+		if (page.name === 'approval') return 'Search suspend and approval steps'
 		if (page.name === 'trigger') return 'Search triggers and integrations'
 		return 'Search integrations and steps'
 	})
@@ -646,7 +668,7 @@
 				class="flex shrink-0 flex-col gap-1 [@media(max-height:544px)]:gap-0"
 			>
 				<span
-					class="px-3 pb-1 text-xs font-normal leading-tight text-hint {i === 0
+					class="px-3 pb-1 text-xs font-normal leading-tight text-secondary {i === 0
 						? 'pt-1'
 						: 'pt-3'} [@media(max-height:544px)]:py-0"
 					aria-hidden="true">{section.label}</span

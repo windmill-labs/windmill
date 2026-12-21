@@ -27,7 +27,7 @@
 
 	const dispatch = createEventDispatcher()
 	const previewKind = $derived.by(() => {
-		if (kind === 'approval') return 'Approval template'
+		if (kind === 'approval') return 'Suspend template'
 		if (kind === 'trigger') return 'New trigger script'
 		if (lang === 'claudesandbox' || lang === 'pisandbox') return 'AI Sandbox'
 		return 'New script'
@@ -40,7 +40,7 @@
 			case 'trigger':
 				return `Run this ${label} script first to check for new items on a schedule.`
 			case 'approval':
-				return 'Customize this script to request approval or collect input. The flow waits for a response.'
+				return 'Customize this script to send its resume URL to a person or another system. The flow is suspended until it is resumed.'
 			case 'preprocessor':
 				return `Use ${label} to transform incoming data before the flow starts.`
 			case 'failure':
