@@ -586,9 +586,13 @@ pub const AGENT_WORKER_BLOCKED_SETTINGS: &[&str] = &[
 ];
 
 /// Whether an agent worker may read the given global setting over HTTP.
-/// Deny-by-exception: everything is readable except [`AGENT_WORKER_BLOCKED_SETTINGS`].
+/// Deny-by-exception: everything is readable except [`AGENT_WORKER_BLOCKED_SETTINGS`] and the
+/// per-workspace default schedule handlers, whose extra args can hold secrets.
 pub fn is_setting_readable_by_agent_worker(name: &str) -> bool {
     !AGENT_WORKER_BLOCKED_SETTINGS.contains(&name)
+        && !name.starts_with("default_error_handler_")
+        && !name.starts_with("default_recovery_handler_")
+        && !name.starts_with("default_success_handler_")
 }
 
 use std::sync::atomic::AtomicBool;
@@ -1506,6 +1510,9 @@ mod tests {
             OTEL_TRACING_PROXY_SETTING,
             "custom_instance_pg_databases",
             "custom_instance_replication_pwd",
+            "default_error_handler_ws",
+            "default_recovery_handler_ws",
+            "default_success_handler_ws",
         ] {
             assert!(
                 !is_setting_readable_by_agent_worker(key),
