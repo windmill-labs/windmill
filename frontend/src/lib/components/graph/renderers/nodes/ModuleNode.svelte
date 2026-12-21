@@ -116,8 +116,9 @@
 			: (undefined as any)
 	)
 
+	// Unset on an error handler, whose expansion the graph does not draw.
 	let subflowPath = $derived(
-		data.module?.value?.type == 'flow' && 'path' in data.module.value
+		data.module?.value?.type == 'flow' && 'path' in data.module.value && !data.isErrorHandler
 			? (data.module.value['path'] as string | undefined)
 			: undefined
 	)
@@ -210,7 +211,7 @@
 	// An expanded subflow is drawn as its steps instead of this node, each with its own bar.
 	let retriedInside = $derived.by((): InsideMark | undefined => {
 		const count =
-			flowRunStatus?.showsRun && !data.editMode && data.module?.value?.type === 'flow'
+			flowRunStatus?.showsRun && !data.editMode && subflowPath != undefined
 				? flowRunStatus.retriedStepsInside(data.id)
 				: 0
 		return count > 0
@@ -225,7 +226,7 @@
 
 	// Live, so it takes the slot of the retried and error handler counts while it lasts.
 	let waitingInside = $derived.by(() => {
-		if (!flowRunStatus?.showsRun || data.editMode || data.module?.value?.type !== 'flow') return
+		if (!flowRunStatus?.showsRun || data.editMode || subflowPath == undefined) return
 		const { approval, sleep, concurrency } = flowRunStatus.waitingStepsInside(data.id)
 		if (approval > 0)
 			return {
@@ -372,11 +373,7 @@
 			flowJob={flowRunStatus?.flowJob}
 			isOwner={data.isOwner}
 			errorHandler={data.isErrorHandler}
-			maximizeSubflow={data.module?.value?.type == 'flow' &&
-			'path' in data.module.value &&
-			!data.isErrorHandler
-				? expandSubflow
-				: undefined}
+			maximizeSubflow={subflowPath != undefined ? expandSubflow : undefined}
 		/>
 
 		{#if type === 'WaitingForExecutor' && state?.waiting_reason}
