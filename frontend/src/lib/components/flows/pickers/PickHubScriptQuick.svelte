@@ -106,9 +106,10 @@
 	const approvalHome = $derived(kind === 'approval' && !app)
 	const browsing = $derived(approvalHome || (!app && !query))
 	const suggestIntegration = $derived(browsing && (kind === 'script' || kind === 'trigger'))
-	// Windmill's own approval scripts (resume endpoints, approval prompt) are not tied to one outside
-	// app, so the approval page lists Windmill even though the other pages leave it out.
-	const appNames = $derived(query || kind === 'approval' ? catalog.names : catalog.defaultNames)
+	// Windmill's own scripts are not tied to one outside app, so a plain step's Integrations page
+	// leaves Windmill out. Approval and error handler pickers list it: there its scripts (resume
+	// endpoints, error logging) are the usual choice.
+	const appNames = $derived(query || kind !== 'script' ? catalog.names : catalog.defaultNames)
 	const apps = $derived(
 		appNames.map((name) => {
 			const title = integrationDisplayName(name)
