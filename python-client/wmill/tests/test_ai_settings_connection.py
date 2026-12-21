@@ -98,3 +98,8 @@ def test_claude_on_foundry_goes_to_the_anthropic_surface():
 def test_unusable_picks_are_refused(resource, message):
     with pytest.raises(ValueError, match=message):
         _conn("customai", resource)
+
+
+def test_a_workload_identity_resource_is_refused():
+    with pytest.raises(ValueError, match="Azure workload identity"):
+        _conn("azure_openai", {"api_key": " ms_entraid\n", "base_url": "https://x.openai.azure.com"})

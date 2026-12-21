@@ -150,6 +150,11 @@ def _resource_connection(kind: str, model: str, resource: dict) -> dict:
             f"This {kind} resource has no API key: scripts can't use federated, OAuth or Bedrock resources, "
             "nor an endpoint without a key; use the workspace models or a resource with a key"
         )
+    if kind.startswith("azure_") and str(r["api_key"]).strip() == "ms_entraid":
+        raise ValueError(
+            f"This {kind} resource authenticates with an Azure workload identity, which scripts can't use: "
+            "use the workspace models or a resource with a key"
+        )
     if r.get("platform") not in (None, "standard"):
         raise ValueError(f"Scripts can't use a {kind} resource on {r['platform']}: use a resource on the provider's own API")
     if r.get("request_overrides"):

@@ -110,6 +110,12 @@ describe("aiProviderConnection", () => {
     expect(() => res("customai", resource)).toThrow(message);
   });
 
+  test("a workload identity resource is refused", () => {
+    expect(() => res("azure_openai", { apiKey: " ms_entraid\n", baseUrl: "https://x.openai.azure.com" })).toThrow(
+      "Azure workload identity"
+    );
+  });
+
   test("an unresolved resource says so", () => {
     expect(() => aiProviderConnection(API, "ws", "tok", { kind: "openai", resource: "not resolved: u/x", model: "m" })).toThrow(
       "not resolved: u/x"
