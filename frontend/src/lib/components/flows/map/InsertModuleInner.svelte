@@ -428,7 +428,7 @@
 
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
-		| { browse: 'hubflows' | 'fork' }
+		| { browse: 'fork' }
 		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
 		| {
 				tool:
@@ -482,7 +482,6 @@
 		})
 		if (canAuthor) actions.push({ label: 'New script', page: 'inline' })
 		if (appMode) {
-			if ($roleCaps.code) actions.push({ label: 'Hub flows', browse: 'hubflows' })
 			if (canAuthor) actions.push({ label: 'Fork script', browse: 'fork' })
 			return [{ label: 'Add to backend', items: actions }]
 		}

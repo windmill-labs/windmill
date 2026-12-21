@@ -104,7 +104,7 @@
 						usePointerDownOutside
 						closeFocus="#create-background-runnable"
 						floatingConfig={{
-							placement: 'right',
+							placement: 'right-start',
 							gutter: 8,
 							overflowPadding: 12,
 							flip: true,

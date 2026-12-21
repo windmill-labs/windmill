@@ -45,10 +45,6 @@
 			icon: Code,
 			description: 'Choose a language and write an inline script.'
 		},
-		'Hub flows': {
-			icon: Globe,
-			description: 'Browse flows from the Hub.'
-		},
 		'Fork script': {
 			icon: GitFork,
 			description: 'Copy a script into this app to edit it independently.'
