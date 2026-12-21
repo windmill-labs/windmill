@@ -3,7 +3,7 @@
 </script>
 
 <script lang="ts">
-	import { UserService, type EncryptionKeys } from '$lib/gen'
+	import { ApiError, UserService, type EncryptionKeys } from '$lib/gen'
 	import { Alert, Button } from '$lib/components/common'
 	import Modal from '../common/modal/Modal.svelte'
 	import TextInput from '../text_input/TextInput.svelte'
@@ -128,7 +128,18 @@
 	let unconfirmed = $state<Awaited<ReturnType<typeof newRecovery>>['request'] | undefined>()
 	const sendRecovery = () =>
 		run(async () => {
-			await UserService.replaceEncryptionRecovery({ requestBody: unconfirmed! })
+			try {
+				await UserService.replaceEncryptionRecovery({ requestBody: unconfirmed! })
+			} catch (e) {
+				// A refusal (4xx) left the previous code in place: drop the new one. Anything else,
+				// a gateway error included, may have come after the replacement committed.
+				if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+					recoveryCode = undefined
+					unconfirmed = undefined
+					saved = false
+				}
+				throw e
+			}
 			unconfirmed = undefined
 		})
 	const recovery = () =>
