@@ -378,21 +378,35 @@
 	// A test of this step runs the user's draft: its inputs and code shown are the draft's.
 	const linkedDrafts = getLinkedDraftsContext()
 	const usesDraft = $derived(!!linkedDrafts?.has('script', draftableScriptPath(flowModule)))
+	// A field edits its input in place, so one the draft adds needs an entry to be shown: made, empty,
+	// once the step is opened, never on the flow's load. Only added, so no answer order loses a value.
+	$effect(() => {
+		const state = flowStateStore.val[flowModule.id]
+		if (!state?.schemaFromDraft || flowModule.value.type !== 'script') return
+		const current = flowModule.value.input_transforms ?? {}
+		const missing = Object.keys(state.schema?.properties ?? {}).filter((k) => !(k in current))
+		if (!missing.length) return
+		untrack(() => {
+			if (flowModule.value.type !== 'script') return
+			flowModule.value.input_transforms = {
+				...Object.fromEntries(missing.map((k) => [k, { type: 'static', value: undefined }])),
+				...flowModule.value.input_transforms
+			}
+		})
+	})
 
 	let reloadError: string | undefined = $state(undefined)
 	async function reload(flowModule: FlowModule) {
 		reloadError = undefined
 		try {
-			const { input_transforms, schema } = await loadSchemaFromModule(
-				flowModule,
-				opWs,
-				untrack(() => usesDraft)
-			)
+			const fromDraft = untrack(() => usesDraft)
+			const { input_transforms, schema } = await loadSchemaFromModule(flowModule, opWs, fromDraft)
 			validCode = true
 
-			if (inputTransformSchemaForm) {
+			// A step on a draft shows the draft's inputs without taking them.
+			if (!fromDraft && inputTransformSchemaForm) {
 				inputTransformSchemaForm.setArgs(input_transforms)
-			} else {
+			} else if (!fromDraft) {
 				if (
 					flowModule.value.type == 'rawscript' ||
 					flowModule.value.type == 'script' ||
@@ -418,6 +432,7 @@
 				} else {
 					flowStateStore.val[flowModule.id].schema = schema
 				}
+				flowStateStore.val[flowModule.id].schemaFromDraft = fromDraft || undefined
 			}
 		} catch (e) {
 			validCode = false
@@ -1385,7 +1400,7 @@
 														pickableProperties={stepPropPicker.pickableProperties}
 														schema={flowStateStore.val[flowModule.id]?.schema ?? {}}
 														previousModuleId={previousModule?.id}
-														keepExtraKeys={usesDraft}
+														keepExtraKeys={!!draftableScriptPath(flowModule)}
 														bind:args={
 															() => {
 																// @ts-ignore

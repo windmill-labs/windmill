@@ -7,6 +7,7 @@ import { isFlowModuleTool, agentToolToFlowModule, type AgentTool } from './agent
 import { linkedToolsScope, setLinkedAgentTools } from './linkedAgentToolsStore.svelte'
 import { fetchAgentWithDraft, normalizeAgentRef } from './linkedAgentDrafts'
 import { loadFlowModuleState } from './flowStateUtils.svelte'
+import { draftedScriptPaths } from './linkedDrafts.svelte'
 import { emptyFlowModuleState } from './utils.svelte'
 import type { StateStore } from '$lib/utils'
 
@@ -17,6 +18,8 @@ export type FlowModuleState = {
 	previewJobId?: string
 	previewSuccess?: boolean
 	previewLogs?: string
+	/** The schema is the user's script draft's, which a test of the step runs. */
+	schemaFromDraft?: boolean
 }
 
 export type FlowState = Record<string, FlowModuleState>
@@ -44,10 +47,11 @@ export async function initFlowState(
 
 	const ws = workspace ?? get(workspaceStore)
 	const scope = linkedToolsScope(ws, flowPath)
-	await mapFlowModules(flow.value.modules, modulesState, workspace, scope)
+	const drafted = await draftedScriptPaths(flow.value, ws)
+	await mapFlowModules(flow.value.modules, modulesState, workspace, scope, drafted)
 
 	const failureModule = flow.value.failure_module
-		? await loadFlowModuleState(flow.value.failure_module, workspace)
+		? await loadFlowModuleState(flow.value.failure_module, workspace, drafted)
 		: emptyFlowModuleState()
 
 	flowStateStore.val = {
@@ -64,22 +68,23 @@ async function mapFlowModule(
 	flowModule: FlowModule,
 	modulesState: FlowState,
 	workspace?: string,
-	scope: string = ''
+	scope: string = '',
+	drafted?: Set<string>
 ) {
 	const value = flowModule.value
 	if (value.type === 'forloopflow' || value.type === 'whileloopflow') {
-		await mapFlowModules(value.modules, modulesState, workspace, scope)
+		await mapFlowModules(value.modules, modulesState, workspace, scope, drafted)
 	}
 
 	if (value.type === 'branchone') {
-		await mapFlowModules(value.default, modulesState, workspace, scope)
+		await mapFlowModules(value.default, modulesState, workspace, scope, drafted)
 	}
 
 	if (value.type === 'branchone' || value.type === 'branchall') {
 		await Promise.all(
 			value.branches.map(
 				(branchModule: { summary?: string; skip_failure?: boolean; modules: Array<FlowModule> }) =>
-					mapFlowModules(branchModule.modules, modulesState, workspace, scope)
+					mapFlowModules(branchModule.modules, modulesState, workspace, scope, drafted)
 			)
 		)
 	}
@@ -109,7 +114,7 @@ async function mapFlowModule(
 	if (value.type === 'identity') {
 		modulesState[flowModule.id] = emptyFlowModuleState()
 	} else {
-		const flowModuleState = await loadFlowModuleState(flowModule, workspace)
+		const flowModuleState = await loadFlowModuleState(flowModule, workspace, drafted)
 		modulesState[flowModule.id] = flowModuleState
 	}
 }
@@ -196,11 +201,12 @@ async function mapFlowModules(
 	flowModules: FlowModule[],
 	modulesState: FlowState,
 	workspace?: string,
-	scope: string = ''
+	scope: string = '',
+	drafted?: Set<string>
 ) {
 	await Promise.all(
 		flowModules.map((flowModule: FlowModule) =>
-			mapFlowModule(flowModule, modulesState, workspace, scope)
+			mapFlowModule(flowModule, modulesState, workspace, scope, drafted)
 		)
 	)
 }

@@ -45,27 +45,35 @@ import {
 export async function loadFlowModuleState(
 	flowModule: FlowModule,
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
-	workspace?: string
+	workspace?: string,
+	/** Scripts a test of this flow runs from the user's draft (`draftedScriptPaths`). */
+	drafted?: Set<string>
 ): Promise<FlowModuleState> {
 	try {
-		const { input_transforms, schema } = await loadSchemaFromModule(flowModule, workspace)
+		const draftPath = draftableScriptPath(flowModule)
+		const fromDraft = !!draftPath && !!drafted?.has(draftPath)
+		const { input_transforms, schema } = await loadSchemaFromModule(
+			flowModule,
+			workspace,
+			fromDraft
+		)
 
+		// A step on a draft shows the draft's inputs but keeps its own: opening the flow must not
+		// change it, and an input the draft drops still holds its value for the deployed script.
 		if (
-			flowModule.value.type == 'script' ||
-			flowModule.value.type == 'rawscript' ||
-			flowModule.value.type == 'flow' ||
-			flowModule.value.type == 'aiagent' ||
-			flowModule.value.type == 'aidecision'
+			!fromDraft &&
+			(flowModule.value.type == 'script' ||
+				flowModule.value.type == 'rawscript' ||
+				flowModule.value.type == 'flow' ||
+				flowModule.value.type == 'aiagent' ||
+				flowModule.value.type == 'aidecision')
 		) {
-			// An input only the user's script draft has is not in the deployed schema: kept until the
-			// flow editor knows whether the step runs that draft, or its value is lost on each load.
-			flowModule.value.input_transforms = draftableScriptPath(flowModule)
-				? { ...(flowModule.value.input_transforms ?? {}), ...input_transforms }
-				: input_transforms
+			flowModule.value.input_transforms = input_transforms
 		}
 
 		return {
 			schema,
+			schemaFromDraft: fromDraft || undefined,
 			previewResult: NEVER_TESTED_THIS_FAR
 		}
 	} catch (e) {

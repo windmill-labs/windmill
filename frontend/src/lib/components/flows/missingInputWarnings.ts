@@ -20,22 +20,23 @@ function isInputFilled(
 		return true
 	}
 
-	if (inputTransforms.hasOwnProperty(key)) {
-		const transform = inputTransforms[key]
-		if (isAiTransform(transform)) {
-			return true
-		}
-		if (
-			transform?.type === 'static' &&
-			(transform?.value === undefined || transform?.value === '' || transform?.value === null)
-		) {
-			return false
-		} else if (
-			transform?.type === 'javascript' &&
-			(transform?.expr === undefined || transform?.expr === '' || transform?.expr === null)
-		) {
-			return false
-		}
+	if (!inputTransforms.hasOwnProperty(key)) {
+		return false
+	}
+	const transform = inputTransforms[key]
+	if (isAiTransform(transform)) {
+		return true
+	}
+	if (
+		transform?.type === 'static' &&
+		(transform?.value === undefined || transform?.value === '' || transform?.value === null)
+	) {
+		return false
+	} else if (
+		transform?.type === 'javascript' &&
+		(transform?.expr === undefined || transform?.expr === '' || transform?.expr === null)
+	) {
+		return false
 	}
 
 	return true
@@ -77,12 +78,18 @@ async function computeFlowStepWarnings(
 		input_transforms: Record<string, InputTransform>
 		id: string
 		schema: Schema | undefined
+		/** Also check the schema's required inputs the step has no entry for: a draft's schema is
+		 *  shown without writing the inputs it adds. */
+		schemaFromDraft?: boolean
 	},
 	moduleIds: string[] = []
 ) {
 	const messages: FlowStepWarnings = {}
 	const { input_transforms, schema } = input
 	const keys = Object.keys(input_transforms ?? {})
+	if (input.schemaFromDraft) {
+		keys.push(...(schema?.required ?? []).filter((k) => !keys.includes(k)))
+	}
 	const promises = keys.map(async (key) => {
 		if (!isInputFilled(input_transforms, key, schema)) {
 			messages[key] = {
@@ -119,7 +126,8 @@ export async function computeMissingInputWarnings(
 			return {
 				input_transforms: module.value.input_transforms,
 				id: module.id,
-				schema
+				schema,
+				schemaFromDraft: flowState[module.id]?.schemaFromDraft
 			}
 		}
 		return undefined

@@ -356,7 +356,6 @@ export async function loadSchemaFromModule(
 
 	if (mod.type == 'rawscript' || mod.type === 'script' || mod.type === 'flow') {
 		let schema: Schema
-		let usedDraft = false
 		if (mod.type === 'rawscript') {
 			schema = emptySchema()
 			await inferArgs(
@@ -370,7 +369,6 @@ export async function loadSchemaFromModule(
 				? await ownScriptDraft(mod.path, workspace ?? get(workspaceStore)!).catch(() => undefined)
 				: undefined
 			if (draft) {
-				usedDraft = true
 				schema = isSchema(draft.schema) ? draft.schema : emptySchema()
 				if (!isSchema(draft.schema)) await inferArgs(draft.language, draft.content, schema)
 			} else {
@@ -403,7 +401,6 @@ export async function loadSchemaFromModule(
 				return accu
 			}, {})
 			// A draft is undone by a discard: the inputs it drops keep their values for then.
-			if (usedDraft) input_transforms = { ...(mod.input_transforms ?? {}), ...input_transforms }
 		}
 
 		return {

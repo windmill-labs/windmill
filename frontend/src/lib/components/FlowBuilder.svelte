@@ -8,7 +8,6 @@
 	import {
 		FlowService,
 		type Flow,
-		type FlowModule,
 		type PathScript,
 		type OpenFlow,
 		type InputTransform,
@@ -115,7 +114,6 @@
 	} from './flows/linkedDrafts.svelte'
 	import { loadSchemaFromModule } from './flows/flowInfers'
 	import { computeMissingInputWarnings } from './flows/missingInputWarnings'
-	import { deepEqual } from 'fast-equals'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
@@ -1129,16 +1127,14 @@
 	let destroyed = false
 	onDestroy(() => (destroyed = true))
 
-	// A step whose test runs the user's draft takes the draft's inputs, so its missing-input
-	// warning matches what runs; re-read on each answer, for a draft edited elsewhere, and after
-	// the flow's state is loaded again, which takes every step's inputs from what is deployed.
-	const draftSchemaSteps = new Set<string>()
+	// A step whose test runs the user's draft shows the draft's inputs, and its missing-input
+	// warning checks them; only the schema follows, the step's own inputs are never rewritten.
+	// Read again on each answer, for a draft edited elsewhere.
 	// Per step, so a load that answers after a newer one (a draft discarded meanwhile) is dropped.
 	const draftLoadSeq = new Map<string, number>()
 	const flowInputsStore = writable<FlowInput>({})
 	$effect(() => {
 		linkedDrafts.version
-		flowStateStore.val
 		untrack(() => {
 			const ws = opWorkspace
 			const value = flowStore.val.value
@@ -1148,30 +1144,20 @@
 			]
 			const loads: Promise<void>[] = []
 			for (const mod of mods) {
+				const state = flowStateStore.val[mod.id]
 				const draft = linkedDrafts.has('script', draftableScriptPath(mod))
-				if (!draft && !draftSchemaSteps.has(mod.id)) {
-					// Off a draft, drop the inputs the flow's load kept for one.
-					if (linkedDrafts.version) keepDeployedInputs(mod)
-					continue
-				}
-				if (draft) draftSchemaSteps.add(mod.id)
-				else draftSchemaSteps.delete(mod.id)
+				if (!state || (!draft && !state.schemaFromDraft)) continue
 				const seq = (draftLoadSeq.get(mod.id) ?? 0) + 1
 				draftLoadSeq.set(mod.id, seq)
 				const load = loadSchemaFromModule(mod, ws, draft)
-					.then(({ schema, input_transforms }) => {
-						if (draftLoadSeq.get(mod.id) !== seq) return
-						// New objects: the missing-input warnings track these by reference.
-						const state = flowStateStore.val[mod.id]
-						if (state) flowStateStore.val[mod.id] = { ...state, schema }
-						if (mod.value.type !== 'script') return
-						// On a draft, inputs are only added: one the draft drops keeps its value for a
-						// discard. Off it, the step takes the deployed script's inputs again.
-						const current = mod.value.input_transforms
-						if (!draft) {
-							if (!deepEqual(current, input_transforms)) mod.value.input_transforms = input_transforms
-						} else if (Object.keys(input_transforms).some((k) => !(k in current))) {
-							mod.value.input_transforms = { ...input_transforms, ...current }
+					.then(({ schema }) => {
+						const current = flowStateStore.val[mod.id]
+						if (draftLoadSeq.get(mod.id) !== seq || !current) return
+						// A new object: the missing-input warnings track it by reference.
+						flowStateStore.val[mod.id] = {
+							...current,
+							schema,
+							schemaFromDraft: draft || undefined
 						}
 					})
 					.catch(() => {})
@@ -1185,16 +1171,6 @@
 			}
 		})
 	})
-
-	function keepDeployedInputs(mod: FlowModule) {
-		const props = flowStateStore.val[mod.id]?.schema?.properties
-		if (mod.value.type !== 'script' || !props) return
-		const current = mod.value.input_transforms ?? {}
-		if (Object.keys(current).every((k) => k in props)) return
-		mod.value.input_transforms = Object.fromEntries(
-			Object.entries(current).filter(([k]) => k in props)
-		)
-	}
 
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,

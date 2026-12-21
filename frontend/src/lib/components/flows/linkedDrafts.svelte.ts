@@ -67,6 +67,24 @@ export class LinkedDrafts {
 	}
 }
 
+/** The workspace scripts a test of this flow runs from the user's draft. Asked only when a step
+ *  could take one; a failure reads as none, as the badges do. */
+export async function draftedScriptPaths(
+	value: FlowValue,
+	workspace: string | undefined
+): Promise<Set<string>> {
+	if (!workspace || !/^script:./m.test(linkedDraftCandidates(value))) return new Set()
+	try {
+		const linked = await DraftService.listLinkedDrafts({
+			workspace,
+			requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
+		})
+		return new Set(linked.filter((d) => d.kind === 'script').map((d) => d.path))
+	} catch {
+		return new Set()
+	}
+}
+
 export function setLinkedDraftsContext(drafts: LinkedDrafts): void {
 	setContext(CONTEXT_KEY, drafts)
 }
