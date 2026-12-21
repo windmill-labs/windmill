@@ -721,8 +721,10 @@ addEventListener('message', function (e) {
 		const removed = runnables[key]
 		if (!removed) return
 		const wasSelected = selectedRunnable === key
+		const tabId = runnableTabId(key)
+		const testState = runnableTests[tabId]
 		delete runnables[key]
-		closeTab(runnableTabId(key))
+		closeTab(tabId)
 		sendUserToast(`Removed backend.${key} from the app`, false, [
 			{
 				label: 'Undo',
@@ -732,6 +734,10 @@ addEventListener('message', function (e) {
 						return
 					}
 					runnables[key] = removed
+					if (testState) {
+						ensureRunnableTab(key)
+						runnableTests[tabId] = testState
+					}
 					if (wasSelected) select({ kind: 'runnable', key })
 				}
 			}
