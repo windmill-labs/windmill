@@ -235,10 +235,7 @@
 		{#if !composeOnlyFlows}
 			<h3 class="pb-2 pt-4 flex gap-x-8 flex-wrap">
 				<div>
-					Inline new <span class="text-blue-500 dark:text-blue-400"
-						>{scriptKind == 'script' ? 'action' : scriptKind}</span
-					>
-					script
+					{scriptKind === 'script' ? 'New script' : `New ${scriptKind} script`}
 					<Tooltip
 						documentationLink={scriptKind === 'script'
 							? 'https://www.windmill.dev/docs/flows/editor_components#flow-actions'
@@ -250,9 +247,8 @@
 										? 'https://www.windmill.dev/docs/core_concepts/preprocessors'
 										: 'https://www.windmill.dev/docs/getting_started/flows_quickstart#flow-editor'}
 					>
-						Embed <span>{scriptKind == 'script' ? 'action' : scriptKind}</span> script directly inside
-						a flow instead of saving the script into your workspace for reuse. You can always save an
-						inline script to your workspace later.
+						Write the script directly in this flow. You can save it to your workspace later for
+						reuse.
 					</Tooltip>
 				</div>
 				<DefaultScripts />

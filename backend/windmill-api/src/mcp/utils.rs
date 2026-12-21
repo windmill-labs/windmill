@@ -853,12 +853,20 @@ pub async fn prepare_push_args(
         // Without a preprocessor there is nowhere for a header to go that the
         // model does not also write: its arguments *are* the runnable's
         // parameters, so a header bound to one of them would be a value the model
-        // could set. The request is reachable through a preprocessor, where it
-        // arrives in a key of the event the model never fills.
-        RunnableFormat { has_preprocessor: false, .. } => {
-            windmill_queue::PushArgsOwned { args: main_args, extra: None }
+        // could set. The request is reachable through a preprocessor's event, or
+        // through `wm_event_meta`, which overrides any value the model writes for it.
+        RunnableFormat { has_preprocessor: false, takes_wm_event_meta, .. } => {
+            let mut args = windmill_queue::PushArgsOwned { args: main_args, extra: None };
+            if takes_wm_event_meta {
+                args.insert_wm_event_meta(to_raw_value(&serde_json::json!({
+                    "kind": MCP_TRIGGER_KEY,
+                    "headers": preprocessor_headers(request.headers),
+                    "tool_name": request.tool_name,
+                })));
+            }
+            args
         }
-        RunnableFormat { has_preprocessor: true, version } => {
+        RunnableFormat { has_preprocessor: true, version, .. } => {
             let headers = preprocessor_headers(request.headers);
             match version {
                 RunnableFormatVersion::V2 => {

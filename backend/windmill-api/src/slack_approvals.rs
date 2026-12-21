@@ -954,7 +954,7 @@ async fn send_slack_message(
     resume_button_text: Option<&str>,
     cancel_button_text: Option<&str>,
 ) -> Result<StatusCode, Box<dyn std::error::Error>> {
-    let url = "https://slack.com/api/chat.postMessage";
+    let url = windmill_common::slack_binding::slack_api_url("chat.postMessage");
 
     let mut value = serde_json::json!({
         "w_id": w_id,
@@ -1281,7 +1281,7 @@ async fn open_modal_with_blocks(
 
     tracing::debug!("Blocks: {:#?}", blocks);
 
-    let url = "https://slack.com/api/views.open";
+    let url = windmill_common::slack_binding::slack_api_url("views.open");
 
     let response = client
         .post(url)
@@ -1331,7 +1331,7 @@ async fn update_original_slack_message(
     let client = Client::new();
 
     let response = client
-        .post("https://slack.com/api/chat.update")
+        .post(windmill_common::slack_binding::slack_api_url("chat.update"))
         .bearer_auth(token) // Use the token for authentication
         .header("Content-Type", "application/json")
         .json(&payload)

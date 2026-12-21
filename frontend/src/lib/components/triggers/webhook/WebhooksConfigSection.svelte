@@ -66,7 +66,9 @@
 	const operatingWorkspace = useOperatingWorkspace()
 	const wsId = $derived($operatingWorkspace)
 
-	const WEBHOOK_BASE_URL = $derived(`${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs`)
+	const WEBHOOK_BASE_URL = $derived(
+		`${apiBaseUrl('webhooks')}/api/w/${encodePathParam('workspace', wsId ?? '')}/jobs`
+	)
 
 	let baseWebhookUrl = $derived.by(() => {
 		let webhookUrlPath: string
@@ -121,10 +123,13 @@
 
 	let cleanedRunnableArgs = $derived.by(() => {
 		readFieldsRecursively(runnableArgs)
-		const args =
-			isObject(runnableArgs) && 'wm_trigger' in runnableArgs
-				? Object.fromEntries(Object.entries(runnableArgs).filter(([key]) => key !== 'wm_trigger'))
-				: runnableArgs
+		const args = isObject(runnableArgs)
+			? Object.fromEntries(
+					Object.entries(runnableArgs).filter(
+						([key]) => key !== 'wm_trigger' && key !== 'wm_event_meta'
+					)
+				)
+			: runnableArgs
 		// A chat page fills no form, and each turn is a message.
 		return chat ? { ...args, user_message: args?.user_message || 'Hello' } : args
 	})

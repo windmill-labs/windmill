@@ -1278,6 +1278,23 @@ describe('deriveChatJobStatus', () => {
 	})
 })
 
+describe('chatJobsAttention', () => {
+	it('names the job that most needs the user, and nothing once outcomes are seen', async () => {
+		const { chatJobsAttention } = await import('./shared')
+		const job = (status: string, reviewed = false) => ({ status, reviewed }) as any
+		const seenSuccess = job('success', true)
+		const order = ['success', 'failure', 'queued', 'running', 'suspended']
+		// Each status outranks every one before it.
+		for (let i = 0; i < order.length; i++) {
+			expect(chatJobsAttention([seenSuccess, ...order.slice(0, i + 1).map((s) => job(s))])).toBe(
+				order[i]
+			)
+		}
+		expect(chatJobsAttention([job('scheduled')])).toBe('queued')
+		expect(chatJobsAttention([seenSuccess, job('failure', true), job('canceled')])).toBeUndefined()
+	})
+})
+
 describe('trimJob', () => {
 	const HEAVY = ['logs', 'args', 'result', 'raw_code', 'raw_flow', 'flow_status']
 

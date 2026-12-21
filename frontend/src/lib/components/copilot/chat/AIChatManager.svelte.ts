@@ -173,6 +173,8 @@ import type { GroupingTools } from './toolGroups'
 import { chatGroupingTools } from './groupingTools'
 import { formatChatJobCompletion } from './datatableTools'
 import { loadMcpServers, type McpServer } from './global/mcpTools'
+import { isPinnable, pinFor, pinKey, type PinnedMessage } from './pinnedMessages'
+import { randomUUID } from '$lib/utils/uuid'
 import type { PipelineAIChatHelpers } from './pipeline/core'
 import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userScopedStorage'
 import { getWorkspaceRole } from '$lib/user'
@@ -528,6 +530,36 @@ export class AIChatManager implements ChatViewHost {
 			this.historyManager.getCurrentChatId(),
 			this.#modelNotes
 		)
+	}
+	/** Messages pinned in this chat, oldest pin first. Sessions only: the side-panel chat
+	 * has nowhere to list them. */
+	pinnedMessages = $state<PinnedMessage[]>([])
+	#pinnedKeys = $derived(new Set(this.pinnedMessages.map(pinKey)))
+	get supportsPinning(): boolean {
+		return this.isSessionChat
+	}
+	isPinned = (message: DisplayMessage): boolean => this.#pinnedKeys.has(pinKey(message))
+	togglePin = (message: DisplayMessage) => {
+		if (!isPinnable(message)) return
+		const key = pinKey(message)
+		if (this.#pinnedKeys.has(key)) {
+			this.#changePins((pins) => pins.filter((p) => pinKey(p) !== key))
+		} else {
+			const pin = pinFor(message, randomUUID())
+			this.#changePins((pins) => (pins.some((p) => pinKey(p) === key) ? pins : [...pins, pin]))
+			logFeatureUsage('ai_session', 'pin', { key: pin.role, workspace: this.operatingWorkspace })
+		}
+	}
+	unpinMessage(id: string) {
+		this.#changePins((pins) => pins.filter((p) => p.id !== id))
+	}
+	// Shown at once, then replaced by the stored pins, which may include another tab's.
+	#changePins(change: (pins: PinnedMessage[]) => PinnedMessage[]) {
+		this.pinnedMessages = change(this.pinnedMessages)
+		const chatId = this.historyManager.getCurrentChatId()
+		void this.historyManager.updatePinnedMessages(chatId, change).then((pins) => {
+			if (this.historyManager.getCurrentChatId() === chatId) this.pinnedMessages = pins
+		})
 	}
 	// Guards #maybeAutoResumeFromJobs against re-entering while its own turn spins up.
 	#autoResuming = false
@@ -1694,6 +1726,9 @@ export class AIChatManager implements ChatViewHost {
 	// one's body the first time a call touches its folder, recording which call did.
 	private globalFolderInstructions = $state<FolderInstruction[]>([])
 	private globalFolderInstructionsRefreshId = 0
+	get folderInstructions(): readonly FolderInstruction[] {
+		return this.globalFolderInstructions
+	}
 	private folderInstructionsDeliveredBy = new Map<string, FolderInstructionsDelivery>()
 
 	// External MCP servers the user connected (resources of type `mcp`). Loaded
@@ -3021,10 +3056,7 @@ export class AIChatManager implements ChatViewHost {
 					ensurePipeline: this.#ensurePipeline
 				}
 			: baseHelpers
-		this.systemMessage = assembleGlobalSystemMessage(
-			getCustomPromptParts(this.aiInfo?.customPrompts ?? {}),
-			opts
-		)
+		this.systemMessage = assembleGlobalSystemMessage(this.#customPromptParts(), opts)
 		this.syncArtifactsSession()
 	}
 
@@ -3182,9 +3214,26 @@ export class AIChatManager implements ChatViewHost {
 	// re-reads this.systemMessage via a getter.
 	rebuildGlobalSystemMessage = () => {
 		this.systemMessage = assembleGlobalSystemMessage(
-			getCustomPromptParts(this.aiInfo?.customPrompts ?? {}),
+			this.#customPromptParts(),
 			this.globalAssemblyOpts()
 		)
+	}
+
+	// The user's instructions are in localStorage, which nothing observes: the prompt's own
+	// build is where they are read, so it is also what tells `customInstructions`.
+	#userInstructionsInPrompt = $state(false)
+	#customPromptParts = () => {
+		const parts = getCustomPromptParts(this.aiInfo?.customPrompts ?? {})
+		this.#userInstructionsInPrompt = !!parts.user
+		return parts
+	}
+	/** Which custom instructions the GLOBAL prompt carries: the workspace's, and the user's own
+	 * as the prompt last read them. */
+	get customInstructions(): { workspace: boolean; user: boolean } {
+		return {
+			workspace: !!this.aiInfo?.customPrompts?.global?.trim(),
+			user: this.#userInstructionsInPrompt
+		}
 	}
 
 	private expandGlobalSkillCommand = (instructions: string): string => {
@@ -4929,6 +4978,7 @@ export class AIChatManager implements ChatViewHost {
 		this.displayMessages = []
 		this.messages = []
 		this.contextUsage = undefined
+		this.pinnedMessages = []
 		// The mask belongs to the conversation just saved — the fresh chat starts
 		// its own (empty) tracking; carrying entries over would claim the previous
 		// conversation's edits for the new one. Untracked chats stay untracked.
@@ -4990,6 +5040,7 @@ export class AIChatManager implements ChatViewHost {
 			}
 			if (this.backgroundJobs.length > 0) this.backgroundJobs = [...this.backgroundJobs]
 			this.#modelNotes = chat.modelNotes ?? []
+			this.pinnedMessages = [...this.historyManager.getPinnedMessages(id)]
 			// Reloading resolves no card on its own. Settle every one the poller above
 			// will not reach, whoever wrote it — a record from a build that stored cards
 			// without their jobs would otherwise restore one that spins forever.

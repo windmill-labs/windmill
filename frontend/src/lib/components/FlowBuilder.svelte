@@ -1120,6 +1120,10 @@
 		})
 	})
 
+	// The edit route reuses its flow store across drafts, even after this builder unmounts.
+	let destroyed = false
+	onDestroy(() => (destroyed = true))
+
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
 		previewArgs: previewArgsStore,
@@ -1130,6 +1134,7 @@
 		flowStateStore: untrack(() => flowStateStore),
 		flowStore: untrack(() => flowStore),
 		pathStore,
+		getStoragePath: () => (destroyed ? undefined : (indicatorPath ?? initialPath)),
 		stepsInputArgs,
 		saveDraft,
 		initialPathStore,
@@ -1144,7 +1149,11 @@
 		savedOnBehalfOfEmail,
 		savedOnBehalfOfPermissionedAs,
 		opWorkspace: () => opWorkspace,
-		deployedPath: () => deployedRowPath
+		deployedPath: () => deployedRowPath,
+		canWriteFlow: () =>
+			deployedRowPath
+				? editRights.canDraftItem('flow', deployedRowPath, savedFlow?.extra_perms)
+				: editRights.roleCanDraft('flow')
 	})
 
 	// Set up NoteEditor context for note editing capabilities
