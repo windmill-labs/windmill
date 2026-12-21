@@ -11,7 +11,7 @@ are built from it:
   `cli/src/guidance/core.ts`.
 
 The workspace MCP server (`backend/windmill-api/src/ai_session_tools/`) is a third reader, one step
-removed: it serves the global chat's own `get_instructions` texts and system prompt, rendered for
+removed: it serves the chat's own `get_instructions` texts and system prompt, rendered for
 an external client by `npm run gen:mcp-session` in `frontend/`. Rerun that after `generate.py`.
 
 Guidance written in one consumer only is guidance the other never gets. Write it here.
@@ -83,7 +83,7 @@ file used as `cli_intro` reads better than a file that is mostly fences.
   rules, what the editor accepts, how data tables, secrets or app access work.
 - **In the chat's TypeScript prompt builders** (`frontend/src/lib/components/copilot/chat/*/core.ts`):
   only tool plumbing (which tool to call, its arguments) and values known at run time (the user's
-  name, this app's data-table policy, session capabilities).
+  name, session capabilities).
 - **In `cli/src/guidance/core.ts`** (`AGENTS.wmill.md`): project-level CLI workflow — which skill
   to use, deploying, debugging jobs.
 

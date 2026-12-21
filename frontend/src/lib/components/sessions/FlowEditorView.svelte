@@ -91,8 +91,9 @@
 		path}
 >
 	{#snippet editor()}
-		<!-- customUi hides the in-editor "Flow AI Chat" button: the session already
-		     has its own AI chat in the left pane, so the toggle is redundant here.
+		<!-- customUi hides the editor's AI entry points (the graph's AI button and
+		     "Open in session"): the session already has its own AI chat in the left
+		     pane, so they are redundant here.
 		     newFlow: a draft-only flow has a synthesized `savedFlow` (no_deployed=true)
 		     but no deployed row, so it must deploy via createFlow — treating it as
 		     !newFlow would updateFlow the draft_<uuid> path and 404 "Flow not found".

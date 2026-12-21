@@ -364,6 +364,20 @@ Symbols, not line numbers, are cited: they drift less.
   instance groups) skip the user instead of failing, and a git sync pull into a fork fails rather
   than seat a held sync identity. The
   superadmin instance import (`POST /users/overwrite`) restores accounts as given, unchecked.
+- **Sign-in rate limits** key on the enforced client address (`ClientIp`), never the
+  Cloudflare-attributed one: a `CF-Connecting-IP` the caller can set would give it a fresh key
+  per request. Password login, its TOTP setup and login links use `login_rate_limit`
+  (`LOGIN_RATE_LIMIT_*`, per address and per account active on cloud or when set);
+  `request_password_reset`, `reset_password` and the OAuth/SAML sign-in starts and callbacks use
+  `auth_rate_limit` (`AUTH_RATE_LIMIT_*_PER_IP`, `0` turns one off; the SSO one is active on
+  cloud or when set, since an office behind one address signs in through it). Both count per
+  wall-clock minute in each server's memory, so N servers admit N times a limit; every 429 there
+  carries `Retry-After`, the rest of the current minute (a lower bound for the TOTP lockout,
+  which runs a minute from its first failure). The one limit that holds across servers is a
+  reset link per account per `PASSWORD_RESET_EMAIL_COOLDOWN_SECS` (300), decided under the account's `password` row lock
+  from the `magic_link` row's age, so a repeat request neither mails again nor voids the link
+  already sent. `request_password_reset` looks at the account only after replying, and a login
+  naming no password account still verifies a hash, so neither tells which addresses have one.
 - **Login links** (`login_link` table, `POST /users/login_links` superadmin-only,
   `GET /auth/login_link/{token}` unauthenticated): single-use, ≤15 min, a session cookie and a
   302 to a same-origin `rd`. `require_login_type` on the mint refuses (409) an account whose
@@ -474,8 +488,8 @@ Symbols, not line numbers, are cited: they drift less.
   the per-IP login limit, off on self-hosted unless `LOGIN_RATE_LIMIT_PER_IP` is set, is per
   minute; the variables still override a stored value.
   Two views differ only by Cloudflare: *enforced* (`ClientIp`, `client_ip_of`, `/api/client_ip`,
-  read by token allowlists) and *attributed* (`AttributedClientIp`, `request_origin.rs`, read by
-  audit entries and the login rate limit). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
+  read by token allowlists and the sign-in rate limits) and *attributed* (`attributed_client_ip`,
+  `request_origin.rs`, read by audit entries). `TRUST_CLOUDFLARE=true` adds Cloudflare's published
   ranges, embedded in the code, to the attributed view only. Past a Cloudflare hop the client is
   `CF-Connecting-IP`, never the rest of `X-Forwarded-For`, since every Cloudflare customer's Worker
   sends from those ranges with headers it writes. Cloudflare overwrites `CF-Connecting-IP` only on

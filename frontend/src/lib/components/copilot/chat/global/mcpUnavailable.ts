@@ -24,9 +24,10 @@ export async function mcpUnavailableMessage(workspace: string, path?: string): P
 	if (path && off.includes(path)) {
 		return `MCP server "${path}" is connected but turned off. ${TURN_ON}`
 	}
-	// A server that is on yet has no tools registered means the chat is not in global mode.
+	// A server that is on yet has no tools registered: the chat's server list, loaded at the
+	// start of each send, has not resolved yet or came back without it.
 	if (path ? on.includes(path) : on.length > 0) {
-		return 'MCP tools are only available in global mode.'
+		return 'The MCP tools have not loaded in this chat yet, though a server is turned on. Retry the call once; if it fails again, tell the user the MCP servers could not be loaded.'
 	}
 	if (visible.length === 0) {
 		return 'No MCP server is connected in this workspace. The user connects one in the chat settings, under MCP connections.'

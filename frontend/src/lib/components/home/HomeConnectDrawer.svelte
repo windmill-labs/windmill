@@ -7,11 +7,12 @@
 	import { Bot, ExternalLink, Terminal } from 'lucide-svelte'
 	import { shell } from 'svelte-highlight/languages'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
+	import { base } from '$app/paths'
 
 	type ConnectTab = 'cli' | 'mcp'
 
 	let drawer: Drawer | undefined = $state()
-	let selectedTab: ConnectTab = $state('cli')
+	let selectedTab: ConnectTab = $state('mcp')
 	let openVersion = $state(0)
 
 	const origin = $derived(typeof window === 'undefined' ? '' : `${apiBaseUrl('cli')}/`)
@@ -23,7 +24,7 @@ wmill sync pull`)
 
 	function noop() {}
 
-	export function openDrawer(tab: ConnectTab = 'cli') {
+	export function openDrawer(tab: ConnectTab = 'mcp') {
 		selectedTab = tab
 		openVersion += 1
 		drawer?.openDrawer()
@@ -39,9 +40,9 @@ wmill sync pull`)
 		<div class="flex flex-col gap-5 pb-4">
 			<div class="flex flex-col gap-2">
 				<div class="w-full">
-					<Tabs values={['cli', 'mcp']} bind:selected={selectedTab} wrapperClass="scrollbar-hidden">
+					<Tabs values={['mcp', 'cli']} bind:selected={selectedTab} wrapperClass="scrollbar-hidden">
+						<Tab value="mcp" label="Windmill MCP" icon={Bot} />
 						<Tab value="cli" label="CLI" icon={Terminal} />
-						<Tab value="mcp" label="MCP" icon={Bot} />
 						{#snippet content()}
 							<div class="pt-4">
 								<TabContent value="cli">
@@ -130,6 +131,10 @@ wmill sync pull`)
 												onTokenCreated={noop}
 											/>
 										{/key}
+										<p class="text-2xs font-normal text-hint">
+											To give an AI client only a chosen set of scripts and flows, create an
+											<a href="{base}/mcp" class="text-accent hover:underline">MCP server</a> instead.
+										</p>
 									</div>
 								</TabContent>
 							</div>

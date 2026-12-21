@@ -1836,10 +1836,14 @@ pub async fn check_route_layer(
         // token.
         let is_mcp_transport = path == "/api/mcp/gateway"
             || path == "/api/mcp"
-            || (path.starts_with("/api/mcp/w/")
-                && (path.ends_with("/mcp")
-                    || path.ends_with("/sse")
-                    || path.ends_with("/list_tools")));
+            || path.strip_prefix("/api/mcp/w/").is_some_and(|rest| {
+                rest.split_once('/').is_some_and(|(_, tail)| {
+                    tail == "mcp"
+                        || tail.starts_with("mcp/")
+                        || tail == "sse"
+                        || tail == "list_tools"
+                })
+            });
         if !is_mcp_transport {
             crate::scopes::check_read_only_for_route(path, method)?;
         }

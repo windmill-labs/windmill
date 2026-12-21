@@ -75,7 +75,7 @@ is that one, since both answer the same question about what an assistant can see
 
 	function toolKind(tool: AgentTool): string {
 		const value = tool?.value as Record<string, any> | undefined
-		if (value?.tool_type === 'mcp') return 'MCP server'
+		if (value?.tool_type === 'mcp') return 'MCP connection'
 		const builtin = builtinToolType(tool)
 		if (builtin) return BUILTIN_TOOLS[builtin].label
 		switch (value?.type) {
@@ -147,7 +147,7 @@ is that one, since both answer the same question about what an assistant can see
 				<AssistantToolsSection
 					{tools}
 					providerTools={[]}
-					description="What the agent can call: scripts, flows, other agents, MCP servers and web search."
+					description="What the agent can call: scripts, flows, other agents, MCP connections and web search."
 					active={section === 'tools'}
 					bind:blocksClose={toolsBusy}
 				/>

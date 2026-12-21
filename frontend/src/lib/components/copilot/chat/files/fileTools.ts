@@ -1,5 +1,5 @@
 /**
- * AI tools and system-prompt roster for files attached to the GLOBAL chat.
+ * AI tools and system-prompt roster for files attached to the chat.
  *
  * The model is made aware of attached files via a metadata-only roster appended to
  * the system message (see `appendAttachedFilesRoster`). Their contents are NEVER
@@ -30,7 +30,7 @@ import { workspaceStore } from '$lib/stores'
 import { get } from 'svelte/store'
 import { isS3ImageKey, parseS3Object, s3ImagePreviewUrl } from '$lib/utils'
 
-/** Slice of the GLOBAL tool helpers that exposes the attached-files store. */
+/** Slice of the tool helpers that exposes the attached-files store. */
 export interface AttachedFilesHelper {
 	attachedFiles?: AttachedFilesStore
 	/** Session chats only: shows an image in the side-panel preview. */

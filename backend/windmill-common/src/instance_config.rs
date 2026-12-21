@@ -227,6 +227,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bun_install_min_release_age: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bun_production_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uv_exclude_newer: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_size_limit_mb: Option<i64>,
@@ -1281,7 +1283,7 @@ const NESTED_SENSITIVE_FIELDS: &[(&str, &[&str])] = &[
 
 /// Settings that are maps-of-objects where each child has sensitive sub-fields.
 const NESTED_MAP_SENSITIVE: &[(&str, &[&str])] = &[
-    ("oauths", &["secret", "signing_secret"]),
+    ("oauths", &["secret", "signing_secret", "app_token"]),
     ("external_secrets", &["token", "approle_secret_id"]),
 ];
 

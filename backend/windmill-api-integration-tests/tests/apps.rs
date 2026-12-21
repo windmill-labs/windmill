@@ -526,3 +526,81 @@ async fn test_create_raw_source_write_check_follows_app_rls(
 
     Ok(())
 }
+
+/// The unauthenticated routes that take a share secret must answer an unknown workspace exactly as
+/// they answer a known workspace with a wrong secret, so they do not tell which workspaces exist.
+/// An unknown workspace has no key, so the cipher lookup must not fail with an internal error.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_share_secret_routes_do_not_reveal_workspace_existence(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    let resp = authed(client().post(format!(
+        "http://localhost:{port}/api/w/test-workspace/apps/create"
+    )))
+    .json(&new_app("u/test-user/secret_app", "Secret app"))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), 201, "create: {}", resp.text().await?);
+    // A well-formed secret, valid in test-workspace only.
+    let real_secret = authed_get(port, "secret_of", "u/test-user/secret_app")
+        .await
+        .text()
+        .await?;
+    assert!(!real_secret.is_empty());
+
+    async fn fetch(port: u16, w_id: &str, route: &str) -> (u16, Option<String>, String) {
+        let resp = client()
+            .get(format!(
+                "http://localhost:{port}/api/w/{w_id}/apps_u/{route}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string());
+        (status, content_type, resp.text().await.unwrap())
+    }
+
+    let invalid = (
+        400,
+        Some("text/plain".to_string()),
+        "Bad request: Invalid secret".to_string(),
+    );
+    for route in ["public_app", "guest_entry", "embed_token"] {
+        assert_eq!(
+            fetch(port, "test-workspace", &format!("{route}/deadbeef")).await,
+            invalid,
+            "{route}: known workspace, wrong secret"
+        );
+        assert_eq!(
+            fetch(port, "no-such-workspace", &format!("{route}/deadbeef")).await,
+            invalid,
+            "{route}: unknown workspace, wrong secret"
+        );
+        assert_eq!(
+            fetch(port, "no-such-workspace", &format!("{route}/{real_secret}")).await,
+            invalid,
+            "{route}: unknown workspace, another workspace's secret"
+        );
+    }
+    assert_eq!(
+        fetch(port, "test-workspace", "get_data/v/deadbeef.js").await,
+        invalid,
+        "get_data: known workspace, wrong secret"
+    );
+    assert_eq!(
+        fetch(port, "no-such-workspace", "get_data/v/deadbeef.js").await,
+        invalid,
+        "get_data: unknown workspace, wrong secret"
+    );
+
+    Ok(())
+}

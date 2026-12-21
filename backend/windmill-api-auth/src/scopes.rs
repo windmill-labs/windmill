@@ -301,8 +301,11 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
         return ScopeAction::Run;
     }
 
-    // Lists a resource's tools; a POST only so that a navigation cannot reach it.
-    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("resources/mcp_tools/") {
+    // Read-only lookups sent as POST: a resource's tools (so that a navigation cannot reach it)
+    // and the drafts a test run would use (to carry the flow it reads).
+    if method.eq_ignore_ascii_case("POST")
+        && (suffix.starts_with("resources/mcp_tools/") || suffix == "drafts/linked")
+    {
         return ScopeAction::Read;
     }
 
@@ -1291,6 +1294,7 @@ mod tests {
                 Cancel,
             ),
             ("POST", "/api/w/ws/resources/mcp_tools/u/a/mcp", Read),
+            ("POST", "/api/w/ws/drafts/linked", Read),
             ("GET", "/api/w/ws/job_helpers/move_s3_file", Write),
             ("POST", "/api/w/ws/job_helpers/move_s3_file", Write),
             (
