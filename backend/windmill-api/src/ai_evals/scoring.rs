@@ -9,7 +9,8 @@ pub(crate) enum ResolvedScorer {
 
 /// The runnable a scorer names, resolved through the caller's *own* database so a run can only
 /// execute code the caller may read: a scorer is added with a bare path and nothing checks read
-/// access there.
+/// access there. A judge's tools are held to the same rule, since its author may read scripts the
+/// caller cannot.
 ///
 /// Returns the definition to record and what to run: a script by its deployed hash to pin, or a
 /// judge by the configuration to inline, so a redeploy midway through a run cannot swap the code
@@ -46,6 +47,21 @@ pub(crate) async fn resolve_scorer(
                     path
                 )));
             };
+            let mut tx = user_db.clone().begin(authed).await?;
+            windmill_api_auth::composed::require_agent_tools_readable(
+                &serde_json::json!({ "tools": config.tools }),
+                authed,
+                &mut tx,
+                w_id,
+            )
+            .await
+            .map_err(|e| match e {
+                Error::PermissionDenied(msg) => Error::PermissionDenied(format!(
+                    "A tool of judge scorer {path} cannot be run: {msg}"
+                )),
+                e => e,
+            })?;
+            tx.commit().await?;
             Ok((
                 scorer.definition(Some(&version.to_string())),
                 ResolvedScorer::Judge { config },

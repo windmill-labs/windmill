@@ -534,6 +534,22 @@ pub async fn require_runnables_readable(
     Ok(())
 }
 
+/// [`require_runnables_readable`] for the scripts and flows the tools of an `ai_agent` value name,
+/// for a caller about to run that value inlined. What a named flow or linked agent goes on to run
+/// is not walked.
+pub async fn require_agent_tools_readable(
+    value: &serde_json::Value,
+    authed: &ApiAuthed,
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> error::Result<()> {
+    if authed.is_admin {
+        return Ok(());
+    }
+    let refs = windmill_common::flows::flow_named_runnables(&agent_flow(value)?)?;
+    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts).await
+}
+
 /// What a restricted role must pass to store an `ai_agent` resource, deployed or as a draft. Its
 /// tools run in the agent's own runs and in every flow step linking it, so it is held to the rules
 /// of a composed flow, under the same capability. `tx` is the write's own, begun as the caller, and
