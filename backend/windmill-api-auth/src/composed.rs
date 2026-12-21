@@ -498,8 +498,7 @@ pub async fn require_runnables_readable(
             )
         } else {
             sqlx::query_scalar!(
-                "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2
-                     AND NOT deleted)",
+                "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2)",
                 w_id,
                 path,
             )
@@ -533,22 +532,6 @@ pub async fn require_runnables_readable(
         }
     }
     Ok(())
-}
-
-/// [`require_runnables_readable`] for the scripts and flows the tools of an `ai_agent` value name,
-/// for a caller about to run that value inlined. What a named flow or linked agent goes on to run
-/// is not walked.
-pub async fn require_agent_tools_readable(
-    value: &serde_json::Value,
-    authed: &ApiAuthed,
-    tx: &mut Transaction<'_, Postgres>,
-    w_id: &str,
-) -> error::Result<()> {
-    if authed.is_admin {
-        return Ok(());
-    }
-    let refs = windmill_common::flows::flow_named_runnables(&agent_flow(value)?)?;
-    require_runnables_readable(tx, w_id, &refs.runnables, &refs.pinned_scripts).await
 }
 
 /// What a restricted role must pass to store an `ai_agent` resource, deployed or as a draft. Its
