@@ -6,7 +6,7 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3766,11 +3766,39 @@ pub struct Iter {
 
 #[derive(FromRow)]
 pub struct ResumeRow {
+    pub id: Uuid,
+    pub job: Uuid,
     pub value: Json<Box<RawValue>>,
     pub approver: Option<String>,
     pub approved: bool,
     pub resume_id: i32,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The flow-level answers (`job = flow_id`) the step whose job is `step_job` uses, among `rows`
+/// ordered by age. A denial denies one step; approvals fill what the step still needs, one per
+/// named approver. The others stay for later approval steps.
+fn flow_level_claims(
+    rows: &[ResumeRow],
+    step_job: Uuid,
+    flow_id: Uuid,
+    required: usize,
+) -> Vec<Uuid> {
+    let on_step = || rows.iter().filter(|r| r.job == step_job);
+    let on_flow = || rows.iter().filter(|r| r.job == flow_id);
+    if on_step().any(|r| !r.approved) {
+        return vec![];
+    }
+    if let Some(denial) = on_flow().find(|r| !r.approved) {
+        return vec![denial.id];
+    }
+    let named = |r: &ResumeRow| r.approver.clone().filter(|a| !a.is_empty());
+    let mut approvers: HashSet<String> = on_step().filter_map(named).collect();
+    on_flow()
+        .filter(|r| named(r).map_or(true, |a| approvers.insert(a)))
+        .take(required.saturating_sub(on_step().count()))
+        .map(|r| r.id)
+        .collect()
 }
 
 impl ResumeRow {
@@ -4366,10 +4394,12 @@ async fn push_next_flow_job(
             .await
             .context("lock flow in queue")?;
 
+            let required_events = suspend.required_events.unwrap() as u16;
+
             // Query for both step-level resumes (job = step_id) and flow-level resumes (job = flow_id)
             // Flow-level resumes allow pre-approvals that can be consumed by any suspend step
-            let resumes = sqlx::query_as::<_, ResumeRow>(
-                 "SELECT value, approver, resume_id, approved, created_at FROM resume_job WHERE job = $1 OR job = $2 ORDER BY created_at ASC",
+            let mut resumes = sqlx::query_as::<_, ResumeRow>(
+                 "SELECT id, job, value, approver, resume_id, approved, created_at FROM resume_job WHERE job = $1 OR job = $2 ORDER BY created_at ASC",
              )
              .bind(last)
              .bind(flow_job.id)
@@ -4379,6 +4409,20 @@ async fn push_next_flow_job(
              ?
              .into_iter()
              .collect::<Vec<_>>();
+
+            // Moved to the step's job, so each flow-level resume counts for exactly one step.
+            let claims = flow_level_claims(&resumes, last, flow_job.id, required_events as usize);
+            if !claims.is_empty() {
+                sqlx::query!(
+                    "UPDATE resume_job SET job = $1 WHERE id = ANY($2)",
+                    last,
+                    &claims
+                )
+                .execute(&mut *tx)
+                .warn_after_seconds(3)
+                .await?;
+            }
+            resumes.retain(|r| r.job == last || claims.contains(&r.id));
 
             resume_messages.extend(resumes.iter().map(|r| to_raw_value(&r.value)));
             approvers.extend(resumes.iter().map(|r| {
@@ -4390,7 +4434,6 @@ async fn push_next_flow_job(
             }));
 
             // Persist approval user groups conditions, if any. Requires runnning the InputTransform
-            let required_events = suspend.required_events.unwrap() as u16;
             let user_auth_required = suspend.user_auth_required.unwrap_or(false);
             let self_approval_disabled = suspend.self_approval_disabled.unwrap_or(false);
             // self_approval_disabled must be persisted even without user_auth_required, otherwise
