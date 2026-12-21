@@ -30,8 +30,8 @@
 		if (!workspace) return
 		try {
 			const list = await VariableService.listSealedRequests({ workspace })
-			// The fingerprint shown is computed here from the key the job will open with, so a
-			// server that swapped the key cannot also show the job's fingerprint.
+			// Computed here from the key the response is sealed to, rather than taken from the
+			// server: a swapped key then shows a fingerprint that differs from the job's log.
 			requests = await Promise.all(
 				list.map(async (r) => ({
 					...r,
@@ -159,7 +159,7 @@
 							Deny
 						</Button>
 						<Button
-							variant="accent"
+							variant="accent-secondary"
 							unifiedSize="md"
 							startIcon={{ icon: Check }}
 							loading={busy}
@@ -173,9 +173,6 @@
 					<Badge color="blue">Vault {r.scope}</Badge>
 					<span class="text-xs text-secondary">Job key</span>
 					<span class="font-mono text-xs text-secondary">{r.localFingerprint}</span>
-					{#if r.localFingerprint != r.fingerprint}
-						<Badge color="red">Does not match the fingerprint the server reports</Badge>
-					{/if}
 				</div>
 			</div>
 		{/each}
