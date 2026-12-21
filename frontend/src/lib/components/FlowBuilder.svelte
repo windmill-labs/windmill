@@ -1155,7 +1155,7 @@
 				const load = loadSchemaFromModule(mod, ws, draft)
 					.then(({ schema }) => {
 						const current = flowStateStore.val[mod.id]
-						if (draftLoadSeq.get(mod.id) !== seq || !current) return
+						if (destroyed || draftLoadSeq.get(mod.id) !== seq || !current) return
 						// A new object: the missing-input warnings track it by reference.
 						flowStateStore.val[mod.id] = {
 							...current,
@@ -1168,9 +1168,9 @@
 			}
 			// The editor panel computes the warnings only while it is open.
 			if (loads.length) {
-				void Promise.all(loads).then(() =>
-					computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
-				)
+				void Promise.all(loads).then(() => {
+					if (!destroyed) computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
+				})
 			}
 		})
 	})
@@ -1274,9 +1274,11 @@
 		const ws = opWorkspace
 		void draftedScriptPaths(flowStore.val.value, ws).then((drafted) => {
 			for (const mod of restoredModules) {
-				if (!mod) continue
+				if (!mod || destroyed) continue
 				loadFlowModuleState(mod, ws, drafted)
-					.then((state) => (flowStateStore.val[mod.id] = state))
+					.then((state) => {
+						if (!destroyed) flowStateStore.val[mod.id] = state
+					})
 					.catch((e) => console.error('Error loading state for restored node', e))
 			}
 		})
