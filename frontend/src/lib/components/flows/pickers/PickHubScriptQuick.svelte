@@ -103,7 +103,7 @@
 	}: Props = $props()
 
 	const query = $derived(filter.trim().toLowerCase())
-	const approvalHome = $derived(kind === 'approval' && !app)
+	const approvalHome = $derived(kind === 'approval' && !app && !query)
 	const browsing = $derived(approvalHome || (!app && !query))
 	const suggestIntegration = $derived(browsing && (kind === 'script' || kind === 'trigger'))
 	// Windmill's own scripts are not tied to one outside app, so a plain step's Integrations page
