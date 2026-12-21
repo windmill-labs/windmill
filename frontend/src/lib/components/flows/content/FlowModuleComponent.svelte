@@ -400,8 +400,17 @@
 		reloadError = undefined
 		try {
 			const fromDraft = untrack(() => usesDraft)
+			const draftAnswer = untrack(() => linkedDrafts?.version)
 			const { input_transforms, schema } = await loadSchemaFromModule(flowModule, opWs, fromDraft)
 			validCode = true
+			// The badge answered while this loaded: its own load has the newer schema, and a step whose
+			// draft came or went keeps its inputs.
+			if (
+				fromDraft !== untrack(() => usesDraft) ||
+				(fromDraft && draftAnswer !== untrack(() => linkedDrafts?.version))
+			) {
+				return
+			}
 
 			// A step on a draft shows the draft's inputs without taking them.
 			if (!fromDraft && inputTransformSchemaForm) {
@@ -426,8 +435,6 @@
 				}
 			}
 			await tick()
-			// A draft discarded or made while this loaded: the badge's own load has the right schema.
-			if (fromDraft !== untrack(() => usesDraft)) return
 			if (!deepEqual(schema, flowStateStore.val[flowModule.id]?.schema)) {
 				if (!flowStateStore.val[flowModule.id]) {
 					flowStateStore.val[flowModule.id] = { schema }
