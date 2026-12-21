@@ -606,6 +606,19 @@ pub(crate) async fn offboard_global_user(
     }
 
     let mut tx = db.begin().await?;
+    // Before any workspace is offboarded: each moves its external secrets as it goes, which a
+    // refusal in a later workspace could not undo.
+    for ws in &workspaces {
+        if let Some(reassignment) = req.reassignments.get(&ws.workspace_id) {
+            refuse_sealed_vault_conflict(
+                &mut *tx,
+                &ws.workspace_id,
+                &ws.username,
+                &reassignment.reassign_to,
+            )
+            .await?;
+        }
+    }
 
     let mut total_summary = OffboardSummary {
         scripts_reassigned: 0,
@@ -795,6 +808,34 @@ async fn resolve_new_permissioned_as(
         )));
     }
     Ok(format!("u/{}", username))
+}
+
+/// Offboarding onto a target with its own vault would take `u/<username>`'s sealed values out of
+/// theirs, where no one could open them.
+async fn refuse_sealed_vault_conflict(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    username: &str,
+    reassign_to: &str,
+) -> Result<()> {
+    let conflict = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = $3)
+            AND EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
+                       AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+        w_id,
+        username,
+        reassign_to
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    .unwrap_or(false);
+    if conflict {
+        return Err(Error::BadRequest(format!(
+            "u/{username} has sealed secrets in {w_id} and {reassign_to} has its own vault: move \
+             or delete them before reassigning"
+        )));
+    }
+    Ok(())
 }
 
 async fn check_path_conflicts(
@@ -1103,8 +1144,9 @@ async fn offboard_user_from_workspace<'c>(
     reject_http_store_refs_under_prefix(&mut **tx, w_id, &old_var_prefix).await?;
 
     // A sealed value is bound to its vault, not its path: the vault moves with the variables,
-    // which a target that has its own vault could not open. Decided before any external secret
-    // is renamed, which a refusal could not undo.
+    // which a target that has its own vault could not open. Decided before this workspace's
+    // external secrets are renamed, which a refusal could not undo; global offboarding checks
+    // every workspace first for the same reason.
     let vault_moved = sqlx::query!(
         "UPDATE sealed_vault SET scope = $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
          AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE scope = $1 AND workspace_id = $3)",
@@ -1116,21 +1158,7 @@ async fn offboard_user_from_workspace<'c>(
     .await?
     .rows_affected();
     if vault_moved == 0 {
-        let sealed = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
-             AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
-            w_id,
-            username
-        )
-        .fetch_one(&mut **tx)
-        .await?
-        .unwrap_or(false);
-        if sealed {
-            return Err(Error::BadRequest(format!(
-                "u/{username} has sealed secrets and {reassign_to} has its own vault: move or \
-                 delete them before reassigning"
-            )));
-        }
+        refuse_sealed_vault_conflict(&mut **tx, w_id, username, reassign_to).await?;
         // Nothing is sealed to it: it would only be inherited by a later user of the name.
         sqlx::query!(
             "DELETE FROM sealed_vault WHERE scope = 'u/' || $1 AND workspace_id = $2",

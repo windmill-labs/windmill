@@ -382,6 +382,20 @@ async fn rename_user(
     .fetch_all(&mut *tx)
     .await?;
 
+    // Before any workspace is renamed: each moves its external secrets as it goes, which a refusal
+    // in a later workspace could not undo.
+    for w_u in &workspace_usernames {
+        if ru.new_username != w_u.username {
+            refuse_sealed_rename_conflict(
+                &mut *tx,
+                &w_u.workspace_id,
+                &w_u.username,
+                &ru.new_username,
+            )
+            .await?;
+        }
+    }
+
     for w_u in workspace_usernames {
         if ru.new_username == w_u.username {
             continue;
@@ -610,6 +624,35 @@ pub(crate) async fn move_handler_paths(
     Ok(())
 }
 
+/// A user's vault cannot move onto a name whose vault still holds an earlier user's sealed
+/// secrets.
+async fn refuse_sealed_rename_conflict(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    old_username: &str,
+    new_username: &str,
+) -> error::Result<()> {
+    let conflict = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2)
+            AND EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $3)
+            AND EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
+                       AND starts_with(path, 'u/' || $3 || '/') AND starts_with(value, '$sealed:'))",
+        w_id,
+        old_username,
+        new_username
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    .unwrap_or(false);
+    if conflict {
+        return Err(Error::BadRequest(format!(
+            "u/{new_username} still has sealed secrets of an earlier user in {w_id}: delete them \
+             before renaming onto that name"
+        )));
+    }
+    Ok(())
+}
+
 async fn update_username_in_workpsace<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
     db: &DB,
@@ -621,7 +664,8 @@ async fn update_username_in_workpsace<'c>(
     // ---- sealed secret vault ----
     // A sealed value is bound to its vault, not its path: the vault moves with the variables.
     // A vault left under the new name by an earlier user goes if nothing is sealed to it. Decided
-    // first, before any external secret is renamed, which a refusal could not undo.
+    // before this workspace's external secrets are renamed, which a refusal could not undo;
+    // `rename_user` checks every workspace first for the same reason.
     sqlx::query!(
         "DELETE FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2
          AND NOT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1
@@ -641,20 +685,8 @@ async fn update_username_in_workpsace<'c>(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    if moved == 0
-        && sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2)",
-            w_id,
-            old_username
-        )
-        .fetch_one(&mut **tx)
-        .await?
-        .unwrap_or(false)
-    {
-        return Err(Error::BadRequest(format!(
-            "u/{new_username} still has sealed secrets of an earlier user in {w_id}: delete them \
-             before renaming onto that name"
-        )));
+    if moved == 0 {
+        refuse_sealed_rename_conflict(&mut **tx, w_id, old_username, new_username).await?;
     }
 
     // ---- data table tenants ----

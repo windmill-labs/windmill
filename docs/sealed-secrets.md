@@ -59,8 +59,11 @@ by design.
   creator as the only member: that takes their public key, no passkey.
 - Removing a member rotates the vault (`rotate`): a new key pair at the next key version, copies
   for everyone kept, and every sealed value of the scope decrypted and sealed again, all in one
-  request that the server applies only if it covers every sealed variable of the scope. A member
-  who lost read access keeps their copy until then, and is flagged to the others. Git history
+  request that the server applies only if it covers every sealed variable of the scope, and
+  carries each value as the browser read it: a value written since refuses the rotation rather
+  than being overwritten with the older one. Rotating rewrites values, so it takes write access
+  to the scope as well as membership. A member who lost read access keeps their copy until then,
+  and is flagged to the others. Git history
   keeps the values sealed to the old key, which a removed member can still open: rotating the
   vault does not rotate the credentials themselves.
 - A write of a sealed value is checked in `sealed_secrets_ee::check_write`: it must be a secret,

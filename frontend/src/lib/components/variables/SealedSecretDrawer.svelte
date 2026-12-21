@@ -201,8 +201,10 @@
 			const next = await newVaultKey(vk.vaultId, vk.keyVersion + 1)
 			const pub = publicVault(next)
 			const values: Record<string, string> = {}
+			const previous: Record<string, string> = {}
 			for (const p of vault!.sealed_paths) {
-				values[p] = await sealValue(await openValue(await storedValue(p), vk), pub)
+				previous[p] = await storedValue(p)
+				values[p] = await sealValue(await openValue(previous[p], vk), pub)
 			}
 			const remaining = vault!.members.filter((m) => m.has_access && !remove.includes(m.email))
 			await VariableService.rotateSealedVault({
@@ -212,7 +214,8 @@
 					key_version: next.keyVersion,
 					public_key: pub.public_key,
 					copies: await Promise.all(remaining.map((m) => wrapVaultKey(next, m))),
-					values
+					values,
+					previous
 				}
 			})
 			vaultKey = next
@@ -328,7 +331,7 @@
 							{#if !m.has_access}
 								<Badge color="red">No longer reads {vault.scope}</Badge>
 							{/if}
-							{#if member && m.email != me}
+							{#if member && vault.can_write && m.email != me}
 								<Button
 									unifiedSize="xs"
 									variant="subtle"
@@ -385,7 +388,7 @@
 					</div>
 				{/if}
 
-				{#if member}
+				{#if member && vault.can_write}
 					<div class="flex">
 						<Button
 							unifiedSize="sm"
