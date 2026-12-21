@@ -2156,6 +2156,8 @@
 														<Toggle
 															bind:checked={() => slackSocketMode, setSlackSocketMode}
 															size="xs"
+															eeOnly
+															disabled={!$enterpriseLicense && !slackSocketMode}
 															options={{
 																right: SLACK_SOCKET_MODE_LABEL,
 																rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
@@ -2232,6 +2234,8 @@
 														<Toggle
 															bind:checked={() => slackSocketMode, setSlackSocketMode}
 															size="xs"
+															eeOnly
+															disabled={!$enterpriseLicense && !slackSocketMode}
 															options={{
 																right: SLACK_SOCKET_MODE_LABEL,
 																rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
