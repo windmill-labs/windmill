@@ -3905,6 +3905,7 @@ async fn toggle_workspace_error_handler(
     Path((w_id, path)): Path<(String, StripPath)>,
     Json(req): Json<ToggleWorkspaceErrorHandler>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("scripts:write:{}", path.to_path()))?;
     let mut tx = user_db.begin(&authed).await?;
 
     let error_handler_maybe: Option<String> = sqlx::query_scalar!(
@@ -3938,8 +3939,8 @@ async fn toggle_workspace_error_handler(
             // `ws_error_handler_muted` is part of the synced script metadata, so
             // the toggle is a deploy like any other edit of it. The hash is a
             // placeholder: git sync keys off the path and kind alone. The update
-            // runs under RLS against an unchecked path, so it can match nothing —
-            // deploy only what it actually wrote.
+            // runs under RLS, so it can match nothing — deploy only what it
+            // actually wrote.
             if updated.rows_affected() > 0 {
                 handle_deployment_metadata(
                     &authed.email,
