@@ -102,7 +102,7 @@ until a pull brings the flags.
 
 The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
 `get_hub_integration`, also return only the scripts the role allows (with `HubAllowance::allows` on
-the server, `hubPicks` in the flow, app and script chat modes), and their instructions tell such a
+the server), and their instructions tell such a
 role it may add those: the MCP access profile carries one bit for "allowed some integration", never
 the list. The server's browse of one integration sends the Hub only that integration's entry, so it
 needs no inversion; its typed search sends the list as set to Windmill's copy of the index.

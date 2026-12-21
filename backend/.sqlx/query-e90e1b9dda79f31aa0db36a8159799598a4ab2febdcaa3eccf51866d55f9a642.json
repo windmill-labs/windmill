@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE mcp_toolset\n        SET\n            path = $3,\n            summary = $4,\n            instructions = $5,\n            scripts = $6,\n            flows = $7,\n            enabled = $8,\n            edited_by = $9,\n            email = $10,\n            edited_at = NOW()\n        WHERE workspace_id = $1 AND path = $2\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Varchar",
+        "Varchar",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "Bool",
+        "Varchar",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e90e1b9dda79f31aa0db36a8159799598a4ab2febdcaa3eccf51866d55f9a642"
+}

@@ -59,6 +59,11 @@ hash or flow version approved (`named_runnable_run_approved`), so a deploy betwe
 the run is refused rather than run. A new version evicts the cached policy as a policy change does
 (`app_policy_change_trigger`), since the inline scripts are read from the version it was read with.
 
+A script runnable locked to a version (a `hash` on its triggerable) runs that version, not the
+latest, so it is keyed `script/<path>@<hash>` and approved at that hash: keyed by path alone, the
+approval would hold the latest version and the pinned run could never match it, and two runnables
+pinning one path differently would share a key.
+
 A path the app's page names that the policy does not declare runs as the viewer's own run, through
 their own read access and token scopes, as `/jobs/run/p` would. What an inline script or a named
 script imports resolves at run time, as it does when the viewer presses Run, so the approval

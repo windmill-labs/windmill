@@ -10,7 +10,7 @@ import type { GlobalToolHelpers } from './global/core'
 /**
  * The workspace's object storage (its large file storage and secondary storages), through the
  * endpoints of the S3 file browser, so the session sees and changes exactly what the user could
- * there. Run on the server, as every GLOBAL tool is, so MCP clients get the same tools.
+ * there. Run on the server, as every session tool is, so MCP clients get the same tools.
  */
 
 const storageArg = z
@@ -141,7 +141,7 @@ function storageLabel(storage: string | undefined) {
 	return storage ? ` in ${storage}` : ''
 }
 
-/** The workspace object storage tools, for registration in global mode. */
+/** The workspace object storage tools. */
 export function getStorageTools(): SessionTool<{}>[] {
 	return [
 		{

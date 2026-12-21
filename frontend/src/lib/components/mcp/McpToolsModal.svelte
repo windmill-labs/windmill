@@ -1,22 +1,38 @@
 <script lang="ts">
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import AssistantToolsSection from '$lib/components/copilot/chat/AssistantToolsSection.svelte'
-	import { runnableToolset, toolset, type ToolsetLevel } from './toolsets.svelte'
+	import {
+		runnableToolset,
+		toolset,
+		type ToolsetEntry,
+		type ToolsetLevel
+	} from './toolsets.svelte'
 
 	let {
 		open = $bindable(false),
 		level,
-		workspace
+		workspace,
+		entries
 	}: {
 		open: boolean
 		level?: ToolsetLevel
 		/** Lists the scripts and flows the role offers as tools there, in place of a level's. */
 		workspace?: string
+		/** Explicit tool entries to display (e.g. a defined MCP toolset preview). */
+		entries?: ToolsetEntry[]
 	} = $props()
 
 	let blocksClose = $state(false)
 	const tools = $derived(
-		!open ? undefined : workspace ? runnableToolset(workspace) : level ? toolset(level) : []
+		!open
+			? undefined
+			: entries
+				? entries
+				: workspace
+					? runnableToolset(workspace)
+					: level
+						? toolset(level)
+						: []
 	)
 	const summaries = $derived(
 		(tools ?? [])

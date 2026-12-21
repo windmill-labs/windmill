@@ -15,7 +15,7 @@ export default class ContextManager {
 
 	private workspace: string | undefined = undefined
 
-	updateAvailableContextForGlobal(workspace: string, currentlySelectedContext: ContextElement[]) {
+	syncWorkspace(workspace: string, currentlySelectedContext: ContextElement[]) {
 		if (!workspace || (this.workspace !== undefined && this.workspace !== workspace)) {
 			this.workspace = workspace
 			// Code selections are of the session's own items, not of the workspace browsed.
@@ -36,9 +36,6 @@ export default class ContextManager {
 		this.selectedContext = newSelectedContext
 	}
 
-	/** Callers must gate on mode: only a GLOBAL send owns its mentions. Outside
-	 * GLOBAL these are chips the user removes by hand, and dropping them here
-	 * would delete a selection they still expect to see. */
 	consumeMentionContext() {
 		this.selectedContext = this.selectedContext.filter((c) => !isMentionContext(c))
 	}

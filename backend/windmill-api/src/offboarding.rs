@@ -249,6 +249,16 @@ async fn get_offboard_preview(
             triggers.insert(table.to_string(), paths);
         }
     }
+    let mcp_toolset_paths: Vec<String> = sqlx::query_scalar(
+        "SELECT path FROM mcp_toolset WHERE starts_with(path, $1) AND workspace_id = $2",
+    )
+    .bind(&user_prefix)
+    .bind(w_id)
+    .fetch_all(db)
+    .await?;
+    if !mcp_toolset_paths.is_empty() {
+        triggers.insert("mcp_toolset".to_string(), mcp_toolset_paths);
+    }
 
     // ---- Tokens (all workspace-scoped tokens that will be deleted) ----
     let token_rows = sqlx::query!(
@@ -815,6 +825,7 @@ async fn check_path_conflicts(
         "gcp_trigger",
         "azure_trigger",
         "email_trigger",
+        "mcp_toolset",
     ];
 
     for table_name in &tables {
@@ -1206,6 +1217,37 @@ async fn offboard_user_from_workspace<'c>(
         .execute(&mut **tx)
         .await?;
     }
+
+    let mcp_toolsets_count: i64 = sqlx::query_scalar(
+        "WITH updated AS ( \
+            UPDATE mcp_toolset SET \
+                path = REGEXP_REPLACE(path, '^u/' || $1 || '/(.*)', $2 || '/\\1') \
+            WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $3 \
+            RETURNING 1 \
+        ) SELECT COUNT(*) FROM updated",
+    )
+    .bind(username)
+    .bind(&new_prefix)
+    .bind(w_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    triggers_reassigned += mcp_toolsets_count;
+
+    // Rewrite `u/{username}/...` patterns inside `scripts` and `flows` arrays across all
+    // toolsets in the workspace (including those stored in shared folders).
+    sqlx::query(
+        "UPDATE mcp_toolset SET \
+            scripts = ARRAY(SELECT REGEXP_REPLACE(elem, '^u/' || $1 || '/(.*)', $2 || '/\\1') FROM unnest(scripts) AS elem), \
+            flows = ARRAY(SELECT REGEXP_REPLACE(elem, '^u/' || $1 || '/(.*)', $2 || '/\\1') FROM unnest(flows) AS elem) \
+         WHERE workspace_id = $3 \
+           AND (EXISTS (SELECT 1 FROM unnest(scripts) AS s WHERE starts_with(s, 'u/' || $1 || '/')) \
+                OR EXISTS (SELECT 1 FROM unnest(flows) AS f WHERE starts_with(f, 'u/' || $1 || '/')))",
+    )
+    .bind(username)
+    .bind(&new_prefix)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
 
     crate::users::move_handler_paths(
         tx,

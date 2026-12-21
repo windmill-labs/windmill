@@ -476,12 +476,12 @@
 	},
 	{
 		"name": "update_user_instructions",
-		"description": "Modify your own persistent personal instructions for the Global assistant. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.",
+		"description": "Modify your own persistent personal instructions. Use when the user asks you to remember a preference, always/never do something, or change/stop a behavior. Edits only the user-level instructions (the USER INSTRUCTIONS block, not workspace-level); changes persist in this browser and take effect on your next message once the user accepts them.",
 		"parameters": {
 			"type": "object",
 			"properties": {
 				"operation": {
-					"description": "What to do with your personal Global instructions. 'append' adds a new instruction to the end (use for \"remember this\" / \"always do X\"). 'replace' performs an exact find-and-replace to edit or remove existing text (use for \"change X\" / \"stop doing Y\"); set new_string to \"\" to remove.",
+					"description": "What to do with your personal instructions. 'append' adds a new instruction to the end (use for \"remember this\" / \"always do X\"). 'replace' performs an exact find-and-replace to edit or remove existing text (use for \"change X\" / \"stop doing Y\"); set new_string to \"\" to remove.",
 					"type": "string",
 					"enum": [
 						"append",
@@ -2344,7 +2344,7 @@
 					"type": "string"
 				},
 				"runnable": {
-					"description": "Backend runnable shape: same as in app mode. Inline runnables carry their script content; path runnables reference an existing workspace/hub item.",
+					"description": "Backend runnable shape. Inline runnables carry their script content; path runnables reference an existing workspace/hub item.",
 					"type": "object",
 					"properties": {
 						"name": {

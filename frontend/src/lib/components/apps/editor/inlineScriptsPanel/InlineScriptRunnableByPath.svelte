@@ -7,7 +7,13 @@
 	import Skeleton from '$lib/components/common/skeleton/Skeleton.svelte'
 	import FlowModuleScript from '$lib/components/flows/content/FlowModuleScript.svelte'
 	import FlowPathViewer from '$lib/components/flows/content/FlowPathViewer.svelte'
-	import { emptySchema, getHubFlowIdFromPath, isHubFlowPath, sendUserToast } from '$lib/utils'
+	import {
+		emptySchema,
+		getHubFlowIdFromPath,
+		isHubFlowPath,
+		sendUserToast,
+		type Item
+	} from '$lib/utils'
 	import { getContext, tick, untrack } from 'svelte'
 	import type {
 		ConnectedAppInput,
@@ -26,7 +32,7 @@
 	import AppRunButton from './AppRunButton.svelte'
 	import { getScriptByPath } from '$lib/scripts'
 	import { autoPlacement } from '@floating-ui/core'
-	import { ExternalLink, Eye, GitFork, Pen, RefreshCw, Trash } from 'lucide-svelte'
+	import { ExternalLink, Eye, GitFork, Pen, RefreshCw, TextCursorInput, Trash } from 'lucide-svelte'
 	import { get } from 'svelte/store'
 	import RunButton from '$lib/components/RunButton.svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
@@ -34,6 +40,10 @@
 	import FlowEditorDrawer from '$lib/components/flows/content/FlowEditorDrawer.svelte'
 	import { FlowService, ResourceService, ScriptService, type OpenFlow } from '$lib/gen'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
+	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import IconedPath from '$lib/components/IconedPath.svelte'
+	import { scriptHashItems } from '$lib/components/flows/common/scriptHashItems'
 	import { summarizeAgentBrain, type AgentTool } from '$lib/components/flows/agentResourceUtils'
 	import { agentRunnableSchema } from '$lib/components/raw_apps/agentRunnable'
 	import { agentMemoryMode } from '$lib/components/flows/agentFormFields'
@@ -86,10 +96,140 @@
 
 	const dispatch = createEventDispatcher()
 
+	// Raw apps only: a low-code app's policy has no place for the pin.
+	let pinnable = $derived(
+		rawApps && runnable.runType == 'script' && !runnable.path.startsWith('hub/')
+	)
+	let latestHash: string | undefined = $state(undefined)
+
+	function setHash(hash: string | undefined) {
+		if (hash) {
+			runnable.hash = hash
+		} else {
+			delete runnable.hash
+		}
+		lastRunnable = undefined
+	}
+
+	function reload() {
+		refreshKey++
+		lastRunnable = undefined
+		refresh(runnable)
+	}
+
+	function expandFlow() {
+		flowPath = runnable.path
+		drawerShowsHubFlow = isHubFlowPath(runnable.path)
+		drawerFlowViewer?.openDrawer()
+	}
+
+	let editingName = $state(false)
+
+	// Raw apps: every action on the runnable but Run sits in one menu, as for a flow step, since
+	// the panel is too narrow for a row of buttons.
+	const rawAppItems: Item[] = $derived.by(() => {
+		const { path, runType } = runnable
+		const items: Item[] = []
+		const cacheHint = `Its cache is set in the ${runType}'s own settings and shared by every app and flow that uses it`
+		if (runType === 'flow') {
+			items.push({ displayName: 'Expand', icon: Eye, action: expandFlow })
+			if (hubFlowId) {
+				// A Hub flow's steps are usually inline code, which only `flows: full` may deploy.
+				if ($roleCaps.flows === 'full') {
+					items.push({
+						displayName: 'Fork',
+						icon: GitFork,
+						tooltip: 'Cache settings are managed from the flow once forked into your workspace',
+						href: `/flows/add?hub=${hubFlowId}`,
+						hrefTarget: '_blank'
+					})
+				}
+			} else {
+				items.push(
+					{
+						displayName: 'Edit the flow',
+						icon: Pen,
+						tooltip: cacheHint,
+						action: () => openFlowEditor(path)
+					},
+					{
+						displayName: 'Details',
+						icon: ExternalLink,
+						href: `/flows/get/${path}?workspace=${$operatingWorkspace}`,
+						hrefTarget: '_blank'
+					}
+				)
+			}
+		} else if (runType === 'agent') {
+			items.push({
+				displayName: 'Edit the agent',
+				icon: Pen,
+				href: `/agents/edit/${path}?workspace=${$operatingWorkspace}`,
+				hrefTarget: '_blank'
+			})
+		} else {
+			if (pinnable) {
+				items.push({
+					displayName: "Edit the script's code",
+					icon: Pen,
+					disabled: runnable.hash != undefined,
+					tooltip: runnable.hash != undefined ? 'Unlock the hash to edit' : cacheHint,
+					action: () => openScriptEditor(path)
+				})
+			}
+			if ($roleCaps.apps !== 'compose') {
+				items.push({
+					displayName: 'Fork into an inline script',
+					icon: GitFork,
+					action: () => fork(path)
+				})
+			}
+		}
+		items.push({
+			displayName: 'Edit name',
+			icon: TextCursorInput,
+			action: () => (editingName = true)
+		})
+		const versionItems = pinnable
+			? scriptHashItems({
+					pinnedHash: runnable.hash,
+					latestHash,
+					onSetHash: setHash,
+					onReload: reload
+				})
+			: []
+		// A Hub path names one version, so there is no later one to load.
+		if (versionItems.length === 0 && !path.startsWith('hub/')) {
+			versionItems.push({
+				displayName: runType === 'script' ? 'Reload latest hash' : 'Reload latest version',
+				icon: RefreshCw,
+				action: reload
+			})
+		}
+		if (versionItems.length > 0) {
+			versionItems[0].separatorTop = true
+		}
+		items.push(...versionItems, {
+			displayName: 'Delete',
+			icon: Trash,
+			type: 'delete',
+			separatorTop: true,
+			action: () => dispatch('delete')
+		})
+		return items
+	})
+
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
 		try {
-			const loaded = await getScriptByPath(runnable.path)
+			const latest = await getScriptByPath(runnable.path, $operatingWorkspace)
+			latestHash = latest.hash
+			const loaded = runnable.hash
+				? await ScriptService.getScriptByHash({
+						workspace: $operatingWorkspace!,
+						hash: runnable.hash
+					})
+				: latest
 			const schema = loaded.schema ?? emptySchema()
 			if (!deepEqual(runnable.schema, schema)) {
 				runnable.schema = schema
@@ -195,7 +335,12 @@
 	}
 
 	async function fork(path: string) {
-		let { content, language, schema } = await getScriptByPath(path)
+		let { content, language, schema } = runnable.hash
+			? await ScriptService.getScriptByHash({
+					workspace: $operatingWorkspace!,
+					hash: runnable.hash
+				})
+			: await getScriptByPath(path)
 		if (!schema || typeof schema == 'string' || Object.keys(schema).length == 0) {
 			schema = emptySchema()
 			await inferArgs(language, content, schema)
@@ -259,6 +404,7 @@
 	}
 	$effect(() => {
 		runnable.path
+		runnable.hash
 		untrack(() => {
 			refresh(runnable)
 		})
@@ -320,172 +466,187 @@
 />
 
 <div class="p-2 h-full flex flex-col gap-2">
-	<div class="flex flex-row-reverse w-full gap-2">
-		{#if !rawApps}
+	{#if rawApps}
+		<div class="flex items-center w-full gap-2">
+			{#if editingName}
+				<TextInput
+					bind:value={runnable.name}
+					size="sm"
+					inputProps={{
+						placeholder: 'Runnable name',
+						autofocus: true,
+						onblur: () => (editingName = false),
+						onkeydown: (e) => {
+							e.stopPropagation()
+							if (e.key === 'Enter' || e.key === 'Escape') editingName = false
+						}
+					}}
+				/>
+			{:else}
+				<div class="min-w-0" title={runnable.path}>
+					<IconedPath path={runnable.path} hash={runnable.hash} />
+				</div>
+				<DropdownV2 size="sm" placement="bottom-end" items={rawAppItems} />
+			{/if}
+			<div class="ml-auto shrink-0">
+				<RunButton hideShortcut {isLoading} {onRun} {onCancel} />
+			</div>
+		</div>
+	{:else}
+		<div class="flex flex-row-reverse w-full gap-2">
 			<AppRunButton hideShortcut {id} />
-		{:else}
-			<RunButton {isLoading} {onRun} {onCancel} />
-		{/if}
 
-		<Button
-			variant="default"
-			size="xs"
-			startIcon={{ icon: RefreshCw }}
-			on:click={async () => {
-				sendUserToast('Getting latest runnable version at that path')
-				// Increment refreshKey to force re-mounting of viewer components (bypasses cache)
-				refreshKey++
-				lastRunnable = undefined
-				refresh(runnable)
-				if (viewerContext) {
-					viewerContext.stateId.update((x) => x + 1)
-				}
-				await tick()
-			}}
-		/>
-		<Button
-			size="xs"
-			variant="default"
-			startIcon={{ icon: Trash }}
-			on:click={() => {
-				dispatch('delete')
-			}}
-		>
-			Clear
-		</Button>
-		{#if runnable.runType == 'flow'}
 			<Button
 				variant="default"
 				size="xs"
-				startIcon={{ icon: Eye }}
+				startIcon={{ icon: RefreshCw }}
+				on:click={async () => {
+					sendUserToast('Getting latest runnable version at that path')
+					// Increment refreshKey to force re-mounting of viewer components (bypasses cache)
+					refreshKey++
+					lastRunnable = undefined
+					refresh(runnable)
+					if (viewerContext) {
+						viewerContext.stateId.update((x) => x + 1)
+					}
+					await tick()
+				}}
+			/>
+			<Button
+				size="xs"
+				variant="default"
+				startIcon={{ icon: Trash }}
 				on:click={() => {
-					flowPath = runnable.path
-					drawerShowsHubFlow = isHubFlowPath(runnable.path)
-					drawerFlowViewer?.openDrawer()
+					dispatch('delete')
 				}}
 			>
-				Expand
+				Clear
 			</Button>
-			{#if hubFlowId}
-				<!-- A Hub flow's steps are usually inline code, which only `flows: full` may deploy. -->
-				{#if $roleCaps.flows === 'full'}
+			{#if runnable.runType == 'flow'}
+				<Button variant="default" size="xs" startIcon={{ icon: Eye }} on:click={expandFlow}>
+					Expand
+				</Button>
+				{#if hubFlowId}
+					<!-- A Hub flow's steps are usually inline code, which only `flows: full` may deploy. -->
+					{#if $roleCaps.flows === 'full'}
+						<Button
+							variant="default"
+							size="xs"
+							startIcon={{ icon: GitFork }}
+							endIcon={{ icon: ExternalLink }}
+							target="_blank"
+							href="/flows/add?hub={hubFlowId}"
+						>
+							Fork
+						</Button>
+					{/if}
+				{:else}
 					<Button
 						variant="default"
 						size="xs"
-						startIcon={{ icon: GitFork }}
+						startIcon={{ icon: Pen }}
+						on:click={() => {
+							openFlowEditor(runnable.path)
+						}}
+					>
+						Edit
+					</Button>
+					<Button
+						variant="default"
+						size="xs"
+						startIcon={{ icon: Eye }}
 						endIcon={{ icon: ExternalLink }}
 						target="_blank"
-						href="/flows/add?hub={hubFlowId}"
+						href="/flows/get/{runnable.path}?workspace={$operatingWorkspace}"
 					>
-						Fork
+						Details
 					</Button>
 				{/if}
-			{:else}
+			{:else if runnable.runType == 'agent'}
 				<Button
 					variant="default"
+					unifiedSize="md"
+					startIcon={{ icon: Pen }}
+					endIcon={{ icon: ExternalLink }}
+					target="_blank"
+					href="/agents/edit/{runnable.path}?workspace={$operatingWorkspace}"
+				>
+					Edit
+				</Button>
+			{:else}
+				<Button
 					size="xs"
+					variant="default"
 					startIcon={{ icon: Pen }}
 					on:click={() => {
-						openFlowEditor(runnable.path)
+						openScriptEditor(runnable.path)
 					}}
 				>
 					Edit
 				</Button>
-				<Button
-					variant="default"
-					size="xs"
-					startIcon={{ icon: Eye }}
-					endIcon={{ icon: ExternalLink }}
-					target="_blank"
-					href="/flows/get/{runnable.path}?workspace={$operatingWorkspace}"
-				>
-					Details
-				</Button>
-			{/if}
-		{:else if runnable.runType == 'agent'}
-			<Button
-				variant="default"
-				unifiedSize="md"
-				startIcon={{ icon: Pen }}
-				endIcon={{ icon: ExternalLink }}
-				target="_blank"
-				href="/agents/edit/{runnable.path}?workspace={$operatingWorkspace}"
-			>
-				Edit
-			</Button>
-		{:else}
-			<Button
-				size="xs"
-				variant="default"
-				startIcon={{ icon: Pen }}
-				on:click={() => {
-					openScriptEditor(runnable.path)
-				}}
-			>
-				Edit
-			</Button>
-			{#if $roleCaps.apps !== 'compose'}
-				<Button
-					size="xs"
-					variant="default"
-					startIcon={{ icon: GitFork }}
-					on:click={() => {
-						fork(runnable.path)
-					}}
-				>
-					Fork
-				</Button>
-			{/if}
-		{/if}
-		{#if runnable.runType != 'agent'}
-			<Popover
-				floatingConfig={{
-					middleware: [
-						autoPlacement({
-							allowedPlacements: [
-								'bottom-start',
-								'bottom-end',
-								'top-start',
-								'top-end',
-								'top',
-								'bottom'
-							]
-						})
-					]
-				}}
-				closeButton
-				contentClasses="block text-primary text-xs p-4 w-[20vh]"
-			>
-				{#snippet trigger()}
+				{#if $roleCaps.apps !== 'compose'}
 					<Button
-						nonCaptureEvent={true}
-						btnClasses={'bg-surface text-primay hover:bg-hover'}
-						variant="default"
 						size="xs"
+						variant="default"
+						startIcon={{ icon: GitFork }}
+						on:click={() => {
+							fork(runnable.path)
+						}}
 					>
-						Cache
+						Fork
 					</Button>
-				{/snippet}
-				{#snippet content()}
-					{#if runnable.runType == 'flow' && isHubFlowPath(runnable.path)}
-						Since this is a reference to a hub flow, cache settings are managed from the flow after
-						you fork it into your workspace.
-					{:else}
-						Since this is a reference to a workspace {runnable.runType}, set the cache in the
-						{runnable.runType} settings directly by editing it. The cache will be shared by any app or
-						flow that uses this {runnable.runType}.
-					{/if}
-				{/snippet}
-			</Popover>
-		{/if}
+				{/if}
+			{/if}
+			{#if runnable.runType != 'agent'}
+				<Popover
+					floatingConfig={{
+						middleware: [
+							autoPlacement({
+								allowedPlacements: [
+									'bottom-start',
+									'bottom-end',
+									'top-start',
+									'top-end',
+									'top',
+									'bottom'
+								]
+							})
+						]
+					}}
+					closeButton
+					contentClasses="block text-primary text-xs p-4 w-[20vh]"
+				>
+					{#snippet trigger()}
+						<Button
+							nonCaptureEvent={true}
+							btnClasses={'bg-surface text-primay hover:bg-hover'}
+							variant="default"
+							size="xs"
+						>
+							Cache
+						</Button>
+					{/snippet}
+					{#snippet content()}
+						{#if runnable.runType == 'flow' && isHubFlowPath(runnable.path)}
+							Since this is a reference to a hub flow, cache settings are managed from the flow
+							after you fork it into your workspace.
+						{:else}
+							Since this is a reference to a workspace {runnable.runType}, set the cache in the
+							{runnable.runType} settings directly by editing it. The cache will be shared by any app
+							or flow that uses this {runnable.runType}.
+						{/if}
+					{/snippet}
+				</Popover>
+			{/if}
 
-		<input
-			onkeydown={stopPropagation(bubble('keydown'))}
-			bind:value={runnable.name}
-			placeholder="Background runnable name"
-			class="!text-xs !rounded-xs"
-		/>
-	</div>
+			<input
+				onkeydown={stopPropagation(bubble('keydown'))}
+				bind:value={runnable.name}
+				placeholder="Background runnable name"
+				class="!text-xs !rounded-xs"
+			/>
+		</div>
+	{/if}
 	<div class="w-full grow min-h-0 overflow-y-auto">
 		{#key `${viewerContext?.stateId ? get(viewerContext.stateId) : 0}-${refreshKey}`}
 			{#if notFound}
@@ -498,7 +659,7 @@
 				</div>
 			{:else if runnable.runType == 'script' || runnable.runType == 'hubscript'}
 				<div class="border">
-					<FlowModuleScript path={runnable.path} />
+					<FlowModuleScript path={runnable.path} hash={runnable.hash} />
 				</div>
 			{:else if runnable.runType == 'flow'}
 				{#if isHubFlowPath(runnable.path)}

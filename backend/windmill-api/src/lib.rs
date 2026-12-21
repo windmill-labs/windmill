@@ -98,6 +98,7 @@ mod db;
 mod db_health;
 mod dbt;
 mod docs;
+mod draft_overlay;
 mod drafts;
 
 #[cfg(feature = "private")]
@@ -176,6 +177,8 @@ mod service_logs;
 #[cfg_attr(not(all(feature = "oauth2", feature = "private")), allow(dead_code))]
 mod slack_agents;
 mod slack_approvals;
+#[cfg(all(feature = "oauth2", feature = "websocket"))]
+mod slack_socket_mode;
 #[cfg(all(feature = "smtp", feature = "private"))]
 pub mod smtp_server_ee;
 #[cfg(feature = "smtp")]
@@ -630,6 +633,8 @@ pub async fn run_server(
 
     if !*CLOUD_HOSTED && server_mode && !mcp_mode {
         start_all_listeners(db.clone(), &killpill_rx);
+        #[cfg(all(feature = "oauth2", feature = "websocket"))]
+        slack_socket_mode::start(db.clone(), killpill_rx.resubscribe());
     }
 
     if server_mode {
@@ -651,18 +656,20 @@ pub async fn run_server(
                 add_www_authenticate_header, add_www_authenticate_header_gateway, count_mcp_url,
                 extract_workspace_from_token, reject_token_query_param,
             };
-            let (mcp_router, session_router, mcp_cancellation_token) = setup_mcp_server(
-                db.clone(),
-                user_db,
-                _base_internal_url.clone(),
-                auth_cache.clone(),
-            )
-            .await?;
-            // Workspace-scoped MCP router
+            let (mcp_router, toolset_router, session_router, mcp_cancellation_token) =
+                setup_mcp_server(
+                    db.clone(),
+                    user_db,
+                    _base_internal_url.clone(),
+                    auth_cache.clone(),
+                )
+                .await?;
+            // Workspace-scoped MCP router (handles both `/mcp` and `/mcp/{*path}` toolsets)
             let external_idp_auth =
                 || axum::middleware::from_fn(mcp::external_idp::external_idp_auth);
             let workspaced_mcp_router = mcp_router
                 .clone()
+                .merge(toolset_router)
                 .route_layer(from_fn_with_state("workspace", count_mcp_url))
                 .route_layer(from_extractor::<ApiAuthed>())
                 .layer(external_idp_auth())
@@ -948,6 +955,22 @@ pub async fn run_server(
                                 Router::new()
                             }
                         })
+                        .nest("/mcp_toolsets", {
+                            #[cfg(feature = "mcp")]
+                            {
+                                mcp::toolsets::workspaced_service()
+                                    .layer(from_fn_with_state(
+                                        ManageKind::Triggers,
+                                        gate_operator_writes,
+                                    ))
+                                    .merge(mcp::toolsets::workspaced_preview_service())
+                            }
+
+                            #[cfg(not(feature = "mcp"))]
+                            {
+                                Router::new()
+                            }
+                        })
                         .merge(triggers_service),
                 )
                 .nest("/workspaces", workspaces::global_service())
@@ -1019,7 +1042,11 @@ pub async fn run_server(
                 .nest("/debug", windmill_api_debug::global_service())
                 .nest(
                     "/saml",
-                    saml_oss::global_service().layer(Extension(Arc::clone(&sp_extension))),
+                    saml_oss::global_service()
+                        .layer(Extension(Arc::clone(&sp_extension)))
+                        .layer(axum::middleware::from_fn(
+                            windmill_common::auth_rate_limit::sso_layer,
+                        )),
                 )
                 .nest(
                     "/scim",
@@ -1169,12 +1196,20 @@ pub async fn run_server(
                 })
                 .nest(
                     "/auth",
-                    users::make_unauthed_service().layer(Extension(argon2)),
+                    users::make_unauthed_service()
+                        .layer(Extension(argon2))
+                        .layer(axum::middleware::from_fn(
+                            windmill_common::auth_rate_limit::retry_after_layer,
+                        )),
                 )
                 .nest("/oauth", {
                     #[cfg(feature = "oauth2")]
                     {
-                        oauth2_oss::global_service().layer(Extension(Arc::clone(&sp_extension)))
+                        oauth2_oss::global_service()
+                            .layer(Extension(Arc::clone(&sp_extension)))
+                            .layer(axum::middleware::from_fn(
+                                windmill_common::auth_rate_limit::sso_layer,
+                            ))
                     }
 
                     #[cfg(not(feature = "oauth2"))]
@@ -1277,6 +1312,20 @@ pub async fn run_server(
                 #[cfg(feature = "mcp")]
                 {
                     get(mcp::oauth_server::protected_resource_metadata_by_path)
+                }
+                #[cfg(not(feature = "mcp"))]
+                {
+                    get(|| async { axum::http::StatusCode::NOT_FOUND })
+                }
+            },
+        )
+        // RFC 9728 path-based discovery for defined MCP toolsets
+        .route(
+            "/.well-known/oauth-protected-resource/api/mcp/w/{workspace_id}/mcp/{*path}",
+            {
+                #[cfg(feature = "mcp")]
+                {
+                    get(mcp::oauth_server::protected_resource_metadata_by_toolset_path)
                 }
                 #[cfg(not(feature = "mcp"))]
                 {

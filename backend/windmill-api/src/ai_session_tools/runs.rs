@@ -1577,57 +1577,73 @@ fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {
     }
 }
 
+/// Inline the drafts of the linked agents in `module` and its tools. A draft's own tools are left
+/// as they are: two drafts linking each other would otherwise expand without end. The flow editor's
+/// `inlineAgentDrafts` swaps only the links the flow itself has, too.
 fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
-    let value = &mut module["value"];
-    if value["type"] != "aiagent" {
+    if inline_one_agent_draft(module, drafts) {
         return;
     }
-    let draft = value["agent"]
-        .as_str()
-        .and_then(|agent| drafts.get(normalize_agent_ref(agent)));
-    if let (Some(draft), Some(map)) = (draft, value.as_object_mut()) {
-        map.shift_remove("agent");
-        let mut transforms = Map::new();
-        for (key, arg) in draft.as_object().into_iter().flatten() {
-            if key != "tools" && !AGENT_HISTORY_KEYS.contains(&key.as_str()) {
-                transforms.insert(key.clone(), json!({ "type": "static", "value": arg }));
-            }
-        }
-        // A per-user MCP server reaches the step in an input of its own, as in `inlineAgentDraft`.
-        let mcp_inputs: Vec<&str> = draft["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|t| t["value"]["input"].as_str())
-            .collect();
-        for key in AGENT_FLOW_LOCAL_KEYS
-            .into_iter()
-            .chain(AGENT_OVERRIDE_KEYS)
-            .chain(mcp_inputs)
-        {
-            if let Some(own) = map
-                .get("input_transforms")
-                .and_then(|t| t.get(key))
-                .filter(|t| truthy(Some(t)))
-            {
-                transforms.insert(key.to_string(), own.clone());
-            }
-        }
-        map.insert(
-            "tools".into(),
-            draft
-                .get("tools")
-                .filter(|t| !t.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        );
-        map.insert("input_transforms".into(), Value::Object(transforms));
-    }
-    if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(tools) = module["value"]
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
         for tool in tools {
             inline_agent_draft(tool, drafts);
         }
     }
+}
+
+/// Replace `module`, when it links an agent that has a draft, with the step the draft would run
+/// as. Returns whether it did.
+pub(crate) fn inline_one_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) -> bool {
+    let value = &mut module["value"];
+    if value["type"] != "aiagent" {
+        return false;
+    }
+    let draft = value["agent"]
+        .as_str()
+        .and_then(|agent| drafts.get(normalize_agent_ref(agent)));
+    let (Some(draft), Some(map)) = (draft, value.as_object_mut()) else {
+        return false;
+    };
+    map.shift_remove("agent");
+    let mut transforms = Map::new();
+    for (key, arg) in draft.as_object().into_iter().flatten() {
+        if key != "tools" && !AGENT_HISTORY_KEYS.contains(&key.as_str()) {
+            transforms.insert(key.clone(), json!({ "type": "static", "value": arg }));
+        }
+    }
+    // A per-user MCP server reaches the step in an input of its own, as in `inlineAgentDraft`.
+    let mcp_inputs: Vec<&str> = draft["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["value"]["input"].as_str())
+        .collect();
+    for key in AGENT_FLOW_LOCAL_KEYS
+        .into_iter()
+        .chain(AGENT_OVERRIDE_KEYS)
+        .chain(mcp_inputs)
+    {
+        if let Some(own) = map
+            .get("input_transforms")
+            .and_then(|t| t.get(key))
+            .filter(|t| truthy(Some(t)))
+        {
+            transforms.insert(key.to_string(), own.clone());
+        }
+    }
+    map.insert(
+        "tools".into(),
+        draft
+            .get("tools")
+            .filter(|t| !t.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
+    map.insert("input_transforms".into(), Value::Object(transforms));
+    true
 }
 
 /// Replace every linked agent that has an unsaved draft with the draft's own
@@ -1640,7 +1656,12 @@ async fn with_agent_drafts(ctx: &Ctx<'_>, module: &mut Value) -> Result<(), Stri
         let route = ctx.ws(&format!("resources/get/{}?get_draft=true", path_enc(&path)));
         match ctx.get(&route).await {
             Ok(resource) => {
-                if let Some(draft) = resource.get("draft").filter(|d| !d.is_null()) {
+                // Only an agent's draft may stand in: a link can name any resource, and a draft of
+                // a database resource would inline its credentials into the run.
+                let draft = resource.get("draft").filter(|d| !d.is_null()).filter(|d| {
+                    d.get("resource_type").unwrap_or(&resource["resource_type"]) == "ai_agent"
+                });
+                if let Some(draft) = draft {
                     drafts.insert(
                         path,
                         draft.get("args").cloned().unwrap_or_else(|| json!({})),

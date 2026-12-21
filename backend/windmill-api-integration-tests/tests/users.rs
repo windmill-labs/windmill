@@ -1834,3 +1834,179 @@ async fn test_token_edits_widen_only_as_far_as_the_caller_could_mint(
     assert_eq!(s, 400, "{body}");
     Ok(())
 }
+
+/// A reset request answers alike for any address, sends one link per account within the
+/// cooldown (so a stranger cannot void the link its owner just received), and is refused per
+/// address once the limit is reached. One test: the per-address count is shared process-wide,
+/// and an address of its own (the loopback peer is a trusted proxy) keeps other tests out of it.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_password_reset_request_is_uniform_and_throttled(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let (smtp_port, mails) = start_smtp_sink().await?;
+    sqlx::query("INSERT INTO global_settings (name, value) VALUES ('smtp_settings', $1)")
+        .bind(json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": smtp_port,
+            "smtp_from": "wm@example.com",
+            "smtp_disable_tls": true,
+        }))
+        .execute(&db)
+        .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    wait_out_a_minute_boundary().await;
+    let url = format!(
+        "http://localhost:{}/api/auth/request_password_reset",
+        server.addr.port()
+    );
+    let request = |email: &'static str| {
+        let url = url.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let resp = client()
+                .post(url)
+                .header("X-Forwarded-For", "203.0.113.10")
+                .json(&json!({ "email": email }))
+                .send()
+                .await?;
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp.text().await?;
+            anyhow::Ok((status, headers, body, started.elapsed()))
+        }
+    };
+    let link_of = |email: &'static str| {
+        let db = db.clone();
+        async move {
+            for _ in 0..100 {
+                let token: Option<String> =
+                    sqlx::query_scalar("SELECT token FROM magic_link WHERE email = $1")
+                        .bind(email)
+                        .fetch_optional(&db)
+                        .await?;
+                if token.is_some() {
+                    return anyhow::Ok(token);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(None)
+        }
+    };
+
+    let (known_status, _, known_body, known_took) = request("test2@windmill.dev").await?;
+    let (unknown_status, _, unknown_body, unknown_took) = request("nobody@example.com").await?;
+    assert_eq!(known_status, 200);
+    assert_eq!((known_status, &known_body), (unknown_status, &unknown_body));
+    // The account is looked at after the reply, so neither waits on the database or mail.
+    assert!(
+        known_took.abs_diff(unknown_took) < std::time::Duration::from_millis(500),
+        "{known_took:?} vs {unknown_took:?}"
+    );
+    let first = link_of("test2@windmill.dev")
+        .await?
+        .expect("a link is issued");
+
+    // Within the cooldown: the same reply, and the link first sent stays the valid one.
+    let (status, _, body, _) = request("test2@windmill.dev").await?;
+    assert_eq!((status, body), (known_status, known_body));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let tokens: Vec<String> =
+        sqlx::query_scalar("SELECT token FROM magic_link WHERE email = 'test2@windmill.dev'")
+            .fetch_all(&db)
+            .await?;
+    assert_eq!(tokens, vec![first]);
+    // One mail where the build can send any (`smtp`), none otherwise.
+    assert!(mails.load(std::sync::atomic::Ordering::SeqCst) <= 1);
+
+    // Five a minute per address: the fourth and fifth pass, the sixth is refused.
+    for _ in 0..2 {
+        assert_eq!(request("nobody@example.com").await?.0, 200);
+    }
+    let (status, headers, _, _) = request("nobody@example.com").await?;
+    assert_eq!(status, 429);
+    let retry_after: u64 = headers
+        .get("retry-after")
+        .expect("Retry-After on a 429")
+        .to_str()?
+        .parse()?;
+    assert!((1..=60).contains(&retry_after));
+    Ok(())
+}
+
+/// An SMTP server accepting every message, counting them.
+async fn start_smtp_sink() -> anyhow::Result<(u16, std::sync::Arc<std::sync::atomic::AtomicUsize>)>
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let mails = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = mails.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let _ = write.write_all(b"220 sink\r\n").await;
+                let mut in_data = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let reply: &[u8] = if in_data {
+                        if line != "." {
+                            continue;
+                        }
+                        in_data = false;
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        b"250 queued\r\n"
+                    } else if line.eq_ignore_ascii_case("DATA") {
+                        in_data = true;
+                        b"354 go on\r\n"
+                    } else if line.eq_ignore_ascii_case("QUIT") {
+                        let _ = write.write_all(b"221 bye\r\n").await;
+                        return;
+                    } else {
+                        b"250 ok\r\n"
+                    };
+                    if write.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Ok((port, mails))
+}
+
+/// The limits count per wall-clock minute: a test that must reach one starts clear of a reset.
+async fn wait_out_a_minute_boundary() {
+    let second = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 60;
+    if second > 45 {
+        tokio::time::sleep(std::time::Duration::from_secs(61 - second)).await;
+    }
+}
+
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_reset_password_guesses_are_throttled(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    wait_out_a_minute_boundary().await;
+    let url = format!("http://localhost:{}/api/auth/reset_password", server.addr.port());
+    let guess = || {
+        client()
+            .post(&url)
+            .header("X-Forwarded-For", "203.0.113.11")
+            .json(&json!({ "token": "not-a-token", "new_password": "x" }))
+            .send()
+    };
+    for _ in 0..20 {
+        assert_eq!(guess().await?.status(), 400);
+    }
+    let resp = guess().await?;
+    assert_eq!(resp.status(), 429);
+    assert!(resp.headers().contains_key("retry-after"));
+    Ok(())
+}
