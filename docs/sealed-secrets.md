@@ -2,7 +2,10 @@
 
 A sealed secret is a secret variable the server cannot decrypt. Its value is encrypted in a
 member's browser, and only members who hold it can read it, each time approving the read with a
-passkey. Enterprise only.
+passkey. Enterprise only: a CE build serves none of its routes. A lapsed license freezes
+sealed secrets rather than locking anyone out: setting up keys, adding passkeys, sealing,
+sharing and asking to join are refused, while holders still reveal, unseal, remove holders and
+reset their keys.
 
 ## What the server holds, and what it never does
 
