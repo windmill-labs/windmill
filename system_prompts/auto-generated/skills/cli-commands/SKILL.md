@@ -801,6 +801,9 @@ variable related commands
   - `--description <description:string>` - Set the variable description (when updating, the existing description is preserved if not passed)
   - `--plain-secrets` - Push secrets as plain text
   - `--public` - Legacy option, use --no-secret instead
+- `variable seal <remote_path:string>` - Seal a value to the vault of its folder or user, reading it from stdin or a prompt. Writes it to the local <path>.variable.yaml for sync, or with --push to the remote. Only vault members can read it back, in the browser.
+  - `--push` - Create or update the remote variable instead of the local file
+  - `--description <description:string>` - Set the variable description
 
 ### version
 
