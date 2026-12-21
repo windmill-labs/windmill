@@ -356,8 +356,7 @@ pub async fn require_named_runnables_run_as_runner(
                 .fetch_one(&mut **tx)
                 .await?,
                 Target::Path(false, path) => sqlx::query_scalar!(
-                    "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2
-                     AND NOT deleted)",
+                    "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND archived = false)",
                     w_id,
                     path,
                 )
@@ -498,8 +497,7 @@ pub async fn require_runnables_readable(
             )
         } else {
             sqlx::query_scalar!(
-                "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2
-                     AND NOT deleted)",
+                "SELECT EXISTS(SELECT 1 FROM script WHERE workspace_id = $1 AND path = $2 AND archived = false)",
                 w_id,
                 path,
             )
