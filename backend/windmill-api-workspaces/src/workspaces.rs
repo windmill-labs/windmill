@@ -10128,23 +10128,31 @@ async fn clone_deployment_messages(
     let (app_old, app_new): (Vec<i64>, Vec<i64>) = app_version_mapping.iter().unzip();
     // One arm per kind, each joined on the kind's column: the table's only indexes on the
     // workspace are partial on those columns, and without them every workspace's rows are read.
+    //
+    // Each version's newest row only, under the path its item has now: a rename leaves the rows
+    // under the old path, and editing a message after it adds a row, which lists the version twice.
     sqlx::query!(
         "INSERT INTO deployment_metadata
             (workspace_id, path, script_hash, flow_version, app_version, deployment_msg)
-         SELECT $2, dm.path, s.hash, NULL::bigint, NULL::bigint, dm.deployment_msg
+         SELECT $2, s.path, s.hash, NULL::bigint, NULL::bigint, dm.deployment_msg
          FROM deployment_metadata dm
          JOIN script s ON s.workspace_id = $2 AND s.hash = dm.script_hash
          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
          UNION ALL
-         SELECT $2, dm.path, NULL, v.new_id, NULL, dm.deployment_msg
-         FROM deployment_metadata dm
-         JOIN UNNEST($3::bigint[], $4::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.flow_version
-         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+         (SELECT DISTINCT ON (fv.id) $2, fv.path, NULL, fv.id, NULL, dm.deployment_msg
+          FROM deployment_metadata dm
+          JOIN UNNEST($3::bigint[], $4::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.flow_version
+          JOIN flow_version fv ON fv.id = v.new_id
+          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+          ORDER BY fv.id, dm.id DESC)
          UNION ALL
-         SELECT $2, dm.path, NULL, NULL, v.new_id, dm.deployment_msg
-         FROM deployment_metadata dm
-         JOIN UNNEST($5::bigint[], $6::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.app_version
-         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL",
+         (SELECT DISTINCT ON (av.id) $2, a.path, NULL, NULL, av.id, dm.deployment_msg
+          FROM deployment_metadata dm
+          JOIN UNNEST($5::bigint[], $6::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.app_version
+          JOIN app_version av ON av.id = v.new_id
+          JOIN app a ON a.id = av.app_id
+          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+          ORDER BY av.id, dm.id DESC)",
         source_workspace_id,
         target_workspace_id,
         &flow_old,

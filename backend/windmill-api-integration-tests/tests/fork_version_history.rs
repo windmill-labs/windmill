@@ -1,77 +1,59 @@
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
 
 use windmill_test_utils::*;
 
-/// A fork carries each version's deployment message, re-keyed to the fork's own flow and app
-/// version ids, and the newest version of each resource under its number, author and date.
+/// A fork carries the deployment message of each version it holds, and the newest version of each
+/// resource under its number, author and date.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_fork_copies_messages_and_newest_resource_version(
     db: Pool<Postgres>,
 ) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
-    let base_url = format!("http://localhost:{}/api", server.addr.port());
+    let base_url = format!("http://localhost:{}/api/w", server.addr.port());
+    let client = reqwest::Client::new();
 
-    sqlx::query(
-        "WITH s AS (
-            INSERT INTO script (workspace_id, hash, path, summary, description, content, created_by)
-            VALUES ('test-workspace', 4242, 'u/test-user/s', '', '', 'x', 'test-user')
-            RETURNING hash
-         ), f AS (
-            INSERT INTO flow (workspace_id, path, summary, description, value, edited_by)
-            VALUES ('test-workspace', 'u/test-user/f', '', '', '{}', 'test-user')
-         ), fv AS (
-            INSERT INTO flow_version (workspace_id, path, value, created_by, created_at)
-            VALUES ('test-workspace', 'u/test-user/f', '{}', 'test-user', now() - interval '1 minute'),
-                   ('test-workspace', 'u/test-user/f', '{}', 'test-user', now())
-            RETURNING id
-         ), a AS (
-            INSERT INTO app (workspace_id, path, summary, policy, versions)
-            VALUES ('test-workspace', 'u/test-user/a', '', '{}', '{}')
-            RETURNING id
-         ), av AS (
-            INSERT INTO app_version (app_id, value, created_by)
-            SELECT id, '{}'::json, 'test-user' FROM a
-            RETURNING id
-         )
+    // The flow and the app were renamed after these messages, and one of the flow's was then edited.
+    sqlx::raw_sql(
+        "INSERT INTO script (workspace_id, hash, path, summary, description, content, created_by)
+         VALUES ('test-workspace', 4242, 'u/test-user/s', '', '', 'x', 'test-user');
+         INSERT INTO flow (workspace_id, path, summary, description, value, edited_by, versions)
+         VALUES ('test-workspace', 'u/test-user/f', '', '', '{}', 'test-user', '{1001, 1002}');
+         INSERT INTO flow_version (id, workspace_id, path, value, created_by, created_at)
+         VALUES (1001, 'test-workspace', 'u/test-user/f', '{}', 'test-user', now() - interval '1 minute'),
+                (1002, 'test-workspace', 'u/test-user/f', '{}', 'test-user', now());
+         INSERT INTO app (id, workspace_id, path, summary, policy, versions)
+         VALUES (1001, 'test-workspace', 'u/test-user/a', '', '{}', '{1001}');
+         INSERT INTO app_version (id, app_id, value, created_by)
+         VALUES (1001, 1001, '{}', 'test-user');
          INSERT INTO deployment_metadata (workspace_id, path, script_hash, flow_version, app_version, deployment_msg)
-         SELECT 'test-workspace', 'u/test-user/s', hash, NULL::bigint, NULL::bigint, 'script msg' FROM s
-         UNION ALL SELECT 'test-workspace', 'u/test-user/f', NULL, id, NULL, 'flow msg ' || id FROM fv
-         UNION ALL SELECT 'test-workspace', 'u/test-user/a', NULL, NULL, id, 'app msg' FROM av",
+         VALUES ('test-workspace', 'u/test-user/s', 4242, NULL, NULL, 'script msg'),
+                ('test-workspace', 'u/test-user/f_old', NULL, 1001, NULL, 'flow msg 1'),
+                ('test-workspace', 'u/test-user/f_old', NULL, 1002, NULL, 'flow msg 2'),
+                ('test-workspace', 'u/test-user/f', NULL, 1001, NULL, 'flow msg 1 edited'),
+                ('test-workspace', 'u/test-user/a_old', NULL, NULL, 1001, 'app msg');",
     )
     .execute(&db)
     .await?;
-    sqlx::query(
-        "UPDATE flow SET versions = (SELECT array_agg(id ORDER BY id) FROM flow_version
-                                     WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/f')
-         WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/f'",
-    )
-    .execute(&db)
-    .await?;
-    sqlx::query(
-        "UPDATE app SET versions = (SELECT array_agg(id) FROM app_version WHERE app_id = app.id)
-         WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/a'",
-    )
-    .execute(&db)
-    .await?;
-    // Each write records a version. The second is given another author than the resource's creator,
-    // the only name the resource row itself holds.
+    // Each write of a resource records a version. `r` was last edited by someone other than its
+    // creator, and the newest version of `unversioned_edit` describes a value it no longer has.
     sqlx::raw_sql(
         "INSERT INTO resource (workspace_id, path, value, resource_type, extra_perms, created_by)
-         VALUES ('test-workspace', 'u/test-user/r', '{\"v\": 1}', 'any', '{}', 'test-user');
+         VALUES ('test-workspace', 'u/test-user/r', '{\"v\": 1}', 'any', '{}', 'test-user'),
+                ('test-workspace', 'u/test-user/unversioned_edit', '{\"v\": 2}', 'any', '{}', 'test-user');
          UPDATE resource SET value = '{\"v\": 2}'
          WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/r';
          UPDATE resource_version SET created_by = 'test-user-2'
-         WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/r' AND version = 2;",
+         WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/r' AND version = 2;
+         UPDATE resource_version SET created_by = 'test-user-2', value = '{\"v\": 1}', version = 5
+         WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/unversioned_edit';",
     )
     .execute(&db)
     .await?;
 
-    let resp = reqwest::Client::new()
-        .post(format!(
-            "{base_url}/w/test-workspace/workspaces/create_fork"
-        ))
+    let resp = client
+        .post(format!("{base_url}/test-workspace/workspaces/create_fork"))
         .header("Authorization", "Bearer SECRET_TOKEN")
         .json(&json!({ "id": "wm-fork-hist", "name": "Fork", "color": "#0000ff" }))
         .send()
@@ -82,45 +64,58 @@ async fn test_fork_copies_messages_and_newest_resource_version(
         resp.text().await?
     );
 
-    // Each flow message must name the fork's version at the same position as the parent's.
-    let flow_msgs: Vec<(String, bool)> = sqlx::query_as(
-        "SELECT dm.deployment_msg, dm.flow_version = f.versions[n.i]
-         FROM flow f
-         CROSS JOIN generate_series(1, 2) AS n(i)
-         JOIN flow pf ON pf.workspace_id = 'test-workspace' AND pf.path = f.path
-         JOIN deployment_metadata dm ON dm.workspace_id = f.workspace_id
-             AND dm.deployment_msg = 'flow msg ' || pf.versions[n.i]
-         WHERE f.workspace_id = 'wm-fork-hist' AND f.path = 'u/test-user/f'
-         ORDER BY n.i",
+    for (history, expected) in [
+        ("scripts/history/p/u/test-user/s", vec!["script msg"]),
+        (
+            "flows/history/p/u/test-user/f",
+            vec!["flow msg 2", "flow msg 1 edited"],
+        ),
+        ("apps/history/p/u/test-user/a", vec!["app msg"]),
+    ] {
+        let versions: Vec<Value> = client
+            .get(format!("{base_url}/wm-fork-hist/{history}"))
+            .header("Authorization", "Bearer SECRET_TOKEN")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let messages: Vec<_> = versions.iter().map(|v| &v["deployment_msg"]).collect();
+        assert_eq!(messages, expected, "{history}");
+    }
+    // Editing a message writes under the item's current path: under another one, the copied row
+    // stays and the version is listed twice.
+    let paths: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT path FROM deployment_metadata WHERE workspace_id = 'wm-fork-hist' ORDER BY 1",
     )
     .fetch_all(&db)
     .await?;
-    assert_eq!(flow_msgs.len(), 2, "{flow_msgs:?}");
-    assert!(flow_msgs.iter().all(|(_, same)| *same), "{flow_msgs:?}");
+    assert_eq!(paths, ["u/test-user/a", "u/test-user/f", "u/test-user/s"]);
 
-    let other_msgs: Vec<String> = sqlx::query_scalar(
-        "SELECT dm.deployment_msg FROM deployment_metadata dm
-         LEFT JOIN script s ON s.workspace_id = dm.workspace_id AND s.hash = dm.script_hash
-         LEFT JOIN app a ON a.workspace_id = dm.workspace_id
-             AND dm.app_version = a.versions[array_upper(a.versions, 1)]
-         WHERE dm.workspace_id = 'wm-fork-hist' AND (s.hash IS NOT NULL OR a.id IS NOT NULL)
-         ORDER BY 1",
-    )
-    .fetch_all(&db)
-    .await?;
-    assert_eq!(other_msgs, vec!["app msg", "script msg"]);
-
-    let resource_versions: Vec<(i64, String, bool)> = sqlx::query_as(
-        "SELECT f.version, f.created_by, (f.value, f.created_at) = (p.value, p.created_at)
+    let resource_versions: Vec<(String, i64, String, Value, bool)> = sqlx::query_as(
+        "SELECT f.path, f.version, f.created_by, f.value, f.created_at = (
+             SELECT max(p.created_at) FROM resource_version p
+             WHERE p.workspace_id = 'test-workspace' AND p.path = f.path)
          FROM resource_version f
-         JOIN resource_version p ON p.workspace_id = 'test-workspace' AND p.path = f.path
-         WHERE f.workspace_id = 'wm-fork-hist' AND p.version = 2",
+         WHERE f.workspace_id = 'wm-fork-hist' ORDER BY f.path, f.version",
     )
     .fetch_all(&db)
     .await?;
+    let version = |path: &str, number, author: &str, parents_date| {
+        (
+            path.to_string(),
+            number,
+            author.to_string(),
+            json!({ "v": 2 }),
+            parents_date,
+        )
+    };
     assert_eq!(
         resource_versions,
-        vec![(2, "test-user-2".to_string(), true)]
+        [
+            version("u/test-user/r", 2, "test-user-2", true),
+            version("u/test-user/unversioned_edit", 1, "test-user", false),
+        ]
     );
 
     Ok(())
