@@ -16,6 +16,8 @@
 		children?: import('svelte').Snippet
 		isAgentTool?: boolean
 		siblingToolNames?: string[]
+		/** Test runs of this script step use the user's own draft. */
+		usesDraft?: boolean
 	}
 
 	let {
@@ -31,7 +33,8 @@
 		action,
 		children,
 		isAgentTool = false,
-		siblingToolNames = undefined
+		siblingToolNames = undefined,
+		usesDraft = false
 	}: Props = $props()
 </script>
 
@@ -51,6 +54,7 @@
 				{action}
 				{isAgentTool}
 				{siblingToolNames}
+				{usesDraft}
 			>
 				{@render header?.()}
 			</FlowCardHeader>
