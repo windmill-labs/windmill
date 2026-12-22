@@ -25,6 +25,7 @@
 		extractDataConfig
 	} from '$lib/components/raw_apps/dataTableRefUtils'
 	import { importStore } from '$lib/components/apps/store'
+	import { seedKey, takeSeedConsent } from '$lib/components/apps/seedConsent'
 	import { UserDraft, draftValuesEqual } from '$lib/userDraft.svelte'
 	import { withoutSharedPolicySettings } from '$lib/components/apps/editor/appDraftSettings'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
@@ -103,7 +104,8 @@
 	 * React/Svelte + data config before the editor goes live. */
 	let templatePicker = $state(false)
 	/** Where this load's content came from when it is not a saved app, draft or a built-in
-	 * template (an import): the editor mounts it only once the user runs it. */
+	 * template (an import, another app's version): the editor mounts it only once the user runs
+	 * it. */
 	let seedSource = $state<string | undefined>(undefined)
 	/** Remounts the gate per seeded load, so running one seed does not run the next. */
 	let seedLoad = $state(0)
@@ -114,7 +116,9 @@
 	let sandboxOptional = $state(false)
 	/** Whose draft the last load put in the editor, when it is another member's. */
 	let draftOwner = $state<string | undefined>(undefined)
-	function seededFrom(source: string) {
+	function seededFrom(source: string, consentKey?: string) {
+		// The product's own fork control was the user's action already.
+		if (consentKey && takeSeedConsent(consentKey)) return
 		seedSource = source
 		seedLoad++
 	}
@@ -257,6 +261,26 @@
 			icon = undefined
 			// Brand-new raw app: no deployed baseline, so never discard-on-equal.
 			deployedBaseline = undefined
+			// Must be read before autosave is suspended below: the first interaction resumes it, and
+			// a version landing after that would be saved as the user's first edit.
+			const templateId = page.url.searchParams.get('template_id')
+			let forkedVersion: { path: string; value: any } | undefined
+			if (templateId) {
+				try {
+					forkedVersion = await AppService.getAppByVersion({
+						workspace: $workspaceStore!,
+						id: parseInt(templateId)
+					})
+					if (tok !== loadAppToken) return
+					// Rendering gates on `files`, which a low-code app's version lacks.
+					if (!forkedVersion.value?.files) throw new Error('this version has no source files')
+				} catch (err: any) {
+					if (tok !== loadAppToken) return
+					forkedVersion = undefined
+					console.error('Error loading template', err)
+					sendUserToast('Error loading template: ' + (err.body ?? err.message), true)
+				}
+			}
 			// Suspend autosave across the bootstrap: the seed template and the
 			// picker's `onStart` are programmatic writes that must not POST as the
 			// first edit. Resume on first interaction (the template-card click or
@@ -322,6 +346,25 @@
 					const app = { files, runnables, data, summary, policy }
 					void tick().then(() => handOffToSession(app))
 				}
+				return
+			}
+			if (forkedVersion) {
+				sendUserToast('App loaded from template')
+				seededFrom(
+					`version ${templateId} of the app ${forkedVersion.path}`,
+					seedKey('template_id', templateId!, $workspaceStore!)
+				)
+				// Not the source's policy: it names the user the source's runnables run as.
+				savedApp = {
+					summary: '',
+					value: forkedVersion.value,
+					path: '',
+					policy: defaultPolicy,
+					custom_path: undefined
+				}
+				extractRawApp({ summary: '', value: forkedVersion.value, policy: defaultPolicy })
+				newPath = pathParam ?? ''
+				templatePicker = false
 				return
 			}
 			// Seed the React 19 template so the editor has a usable state even if the
