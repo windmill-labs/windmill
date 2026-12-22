@@ -942,6 +942,7 @@
 			bind:description={toolDescription}
 			{isAgentTool}
 			{siblingToolNames}
+			{usesDraft}
 		>
 			{#snippet header()}
 				<FlowModuleHeader

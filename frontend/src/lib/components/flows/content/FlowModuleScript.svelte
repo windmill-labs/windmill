@@ -9,7 +9,6 @@
 			date: string | undefined
 			notFound: boolean
 			tag: string | undefined
-			fromDraft?: boolean
 		}
 	> = {}
 </script>
@@ -24,7 +23,6 @@
 	import type { FlowEditorContext } from '../types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { ownScriptDraft } from '../linkedDrafts.svelte'
-	import { Badge } from '$lib/components/common'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -67,7 +65,6 @@
 	let lock: string | undefined = $state(undefined)
 	let date: string | undefined = $state(undefined)
 	let notFound = $state(false)
-	let fromDraft = $state(false)
 
 	function getCachedKey(path: string, hash: string | undefined) {
 		return `${opWs}-${path}-${hash ?? ''}${draft ? '-draft' : ''}`
@@ -81,7 +78,6 @@
 		previousCode = cachedValues[key]?.previousCode
 		tag = cachedValues[key]?.tag
 		notFound = cachedValues[key]?.notFound ?? false
-		fromDraft = cachedValues[key]?.fromDraft ?? false
 	}
 
 	getCachedValues(
@@ -111,7 +107,7 @@
 	}
 
 	// Loads overlap when the badge arrives after the deployed code was requested: only the last
-	// one may write, or a late deployed answer would show under the draft's label.
+	// one may write, or a late deployed answer would show under the Draft badge.
 	let loadSeq = 0
 	async function loadCode(path: string, hash: string | undefined) {
 		const seq = ++loadSeq
@@ -125,7 +121,6 @@
 				lock = undefined
 				date = undefined
 				tag = own.tag
-				fromDraft = true
 				cachedValues[getCachedKey(path, hash)] = {
 					code: own.content,
 					previousCode: undefined,
@@ -133,12 +128,10 @@
 					lock: undefined,
 					date: undefined,
 					notFound: false,
-					tag: own.tag,
-					fromDraft: true
+					tag: own.tag
 				}
 				return
 			}
-			fromDraft = false
 			const script = path.startsWith('hub/')
 				? await getScriptByPath(path!)
 				: hash
@@ -158,8 +151,7 @@
 				language: script.language,
 				lock: script.lock,
 				date: script.created_at,
-				tag: script.tag,
-				fromDraft: false
+				tag: script.tag
 			}
 		} catch (e) {
 			if (seq !== loadSeq) return
@@ -189,9 +181,6 @@
 	>
 		{#if showDate && date}
 			<span class="text-xs text-primary mb-4"><TimeAgo agoOnlyIfRecent {date} /></span>
-		{/if}
-		{#if fromDraft}
-			<div class="mb-2"><Badge small color="indigo">Draft</Badge></div>
 		{/if}
 		{#if tag}
 			<div class="text-xs text-primary mb-4">tag: {tag}</div>

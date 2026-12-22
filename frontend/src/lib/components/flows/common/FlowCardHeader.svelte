@@ -8,6 +8,7 @@
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import FlowPanelChrome from './FlowPanelChrome.svelte'
+	import StepDraftBadge from '../map/StepDraftBadge.svelte'
 	import { scriptHashItems } from './scriptHashItems'
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
@@ -39,6 +40,8 @@
 		action?: import('svelte').Snippet
 		isAgentTool?: boolean
 		siblingToolNames?: string[]
+		/** Test runs of this script step use the user's own draft. */
+		usesDraft?: boolean
 	}
 
 	let {
@@ -51,7 +54,8 @@
 		children,
 		action,
 		isAgentTool = false,
-		siblingToolNames = undefined
+		siblingToolNames = undefined,
+		usesDraft = false
 	}: Props = $props()
 
 	let toolNameError = $derived(
@@ -209,6 +213,11 @@
 							hash={flowModuleValue.hash}
 							class="!w-auto shrink min-w-0"
 						/>
+						{#if usesDraft}
+							<div class="shrink-0">
+								<StepDraftBadge kind="script" path={flowModuleValue.path} />
+							</div>
+						{/if}
 						{#if scriptItems.length > 0}
 							<DropdownV2 size="sm" placement="bottom-end" items={scriptItems} />
 						{/if}
