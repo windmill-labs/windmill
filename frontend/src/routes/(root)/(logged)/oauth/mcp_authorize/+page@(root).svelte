@@ -573,7 +573,7 @@
 				{/if}
 			</div>
 		{:else}
-			<p class="text-sm text-primary mb-6">
+			<p class="text-center text-sm text-primary mb-6">
 				<span class="font-semibold text-emphasis">{clientName}</span>
 				<Tooltip class="align-middle">
 					<Badge color="yellow" small>Unverified app</Badge>
@@ -707,13 +707,13 @@
 					{#if server}
 						<div class="flex flex-col gap-2 rounded-md border border-light bg-surface-tertiary p-3">
 							<div class="flex items-start justify-between gap-2">
-								<div class="flex min-w-0 flex-col gap-0.5">
+								<div class="flex min-w-0 flex-col gap-1">
 									<div class="flex items-center gap-2 text-xs font-semibold text-emphasis">
 										<span class="break-words min-w-0">{serverName}</span>
 										{#if !server.enabled}<Badge small>Disabled</Badge>{/if}
 									</div>
 									{#if server.summary}
-										<span class="text-2xs text-secondary font-mono break-all">{toolsetPath}</span>
+										<span class="text-2xs text-emphasis font-mono break-all">{toolsetPath}</span>
 									{/if}
 									<span class="text-2xs text-secondary">
 										In {workspaceId}, last edited by {server.edited_by}
@@ -784,10 +784,7 @@
 
 			{#if (adminSomewhere || isSuperAdmin) && !serverBlocked}
 				<div class="mb-6 flex flex-col gap-1">
-					<CollapseLink
-						text={`Admin rights: ${superAdmin ? 'superadmin' : admin ? 'on' : 'off'}`}
-						class="text-secondary"
-					>
+					<CollapseLink text={`Admin rights: ${superAdmin ? 'superadmin' : admin ? 'on' : 'off'}`}>
 						<div class="flex flex-col gap-1">
 							{#if superAdmin}
 								<Toggle
@@ -893,7 +890,7 @@
 			{/if}
 
 			{#if serverBlocked}
-				<div class="grid grid-cols-2 gap-2">
+				<div class="flex flex-row justify-around gap-x-1">
 					<Button variant="default" unifiedSize="lg" onClick={onDeny}>Cancel sign-in</Button>
 					<Button
 						variant="accent"
@@ -909,7 +906,7 @@
 					>{#if loopbackRedirect}, on this computer{/if}. Approve only if you started it{#if !loopbackRedirect}{' '}and
 						recognize this address{/if}.
 				</p>
-				<div class="grid grid-cols-2 gap-2">
+				<div class="flex flex-row justify-around gap-x-1">
 					<Button variant="default" unifiedSize="lg" disabled={loading} onClick={onDeny}
 						>Deny</Button
 					>
