@@ -201,7 +201,7 @@
 											>
 												{draft.path}
 											</span>
-											{#if draft.noDeployed}
+											{#if draft.noDeployed && !(allowed.state === 'deploy' && isRequired(draft))}
 												<Badge small color="indigo">Never deployed</Badge>
 											{/if}
 											{#if draft.stale}
@@ -227,7 +227,7 @@
 							<td class="text-right py-1 pr-2">
 								{#if allowed.state === 'deploy' && isRequired(draft)}
 									<!-- No choice: the flow would name a path that does not resolve. -->
-									<Badge color="blue" title="The flow cannot run until this {kind} is deployed">
+									<Badge color="blue" title="Never deployed, so the flow cannot run without it">
 										Required
 									</Badge>
 								{:else if allowed.state === 'deploy'}
