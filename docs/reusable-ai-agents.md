@@ -382,10 +382,10 @@ drawer, which drops every version but the current value for that one resource. S
 are deliberately not versioned at all for the same reason.
 
 A fork starts with the current version of each resource only, under the number, author and date it
-has in the parent. **Clear past versions** reaches one workspace, so a fork holding the older values
-too would keep a cleared credential readable. When creating the fork changes a value (the identity
-an agent runs as, the database of a copied data table), that is a further version by the fork's
-creator.
+has in the parent, or as v1 when the parent recorded no version for the current value. **Clear past
+versions** reaches one workspace, so a fork holding the older values too would keep a cleared
+credential readable. When creating the fork changes a value (the identity an agent runs as, the
+database of a copied data table), that is a further version by the fork's creator.
 
 ## Dependencies and locks
 
