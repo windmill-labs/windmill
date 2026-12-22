@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Alert, Badge, Button, Drawer, DrawerContent } from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import DraftSyncConflictModal from '$lib/components/common/confirmationModal/DraftSyncConflictModal.svelte'
 	import AutosaveIndicator from '$lib/components/AutosaveIndicator.svelte'
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
 	import type Editor from '$lib/components/Editor.svelte'
@@ -21,7 +22,7 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useTriggerDraftSync } from '$lib/components/triggers/useTriggerDraftSync.svelte'
 	import { schemaAsEditorMounts } from '$lib/scriptEditorSchema'
-	import { UserDraft } from '$lib/userDraft.svelte'
+	import { UserDraft, draftValuesEqual } from '$lib/userDraft.svelte'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { deployDraft, fetchDraftBaseStale } from '$lib/utils_draft_deploy'
 	import { canEditItem } from '$lib/editRights'
@@ -58,6 +59,8 @@
 	let editor = $state<Editor | undefined>(undefined)
 	let openSeq = 0
 
+	const query = $derived(target && { ...target, itemKind: 'script' as const })
+
 	const draftOnly = $derived(script?.no_deployed === true)
 	const renamedTo = $derived(
 		script && target && script.path !== target.path ? script.path : undefined
@@ -87,12 +90,17 @@
 		loading = true
 		script = undefined
 		deployed = undefined
+		deploying = false
+		confirmStaleOpen = false
 		target = { path, workspace }
 		onDeployed = cb
 		drawer?.openDrawer?.()
 		try {
-			// An edit made here moments ago may still be on its way.
-			await settleDraft('script', path, workspace)
+			// An edit made here moments ago may still be on its way. One the server refused stays
+			// pending, and is what to open on: the conflict dialog below then offers the choice.
+			const key = { workspace, itemKind: 'script' as const, path }
+			await UserDraftDbSyncer.flush(key)
+			const unsaved = UserDraftDbSyncer.peekPending(key)?.value as Partial<EditedScript> | undefined
 			const [response, user] = await Promise.all([
 				ScriptService.getScriptByPath({ workspace, path, getDraft: true }),
 				getUserExt(workspace).catch(() => undefined)
@@ -106,7 +114,12 @@
 				: await schemaAsEditorMounts(base.language, base.content ?? '', base.schema, base.kind)
 			if (seq !== openSeq) return
 			deployed = base.no_deployed ? undefined : ({ ...base, schema, parent_hash } as EditedScript)
-			script = { ...base, ...draft, no_deployed: base.no_deployed, parent_hash } as EditedScript
+			script = {
+				...base,
+				...(unsaved ?? draft),
+				no_deployed: base.no_deployed,
+				parent_hash
+			} as EditedScript
 			loadedFromDraft = !!base.is_draft
 			canWrite = canEditItem(
 				'script',
@@ -118,10 +131,10 @@
 					get(userWorkspaces).find((w) => w.id === workspace)
 				)
 			)
-			UserDraftDbSyncer.recordRemoteSync(
-				{ workspace, itemKind: 'script', path },
-				base.draft_saved_at as string | undefined
-			)
+			// It also clears a conflict, which stands as long as the refused edit does.
+			if (!unsaved) {
+				UserDraftDbSyncer.recordRemoteSync(key, base.draft_saved_at as string | undefined)
+			}
 			mount++
 			loading = false
 			await sync.maybeRestore()
@@ -135,13 +148,20 @@
 	/** Land what is in the editor in the draft. It reports typing after a pause, so the last
 	 *  keystrokes may only be in it. Resolves once the save can be flushed. */
 	async function saveTyped() {
-		const code = editor?.getCode()
-		// Empty also stands for an editor not mounted yet.
-		if (script && target && canWrite && !loading && code && code !== script.content) {
-			script.content = code
-			UserDraft.save('script', target.path, $state.snapshot(script), {
-				workspace: target.workspace
-			})
+		if (!script || !target || !canWrite || loading) return
+		const { path, workspace } = target
+		// Through the editor's own change event, which knows whether a module's tab is showing.
+		editor?.flushPendingChanges()
+		await tick()
+		if (!script || target?.path !== path || target.workspace !== workspace) return
+		if (!deployed || sync.hasDraft) {
+			if (!sync.draft || !draftValuesEqual(sync.draft, script)) {
+				UserDraft.save('script', path, $state.snapshot(script), { workspace })
+			}
+		} else if (sync.draft && !draftValuesEqual(sync.draft, sync.deployed)) {
+			// Back at the deployed version: the sync drops such a draft after a delay, which a close
+			// would not leave it.
+			sync.discard(path, sync.deployed)
 		}
 		// The draft store hands a write to the syncer from an effect.
 		await tick()
@@ -149,8 +169,17 @@
 
 	async function onClose() {
 		const closed = target
-		if (!closed || deploying) return
+		if (!closed) return
 		const seq = ++openSeq
+		confirmStaleOpen = false
+		if (deploying) {
+			// The deploy goes on by itself. It has the last edits, and saving them again would bring
+			// back the draft it deletes.
+			deploying = false
+			target = undefined
+			script = undefined
+			return
+		}
 		await saveTyped()
 		if (seq === openSeq) {
 			target = undefined
@@ -165,38 +194,58 @@
 	}
 
 	async function resetToDeployed() {
-		if (!target) return
+		if (!target || !deployed) return
+		// The next draft starts from the latest version, not from the one this draft did.
+		deployed.parent_hash = deployed.hash
 		await sync.resetToDeployed(target.path)
 	}
 
+	/** The version that refused the save, in place of this tab's edits. */
+	async function loadFromServer() {
+		if (!query) return
+		const { path, workspace } = query
+		await UserDraftDbSyncer.quiesce(query)
+		UserDraftDbSyncer.dropPending(query)
+		UserDraft.forgetLocal('script', path, { workspace })
+		await openDrawer(path, onDeployed)
+	}
+
 	/** Deploy the draft as the flow's deploy dialog does, so what the drawer does not show (draft
-	 *  triggers, the identity it runs as) goes with it. */
+	 *  triggers, the identity it runs as) goes with it. The drawer can be closed, and opened on
+	 *  another script, meanwhile. */
 	async function deploy(overNewer = false) {
 		if (!script || !target || deploying) return
 		const { path, workspace } = target
+		const seq = openSeq
+		const edited = script
+		const deployedCb = onDeployed
+		const neverDeployed = draftOnly
 		deploying = true
 		try {
 			await saveTyped()
-			script.schema = (script.schema as any)?.properties ? script.schema : emptySchema()
+			edited.schema = (edited.schema as any)?.properties ? edited.schema : emptySchema()
 			try {
 				const inferred = await inferArgs(
-					script.language,
-					script.content,
-					script.schema as any,
-					script.kind === 'preprocessor' ? 'preprocessor' : undefined
+					edited.language,
+					edited.content,
+					edited.schema as any,
+					edited.kind === 'preprocessor' ? 'preprocessor' : undefined
 				)
-				if (script.kind !== 'preprocessor') {
-					script.auto_kind = inferred?.auto_kind || undefined
-					script.has_preprocessor = inferred?.has_preprocessor || undefined
+				if (edited.kind !== 'preprocessor') {
+					edited.auto_kind = inferred?.auto_kind || undefined
+					edited.has_preprocessor = inferred?.has_preprocessor || undefined
 				}
 			} catch {
 				sendUserToast(`Could not parse code, are you sure it is valid?`, true)
 			}
-			const { language, content, dedicated_worker } = script
-			UserDraft.save('script', path, $state.snapshot(script), { workspace })
+			const { language, content, dedicated_worker } = edited
+			UserDraft.save('script', path, $state.snapshot(edited), { workspace })
 			await tick()
 			await settleDraft('script', path, workspace)
-			if (!overNewer && !draftOnly && (await fetchDraftBaseStale('script', path, workspace))) {
+			if (!overNewer && !neverDeployed && (await fetchDraftBaseStale('script', path, workspace))) {
+				if (seq !== openSeq) {
+					throw new Error('a newer version was deployed since your draft began. It is kept.')
+				}
 				confirmStaleOpen = true
 				return
 			}
@@ -206,15 +255,19 @@
 			if (dedicated_worker) {
 				warnAfterDedicatedDeploy('script', path, importsWorkspaceScripts(language, content))
 			}
-			onDeployed?.()
+			deployedCb?.()
 			dispatch('save', { path })
+			if (seq !== openSeq) {
+				sendUserToast(`Deployed ${path}`)
+				return
+			}
 			target = undefined
 			script = undefined
 			drawer?.closeDrawer()
 		} catch (e) {
 			sendUserToast(`Could not deploy ${path}: ${e?.body ?? e?.message ?? e}`, true)
 		} finally {
-			deploying = false
+			if (seq === openSeq) deploying = false
 		}
 	}
 
@@ -261,6 +314,13 @@
 			Your draft started from an older version of this script. Deploying it replaces the newer one.
 		</span>
 	</ConfirmationModal>
+	{#if query}
+		<DraftSyncConflictModal
+			{query}
+			onLoadFromServer={loadFromServer}
+			getLocalDraft={() => $state.snapshot(script)}
+		/>
+	{/if}
 	<DrawerContent
 		title={target?.path ?? 'Script editor'}
 		noPadding
@@ -298,6 +358,7 @@
 							fixedOverflowWidgets={false}
 							bind:code={script.content}
 							bind:schema={script.schema}
+							bind:modules={script.modules}
 							{args}
 						>
 							{#snippet editorBarRight()}
