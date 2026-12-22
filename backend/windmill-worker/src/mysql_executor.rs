@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::anyhow;
 use base64::Engine;
+use chrono::{Datelike, Timelike};
 use futures::{future::BoxFuture, FutureExt, StreamExt};
 use itertools::Itertools;
 use mysql_async::{
@@ -27,7 +28,7 @@ use windmill_queue::MiniPulledJob;
 
 use crate::{
     common::{
-        build_args_values, get_reserved_variables, s3_mode_args_to_worker_data,
+        build_args_values, get_reserved_variables, parse_datetime_arg, s3_mode_args_to_worker_data,
         s3_stream_and_upload_with_logs, OccupancyMetrics, S3ModeWorkerData,
     },
     handle_child::run_future_with_polling_update_job_poller,
@@ -398,10 +399,6 @@ pub async fn do_mysql(
     return Ok(result);
 }
 
-// 2023-12-01T16:18:00.000Z
-static DATE_REGEX_TZ: Lazy<regex::Regex> = Lazy::new(|| {
-    regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d+)Z").unwrap()
-});
 // 2025-04-21 10:08:00
 static DATE_REGEX: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})").unwrap());
@@ -410,20 +407,19 @@ static DATE_REGEX_DATE_ONLY: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r"^(\d{4})-(\d{2})-(\d{2})$").unwrap());
 
 fn string_date_to_mysql_date(s: &str) -> mysql_async::Value {
-    // Try ISO format with timezone (most specific)
-    if let Some(caps) = DATE_REGEX_TZ.captures(s) {
+    if let Some(d) = parse_datetime_arg(s) {
         return mysql_async::Value::Date(
-            get_capture_by_index(&caps, 1),
-            get_capture_by_index(&caps, 2),
-            get_capture_by_index(&caps, 3),
-            get_capture_by_index(&caps, 4),
-            get_capture_by_index(&caps, 5),
-            get_capture_by_index(&caps, 6),
-            get_capture_by_index(&caps, 7),
+            d.year() as u16,
+            d.month() as u8,
+            d.day() as u8,
+            d.hour() as u8,
+            d.minute() as u8,
+            d.second() as u8,
+            d.nanosecond() / 1000,
         );
     }
 
-    // Try datetime without timezone
+    // What is left is not a calendar date, but may be one to MySQL, such as `2025-00-00`
     if let Some(caps) = DATE_REGEX.captures(s) {
         return mysql_async::Value::Date(
             get_capture_by_index(&caps, 1),
