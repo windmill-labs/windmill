@@ -53,6 +53,13 @@
 
 	let { uriState, offset = 0 }: Props = $props()
 
+	function connectTargetLabel(input: NonNullable<DbManagerUriState['input']>): string {
+		if (input.type === 'ducklake') return `ducklake ${input.ducklake}`
+		return input.resourcePath.startsWith('datatable://')
+			? `data table ${input.resourcePath.slice('datatable://'.length)}`
+			: `${input.resourceType} resource ${input.resourcePath}`
+	}
+
 	let open = $derived(uriState.open)
 
 	// The workspace the drawer's DB operations run against — the acting workspace of
@@ -71,9 +78,9 @@
 	// Roles the caller may use, to settle the role before anything connects. Offering only
 	// these is a convenience: the server refuses any other.
 	const usableRoles = resource(
-		() => [ws, selectedDatatable] as const,
-		async ([workspace, datatable]) => {
-			if (!workspace || !datatable) return undefined
+		() => [ws, selectedDatatable, uriState.connectConfirmed] as const,
+		async ([workspace, datatable, confirmed]) => {
+			if (!workspace || !datatable || !confirmed) return undefined
 			try {
 				return {
 					workspace,
@@ -153,7 +160,7 @@
 	const datatables = resource(
 		() =>
 			[
-				open && uriState.isDatatableInput,
+				open && uriState.isDatatableInput && uriState.connectConfirmed,
 				ws,
 				selectedDatatable,
 				selectedRole,
@@ -375,7 +382,20 @@
 		titleClass="text-sm text-primary"
 		id="db-manager-drawer"
 	>
-		{#if contentInput && ws && roleSettled}
+		{#if contentInput && ws && !uriState.connectConfirmed}
+			<div class="flex flex-col items-start gap-3 p-4 text-sm text-primary">
+				<p>
+					Connect to <span class="font-semibold">{connectTargetLabel(contentInput)}</span> in
+					workspace <span class="font-semibold">{ws}</span>?
+				</p>
+				<div class="flex gap-2">
+					<Button variant="accent" unifiedSize="md" onClick={() => uriState.confirmConnect()}>
+						Connect
+					</Button>
+					<Button variant="default" unifiedSize="md" onClick={handleClose}>Cancel</Button>
+				</div>
+			</div>
+		{:else if contentInput && ws && roleSettled}
 			{#key `${selectedDatatable}~${selectedRole ?? ''}`}
 				<DBManagerContent
 					bind:this={dbManagerContent}

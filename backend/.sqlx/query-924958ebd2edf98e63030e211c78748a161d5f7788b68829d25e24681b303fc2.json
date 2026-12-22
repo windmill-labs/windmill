@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM ws_specific\n             WHERE workspace_id = $1 AND item_kind = 'resource' AND path = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "924958ebd2edf98e63030e211c78748a161d5f7788b68829d25e24681b303fc2"
+}

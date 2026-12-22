@@ -17,6 +17,7 @@
 
 	import InitializeComponent from '../helpers/InitializeComponent.svelte'
 	import { sendUserToast } from '$lib/toast'
+	import { apiPath } from '$lib/apiPathParams'
 	import type { AppInput } from '../../inputType'
 	import type { CustomComponentConfig } from '../../editor/component'
 	import { Loader2 } from 'lucide-svelte'
@@ -65,8 +66,17 @@
 		// await import('http://localhost:3000/app.iife.js')
 		/* @vite-ignore */
 
-		if (customComponent?.additionalLibs?.reactVersion) {
-			let reactVersion = customComponent.additionalLibs.reactVersion
+		const reactVersion = customComponent?.additionalLibs?.reactVersion
+		// Any npm version, range or tag unpkg resolves (`18.2.0`, `^18`, `18.x`, `latest`) stays one
+		// segment of the URL below; only a character that would leave it is refused.
+		if (reactVersion && /[/?#\\%\s]/.test(reactVersion)) {
+			sendUserToast(
+				`React version "${reactVersion}" cannot hold "/", "?", "#", "\\", "%" or spaces: set a version such as 18.2.0 in the component's settings`,
+				true
+			)
+			return
+		}
+		if (reactVersion) {
 			//@ts-ignore
 			await import(
 				/* @vite-ignore */
@@ -85,7 +95,7 @@
 		await import(
 			/* @vite-ignore */
 			/* webpackIgnore: true */
-			`/api/w/${workspace ?? 'NO_W'}/resources_u/custom_component/${customComponent.name}`
+			apiPath`/api/w/${workspace ?? 'NO_W'}/resources_u/custom_component/${customComponent.name}`
 		)
 		loaded = true
 		try {

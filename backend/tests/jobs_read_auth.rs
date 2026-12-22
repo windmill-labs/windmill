@@ -262,6 +262,32 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
             && body.contains(SHARED_SUBFLOW_APPROVAL),
         "viewer's Home approvals: {body}"
     );
+    // `all` adds the steps not shown on Home, under the same read check.
+    let (status, body) = get(
+        &authed_base,
+        "approvals/waiting?all=true",
+        Some("SECRET_TOKEN_3"),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "approvals/waiting?all (got {status}): {body}"
+    );
+    assert!(
+        !body.contains(APPROVAL_FLOW) && !body.contains(LOGIN_APPROVAL_FLOW),
+        "viewer's approvals with all: {body}"
+    );
+    let (_, home) = get(&authed_base, "approvals/waiting", Some("SECRET_TOKEN_2")).await;
+    let (status, all) = get(
+        &authed_base,
+        "approvals/waiting?all=true",
+        Some("SECRET_TOKEN_2"),
+    )
+    .await;
+    assert!(
+        status.is_success() && !home.contains(APPROVAL_FLOW) && all.contains(APPROVAL_FLOW),
+        "owner's approvals: Home {home}, all {all}"
+    );
 
     let approval_info = |body: &str| -> serde_json::Value {
         serde_json::from_str(body).unwrap_or_else(|_| panic!("approval_info body: {body}"))
@@ -1358,6 +1384,205 @@ async fn test_single_job_read_authorization(db: Pool<Postgres>) -> anyhow::Resul
         "viewer must not force-cancel up into a flow they cannot see (got {status}): {body}"
     );
 
+    Ok(())
+}
+
+/// A step whose token is restricted to starting one runnable still reads its own flow run, and
+/// only that run.
+#[sqlx::test(fixtures("base", "jobs_read_auth"))]
+async fn test_run_scoped_step_reads_its_own_flow(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    set_jwt_secret().await;
+    // A token authenticates only while its job runs.
+    let step: uuid::Uuid = "0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f".parse()?;
+    sqlx::query(
+        "INSERT INTO v2_job (id, workspace_id, created_by, permissioned_as, permissioned_as_email,
+            kind, script_lang, runnable_path, tag, parent_job, root_job, flow_innermost_root_job)
+         VALUES ($1, 'test-workspace', 'test-user-2', 'u/test-user-2', 'test2@windmill.dev',
+            'script', 'bash', 'f/shared/flow1/b', 'bash', $2, $2, $2)",
+    )
+    .bind(step)
+    .bind(uuid::Uuid::parse_str(FLOW_JOB)?)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, running, tag, scheduled_for)
+         VALUES ($1, 'test-workspace', true, 'bash', now())",
+    )
+    .bind(step)
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/jobs",
+        server.addr.port()
+    );
+    let token = windmill_common::auth::create_token_for_owner(
+        &db,
+        "test-workspace",
+        "u/test-user-2",
+        "step token",
+        3600,
+        "test2@windmill.dev",
+        &step,
+        Some(windmill_common::auth::JobPerms {
+            email: "test2@windmill.dev".to_string(),
+            username: "test-user-2".to_string(),
+            is_admin: false,
+            is_operator: false,
+            groups: vec![],
+            folders: vec![],
+            end_user_email: None,
+            job_token_scopes: Some(vec!["jobs:run:scripts:f/other/s".to_string()]),
+            viewer_data_access: false,
+            mcp_client: None,
+        }),
+        None,
+    )
+    .await?;
+
+    let (status, body) = get(
+        &base,
+        &format!("flow/user_states/{FLOW_JOB}/k"),
+        Some(&token),
+    )
+    .await;
+    assert!(
+        status.is_success(),
+        "a step must read its own flow's user state (got {status}): {body}"
+    );
+    let (status, body) = get(&base, &format!("flow/user_states/{VICTIM}/k"), Some(&token)).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::NOT_FOUND,
+        "a run-scoped step must not read another run (got {status}): {body}"
+    );
+    Ok(())
+}
+
+/// `result_by_id` looks a node up in the run its job belongs to, so the result of a step
+/// is served to whoever may read that run or the step itself, and not to a reader of one
+/// of its sibling steps only.
+#[sqlx::test(fixtures("base", "jobs_read_auth"))]
+async fn test_result_by_id_reads_steps_the_caller_may_read(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/jobs",
+        server.addr.port()
+    );
+    let shared_step = "a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3";
+
+    let (status, body) = get(
+        &base,
+        &format!("result_by_id/{shared_step}/a"),
+        Some("SECRET_TOKEN_3"),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert!(!body.contains("HIDDEN_STEP_RESULT"), "{body}");
+
+    for (node, token, expected) in [
+        ("b", "SECRET_TOKEN_3", "SHARED_STEP_RESULT"),
+        ("a", "SECRET_TOKEN_2", "HIDDEN_STEP_RESULT"),
+        ("a", "SECRET_TOKEN", "HIDDEN_STEP_RESULT"),
+    ] {
+        let (status, body) = get(
+            &base,
+            &format!("result_by_id/{shared_step}/{node}"),
+            Some(token),
+        )
+        .await;
+        assert_eq!(status, 200, "{node} {token}: {body}");
+        assert!(body.contains(expected), "{node} {token}: {body}");
+    }
+
+    // A share link for a step covers that step's result, and only that step's.
+    let hidden_step = "a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2";
+    for (shared, url_job, status) in [
+        (hidden_step, hidden_step, reqwest::StatusCode::OK),
+        (shared_step, shared_step, reqwest::StatusCode::FORBIDDEN),
+    ] {
+        let (_, link) = get(
+            &base,
+            &format!("job_view_token/{shared}"),
+            Some("SECRET_TOKEN_2"),
+        )
+        .await;
+        let (got, body) = get(
+            &base,
+            &format!("result_by_id/{url_job}/a?view_token={link}"),
+            Some("SECRET_TOKEN_3"),
+        )
+        .await;
+        assert_eq!(got, status, "link for {shared}: {body}");
+    }
+    Ok(())
+}
+
+/// The routes a step's SDK calls about its run (root id, progress, user state) reach only
+/// jobs the caller may read, within the token's tags, and progress only the job's own flow.
+#[sqlx::test(fixtures("base", "jobs_read_auth"))]
+async fn test_run_state_routes_follow_job_read_access(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin, scopes)
+         VALUES (encode(sha256('DENO_TAG_TOKEN'::bytea), 'hex'), 'DENO_TAG_', 'DENO_TAG_TOKEN',
+             'test2@windmill.dev', 'deno tag token', false, ARRAY['if_jobs:filter_tags:deno'])",
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let (run, hidden_step, shared_step) = (
+        "a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1",
+        "a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2",
+        "a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3",
+    );
+
+    let state = format!("{base}/jobs/flow/user_states/{run}/k");
+    let (status, body) = post_json(&state, Some("DENO_TAG_TOKEN"), serde_json::json!(1)).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = post_json(&state, Some("SECRET_TOKEN_2"), serde_json::json!(1)).await;
+    assert_eq!(status, 200, "{body}");
+
+    let progress = |job: &str| format!("{base}/job_metrics/set_progress/{job}");
+    for (job, flow, token, expected) in [
+        (hidden_step, run, "SECRET_TOKEN_3", 404),
+        (hidden_step, APPROVAL_FLOW, "SECRET_TOKEN_2", 403),
+        (hidden_step, run, "SECRET_TOKEN_2", 200),
+        // An app component the viewer launched, running as the app's owner.
+        (
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+            "",
+            "SECRET_TOKEN_3",
+            200,
+        ),
+    ] {
+        let (status, body) = post_json(
+            &progress(job),
+            Some(token),
+            if flow.is_empty() {
+                serde_json::json!({ "percent": 10 })
+            } else {
+                serde_json::json!({ "percent": 10, "flow_job_id": flow })
+            },
+        )
+        .await;
+        assert_eq!(status, expected, "{job} {flow} {token}: {body}");
+    }
+
+    let root = |job: &str| format!("jobs_u/get_root_job_id/{job}");
+    let (status, _) = get(&base, &root(hidden_step), Some("SECRET_TOKEN_3")).await;
+    assert_eq!(status, 403);
+    let (status, body) = get(&base, &root(shared_step), Some("SECRET_TOKEN_3")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(run), "{body}");
     Ok(())
 }
 

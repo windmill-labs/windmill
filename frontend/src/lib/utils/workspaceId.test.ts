@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { WORKSPACE_ID_MAX_LENGTH, toWorkspaceId, validateWorkspaceId } from './workspaceId'
+import {
+	WORKSPACE_ID_MAX_LENGTH,
+	isWorkspaceId,
+	toWorkspaceId,
+	validateWorkspaceId
+} from './workspaceId'
 
 // This module was extracted so the import wizard and the create-workspace form
 // could not drift on what a workspace id is. These pin the contract they share.
@@ -88,5 +93,45 @@ describe('validateWorkspaceId — the reserved id', () => {
 	it('still accepts ids that merely contain it', () => {
 		expect(validateWorkspaceId('global-ops')).toBeUndefined()
 		expect(validateWorkspaceId('my-global')).toBeUndefined()
+	})
+})
+
+describe('isWorkspaceId', () => {
+	it('accepts every id the workspace table can hold', () => {
+		for (const id of [
+			'admins',
+			'demo',
+			'my_ws',
+			'a-b-c',
+			'1',
+			'_',
+			'wm-fork-x',
+			'Équipe',
+			'日本-チーム',
+			'ⓐⓑ',
+			'a'.repeat(50),
+			// varchar(50) counts characters, and this one is two UTF-16 units
+			'a'.repeat(49) + '𠮷'
+		]) {
+			expect(isWorkspaceId(id), id).toBe(true)
+		}
+	})
+
+	it('rejects values that are not one path segment of word characters', () => {
+		for (const v of [
+			'',
+			'a/b',
+			'a?b',
+			'a#b',
+			'..',
+			'a.b',
+			'a%2Fb',
+			'a--b',
+			'-a',
+			'a'.repeat(51),
+			null
+		]) {
+			expect(isWorkspaceId(v), String(v)).toBe(false)
+		}
 	})
 })

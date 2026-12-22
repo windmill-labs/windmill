@@ -20,8 +20,6 @@ living in a bordered card, which reads as heavy once a list runs to dozens of ro
 		onMouseEnter,
 		highlighted,
 		id,
-		aiId,
-		aiDescription,
 		class: clazz = ''
 	}: {
 		/** The label line. A snippet so a caller can highlight a search match, or set a
@@ -40,8 +38,6 @@ living in a bordered card, which reads as heavy once a list runs to dozens of ro
 		 * keyboard — and the row's own hover is off: two lit rows at once are ambiguous. */
 		highlighted?: boolean
 		id?: string
-		aiId?: string
-		aiDescription?: string
 		class?: string
 	} = $props()
 
@@ -95,8 +91,6 @@ living in a bordered card, which reads as heavy once a list runs to dozens of ro
 			     is what lights up and what the trailing controls sit inside. -->
 			<Button
 				type="button"
-				{aiId}
-				{aiDescription}
 				variant="subtle"
 				unifiedSize="md"
 				wrapperClasses="grow shrink min-w-0"
@@ -122,8 +116,6 @@ living in a bordered card, which reads as heavy once a list runs to dozens of ro
 	<Button
 		type="button"
 		{id}
-		{aiId}
-		{aiDescription}
 		variant="subtle"
 		unifiedSize="md"
 		btnClasses={twMerge(

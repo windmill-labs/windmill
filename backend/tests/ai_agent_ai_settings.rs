@@ -62,6 +62,21 @@ async fn run_agent(db: &Pool<Postgres>, port: u16, kind: &str, model: &str) -> C
     completed_job(id, db).await
 }
 
+/// Through the settings route: the proxy caches the switch with the credentials, and only that
+/// save clears the entry.
+async fn save_ai_settings(port: u16, config: Value) -> anyhow::Result<()> {
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "http://localhost:{port}/api/w/test-workspace/workspaces/edit_copilot_config"
+        ))
+        .header("Authorization", "Bearer SECRET_TOKEN")
+        .json(&config)
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "{}", resp.text().await?);
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base"))]
 #[serial_test::serial]
 async fn agent_step_on_ai_settings_goes_through_the_proxy(
@@ -132,11 +147,13 @@ async fn agent_step_on_ai_settings_goes_through_the_proxy(
     );
 
     calls.lock().unwrap().clear();
-    sqlx::query(
-        "UPDATE workspace_settings SET ai_config = ai_config || '{\"workspace_models_in_flows_disabled\": true}'
-         WHERE workspace_id = 'test-workspace'",
+    save_ai_settings(
+        port,
+        json!({
+            "providers": {"customai": {"resource_path": "u/test-user/stub", "models": ["m1", "busy"]}},
+            "workspace_models_in_flows_disabled": true
+        }),
     )
-    .execute(&db)
     .await?;
     let job = run_agent(&db, port, "customai", "m1").await;
     let error = job.json_result().unwrap().to_string();
@@ -145,6 +162,31 @@ async fn agent_step_on_ai_settings_goes_through_the_proxy(
         "{error}"
     );
     assert!(calls.lock().unwrap().is_empty());
+
+    // On the instance's providers, the workspace's own switch still holds.
+    sqlx::query(
+        "INSERT INTO resource (workspace_id, path, value, resource_type)
+         VALUES ('admins', 'u/admin/stub', $1, 'customai')",
+    )
+    .bind(json!({"base_url": base, "api_key": "provider-key"}))
+    .execute(&db)
+    .await?;
+    sqlx::query("INSERT INTO global_settings (name, value) VALUES ('ai_config', $1)")
+        .bind(
+            json!({"providers": {"customai": {"resource_path": "u/admin/stub", "models": ["m1"]}}}),
+        )
+        .execute(&db)
+        .await?;
+    save_ai_settings(port, json!({})).await?;
+    let job = run_agent(&db, port, "customai", "m1").await;
+    assert!(job.success, "{:?}", job.json_result());
+    save_ai_settings(port, json!({"workspace_models_in_flows_disabled": true})).await?;
+    let job = run_agent(&db, port, "customai", "m1").await;
+    let error = job.json_result().unwrap().to_string();
+    assert!(
+        !job.success && error.contains("turned off for flows"),
+        "{error}"
+    );
 
     stub.abort();
     server.close().await?;

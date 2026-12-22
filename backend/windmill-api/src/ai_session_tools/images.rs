@@ -41,7 +41,7 @@ pub(super) async fn read_slot() -> Result<ReadSlot, Unattached> {
         Ok(Ok(slot)) => Ok(slot),
         _ => Err(Unattached {
             key: "busy",
-            why: "the server is busy reading other images, call get_run again".to_string(),
+            why: "the server is busy reading other images, call the tool again".to_string(),
         }),
     }
 }

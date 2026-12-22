@@ -3,6 +3,7 @@
 
 	const bubble = createBubbler()
 	import type { EnumType, SchemaProperty } from '$lib/common'
+	import Urlize from './Urlize.svelte'
 	import {
 		setInputCat as computeInputCat,
 		debounce,
@@ -547,6 +548,7 @@
 
 	let { debounced, clearDebounce } = debounce(() => compareValues(value), 50)
 	let inputCat = $derived(computeInputCat(type, format, itemsType?.type, enum_, contentEncoding))
+	let fieldLabel = $derived(title && !emptyString(title) ? title : label)
 	let isNonStringSecret = $derived((password || extra?.['password'] == true) && type === 'object')
 
 	let displayJsonToggleHeader = $derived(
@@ -685,7 +687,7 @@
 		<div class="flex items-end">
 			<FieldHeader
 				prettify={prettifyHeader}
-				label={title && !emptyString(title) ? title : label}
+				label={fieldLabel}
 				{disabled}
 				{required}
 				{type}
@@ -696,6 +698,7 @@
 				simpleTooltipIconClass={simpleTooltipWarning ? 'text-yellow-500' : undefined}
 				{lightHeader}
 				{displayType}
+				deprecated={extra?.deprecated === true}
 				labelClass={twMerge(lightHeaderFont ? '!font-normal text-primary' : '', css?.label?.class)}
 			/>
 			<div class="ml-auto flex gap-2">
@@ -724,7 +727,7 @@
 	{#if description}
 		<div class={twMerge('text-xs text-secondary', css?.description?.class)}>
 			<pre class="font-main whitespace-normal"
-				>{description}{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
+				><Urlize text={description} />{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
 			>
 		</div>
 	{/if}
@@ -993,6 +996,7 @@
 														bind:value={value[i]}
 														enum_={itemsType?.enum ?? []}
 														enumLabels={extra['enumLabels']}
+														ariaLabel={fieldLabel ? `${fieldLabel} ${i + 1}` : undefined}
 													/>
 													{@render deleteItemBtn()}
 												{:else if (itemsType?.type == 'resource' && itemsType?.resourceType && resourceTypes?.includes(itemsType.resourceType)) || (format?.startsWith('resource-') && resourceTypes?.includes(format.split('-')[1]))}
@@ -1457,6 +1461,7 @@
 						dispatch('blur')
 					}}
 					enumLabels={extra['enumLabels']}
+					ariaLabel={fieldLabel || undefined}
 				/>
 			</div>
 		{:else if inputCat == 'date'}
@@ -1524,6 +1529,7 @@
 				{actions}
 				{workspace}
 				decision={format === 'ai-decision-provider'}
+				script={format === 'ai-script-provider'}
 			/>
 		{:else if inputCat == 'ai-decision-questions'}
 			<AiDecisionQuestionsEditor

@@ -1,5 +1,7 @@
 <script lang="ts">
+	import { itemRoute } from '$lib/itemPath'
 	import pLimit from 'p-limit'
+	import { apiPath } from '$lib/apiPathParams'
 	import { roleCapabilities, workspaceStore, userStore } from '$lib/stores'
 	import { PIPELINE_DRAFT_KIND, pipelineBundlePath } from '$lib/pipelinePaths'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
@@ -300,7 +302,7 @@
 			panelHidden = false
 			focusPipelineNode(`script:${path}`)
 		} else {
-			window.open(`/scripts/get/${path}`, '_blank')
+			window.open(itemRoute('/scripts/get', path), '_blank')
 		}
 	}
 
@@ -2603,7 +2605,7 @@
 		async (ws, _prev, { signal }) => {
 			if (!ws) return [] as Array<{ folder: string; script_count: number }>
 			const base_url = OpenAPI.BASE ?? ''
-			const res = await fetch(`${base_url}/w/${ws}/assets/pipelines`, {
+			const res = await fetch(base_url + apiPath`/w/${ws}/assets/pipelines`, {
 				credentials: 'include',
 				signal
 			})
@@ -2665,7 +2667,7 @@
 				folder: f,
 				asset_kinds: DATA_KINDS.join(',')
 			})
-			const res = await fetch(`${base_url}/w/${ws}/assets/graph?${params}`, {
+			const res = await fetch(base_url + apiPath`/w/${ws}/assets/graph?${params}`, {
 				credentials: 'include',
 				signal
 			})

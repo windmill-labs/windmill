@@ -86,3 +86,77 @@ async fn a_declared_ctx_input_ignores_the_value_the_viewer_sends(
 
     Ok(())
 }
+
+#[sqlx::test(fixtures("base"))]
+async fn a_low_code_ctx_input_is_the_viewers_own(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let ws = format!("http://localhost:{port}/api/w/test-workspace");
+    let client = reqwest::Client::new();
+    let path = "u/test-user/ctx_low_code";
+
+    let resp = authed(client.post(format!("{ws}/apps/create")), ADMIN_TOKEN)
+        .json(&json!({
+            "path": path,
+            "summary": "ctx inputs",
+            "value": {
+                "grid": [{ "id": "a", "data": {
+                    "id": "a",
+                    "type": "buttoncomponent",
+                    "componentInput": {
+                        "type": "runnable",
+                        "runnable": {
+                            "type": "runnableByName",
+                            "name": "a",
+                            "inlineScript": { "language": "bun", "content": CONTENT }
+                        },
+                        "fields": {
+                            "who": { "type": "evalv2", "expr": "ctx.email" },
+                            "by": { "type": "user" }
+                        }
+                    }
+                }}]
+            },
+            "policy": {
+                "execution_mode": "publisher",
+                "triggerables_v2": {
+                    format!("a:rawscript/{CONTENT_SHA}"): {
+                        "static_inputs": {},
+                        "one_of_inputs": {},
+                        "allow_user_resources": []
+                    }
+                }
+            }
+        }))
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "{}", resp.text().await?);
+    sqlx::query("UPDATE app SET extra_perms = '{\"u/test-user-2\": false}' WHERE path = $1")
+        .bind(path)
+        .execute(&db)
+        .await?;
+
+    let resp = authed(
+        client.post(format!("{ws}/apps_u/execute_component/{path}")),
+        VIEWER_TOKEN,
+    )
+    .json(&json!({
+        "component": "a",
+        "args": { "who": "test@windmill.dev", "by": "$ctx:author" },
+        "raw_code": { "language": "bun", "content": CONTENT }
+    }))
+    .send()
+    .await?;
+    assert!(resp.status().is_success(), "{}", resp.text().await?);
+    let job_id: uuid::Uuid = resp.text().await?.parse()?;
+
+    let queued: serde_json::Value = sqlx::query_scalar("SELECT args FROM v2_job WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(queued["who"], json!("test2@windmill.dev"));
+    // The author is given only to an input that declares it.
+    assert_eq!(queued["by"], json!(null));
+    Ok(())
+}

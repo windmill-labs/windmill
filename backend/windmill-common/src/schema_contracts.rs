@@ -26,8 +26,45 @@ use windmill_parser::asset_parser::{
 };
 use windmill_types::assets::{AssetKind, AssetWithAltAccessType};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::materialization::SchemaColumn;
+
+/// The time the parses of one schema check may take together, waiting for a parse helper
+/// included. A pipeline's annotations each parse in milliseconds; this stops a check whose
+/// expressions keep the parser busy, and reports where it stopped.
+pub const SCHEMA_CHECK_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn stopped(what: String, e: anyhow::Error) -> Error {
+    Error::BadRequest(format!(
+        "the schema checks stopped at {what} (they may spend {} s parsing in all): {e:#}",
+        SCHEMA_CHECK_PARSE_BUDGET.as_secs()
+    ))
+}
+
+/// A parse stopped for time ends the checks with what they found so far and a warning
+/// saying where they stopped; any other failure refuses the check.
+fn stopped_early(what: String, e: anyhow::Error) -> Result<ContractWarning> {
+    let for_time = e
+        .downcast_ref::<windmill_parse_helper::ParseStopped>()
+        .is_some_and(|s| s.is_transient());
+    if !for_time {
+        return Err(stopped(what, e));
+    }
+    Ok(ContractWarning {
+        kind: ContractWarningKind::Incomplete,
+        asset_path: String::new(),
+        column: None,
+        expected_type: None,
+        found_type: None,
+        schema_version: None,
+        captured_at: None,
+        message: format!(
+            "the schema checks stopped at {what} and did not check what follows \
+             (they may spend {} s parsing in all): {e:#}",
+            SCHEMA_CHECK_PARSE_BUDGET.as_secs()
+        ),
+    })
+}
 
 /// Columns the materialize engine adds/manages; never part of the captured
 /// schema, so consumer reads of them must not warn (`_wm_partition` is
@@ -58,6 +95,9 @@ pub enum ContractWarningKind {
     /// Warnings for this asset were suppressed by the producer's
     /// `on_schema_change=ignore` (one informational entry per asset).
     Suppressed,
+    /// The checks stopped before the end, so what follows the point named in the
+    /// message was not checked.
+    Incomplete,
 }
 
 /// One save-time contract warning. `schema_version`/`captured_at` identify the
@@ -320,18 +360,30 @@ pub enum MetricRefKind {
 /// an error: detection is deliberately lenient (any function call is accepted, to
 /// avoid a reserved aggregate-name list), so a hard block would risk rejecting an
 /// unusual-but-valid aggregate.
-pub fn check_measures_aggregate(
+pub async fn check_measures_aggregate(
+    workspace_id: &str,
+    budget: &windmill_parse_helper::Budget,
     measures: &[Measure],
     materialize: Option<&MaterializeSpec>,
-) -> Vec<ContractWarning> {
+) -> Result<Vec<ContractWarning>> {
     let mut warnings = vec![];
     let target = materialize
         .filter(|m| m.target_kind == windmill_parser::asset_parser::AssetKind::Ducklake)
         .map(|m| normalize_asset_path(&m.target_path))
         .unwrap_or_default();
     for m in measures {
-        if windmill_parser_sql_asset::measure_expr_may_aggregate(&m.expr) {
-            continue;
+        let check = windmill_parse_helper::sql_measure_may_aggregate_within(
+            &windmill_parse_helper::ParseCtx::workspace(workspace_id),
+            budget,
+            &m.expr,
+        );
+        match check.await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                warnings.push(stopped_early(format!("`// measure {}`", m.name), e)?);
+                break;
+            }
         }
         warnings.push(ContractWarning {
             kind: ContractWarningKind::NonAggregateMeasure,
@@ -348,7 +400,7 @@ pub fn check_measures_aggregate(
             ),
         });
     }
-    warnings
+    Ok(warnings)
 }
 
 /// A metric measure/dimension plus the column names its body reads, extracted by
@@ -414,9 +466,10 @@ pub fn diff_metric_contract(
 /// Load captured schemas + producer modes and run the contract check for one
 /// consumer script's parsed refs.
 ///
-/// Runs on the caller's RLS-scoped transaction (`user_db`), consistent with
-/// the `listAssetSchemas` read path: a producer script the caller cannot read
-/// simply stays unresolved and keeps the default `warn` behavior. Draft-only
+/// Captured schemas are read whoever produced them, unlike `listAssetSchemas`: the
+/// caller must be allowed to write code, which already lets it query the lake.
+/// Producers are resolved on the caller's RLS-scoped transaction (`user_db`): a
+/// producer script the caller cannot read simply stays unresolved and keeps the default `warn` behavior. Draft-only
 /// producers have no `asset` write edges yet and likewise default to `warn`.
 pub async fn check_schema_contracts(
     tx: &mut Transaction<'_, Postgres>,
@@ -430,7 +483,12 @@ pub async fn check_schema_contracts(
 ) -> Result<Vec<ContractWarning>> {
     // Whether a measure aggregates is a pure property of its expression, so this
     // check runs regardless of whether a schema has been captured.
-    let mut warnings = check_measures_aggregate(measures, materialize);
+    let budget = windmill_parse_helper::Budget::new(SCHEMA_CHECK_PARSE_BUDGET);
+    let mut warnings =
+        check_measures_aggregate(workspace_id, &budget, measures, materialize).await?;
+    let mut incomplete = warnings
+        .iter()
+        .any(|w| w.kind == ContractWarningKind::Incomplete);
 
     // Referenced ducklake paths (normalized) across every ref family the diff
     // inspects — plus the consumer's own materialize target (for W3 types).
@@ -585,12 +643,29 @@ pub async fn check_schema_contracts(
     // too), then validate them against the producer's own captured schema.
     let mut metric_refs: Vec<MetricColumnRef> =
         Vec::with_capacity(measures.len() + dimensions.len());
-    for mm in measures {
-        let mut columns = windmill_parser_sql_asset::extract_expr_column_idents(&mm.expr);
-        if let Some(filter) = &mm.filter {
-            columns.extend(windmill_parser_sql_asset::extract_expr_column_idents(
-                filter,
-            ));
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
+    let stop = |what: String, e: anyhow::Error, incomplete: &mut bool, warnings: &mut Vec<_>| {
+        let w = stopped_early(what, e)?;
+        if !std::mem::replace(incomplete, true) {
+            warnings.push(w);
+        }
+        Ok::<_, Error>(())
+    };
+    'measures: for mm in measures {
+        if incomplete {
+            break;
+        }
+        let at = || format!("`// measure {}`", mm.name);
+        let exprs = std::iter::once(mm.expr.as_str()).chain(mm.filter.as_deref());
+        let mut columns = vec![];
+        for expr in exprs {
+            match windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, expr).await {
+                Ok(c) => columns.extend(c),
+                Err(e) => {
+                    stop(at(), e, &mut incomplete, &mut warnings)?;
+                    break 'measures;
+                }
+            }
         }
         metric_refs.push(MetricColumnRef {
             kind: MetricRefKind::Measure,
@@ -599,11 +674,18 @@ pub async fn check_schema_contracts(
         });
     }
     for dd in dimensions {
-        metric_refs.push(MetricColumnRef {
-            kind: MetricRefKind::Dimension,
-            name: dd.name.clone(),
-            columns: windmill_parser_sql_asset::extract_expr_column_idents(&dd.expr),
-        });
+        if incomplete {
+            break;
+        }
+        match windmill_parse_helper::sql_expr_column_idents_within(&ctx, &budget, &dd.expr).await
+        {
+            Ok(columns) => metric_refs.push(MetricColumnRef {
+                kind: MetricRefKind::Dimension,
+                name: dd.name.clone(),
+                columns,
+            }),
+            Err(e) => stop(format!("`// dimension {}`", dd.name), e, &mut incomplete, &mut warnings)?,
+        }
     }
 
     warnings.extend(diff_contract(
@@ -713,8 +795,8 @@ mod tests {
         assert!(diff_metric_contract(&refs, ann.materialize.as_ref(), &HashMap::new()).is_empty());
     }
 
-    #[test]
-    fn a_measure_with_no_aggregate_warns_schema_independently() {
+    #[tokio::test]
+    async fn a_measure_with_no_aggregate_warns_schema_independently() {
         let ann = parse_pipeline_annotations(
             "-- materialize ducklake://sales/orders\n\
              -- measure revenue = amount\n\
@@ -727,7 +809,10 @@ mod tests {
         // Runs without any captured schema. Bare column and pure arithmetic warn;
         // sum/count and an unknown function (benefit of the doubt, no aggregate-name
         // list) do not.
-        let w = check_measures_aggregate(&ann.measures, ann.materialize.as_ref());
+        let budget = windmill_parse_helper::Budget::new(SCHEMA_CHECK_PARSE_BUDGET);
+        let w = check_measures_aggregate("test", &budget, &ann.measures, ann.materialize.as_ref())
+            .await
+            .unwrap();
         assert_eq!(w.len(), 2);
         assert!(w
             .iter()

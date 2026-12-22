@@ -22,6 +22,7 @@
 		Eye
 	} from 'lucide-svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
+	import { apiPath } from '$lib/apiPathParams'
 	import TextInput from './text_input/TextInput.svelte'
 	import Select from './select/Select.svelte'
 	import Toggle from './Toggle.svelte'
@@ -60,6 +61,7 @@
 		displayDate,
 		displaySize,
 		emptyString,
+		isS3ImageKey,
 		parseS3Object,
 		sendUserToast,
 		type S3Object,
@@ -876,11 +878,7 @@
 			}
 			if (fileMetadata) {
 				fileMetadata.mimeType =
-					((fileKey.endsWith('.png') ||
-						fileKey.endsWith('.jpg') ||
-						fileKey.endsWith('.jpeg') ||
-						fileKey.endsWith('.webp')) &&
-						'Image') ||
+					(isS3ImageKey(fileKey) && 'Image') ||
 					(fileKey.endsWith('.pdf') && 'PDF') ||
 					filePreview.contentType
 			}
@@ -1480,7 +1478,7 @@
 					{#if filePreview !== undefined && (!hideS3SpecificDetails || !readOnlyMode || allowDelete)}
 						<div class="flex gap-1 shrink-0">
 							{#if !hideS3SpecificDetails}
-								{@const downloadApiPath = `/w/${ws}/job_helpers/download_s3_file?file_key=${encodeURIComponent(fileMetadata.fileKey)}${storage ? `&storage=${storage}` : ''}${s3ResourcePath ? `&s3_resource_path=${encodeURIComponent(s3ResourcePath)}` : ''}`}
+								{@const downloadApiPath = apiPath`/w/${ws}/job_helpers/download_s3_file?file_key=${encodeURIComponent(fileMetadata.fileKey)}${storage ? `&storage=${storage}` : ''}${s3ResourcePath ? `&s3_resource_path=${encodeURIComponent(s3ResourcePath)}` : ''}`}
 								{@const downloadName = fileName || 'unnamed_download.file'}
 								{#if shouldDownloadViaClient()}
 									<Button

@@ -56,6 +56,7 @@ pub const UV_INDEX_STRATEGY_SETTING: &str = "uv_index_strategy";
 pub const UV_EXCLUDE_NEWER_SETTING: &str = "uv_exclude_newer";
 pub const UV_PYTHON_INSTALL_MIRROR_SETTING: &str = "uv_python_install_mirror";
 pub const BUN_INSTALL_MIN_RELEASE_AGE_SETTING: &str = "bun_install_min_release_age";
+pub const BUN_PRODUCTION_MODE_SETTING: &str = "bun_production_mode";
 pub const INSTANCE_PYTHON_VERSION_SETTING: &str = "instance_python_version";
 pub const RUFF_CONFIG_SETTING: &str = "ruff_config";
 pub const SCIM_TOKEN_SETTING: &str = "scim_token";
@@ -212,6 +213,10 @@ pub const OTEL_TRACES_RETENTION_SECS_SETTING: &str = "otel_traces_retention_secs
 pub const APP_WORKSPACED_ROUTE_SETTING: &str = "app_workspaced_route";
 pub const HTTP_ROUTE_WORKSPACED_ROUTE_SETTING: &str = "http_route_workspaced_route";
 pub const HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING: &str = "http_route_default_allowed_origins";
+/// Whether a route flagged as a static website is served as a page of the instance's own
+/// origin. Unset means no: the site is then served under the same sandbox policy as a
+/// single-file static asset.
+pub const STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING: &str = "static_websites_on_instance_origin";
 pub const SECRET_BACKEND_SETTING: &str = "secret_backend";
 pub const EXTERNAL_SECRETS_SETTING: &str = "external_secrets";
 pub const MIN_KEEP_ALIVE_VERSION_SETTING: &str = "min_keep_alive_version";
@@ -381,6 +386,8 @@ pub struct InstanceUi {
     pub accent_color: Option<serde_json::Value>,
     pub api_base_url: Option<serde_json::Value>,
     pub api_base_url_applies_to: Option<serde_json::Value>,
+    /// Where share links of anonymous apps point (`anonymous_app_domain`).
+    pub public_app_domain: Option<String>,
 }
 
 pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
@@ -395,7 +402,10 @@ pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
     )
     .fetch_all(db)
     .await?;
-    let mut ui = InstanceUi::default();
+    let mut ui = InstanceUi {
+        public_app_domain: crate::apps::anonymous_app_domain().map(str::to_string),
+        ..Default::default()
+    };
     for row in rows {
         match row.name.as_str() {
             INSTANCE_BANNER_SETTING => ui.instance_banner = Some(row.value),
@@ -577,15 +587,20 @@ pub const AGENT_WORKER_BLOCKED_SETTINGS: &[&str] = &[
 ];
 
 /// Whether an agent worker may read the given global setting over HTTP.
-/// Deny-by-exception: everything is readable except [`AGENT_WORKER_BLOCKED_SETTINGS`].
+/// Deny-by-exception: everything is readable except [`AGENT_WORKER_BLOCKED_SETTINGS`] and the
+/// per-workspace default schedule handlers, whose extra args can hold secrets.
 pub fn is_setting_readable_by_agent_worker(name: &str) -> bool {
     !AGENT_WORKER_BLOCKED_SETTINGS.contains(&name)
+        && !name.starts_with("default_error_handler_")
+        && !name.starts_with("default_recovery_handler_")
+        && !name.starts_with("default_success_handler_")
 }
 
 use std::sync::atomic::AtomicBool;
 
 lazy_static::lazy_static! {
     pub static ref HTTP_ROUTE_WORKSPACED_ROUTE: AtomicBool = AtomicBool::new(false);
+    pub static ref STATIC_WEBSITES_ON_INSTANCE_ORIGIN: AtomicBool = AtomicBool::new(false);
     pub static ref DISABLE_PASSWORD_LOGIN: AtomicBool = AtomicBool::new(false);
     pub static ref REQUIRE_TOTP: AtomicBool = AtomicBool::new(false);
     pub static ref MCP_DISABLE_TOKEN_QUERY_PARAM: AtomicBool = AtomicBool::new(false);
@@ -609,7 +624,7 @@ lazy_static::lazy_static! {
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct McpExternalIdp {
     pub issuer: String,
-    /// Checked against the token's `aud` when set. Many issuers stamp an audience the
+    /// When set, the token must carry it in `aud`. Many issuers stamp an audience the
     /// resource server cannot choose, so it is optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
@@ -653,7 +668,10 @@ pub fn parse_mcp_external_idp(
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(v) => v,
     };
-    let idp: McpExternalIdp = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    let mut idp: McpExternalIdp =
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    // A blank audience means none: kept, it would refuse every token.
+    idp.audience = idp.audience.filter(|a| !a.trim().is_empty());
     if idp.issuer.trim().is_empty() {
         return if idp.clients.is_empty() {
             Ok(None)
@@ -1496,6 +1514,9 @@ mod tests {
             OTEL_TRACING_PROXY_SETTING,
             "custom_instance_pg_databases",
             "custom_instance_replication_pwd",
+            "default_error_handler_ws",
+            "default_recovery_handler_ws",
+            "default_success_handler_ws",
         ] {
             assert!(
                 !is_setting_readable_by_agent_worker(key),

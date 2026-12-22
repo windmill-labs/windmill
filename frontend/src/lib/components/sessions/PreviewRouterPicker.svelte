@@ -21,7 +21,7 @@ section or the flat layout.
 	import { AssetService } from '$lib/gen'
 	import { listWorkspaceAgents } from './workspaceAgents'
 	import { workspaceStore } from '$lib/stores'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import {
 		workspaceItemDisplayPath,
 		type WorkspaceItem,
@@ -258,7 +258,6 @@ section or the flat layout.
 			key: pageKey(p.path),
 			label: p.label,
 			icon: p.icon,
-			plainLabel: true,
 			data: { type: 'page', href: p.path, label: p.label }
 		}
 	}
@@ -271,7 +270,6 @@ section or the flat layout.
 			section: sp.group,
 			current: sp.current || pageKey(sp.href) === initialHighlight,
 			disabled: sp.disabled,
-			plainLabel: true,
 			data: { type: 'page', href: sp.href, label: sp.label }
 		}))
 	)
@@ -284,7 +282,6 @@ section or the flat layout.
 			key: leaf.key,
 			label: leaf.label,
 			icon: leaf.icon,
-			plainLabel: true,
 			// Search reads leaves only, so each pane carries its page's name for the page to be
 			// found by it.
 			children: subpageLeaves.map((l) => ({ ...l, searchableText: `${l.label} ${p.label}` }))
@@ -299,7 +296,6 @@ section or the flat layout.
 		label: 'Pages',
 		icon: Compass,
 		searchGroup: true,
-		plainLabel: true,
 		children: PREVIEW_PAGES.filter((p) => p.path !== '/' && permissions.pageAllowed(p)).map(
 			pageNode
 		)
@@ -315,13 +311,11 @@ section or the flat layout.
 					label: 'Artifacts',
 					icon: FileText,
 					searchGroup: true,
-					plainLabel: true,
 					children: artifacts.map((a) => ({
 						type: 'leaf' as const,
 						key: artifactKey(a.id),
 						label: a.name,
 						icon: FileText,
-						plainLabel: true,
 						data: { type: 'artifact', id: a.id, name: a.name }
 					}))
 				}
@@ -342,7 +336,6 @@ section or the flat layout.
 					label: 'Data pipelines',
 					icon: NetworkIcon,
 					searchGroup: true,
-					plainLabel: true,
 					children: pipelinesResource.current.map(({ folder }) => {
 						const path = `/pipeline/${encodeURIComponent(folder)}`
 						return {
@@ -379,7 +372,6 @@ section or the flat layout.
 					label: 'AI agents',
 					icon: Bot,
 					searchGroup: true,
-					plainLabel: true,
 					children: shownAgents.map((a) => ({
 						type: 'leaf' as const,
 						key: `agent:${a.path}`,
@@ -455,7 +447,13 @@ section or the flat layout.
 
 {#snippet leafIcon(leaf: DrillLeaf<PreviewTarget>)}
 	{#if leaf.data.type === 'item'}
-		<RowIcon kind={leaf.data.item.kind} size={12} />
+		<ItemIcon
+			kind={leaf.data.item.kind}
+			path={leaf.data.item.path}
+			icon={leaf.data.item.icon}
+			workspace={effectiveWorkspace}
+			size={12}
+		/>
 	{:else if leaf.icon}
 		{@const Icon = leaf.icon}
 		<Icon size={12} class="shrink-0 text-tertiary" />

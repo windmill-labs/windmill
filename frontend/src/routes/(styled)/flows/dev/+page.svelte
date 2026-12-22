@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { devServerPort } from '$lib/itemPath'
 	import { emptySchema, sendUserToast, type StateStore } from '$lib/utils'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { onDestroy, onMount, setContext, untrack } from 'svelte'
@@ -18,7 +19,7 @@
 	import FlowEditorPanel from '$lib/components/flows/content/FlowEditorPanel.svelte'
 	import AgentEditorModal from '$lib/components/flows/content/AgentEditorModal.svelte'
 	import { deepEqual } from 'fast-equals'
-	import { findModuleInFlow } from '$lib/components/flows/flowDiff'
+	import { findModuleInFlow } from '$lib/components/flows/flowTree'
 	import { page } from '$app/state'
 	import { isFromWindowEmbedder } from '$lib/utils/embedderMessage'
 	import { userStore, workspaceStore } from '$lib/stores'
@@ -116,7 +117,6 @@
 			editPanelSize: undefined,
 			payloadData: undefined
 		}),
-		currentEditor: writable(undefined),
 		modulesTestStates: new ModulesTestStates(),
 		outputPickerOpenFns: {},
 		savedOnBehalfOfEmail: writable<string | undefined>(undefined),
@@ -173,7 +173,7 @@
 	})
 
 	function connectWs() {
-		const port = searchParams?.get('port') || '3001'
+		const port = devServerPort(searchParams?.get('port'), '3001')
 		try {
 			const socket = new WebSocket(`ws://localhost:${port}/ws`)
 

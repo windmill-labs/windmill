@@ -15,7 +15,8 @@ use windmill_common::{
 };
 
 use windmill_api_auth::{
-    build_scope_path_filter, build_scope_path_predicate, ApiAuthed, ScopePathFilter,
+    build_scope_path_filter, build_scope_path_predicate, is_effectively_unscoped, ApiAuthed,
+    ScopePathFilter,
 };
 
 // Partition-range backfill preview. The logic (producer resolution, range
@@ -54,6 +55,13 @@ struct MacroListItem {
     body: String,
     is_table: bool,
     provider_path: String,
+    /// Set when jobs do not load this macro, with why and what restores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_loaded: Option<String>,
+    /// The name is one a macro may not take (a keyword or a built-in or extension function), so
+    /// `<name>(` in a script is ordinary SQL rather than a call to it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refused_name: bool,
 }
 
 // Every workspace macro (`// macros` libraries), grouped client-side by
@@ -71,7 +79,8 @@ async fn list_macros(
     let mut tx = user_db.begin(&authed).await?;
     let rows = sqlx::query!(
         r#"SELECT m.name AS "name!", m.params AS "params!", m.body AS "body!",
-                  m.is_table_macro AS "is_table_macro!", m.provider_path AS "provider_path!"
+                  m.is_table_macro AS "is_table_macro!", m.provider_path AS "provider_path!",
+                  m.publisher_allowed AS "publisher_allowed!"
            FROM macro_definition m
            WHERE m.workspace_id = $1
              AND EXISTS (
@@ -91,6 +100,12 @@ async fn list_macros(
         rows.into_iter()
             .filter(|r| scope_allowed(&r.provider_path))
             .map(|r| MacroListItem {
+                not_loaded: windmill_common::assets::macro_not_loaded_reason(
+                    &r.name,
+                    &r.provider_path,
+                    r.publisher_allowed,
+                ),
+                refused_name: windmill_common::assets::is_refused_macro_name(&r.name),
                 name: r.name,
                 params: r.params,
                 body: r.body,
@@ -105,6 +120,133 @@ async fn list_macros(
 struct PartitionsQuery {
     // The materialized asset path (`<ducklake>/<table>`).
     path: String,
+}
+
+// Which of `paths` are scripts the caller can read. `tx` must be the caller's `user_db`
+// transaction: the answer comes from the RLS on `script`.
+async fn readable_scripts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    paths: &[String],
+) -> windmill_common::error::Result<std::collections::HashSet<String>> {
+    let scope_allowed = build_scope_path_predicate(authed, "scripts", "read");
+    Ok(sqlx::query_scalar!(
+        "SELECT DISTINCT path FROM script
+         WHERE workspace_id = $1 AND path = ANY($2) AND archived = false AND deleted = false",
+        w_id,
+        paths,
+    )
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .filter(|p| scope_allowed(p))
+    .collect())
+}
+
+// The deployed scripts declaring a write to the asset. Scripts writing through the SDK helpers
+// declare none (the parsers cannot see that write), so this only stands in where no recorded
+// `script_path` is available.
+async fn declared_writers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    w_id: &str,
+    asset_kind: AssetKind,
+    asset_path: &str,
+) -> windmill_common::error::Result<Vec<String>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT usage_path FROM asset
+         WHERE workspace_id = $1 AND kind = $2 AND path = $3
+           AND usage_kind = 'script' AND usage_access_type IN ('w', 'rw')",
+        w_id,
+        asset_kind as AssetKind,
+        asset_path,
+    )
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+// Whether the caller can read a flow declaring a write to the asset. Same `tx` requirement as
+// `readable_scripts`, for the RLS on `flow`.
+async fn reads_writing_flow(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    asset_kind: AssetKind,
+    asset_path: &str,
+) -> windmill_common::error::Result<bool> {
+    let scope_allowed = build_scope_path_predicate(authed, "flows", "read");
+    Ok(sqlx::query_scalar!(
+        "SELECT a.usage_path FROM asset a
+         JOIN flow f ON f.workspace_id = a.workspace_id AND f.path = a.usage_path
+         WHERE a.workspace_id = $1 AND a.kind = $2 AND a.path = $3
+           AND a.usage_kind = 'flow' AND a.usage_access_type IN ('w', 'rw')
+           AND f.archived = false",
+        w_id,
+        asset_kind as AssetKind,
+        asset_path,
+    )
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .any(|p| scope_allowed(p)))
+}
+
+// Keeps the recorded rows the caller may read: those of a script it can read, and those recorded
+// by a job it can see. A row naming no script (a preview, an inline flow step, a job purged before
+// the column existed) falls back to the scripts and flows declaring a write to the
+// asset.
+async fn retain_readable<T>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    asset_path: &str,
+    mut rows: Vec<T>,
+    recorded_by: impl Fn(&T) -> (Option<&String>, Option<uuid::Uuid>),
+) -> windmill_common::error::Result<Vec<T>> {
+    let unscoped = is_effectively_unscoped(authed.scopes.as_deref());
+    if rows.is_empty() || (authed.is_admin && unscoped) {
+        return Ok(rows);
+    }
+    let declared = declared_writers(tx, w_id, AssetKind::Ducklake, asset_path).await?;
+    let mut paths: Vec<String> = rows
+        .iter()
+        .filter_map(|r| recorded_by(r).0.cloned())
+        .collect();
+    paths.extend(declared.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    let scripts = readable_scripts(tx, authed, w_id, &paths).await?;
+    let reads_declared = rows.iter().any(|r| recorded_by(r).0.is_none())
+        && (declared.iter().any(|p| scripts.contains(p))
+            || reads_writing_flow(tx, authed, w_id, AssetKind::Ducklake, asset_path).await?);
+    let by_script = |r: &T| match recorded_by(r).0 {
+        Some(path) => scripts.contains(path),
+        None => reads_declared,
+    };
+    // Job RLS knows nothing of token scopes, so a scoped token gets no access through a job.
+    let job_ids: Vec<uuid::Uuid> = if unscoped {
+        rows.iter()
+            .filter(|r| !by_script(r))
+            .filter_map(|r| recorded_by(r).1)
+            .collect()
+    } else {
+        vec![]
+    };
+    let jobs: std::collections::HashSet<uuid::Uuid> = if job_ids.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_scalar!(
+            "SELECT id FROM v2_job WHERE workspace_id = $1 AND id = ANY($2)",
+            w_id,
+            &job_ids,
+        )
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    rows.retain(|r| by_script(r) || recorded_by(r).1.is_some_and(|id| jobs.contains(&id)));
+    Ok(rows)
 }
 
 // Per-partition materialization status for a ducklake asset — drives the
@@ -123,6 +265,10 @@ async fn list_partitions(
         AssetKind::Ducklake,
         &q.path,
     )
+    .await?;
+    let rows = retain_readable(&mut tx, &authed, &w_id, &q.path, rows, |r| {
+        (r.script_path.as_ref(), r.job_id)
+    })
     .await?;
     tx.commit().await?;
     Ok(Json(rows))
@@ -195,6 +341,10 @@ async fn list_asset_schemas(
         &q.path,
     )
     .await?;
+    let rows = retain_readable(&mut tx, &authed, &w_id, &q.path, rows, |r| {
+        (r.script_path.as_ref(), r.job_id)
+    })
+    .await?;
     tx.commit().await?;
     Ok(Json(rows))
 }
@@ -203,16 +353,67 @@ async fn list_asset_schemas(
 // helper running as a pipeline step. The DuckDB `// materialize` engine records
 // this itself; the SDK helpers post here instead so SDK-materialized slices show
 // up in the grid identically. When the helper also captured the output schema,
-// that schema version is upserted too. RLS-scoped to the caller's workspace.
+// that schema version is upserted too.
+//
+// The helpers record only from a deployed script's job, so that job's token is required and the
+// recorded `job_id` is the token's, never the body's. State another script recorded can only be
+// overwritten by a caller able to read one of the scripts that recorded it.
 async fn record_materialization(
     authed: ApiAuthed,
     Path(w_id): Path<String>,
     Extension(user_db): Extension<UserDB>,
+    Extension(db): Extension<windmill_common::DB>,
     Json(req): Json<windmill_common::materialization::RecordMaterializationRequest>,
 ) -> JsonResult<()> {
-    let mut tx = user_db.clone().begin(&authed).await?;
+    let script_path = match authed.job_id {
+        Some(job_id) => sqlx::query_scalar!(
+            "SELECT runnable_path FROM v2_job
+             WHERE id = $1 AND workspace_id = $2 AND kind = 'script'",
+            job_id,
+            &w_id,
+        )
+        .fetch_optional(&db)
+        .await?
+        .flatten(),
+        None => None,
+    };
+    let Some(script_path) = script_path else {
+        return Err(windmill_common::error::Error::NotAuthorized(
+            "materializations can only be recorded by the job of a deployed script".to_string(),
+        ));
+    };
+    // Only scripts that still exist: a deleted one must not lock the asset for good.
+    let mut producers = sqlx::query_scalar!(
+        r#"SELECT DISTINCT m.script_path AS "script_path!" FROM materialized_partition m
+           WHERE m.workspace_id = $1 AND m.asset_kind = $2 AND m.asset_path = $3
+             AND EXISTS (SELECT 1 FROM script s
+                         WHERE s.workspace_id = $1 AND s.path = m.script_path
+                           AND s.archived = false AND s.deleted = false)"#,
+        &w_id,
+        req.asset_kind as AssetKind,
+        &req.asset_path,
+    )
+    .fetch_all(&db)
+    .await?;
+    let mut tx = user_db.begin(&authed).await?;
+    if producers.is_empty() {
+        producers = declared_writers(&mut tx, &w_id, req.asset_kind, &req.asset_path).await?;
+    }
+    let allowed = producers.is_empty()
+        || producers.contains(&script_path)
+        || !readable_scripts(&mut tx, &authed, &w_id, &producers)
+            .await?
+            .is_empty();
+    tx.commit().await?;
+    if !allowed {
+        return Err(windmill_common::error::Error::NotAuthorized(format!(
+            "{script_path} does not produce this asset"
+        )));
+    }
+    // Recorded on the server's own connection: the insert reads the job's script, which the job
+    // RLS could hide from the identity the job runs as.
     windmill_common::materialization::record_materialization(
-        &mut *tx,
+        &db,
         &w_id,
         req.asset_kind,
         &req.asset_path,
@@ -220,11 +421,10 @@ async fn record_materialization(
         req.status,
         req.snapshot_id,
         req.row_count,
-        req.job_id,
+        authed.job_id,
         req.error.as_deref(),
     )
     .await?;
-    tx.commit().await?;
     // Schema capture is independently best-effort (its own transaction for the
     // per-asset advisory lock) and must never roll back the partition record
     // above — mirroring the worker's `record_mat`. A lost schema version
@@ -237,7 +437,7 @@ async fn record_materialization(
     );
     if let (true, Some(columns)) = (is_materialized, req.schema.as_ref()) {
         let res: windmill_common::error::Result<()> = async {
-            let mut tx = user_db.clone().begin(&authed).await?;
+            let mut tx = db.begin().await?;
             windmill_common::materialization::record_asset_schema(
                 &mut tx,
                 &w_id,
@@ -245,7 +445,7 @@ async fn record_materialization(
                 &req.asset_path,
                 columns,
                 req.snapshot_id,
-                req.job_id,
+                authed.job_id,
             )
             .await?;
             tx.commit().await?;
@@ -1413,6 +1613,70 @@ fn component(edges: &[DbtColumnLineageEdge], seeds: &BTreeSet<String>) -> Walked
     WalkedComponent { edges: kept.into_iter().map(|i| edges[i].clone()).collect(), truncated }
 }
 
+/// The time one asset graph request may spend inferring column lineage from DuckDB scripts not
+/// in [`INFERRED_LINEAGE`]. Past it, the remaining scripts show their annotated lineage and are
+/// inferred by a later request.
+const LINEAGE_PARSE_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bytes of inferred lineage kept.
+const INFERRED_LINEAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone)]
+struct LineageWeight;
+
+impl quick_cache::Weighter<[u8; 32], Option<Vec<windmill_common::assets::ColumnLineage>>>
+    for LineageWeight
+{
+    fn weight(&self, _: &[u8; 32], v: &Option<Vec<windmill_common::assets::ColumnLineage>>) -> u64 {
+        // A rough size; what matters is that many scripts do not hold unbounded memory.
+        64 + v.as_ref().map_or(0, |l| {
+            serde_json::to_string(l).map_or(0, |s| s.len() as u64)
+        })
+    }
+}
+
+/// Column lineage inferred from a DuckDB script, by the SHA-256 of its content, which alone
+/// decides it; `None` where the script cannot be parsed, so a script that stops the parser costs
+/// one parse per process rather than one per graph viewer.
+static INFERRED_LINEAGE: std::sync::LazyLock<
+    quick_cache::sync::Cache<
+        [u8; 32],
+        Option<Vec<windmill_common::assets::ColumnLineage>>,
+        LineageWeight,
+    >,
+> = std::sync::LazyLock::new(|| {
+    quick_cache::sync::Cache::with_weighter(4096, INFERRED_LINEAGE_BYTES, LineageWeight)
+});
+
+/// The column lineage the SQL asset parser infers from `content`, or `None` when it cannot
+/// (DuckDB accepts grammar `sqlparser` refuses, or the parse was stopped).
+async fn inferred_column_lineage(
+    ctx: &windmill_parse_helper::ParseCtx<'_>,
+    budget: &windmill_parse_helper::Budget,
+    content: &str,
+) -> Option<Vec<windmill_common::assets::ColumnLineage>> {
+    use sha2::Digest;
+    let key: [u8; 32] = sha2::Sha256::digest(content.as_bytes()).into();
+    if let Some(hit) = INFERRED_LINEAGE.get(&key) {
+        return hit;
+    }
+    match windmill_parse_helper::sql_assets_within(ctx, budget, content).await {
+        Ok(o) => {
+            INFERRED_LINEAGE.insert(key, Some(o.column_lineage.clone()));
+            Some(o.column_lineage)
+        }
+        Err(e) => {
+            let transient = e
+                .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                .is_some_and(|s| s.is_transient());
+            if !transient {
+                INFERRED_LINEAGE.insert(key, None);
+            }
+            None
+        }
+    }
+}
+
 async fn asset_graph(
     authed: ApiAuthed,
     Path(w_id): Path<String>,
@@ -1993,9 +2257,10 @@ pub async fn asset_graph_for(
     let column_lineage_by_path: std::collections::HashMap<
         String,
         Vec<windmill_common::assets::ColumnLineage>,
-    > = pipeline_member_paths
-        .iter()
-        .map(|r| {
+    > = {
+        let mut by_path = std::collections::HashMap::new();
+        let lineage_budget = windmill_parse_helper::Budget::new(LINEAGE_PARSE_BUDGET);
+        for r in pipeline_member_paths.iter() {
             let annotated = || {
                 annotations_by_path
                     .get(&r.path)
@@ -2003,15 +2268,17 @@ pub async fn asset_graph_for(
                     .unwrap_or_default()
             };
             let lineage = if r.language == windmill_common::scripts::ScriptLang::DuckDb {
-                windmill_parser_sql_asset::parse_assets(&r.content)
-                    .map(|o| o.column_lineage)
-                    .unwrap_or_else(|_| annotated())
+                let ctx = windmill_parse_helper::ParseCtx::new(&w_id, &r.path);
+                inferred_column_lineage(&ctx, &lineage_budget, &r.content)
+                    .await
+                    .unwrap_or_else(annotated)
             } else {
                 annotated()
             };
-            (r.path.clone(), lineage)
-        })
-        .collect();
+            by_path.insert(r.path.clone(), lineage);
+        }
+        by_path
+    };
     // Model → its provenance, and script → how many models it owns. Tests are
     // folded onto the model they are attached to, which is what makes dbt's
     // four generic tests render through the existing data-test node.

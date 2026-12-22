@@ -6,7 +6,7 @@ at the workspace root because the parent menu item already names the scope.
 -->
 <script lang="ts">
 	import { Folder } from 'lucide-svelte'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import DrillPicker from '$lib/components/DrillPicker.svelte'
 	import type { DrillBranch, DrillLeaf, DrillNode } from '$lib/components/drillPicker'
 	import {
@@ -91,6 +91,7 @@ at the workspace root because the parent menu item already names the scope.
 				path: item.path,
 				title: item.path,
 				summary: item.summary,
+				icon: item.icon,
 				deletable: true
 			} satisfies WorkspaceAppElement & { deletable: boolean }
 		}
@@ -137,7 +138,13 @@ at the workspace root because the parent menu item already names the scope.
 
 {#snippet leafIcon(leaf: DrillLeaf<LeafData>)}
 	{#if 'kind' in leaf.data}
-		<RowIcon kind={leaf.data.kind} size={12} />
+		<ItemIcon
+			kind={leaf.data.kind}
+			path={leaf.data.path}
+			icon={leaf.data.icon}
+			workspace={$operatingWorkspace}
+			size={12}
+		/>
 	{:else}
 		<Folder size={12} class="shrink-0 text-tertiary" />
 	{/if}

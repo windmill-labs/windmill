@@ -401,12 +401,13 @@ export async function inferArgs(
 	language: SupportedLanguage | 'bunnative' | undefined,
 	code: string,
 	schema: Schema,
-	mainOverride?: string
+	mainOverride?: string,
+	isolated = false
 ): Promise<{
 	auto_kind: string | null
 	has_preprocessor: boolean | null
 } | null> {
-	const lastRun = get(loadSchemaLastRun)
+	const lastRun = isolated ? undefined : get(loadSchemaLastRun)
 	let inferedSchema: MainArgSignature
 	if (
 		lastRun &&
@@ -552,7 +553,7 @@ export async function inferArgs(
 		if (inferedSchema.type == 'Invalid') {
 			throw new Error(inferedSchema.error)
 		}
-		loadSchemaLastRun.set([code, inferedSchema, mainOverride, language])
+		if (!isolated) loadSchemaLastRun.set([code, inferedSchema, mainOverride, language])
 	}
 
 	schema.required = []

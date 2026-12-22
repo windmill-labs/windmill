@@ -384,7 +384,7 @@ impl JWTAuthClaims {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct JobPerms {
     pub email: String,
     pub username: String,
@@ -439,6 +439,14 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
         .unwrap_or(false);
 
     Ok(is_admin)
+}
+
+/// Whether a job's run identity lifts its tag restrictions: only for the reserved internal
+/// identities. A workspace admin can make a flow, schedule or script run as a superadmin (and can
+/// add that superadmin to the workspace), so a superadmin run identity says nothing about who
+/// chose the tag. A superadmin starting a job directly is exempt at the API, from their session.
+pub fn run_identity_lifts_tag_restrictions(email: &str) -> bool {
+    email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL
 }
 
 /// The three reserved internal identities that grant instance-superadmin at
@@ -509,6 +517,31 @@ pub fn permissioned_as_to_username(permissioned_as: &str) -> String {
     } else {
         permissioned_as.to_string()
     }
+}
+
+/// Whether `authed` may deploy at `path`, by the rules `require_is_writer` applies to a request:
+/// an admin, the owner of a `u/` path, a writer of an `f/` path's folder, or a writer through
+/// `extra_perms`, the item's own permissions.
+pub fn is_writer_of_path<T: crate::db::Authable>(
+    authed: &T,
+    path: &str,
+    extra_perms: Option<&serde_json::Value>,
+) -> bool {
+    let writer_in = |perms: &serde_json::Value| {
+        std::iter::once(format!("u/{}", authed.username()))
+            .chain(authed.groups().iter().map(|g| format!("g/{g}")))
+            .any(|k| perms.get(&k).and_then(|v| v.as_bool()) == Some(true))
+    };
+    authed.is_admin()
+        || match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["u", user, _, ..] => *user == authed.username(),
+            ["f", folder, _, ..] => authed
+                .folders()
+                .iter()
+                .any(|(f, write, owner)| f == folder && (*write || *owner)),
+            _ => false,
+        }
+        || extra_perms.is_some_and(writer_in)
 }
 
 pub fn fetch_authed_from_permissioned_as<'a, A>(

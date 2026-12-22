@@ -20,8 +20,6 @@ const TOOLS: GroupingTools = {
 		'list_runs',
 		'list_workers',
 		'read_flow_module_code',
-		'inspect_inline_script',
-		'get_lint_errors',
 		'read_app_file',
 		'search_app',
 		'search_mcp_tools',
@@ -211,19 +209,10 @@ describe('groupToolRuns', () => {
 		expect(shape([tool('patch_app_file', { path: 'f/a/x' }), queued('delete_app_file')])).toEqual([
 			{ edit: [0, 1] }
 		])
-		// Arguments without a path are a call the tool will reject, not an edit of the open
-		// flow; only flow-mode tools, which never take a path, share the open flow.
+		// Arguments without a path are a call the tool will reject, so its item is unknown.
 		expect(
 			shape([tool('write_app_file', { file_path: '/a' }), tool('patch_app_file', {})])
 		).toEqual([0, 1])
-		expect(
-			shape([
-				tool('set_module_code', { moduleId: 'a' }),
-				tool('patch_flow_json', { old_string: 'a', new_string: 'b' }),
-				tool('set_module_code', { moduleId: 'b' })
-			])
-		).toEqual([{ edit: [0, 1, 2] }])
-		// A global-only flow tool always takes a path, so without one its item is unknown.
 		expect(shape([tool('write_flow', { summary: 'x' }), tool('set_flow_module_code', {})])).toEqual(
 			[0, 1]
 		)
@@ -323,7 +312,7 @@ describe('groupToolRuns', () => {
 		expect(header(messages)).toBe('Tested f/a/script · 2 runs · 1 change')
 	})
 
-	it("folds the global chat's lint of a script between its runs, and not a flow's lint at that path", () => {
+	it("folds a script's lint between its runs, and not a flow's lint at that path", () => {
 		const a = { path: 'f/a/script' }
 		const run = () => tool('test_run_script', { x: 1 }, { runForm: { path: a.path, args: {} } })
 		const messages = [
@@ -337,12 +326,17 @@ describe('groupToolRuns', () => {
 		expect(shape(messages)).toEqual([{ test: [0, 1, 2, 3] }, 4, 5])
 	})
 
-	it("folds the flow editor's test runs, whose `path` is the flow's own input, but not runs refused before starting", () => {
+	it("folds a flow's test runs, failed ones included, but not runs refused before starting", () => {
+		const path = 'f/a/flow'
 		const messages = [
-			tool('test_run_flow', { path: '/tmp/a' }),
-			tool('set_flow_json', {}),
+			tool('test_run_flow', { path }, { runForm: { path, args: {} } }),
+			tool('patch_flow_json', { path }),
 			// A failed job still ran: its row carries the job's result.
-			tool('test_run_flow', { path: '/tmp/b' }, { error: 'boom', result: { error: 'boom' } }),
+			tool(
+				'test_run_flow',
+				{ path },
+				{ runForm: { path, args: {} }, error: 'boom', result: { error: 'boom' } }
+			),
 			// Refused before any job: an error and no result, whatever path it was given.
 			tool('test_run_flow', { path: 'f/missing/one' }, { error: 'Flow not found' }),
 			tool('test_run_flow', { path: 'f/missing/two' }, { error: 'Flow not found' }),
@@ -351,7 +345,7 @@ describe('groupToolRuns', () => {
 			tool('test_run_app_runnable', { path: 'f/a/app' }, { error: 'No runnable "x"' })
 		]
 		expect(shape(messages)).toEqual([{ test: [0, 1, 2] }, 3, 4, 5, 6])
-		expect(header(messages)).toBe('Tested the flow · 2 runs · 1 change')
+		expect(header(messages)).toBe('Tested f/a/flow · 2 runs · 1 change')
 	})
 
 	it("folds an agent's runs with the resource writes and reads between them", () => {

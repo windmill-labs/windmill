@@ -24,6 +24,7 @@
  * can say the placeholder is still around.
  */
 
+import { apiPath } from '$lib/apiPathParams'
 import { AppService, FlowService, ResourceService, ScheduleService, ScriptService } from '$lib/gen'
 import {
 	extractAgentRefs,
@@ -601,7 +602,7 @@ async function fetchBundlePart(
 	ext: 'js' | 'css'
 ): Promise<string> {
 	const res = await fetch(
-		`/api/w/${encodeURIComponent(workspace)}/apps/get_data/v/${secret}.${ext}`,
+		apiPath`/api/w/${workspace}/apps/get_data/v/${secret}.${ext}`,
 		{ credentials: 'include' }
 	)
 	if (res.ok) return await res.text()

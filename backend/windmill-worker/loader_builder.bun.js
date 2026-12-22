@@ -3,8 +3,13 @@ try {
   buildResult = await Bun.build({
     entrypoints: ["./main.ts"],
     outdir: "./out",
-    plugins: [p],
+    plugins: [wmBuildSourceGuard, p],
     external: ["*"],
+    macros: false,
+    // Lock generation reads this build's imports, so it must keep those of every
+    // `NODE_ENV` branch: an indirection bun does not fold to a constant, and which still
+    // reads the run's environment when this output is run (a script with modules).
+    define: { "process.env.NODE_ENV": "globalThis.process.env.NODE_ENV" },
   });
 } catch (err) {
   const msgs = (err?.errors ?? []).map((e) => e?.message ?? String(e));

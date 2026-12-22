@@ -3,6 +3,7 @@ import { replaceState } from '$app/navigation'
 import { UserDraftDbSyncer, type UserDraftLastSyncQuery } from '$lib/userDraftDbSyncer.svelte'
 import { getLocalDraftHint } from '$lib/localDraftHints.svelte'
 import type { UserDraftItemKind } from '$lib/gen'
+import { isMintedDraftPath } from '$lib/itemPath'
 
 /** Drop `?new_draft=true` from the current URL (preserving every other param),
  * mutating the address bar without a navigation. No-op when the flag is absent
@@ -35,6 +36,9 @@ export function stripNewDraftFlag(): void {
  * session (`getLocalDraftHint`): a never-saved draft still seeds empty (and a
  * pre-edit refresh re-seeds instead of 404-ing), while a re-entry after the
  * draft exists falls through to the normal load that reflects it.
+ *
+ * Only a minted `draft_<uuid>` path seeds: any other path names an item that may exist, and is
+ * loaded rather than replaced by what the link carries.
  */
 export function shouldSeedNewDraft(
 	searchParams: URLSearchParams,
@@ -43,6 +47,7 @@ export function shouldSeedNewDraft(
 	path: string
 ): boolean {
 	if (searchParams.get('new_draft') !== 'true') return false
+	if (!isMintedDraftPath(path)) return false
 	return getLocalDraftHint(workspace, itemKind, path) !== true
 }
 

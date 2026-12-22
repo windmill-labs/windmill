@@ -649,12 +649,8 @@ impl QueryBuilder for OpenAIQueryBuilder {
         &self,
         response: reqwest::Response,
     ) -> Result<ParsedResponse, Error> {
-        let responses_response: ResponsesApiResponse = response.json().await.map_err(|e| {
-            Error::internal_err(format!(
-                "Failed to parse OpenAI responses API response: {}",
-                e
-            ))
-        })?;
+        let responses_response: ResponsesApiResponse =
+            crate::retry::read_json_capped(response, "OpenAI responses API").await?;
 
         for output in responses_response.output.iter() {
             match output.r#type.as_str() {

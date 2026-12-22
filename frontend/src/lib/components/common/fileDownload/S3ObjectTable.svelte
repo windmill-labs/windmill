@@ -11,6 +11,7 @@
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { S3TableView } from './s3TableView.svelte'
+	import { apiPath } from '$lib/apiPathParams'
 
 	interface Props {
 		s3object: { s3: string; storage?: string; presigned?: string; disable_download?: boolean }
@@ -19,13 +20,16 @@
 		appPath?: string | undefined
 		/** The reader's settings, kept by the caller across remounts; local when not passed. */
 		view?: S3TableView
+		/** Take the parent's height, as in a side panel, rather than one sized to the rows. */
+		fill?: boolean
 	}
 
 	let {
 		s3object,
 		workspaceId = undefined,
 		appPath = undefined,
-		view: viewProp = undefined
+		view: viewProp = undefined,
+		fill = false
 	}: Props = $props()
 	let view = $derived(viewProp ?? new S3TableView())
 
@@ -68,8 +72,8 @@
 	// The server converts the whole file; the table's own export only has the rows it loaded.
 	let parquetCsvPath = $derived(
 		appPath
-			? `/w/${workspace}/apps_u/download_s3_parquet_file_as_csv/${appPath}?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}${s3object.presigned ? `&${s3object.presigned}` : ''}`
-			: `/w/${workspace}/job_helpers/download_s3_parquet_file_as_csv?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}`
+			? apiPath`/w/${workspace}/apps_u/download_s3_parquet_file_as_csv/${appPath}?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}${s3object.presigned ? `&${s3object.presigned}` : ''}`
+			: apiPath`/w/${workspace}/job_helpers/download_s3_parquet_file_as_csv?file_key=${encodeURIComponent(s3object.s3)}${s3object.storage ? `&storage=${s3object.storage}` : ''}`
 	)
 	let parquetCsvName = $derived((s3object.s3.split('/').pop() ?? 'download') + '.csv')
 	let width = $state(0)
@@ -141,7 +145,7 @@
 	let failed: Promise<unknown> | undefined = $state(undefined)
 	/** Fits the whole file's rows, kept while a search narrows them, so the table keeps its height. */
 	let height = $derived(
-		failed !== undefined && failed === table
+		fill || (failed !== undefined && failed === table)
 			? undefined
 			: view.totalRows === undefined
 				? 240
@@ -219,7 +223,7 @@
 {/snippet}
 
 <div
-	class="overflow-hidden"
+	class="overflow-hidden {fill ? 'h-full' : ''}"
 	style={height === undefined ? undefined : `height: ${height}px`}
 	bind:clientWidth={width}
 	data-interactive

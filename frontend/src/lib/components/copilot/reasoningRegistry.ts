@@ -258,6 +258,55 @@ function findReasoningRule(
 	return { rule: rules?.find((rule) => rule.match.test(id)), known: rules !== undefined }
 }
 
+/**
+ * The levels a Custom AI resource's `request_overrides` translates, keyed by model id or `*`:
+ * `AIConfig.custom_ai_reasoning_levels`, or `customAiLevelsFromResource` on a resource the
+ * caller can read. `null` for an entry that translates none.
+ */
+export type CustomAiReasoningLevels = Record<string, string[] | null | undefined>
+
+/** The level a resource names to turn reasoning off, and what the chat sends for off. */
+const CUSTOM_AI_OFF: ReasoningEffort = 'none'
+const CUSTOM_AI_LADDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/** The same map the server lists, read off a Custom AI resource value. */
+export function customAiLevelsFromResource(resource: unknown): CustomAiReasoningLevels | undefined {
+	const overrides = (resource as { request_overrides?: unknown } | undefined)?.request_overrides
+	if (!overrides || typeof overrides !== 'object') return undefined
+	return Object.fromEntries(
+		Object.entries(overrides).map(([model, entry]) => {
+			const reasoning = (entry as { reasoning?: unknown } | undefined)?.reasoning
+			return [model, reasoning && typeof reasoning === 'object' ? Object.keys(reasoning) : null]
+		})
+	)
+}
+
+/**
+ * Custom AI fronts any OpenAI-compatible endpoint, so the registry has no rows for it. The
+ * levels come from the resource: the ones its `request_overrides` translates for the model,
+ * or else the standard `reasoning_effort` tokens, as a guess (`known: false`).
+ */
+function customAiCapability(
+	model: string,
+	declared: CustomAiReasoningLevels | undefined
+): ReasoningCapability {
+	// A model's own entry hides `*` even when it names no levels, as it does on the server.
+	const levels = declared && (model in declared ? declared[model] : declared['*'])
+	if (!levels) {
+		return { supported: true, levels: [...LOW_TO_HIGH], canDisable: true, known: false }
+	}
+	const rank = (level: string) => {
+		const i = CUSTOM_AI_LADDER.indexOf(level)
+		return i === -1 ? CUSTOM_AI_LADDER.length : i
+	}
+	const on = levels
+		.filter((level) => level !== CUSTOM_AI_OFF)
+		.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+	// An off-only entry is real: it disables a model that thinks by default.
+	const canDisable = levels.includes(CUSTOM_AI_OFF)
+	return { supported: on.length > 0 || canDisable, levels: on, canDisable, known: true }
+}
+
 /** Whether Chat Completions needs reasoning off for this model to take function tools. */
 export function completionsRejectsToolsWithReasoning(provider: AIProvider, model: string): boolean {
 	return findReasoningRule(provider, model).rule?.completionsToolsNeedOff ?? false
@@ -296,16 +345,29 @@ export type ReasoningCapability = {
 	known: boolean
 }
 
-/** Resolve the reasoning capability of a model from the static registry. */
-export function getReasoningCapability(provider: AIProvider, model: string): ReasoningCapability {
+/**
+ * Resolve the reasoning capability of a model from the static registry, or for a Custom AI
+ * model from the levels its resource translates.
+ */
+export function getReasoningCapability(
+	provider: AIProvider,
+	model: string,
+	customAi?: CustomAiReasoningLevels
+): ReasoningCapability {
+	if (provider === 'customai') return customAiCapability(model, customAi)
 	const { rule, known } = findReasoningRule(provider, model)
 	return rule
 		? { supported: true, levels: [...rule.levels], canDisable: rule.canDisable, known }
 		: { supported: false, levels: [], canDisable: false, known }
 }
 
+/**
+ * Whether the registry knows the model reasons, which is what turns it on by default. Never for
+ * Custom AI: an endpoint that rejects `reasoning_effort` would fail every turn, so it reasons
+ * only at a level the user picked.
+ */
 export function supportsReasoning(provider: AIProvider, model: string): boolean {
-	return getReasoningCapability(provider, model).supported
+	return !!findReasoningRule(provider, model).rule
 }
 
 /**
@@ -337,6 +399,7 @@ export function resolveEffectiveReasoning(
  * the model cannot be turned off at all.
  */
 export function explicitOffToken(provider: AIProvider, model: string): ReasoningEffort | undefined {
+	if (provider === 'customai') return CUSTOM_AI_OFF
 	return findReasoningRule(provider, model).rule?.offToken
 }
 
@@ -356,7 +419,8 @@ export function resolveRequestReasoning(
 	}
 	if (
 		modelProvider.reasoning === REASONING_OFF &&
-		supportsReasoning(modelProvider.provider, modelProvider.model)
+		(modelProvider.provider === 'customai' ||
+			supportsReasoning(modelProvider.provider, modelProvider.model))
 	) {
 		return explicitOffToken(modelProvider.provider, stripLegacyThinkingSuffix(modelProvider.model))
 	}

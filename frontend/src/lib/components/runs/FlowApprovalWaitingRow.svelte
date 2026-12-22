@@ -61,7 +61,8 @@
 			<Button
 				variant="subtle"
 				unifiedSize="xs"
-				btnClasses="justify-start min-w-0 gap-1"
+				wrapperClasses="min-w-0 max-w-full"
+				btnClasses="justify-start min-w-0 max-w-full gap-1"
 				title="Show {graphStep} in the graph"
 				onclick={onSelectStep}
 			>

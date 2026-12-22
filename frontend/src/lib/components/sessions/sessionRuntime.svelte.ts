@@ -1,8 +1,10 @@
+import { itemRoute, runPageHref } from '$lib/itemPath'
 import type { PendingRun } from '$lib/components/details/pendingRun'
+import { draftIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { get } from 'svelte/store'
 import { invalidate as invalidateWorkspaceItems } from '$lib/components/workspacePicker'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
-import { AIChatManager, AIMode } from '$lib/components/copilot/chat/AIChatManager.svelte'
+import { AIChatManager } from '$lib/components/copilot/chat/AIChatManager.svelte'
 import { AIWorkMode } from '$lib/components/copilot/chat/workMode'
 import { PipelineEditorState } from '$lib/components/assets/AssetGraph/pipelineEditorState.svelte'
 import { PIPELINE_DRAFT_KIND, pipelineBundlePath, pipelineLocalMirrorKey } from '$lib/pipelinePaths'
@@ -177,6 +179,7 @@ export interface RawAppRuntimeValue {
 	path: string
 	custom_path?: string
 	labels?: string[]
+	icon?: AppIcon | null
 	draft_path?: string
 	/** The app_version this cell's content forked from, carried so the editor's deploy
 	 *  guard and diff drawer compare the same pair the full-page editor does. */
@@ -230,6 +233,7 @@ function tabUsageKey(slot: PreviewSlot): string {
 	if (slot.kind === 'viewer') return `view_${slot.viewerKind}`
 	if (slot.kind === 'artifact') return 'artifact'
 	if (slot.kind === 'image') return 'image'
+	if (slot.kind === 's3file') return 's3file'
 	return slot.kind === 'runform' ? 'run_form' : 'page'
 }
 
@@ -382,12 +386,6 @@ async function generateAndApplySessionSummary(sessionId: string, manager: AIChat
 
 function createRuntime(session: Session): SessionRuntime {
 	const manager = new AIChatManager()
-	manager.disabledModes = { navigator: true }
-	// Sessions always operate in GLOBAL mode (workspace-item tools across
-	// the session's workspace). The page-level gate already requires the
-	// global-AI flag, so this is always available here. Mode is locked
-	// and the dropdown is hidden in the chat UI.
-	manager.mode = AIMode.GLOBAL
 	// Session chats drive a side-panel preview, so they get the session-only
 	// preview tools (open_preview / get_preview_status); the global side-panel
 	// chat does not.
@@ -643,11 +641,8 @@ function createRuntime(session: Session): SessionRuntime {
 	// the run's page). The global side-panel chat leaves this unset and
 	// falls back to a new browser tab.
 	manager.openRunInPreview = ({ jobId, workspace, label }) => {
-		previewTabs.open({
-			type: 'page',
-			href: `/run/${jobId}?workspace=${workspace}`,
-			label
-		})
+		const href = runPageHref(jobId, workspace)
+		if (href) previewTabs.open({ type: 'page', href, label })
 	}
 
 	// Not a page: the tab mounts the chat's own form on the same tool call, so Run in the
@@ -672,7 +667,9 @@ function createRuntime(session: Session): SessionRuntime {
 			kind === 'agent'
 				? {
 						type: 'page',
-						href: `/agents/get/${path}${carries ? `?pending_run=${encodeURIComponent(toolCallId)}` : ''}`,
+						href:
+							itemRoute('/agents/get', path) +
+							(carries ? `?pending_run=${encodeURIComponent(toolCallId)}` : ''),
 						label: summary
 					}
 				: (() => {
@@ -729,7 +726,8 @@ function createRuntime(session: Session): SessionRuntime {
 		previewTabs.closeRunForm(toolCallId)
 	}
 	manager.showRunInPlaceOfForm = ({ toolCallId, jobId, workspace }) => {
-		const runHref = `/run/${jobId}?workspace=${workspace}`
+		const runHref = runPageHref(jobId, workspace)
+		if (!runHref) return
 		// Either surface the call was waiting on becomes the run it started, in place.
 		const carrying = previewTabs.tabs.find((t) => pendingRunIdOf(t.url) === toolCallId)
 		if (carrying) previewTabs.retargetById(carrying.id, runHref)
@@ -757,17 +755,19 @@ function createRuntime(session: Session): SessionRuntime {
 		previewTabs.open({ type: 'artifact', id, name, version })
 	}
 	manager.closeArtifact = (id) => previewTabs.closeArtifact(id)
+	manager.openS3File = (file) => {
+		previewTabs.open({ type: 's3file', file })
+	}
 	manager.openImage = (source, label) => {
 		previewTabs.open({ type: 'image', source, label })
 	}
-	// Key the store before any configureGlobalMode runs, so a new session's first create shows at once.
+	// Key the store before any rebuildToolset runs, so a new session's first create shows at once.
 	void manager.artifacts.setSession(session.id)
 
-	// Assigning `manager.mode` above only records the mode; this builds the tool set
-	// and system prompt from it. Keep it here, after the resolvers and the artifact
-	// store it reads, and not on `changeMode`: a runtime exists per session the
-	// picker lists, so changeMode's network refreshes would fire once per listing.
-	manager.configureGlobalMode()
+	// Builds the tool set and system prompt. Keep it after the resolvers and the artifact
+	// store it reads, and without the per-send refreshes: a runtime exists per session the
+	// picker lists, so those network calls would fire once per listing.
+	manager.rebuildToolset()
 
 	const pipelineEditors = new Map<string, PipelineEditorState>()
 	function pipelineEditor(folder: string): PipelineEditorState {
@@ -860,6 +860,11 @@ function createRuntime(session: Session): SessionRuntime {
 	let activeDomOwner: unknown = undefined
 	let appRunsProvider: RawAppRunsProvider | undefined = undefined
 	let screenshotRequester: RawAppScreenshotRequester | undefined = undefined
+
+	// Before the first send: until it resolves the session offers only read-only tools.
+	void manager
+		.refreshSessionAccess()
+		.catch((e) => console.error('Failed to resolve session access', e))
 
 	return {
 		sessionId: session.id,
@@ -1176,6 +1181,7 @@ function createRuntime(session: Session): SessionRuntime {
 					path: result.path,
 					custom_path: draftValue?.custom_path ?? result.custom_path,
 					labels: draftValue?.labels ?? result.labels,
+					icon: draftIcon(draftValue, result.icon) ?? null,
 					draft_path: draftValue?.draft_path,
 					// Only a fresh checkout forks from the head; a draft keeps its own base,
 					// unknown included, or it would read as up to date. See loadScript.
@@ -1476,7 +1482,7 @@ setOpenPreviewHandler(async ({ sessionId: callerSessionId, kind, path, mode }) =
 		const view = mode === 'view'
 		const result = getOrCreateRuntime(session).previewTabs.open(
 			view
-				? { type: 'page', href: `/agents/get/${path}`, label: path }
+				? { type: 'page', href: itemRoute('/agents/get', path), label: path }
 				: { type: 'pageitem', ref: { kind: 'resource', path } }
 		)
 		const side = view ? 'deployed page' : 'editor'

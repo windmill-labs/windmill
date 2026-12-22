@@ -55,6 +55,10 @@
 		openMemory?: Pick<TreeOpenMemory, 'isOpen' | 'setOpen'>
 		// See TreeView's `onManageFolder`.
 		onManageFolder?: (folderName: string) => void
+		// See TreeView's `onPublishFolder`.
+		onPublishFolder?: (folderName: string) => void
+		// See TreeView's `onDeleteFolder`.
+		onDeleteFolder?: (folderName: string) => void
 		// See TreeView's `ownerLead`.
 		ownerLead?: Snippet<[string]>
 		// See TreeView's `ownerDetail`.
@@ -91,6 +95,8 @@
 		leaf,
 		openMemory,
 		onManageFolder,
+		onPublishFolder,
+		onDeleteFolder,
 		ownerLead,
 		ownerDetail,
 		keepEmptyFolders = false,
@@ -306,16 +312,16 @@
 		{leaf}
 		{openMemory}
 		{onManageFolder}
+		{onPublishFolder}
+		{onDeleteFolder}
 		{ownerLead}
 		{ownerDetail}
 	/>
 {/snippet}
 
 {#if groupedItems === 'loading'}
-	<div class="flex flex-row items-center justify-center">
-		<div class="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900 dark:border-gray-100"
-		></div>
-	</div>
+	<!-- Empty on purpose: callers mount the tree once their items are loaded, so this lasts
+	     only until the first grouping, and a spinner here would flash for one frame. -->
 {:else if groupedItems.length === 0}
 	<div class="flex flex-row items-center justify-center">
 		<div class="text-xs font-normal text-hint">No items</div>

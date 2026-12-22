@@ -281,12 +281,16 @@ Windmill release. The name is constrained to `[a-z0-9_-]` starting alphanumeric
 where a leading `-` is a flag and a `/` is a path segment.
 
 **Installing one is a separate question from using one.** `dbt-core-1x` fetches
-`dbt-<name>` from PyPI, `dbt-` is not a reserved prefix there, and that install
-runs through `run_tool` — outside the nsjail ordinary Python dependency
-installation uses, with uv executing a source distribution's PEP 517 backend. An
-unbounded name would therefore let a script author publish `dbt-<x>` and run code
-as the worker, on the one dependency path that is not sandboxed. So
-`ensure_adapter_installable` gates that install on `PUBLISHED_ADAPTERS` plus
+`dbt-<name>` from PyPI, `dbt-` is not a reserved prefix there, and uv may execute a
+source distribution's PEP 517 backend to install it. The install gets a cleared
+environment (the instance's proxy, CA, index and uv settings, as the Python
+dependency install does) and, when the worker sandboxes jobs, runs under the same
+nsjail profile as a Python lock resolution, with only the venv being built
+writable. Source builds stay allowed: dbt-greenplum, dbt-hive, dbt-impala and
+dbt-materialize (or a dependency of theirs) publish no wheel. On a worker without
+sandboxing an unbounded name would still let a script author publish `dbt-<x>` and
+run code as the worker. So `ensure_adapter_installable` gates that install on
+`PUBLISHED_ADAPTERS` plus
 whatever an operator lists in `DBT_EXTRA_ADAPTERS`: the author chooses which
 adapter to use, the admin decides which packages this instance trusts. Nothing
 else is gated — a profile still renders for any adapter, and `dbt-core-2x` and

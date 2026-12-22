@@ -335,7 +335,7 @@ export const mcpEndpointTools: EndpointTool[] = [
         "properties": {
                 "decrypt_secret": {
                         "type": "boolean",
-                        "description": "ask to decrypt secret if this variable is secret\n(if not secret no effect, default: true)\n"
+                        "description": "ask to decrypt secret if this variable is secret\n(if not secret no effect). Defaults to true when the caller's role may load\nsecret values, false otherwise; true is refused for a role that may not.\n"
                 },
                 "include_encrypted": {
                         "type": "boolean",
@@ -388,7 +388,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "label": {
                         "type": "string",
@@ -582,7 +582,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "resource_type": {
                         "type": "string",
@@ -659,7 +659,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "order_desc": {
                         "type": "boolean",
@@ -987,7 +987,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "order_desc": {
                         "type": "boolean",
@@ -1229,7 +1229,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "path_start": {
                         "type": "string",
@@ -1718,7 +1718,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "all_workspaces": {
                         "type": "boolean",
@@ -1852,7 +1852,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "trigger_kind": {
                         "type": "string",
@@ -2456,7 +2456,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "args": {
                         "type": "string",
@@ -2521,7 +2521,7 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "ping_since": {
                         "type": "integer",

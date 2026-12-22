@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { apiPath } from '$lib/apiPathParams'
 	import { ResourceService, WorkspaceService } from '$lib/gen'
 	import { ArrowLeft, Check, Database, Loader2, TriangleAlert, X } from 'lucide-svelte'
 	import { tick } from 'svelte'
@@ -295,7 +296,7 @@
 		loadError = undefined
 		try {
 			const res = await fetch(
-				`/api/w/${encodeURIComponent(workspace)}/hub/projects/${encodeURIComponent(slug)}/export`
+				apiPath`/api/w/${workspace}/hub/projects/${slug}/export`
 			)
 			if (!res.ok) throw new Error(`the hub proxy answered ${res.status}`)
 			const exportData = (await res.json()) as ProjectExport

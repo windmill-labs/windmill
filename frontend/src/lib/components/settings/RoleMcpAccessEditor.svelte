@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import Select from '$lib/components/select/Select.svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
@@ -156,7 +157,7 @@
 	)
 
 	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
-	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${workspace}/mcp` : '')
+	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${encodePathParam('workspace', workspace ?? '')}/mcp` : '')
 
 	function setAccess(value: string) {
 		if (value === selected) return

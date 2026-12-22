@@ -23,6 +23,7 @@ use tokio::{spawn, sync::broadcast};
 
 use ee_oss::CriticalErrorChannel;
 use error::Error;
+use pg_params::typed;
 use scripts::ScriptLang;
 use sqlx::{Acquire, Postgres};
 
@@ -80,6 +81,7 @@ pub mod folders;
 pub mod global_settings;
 pub mod guest_jwt;
 pub mod hub_resource_types;
+pub mod inbound_email;
 pub mod indexer;
 pub mod instance_config;
 pub mod instance_ip_allowlist_oss;
@@ -102,6 +104,7 @@ pub mod item_digest;
 pub mod job_provenance;
 pub mod jobs;
 pub mod jwt;
+pub mod auth_rate_limit;
 pub mod login_rate_limit;
 pub mod request_origin;
 pub mod more_serde;
@@ -119,6 +122,7 @@ pub mod otel_oss;
 pub mod partition_ee;
 pub mod partition_oss;
 pub mod per_minute_counter;
+pub mod pg_params;
 #[cfg(feature = "private")]
 pub use partition_ee as partition;
 #[cfg(not(feature = "private"))]
@@ -136,11 +140,13 @@ pub mod queue_metrics;
 pub mod result_stream;
 pub mod roles;
 pub mod runnable_job_stats;
+pub mod runnable_access;
 pub mod runnable_ref;
 pub mod runnable_settings;
 pub mod runnables;
 pub mod schedule;
 pub mod schema;
+pub mod slack_binding;
 pub mod scopes;
 pub mod scripts;
 pub mod secret_backend;
@@ -163,6 +169,7 @@ pub mod tz;
 pub mod user_drafts;
 pub mod usernames;
 pub mod users;
+pub mod child_process;
 pub mod utils;
 pub mod variables;
 pub mod wac;
@@ -183,15 +190,36 @@ pub const DEFAULT_SERVICE_LOG_RETENTION_SECS: i64 = 60 * 60 * 24 * 14; // 2 week
 pub const DEFAULT_OTEL_TRACES_RETENTION_SECS: i64 = 60 * 60 * 24 * 7; // 1 week retention period for HTTP request spans
 pub const DEFAULT_AI_SHARED_ARTIFACT_RETENTION_SECS: i64 = 60 * 60 * 24 * 30;
 pub const WM_DEPLOYERS_GROUP: &str = "wm_deployers";
-/// Groups Windmill creates lazily (`ON CONFLICT DO NOTHING`) and grants permissions to before
-/// they exist; a member who created one first would inherit those grants.
+/// Its members, besides workspace admins, publish the DuckDB macro libraries every DuckDB job of
+/// the workspace loads.
+pub const WM_MACROS_GROUP: &str = "wm_macros";
+/// Cached results are stored as `cache` resources under `g/<RESULT_CACHE_GROUP>/`.
+pub const RESULT_CACHE_GROUP: &str = "results";
+/// Groups Windmill defines and grants permissions to, some created lazily (`ON CONFLICT DO
+/// NOTHING`), or whose `g/<name>/` namespace it writes into; a member who created one first would
+/// inherit those grants.
 pub const RESERVED_GROUP_NAMES: &[&str] = &[
+    WM_DEPLOYERS_GROUP,
+    WM_MACROS_GROUP,
+    RESULT_CACHE_GROUP,
     "error_handler",
     "success_handler",
     "variable_expiration_handler",
     "post_fork_script",
     "slack",
     "teams",
+];
+
+/// Folders Windmill creates or writes into by name (`f/slack_bot/bot_token`, the global Teams
+/// tokens, app themes, groups and custom components, the managed ducklake maintenance schedules).
+/// Their owners can write everything Windmill keeps there, so only an admin may create one.
+pub const RESERVED_FOLDER_NAMES: &[&str] = &[
+    "slack_bot",
+    "teams_bot",
+    "app_themes",
+    "app_groups",
+    "app_custom",
+    "ducklake_maintenance",
 ];
 
 /// A century. Every consumer has to survive `now - retention`, and the ceilings are much lower
@@ -310,6 +338,21 @@ pub fn canonical_base_url(input: &str) -> String {
 /// Checks if the user is allowed to preserve on_behalf_of values (admin or deployer).
 pub fn can_preserve_on_behalf_of(authed: &impl db::Authable) -> bool {
     authed.is_admin() || authed.groups().iter().any(|g| g == &WM_DEPLOYERS_GROUP)
+}
+
+/// Whether `authed` may publish, change or remove a DuckDB macro library: its macros and setup run
+/// in every DuckDB job of the workspace that calls one, as that job's identity.
+pub fn can_publish_macros(authed: &impl db::Authable) -> bool {
+    authed.is_admin() || authed.groups().iter().any(|g| g == WM_MACROS_GROUP)
+}
+
+/// The refusal for a caller who fails [`can_publish_macros`].
+pub fn macro_publish_refused(path: &str) -> error::Error {
+    error::Error::PermissionDenied(format!(
+        "{path} publishes DuckDB macros, which only workspace admins and members of the \
+         {WM_MACROS_GROUP} group can deploy, change or remove. A workspace admin can add you to \
+         {WM_MACROS_GROUP}."
+    ))
 }
 
 /// Checks if on-behalf-of preservation actually happened (the target user differs from the acting user).
@@ -550,7 +593,7 @@ lazy_static::lazy_static! {
     // the two must not share entries. See get_latest_script_hash_for_import_cached.
     pub static ref IMPORTED_SCRIPT_HASH_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
     pub static ref FLOW_VERSION_CACHE: Cache<(String, String), ExpiringLatestVersionId> = Cache::new(1000);
-    pub static ref DYNAMIC_INPUT_CACHE: Cache<String, Arc<jobs::DynamicInput>> = Cache::new(1000);
+    /// A deployed flow's dynamic-select code with the functions its schema declares.
     pub static ref DEPLOYED_SCRIPT_INFO_CACHE: Cache<(String, i64), ScriptHashInfo<ScriptRunnableSettingsHandle>> = Cache::new(1000);
     pub static ref FLOW_INFO_CACHE: Cache<(String, i64), FlowVersionInfo> = Cache::new(1000);
 
@@ -1368,6 +1411,46 @@ impl PgDatabase {
                         let mut retried = self.clone();
                         retried.password = Some(new_pwd);
                         return retried.connect_inner().await;
+                    }
+                } else if err_str.contains("password authentication failed for user") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed: restoring connects to the cluster's admin through this same path.
+                        match Box::pin(crate::datatable_roles::restore_datatable_login_password(
+                            db, user, password,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(restore_err) => tracing::warn!(
+                                "Could not restore the password of data table login '{user}': \
+                                 {restore_err}"
+                            ),
+                        }
+                    }
+                } else if err_str.contains("does not have CONNECT privilege") {
+                    if let (Some(db), Some(user), Some(password)) =
+                        (main_db, self.user.as_deref(), self.password.as_deref())
+                    {
+                        // Boxed for the same reason: converging connects to the cluster's admin.
+                        match Box::pin(crate::datatable_roles::reconverge_connect_for_login(
+                            db,
+                            user,
+                            password,
+                            &self.dbname,
+                        ))
+                        .await
+                        {
+                            Ok(true) => return self.connect_inner().await,
+                            Ok(false) => {}
+                            Err(converge_err) => tracing::warn!(
+                                "Could not refresh CONNECT grants on '{}' for data table login \
+                                 '{user}': {converge_err}",
+                                self.dbname
+                            ),
+                        }
                     }
                 }
                 Err(e)
@@ -2215,7 +2298,7 @@ pub(crate) async fn provision_extensions(
         .await
         .map_err(|e| err("Preparing", e))?;
     let foreign: Vec<String> = client
-        .query(
+        .query_typed(
             "SELECT DISTINCT pg_get_userbyid(o.owner)::text FROM (
                  SELECT relowner AS owner FROM pg_class UNION ALL
                  SELECT proowner FROM pg_proc UNION ALL
@@ -2251,7 +2334,7 @@ pub(crate) async fn provision_extensions(
     // Only a schema made here is handed over: one the database already has, `public` and
     // `pg_catalog` among them, keeps its owner.
     let existing: std::collections::BTreeSet<String> = client
-        .query("SELECT nspname::text FROM pg_namespace", &[])
+        .query_typed("SELECT nspname::text FROM pg_namespace", &[])
         .await
         .map_err(|e| err("Checking", e))?
         .iter()
@@ -2284,11 +2367,11 @@ pub(crate) async fn provision_extensions(
     let wrappers: Vec<&String> = extensions.iter().flat_map(|e| &e.wrappers).collect();
     if !wrappers.is_empty() {
         let lacking: Vec<String> = client
-            .query(
+            .query_typed(
                 "SELECT fdwname::text FROM pg_foreign_data_wrapper
                  WHERE fdwname = ANY($1)
                    AND NOT has_foreign_data_wrapper_privilege('custom_instance_user', oid, 'USAGE')",
-                &[&wrappers],
+                &[typed(&wrappers)],
             )
             .await
             .map_err(|e| err("Checking", e))?
@@ -2314,12 +2397,12 @@ pub(crate) async fn provision_extensions(
             continue;
         };
         let statement: Option<String> = client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT format('COMMENT ON SCHEMA %I IS %L', $1::text, $2::text)
                  FROM pg_namespace
                  WHERE nspname = $1::text
                    AND obj_description(oid, 'pg_namespace') IS DISTINCT FROM $2::text",
-                &[&extension.schema, comment],
+                &[typed(&extension.schema), typed(comment)],
             )
             .await
             .map_err(|e| err("Checking", e))?
@@ -2958,7 +3041,11 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                     let mut conn = db2.acquire().await?;
                     get_latest_deployed_script_hash(&mut *conn, script_path, w_id).await?
                 };
-                let hash = utils::not_found_if_none(latest.hash, "script", script_path)?;
+                let Some(hash) = latest.hash else {
+                    return Err(
+                        no_runnable_version_error(db.as_ref(), &db2, w_id, script_path).await,
+                    );
+                };
                 if use_cache {
                     let ttl = if latest.pending_lock {
                         LATEST_VERSION_ID_PENDING_LOCK_CACHE_TTL
@@ -2980,7 +3067,7 @@ pub fn get_latest_deployed_hash_for_path<'e>(
         if let Some(db) = db {
             let authed = db.authed;
             let (cached, authed_hash) =
-                HASH_PERMS_CACHE.check_perms_in_cache(authed, ScriptHash(hash));
+                HASH_PERMS_CACHE.check_perms_in_cache(authed, CachedPermsItem(w_id, hash));
             if !cached {
                 let mut conn = db.acquire().await?;
                 let visible = sqlx::query_scalar!(
@@ -2994,12 +3081,80 @@ pub fn get_latest_deployed_hash_for_path<'e>(
                 if !visible {
                     return Err(Error::NotAuthorized(format!("You are not authorized to access this script: {script_path} (but it exists). Your permissions are: {:?}", authed)));
                 }
-                HASH_PERMS_CACHE.insert(authed_hash, ScriptHash(hash));
+                HASH_PERMS_CACHE.insert(authed_hash, CachedPermsItem(w_id, hash));
             }
         }
 
         get_script_info_for_hash(None, &db2, w_id, hash).await
     }
+}
+
+/// Why `script_path` has no version to run. A path whose newest version failed to lock, or is
+/// still waiting on its dependency job, says so: a bare not found hides the lock error, the only
+/// place a dependency job's failure (a worker that cannot install, or cannot jail the install)
+/// is recorded. The lock error is the script's own content, given only to a caller whose RLS
+/// view, `db`, shows the script. That the path exists is not hidden: a caller who cannot see a
+/// runnable version is told so too, by `get_latest_deployed_hash_for_path`.
+async fn no_runnable_version_error(
+    db: Option<&UserDbWithAuthed<'_, AuthedRef<'_>>>,
+    db2: &DB,
+    w_id: &str,
+    script_path: &str,
+) -> Error {
+    let newest = newest_lock_error(db2, w_id, script_path).await;
+    let visible_logs = match (&newest, db) {
+        (Ok(Some(Some(_))), Some(db)) => match db.acquire().await {
+            Ok(mut conn) => newest_lock_error(&mut *conn, w_id, script_path)
+                .await
+                .ok()
+                .flatten()
+                .flatten(),
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    match (newest, visible_logs) {
+        (Ok(Some(Some(_))), Some(logs)) => {
+            const MAX: usize = 2000;
+            let logs = logs.trim();
+            let mut start = logs.len().saturating_sub(MAX);
+            while !logs.is_char_boundary(start) {
+                start += 1;
+            }
+            let ellipsis = if start > 0 { "...\n" } else { "" };
+            Error::NotFound(format!(
+                "script {script_path} has no deployed version: the dependency job of its latest \
+                 version failed:\n{ellipsis}{}",
+                &logs[start..]
+            ))
+        }
+        (Ok(Some(Some(_))), None) => Error::NotFound(format!(
+            "script {script_path} has no deployed version: the dependency job of its latest \
+             version failed, see the lock error on the script's page"
+        )),
+        (Ok(Some(None)), _) => Error::NotFound(format!(
+            "script {script_path} has no deployed version yet: the dependency job of its latest \
+             version has not completed"
+        )),
+        _ => Error::NotFound(format!("script not found at name {script_path}")),
+    }
+}
+
+/// The lock error of the newest version of `script_path`, `None` inside when it has none.
+async fn newest_lock_error<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+    w_id: &str,
+    script_path: &str,
+) -> std::result::Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT lock_error_logs FROM script
+            WHERE path = $1 AND workspace_id = $2 AND deleted = false
+            ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(script_path)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn get_latest_script_hash<'e, E: sqlx::PgExecutor<'e>>(
@@ -3209,7 +3364,8 @@ pub async fn get_script_info_for_hash<'e, E: sqlx::PgExecutor<'e>>(
     match DEPLOYED_SCRIPT_INFO_CACHE.get(&key).filter(|_| use_cache) {
         Some(info)
             if db_authed.as_ref().is_none_or(|x| {
-                let r = HASH_PERMS_CACHE.check_perms_in_cache(x.authed, scripts::ScriptHash(hash));
+                let r =
+                    HASH_PERMS_CACHE.check_perms_in_cache(x.authed, CachedPermsItem(w_id, hash));
                 computed_hash = Some(r.1);
                 return r.0;
             }) =>
@@ -3225,7 +3381,7 @@ pub async fn get_script_info_for_hash<'e, E: sqlx::PgExecutor<'e>>(
                 if hash_info.is_some() {
                     HASH_PERMS_CACHE.insert(
                         computed_hash.unwrap_or_else(|| PermsCache::compute_hash(db_authed.authed)),
-                        ScriptHash(hash),
+                        CachedPermsItem(w_id, hash),
                     );
                 }
                 hash_info
@@ -3310,13 +3466,50 @@ impl FlowVersionInfo {
     }
 }
 
-struct CachedFlowPath(String);
+/// Item key of a [`PermsCache`] entry: the checked item and the workspace it was read in. The
+/// caller half of the key carries no workspace, and the same path or script hash exists in
+/// several workspaces (forks copy scripts with their hash), so the item half must.
+pub struct CachedPermsItem<'a, T: Hash>(pub &'a str, pub T);
 
-impl Into<u64> for CachedFlowPath {
+impl<'a, T: Hash> Into<u64> for CachedPermsItem<'a, T> {
     fn into(self) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.0.hash(&mut hasher);
+        self.1.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+#[cfg(test)]
+mod perms_cache_item_tests {
+    use super::CachedPermsItem;
+    use crate::{auth::PermsCache, db::AuthedRef};
+
+    #[test]
+    fn perms_cache_entry_answers_only_in_its_workspace() {
+        let (groups, folders, scopes, prefix) = (vec![], vec![], None, None);
+        let authed = AuthedRef {
+            email: "a@b.c",
+            username: "u",
+            is_admin: &false,
+            is_operator: &false,
+            groups: &groups,
+            folders: &folders,
+            scopes: &scopes,
+            token_prefix: &prefix,
+            capabilities: None,
+        };
+        let cache = PermsCache::new();
+        let in_cache = |w_id, path| {
+            cache
+                .check_perms_in_cache(&authed, CachedPermsItem(w_id, path))
+                .0
+        };
+        let (_, caller) = cache.check_perms_in_cache(&authed, CachedPermsItem("w1", "f/a/x"));
+        cache.insert(caller, CachedPermsItem("w1", "f/a/x"));
+
+        assert!(in_cache("w1", "f/a/x"));
+        assert!(!in_cache("w2", "f/a/x"));
     }
 }
 pub fn get_latest_flow_version_id_for_path<
@@ -3348,7 +3541,7 @@ where
                 if cached_version.expires_at > std::time::Instant::now()
                     && db_authed.as_ref().is_none_or(|x| {
                         let r = FLOW_PERMS_CACHE
-                            .check_perms_in_cache(x.authed, CachedFlowPath(path.to_string()));
+                            .check_perms_in_cache(x.authed, CachedPermsItem(w_id, path));
                         computed_hash = Some(r.1);
                         return r.0;
                     }) =>
@@ -3365,7 +3558,7 @@ where
                         FLOW_PERMS_CACHE.insert(
                             computed_hash
                                 .unwrap_or_else(|| PermsCache::compute_hash(db_authed.authed)),
-                            CachedFlowPath(path.to_string()),
+                            CachedPermsItem(w_id, path),
                         );
                     } else {
                         drop(conn);
@@ -3518,6 +3711,25 @@ pub async fn get_flow_path_for_version_authed(
     Err(Error::NotFound(format!(
         "flow_version not found at id {version}"
     )))
+}
+
+/// [`get_flow_version_info_from_version`] for running `version` itself. The flow's `on_behalf_of`
+/// was set by whoever deployed its latest version, so only that version runs as it.
+/// Reads with `db` unrestricted: callers must first check the caller can run `path`
+/// (as [`get_flow_path_for_version_authed`] and the token's scopes do).
+pub async fn get_flow_version_info_for_run_by_version(
+    db: &DB,
+    version: i64,
+    w_id: &str,
+    path: &str,
+) -> error::Result<FlowVersionInfo> {
+    let mut info = get_flow_version_info_from_version(db, version, w_id, path).await?;
+    if info.on_behalf_of.is_some()
+        && get_latest_flow_version_for_path(db, w_id, path).await? != Some(version)
+    {
+        info.on_behalf_of = None;
+    }
+    Ok(info)
 }
 
 pub async fn get_latest_flow_version_info_for_path<'e>(

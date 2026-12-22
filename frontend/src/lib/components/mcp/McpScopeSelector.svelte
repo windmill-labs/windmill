@@ -20,9 +20,21 @@
 		/** Paths every member of a role shares: no favorites, which are each member's own, and no
 		 *  hub scripts, which are no path. */
 		pathsOnly?: boolean
+		/** Hide the "All scripts/flows" tab (curated MCP servers expose specific folders/runnables;
+		 *  wildcards like `*` still work in Custom). */
+		hideAll?: boolean
+		/** Heading above the scope mode selector. Defaults to "Scope". */
+		label?: string
 	}
 
-	let { workspaceId, scope = $bindable(), initialScope, pathsOnly = false }: Props = $props()
+	let {
+		workspaceId,
+		scope = $bindable(),
+		initialScope,
+		pathsOnly = false,
+		hideAll = false,
+		label = 'Scope'
+	}: Props = $props()
 
 	// Mirrors ITEMS_FETCH_MAX_LIMIT in backend/windmill-api/src/mcp/utils.rs: the
 	// server exposes at most this many scripts and this many flows (per type) as
@@ -33,7 +45,11 @@
 	const parsedInitial = parseInitialScope(initialScope)
 
 	let selectedMode = $state<'favorites' | 'all' | 'folder' | 'custom'>(
-		pathsOnly && parsedInitial.mode === 'favorites' ? 'folder' : parsedInitial.mode
+		pathsOnly && parsedInitial.mode === 'favorites'
+			? 'folder'
+			: hideAll && parsedInitial.mode === 'all'
+				? 'custom'
+				: parsedInitial.mode
 	)
 	let selectedFolders = $state<string[]>(parsedInitial.folders)
 	let allFolders = $state<string[]>([])
@@ -124,7 +140,9 @@
 		const isWildcard = (patterns?: string[]) => patterns?.length === 1 && patterns[0] === '*'
 
 		if (isWildcard(byKind.scripts) && isWildcard(byKind.flows)) {
-			return { ...empty, mode: 'all', hubApps }
+			return hideAll
+				? { ...empty, mode: 'custom', scriptPatterns: '*', flowPatterns: '*', hubApps }
+				: { ...empty, mode: 'all', hubApps }
 		}
 
 		if (mode !== 'favorites' && mode !== 'all' && sameFolders && !namesEndpoints) {
@@ -476,7 +494,9 @@
 
 <div class="flex flex-col gap-4">
 	<div>
-		<span class="block mb-1 text-emphasis text-xs font-semibold">Scope</span>
+		{#if label}
+			<span class="block mb-1 text-emphasis text-xs font-semibold">{label}</span>
+		{/if}
 		<ToggleButtonGroup bind:selected={selectedMode} allowEmpty={false}>
 			{#snippet children({ item })}
 				{#if !pathsOnly}
@@ -487,17 +507,23 @@
 						tooltip="Make only your favorite scripts and flows available as tools"
 					/>
 				{/if}
-				<ToggleButton
-					{item}
-					value="all"
-					label="All scripts/flows"
-					tooltip="Make all your scripts and flows available as tools"
-				/>
+				{#if !hideAll}
+					<ToggleButton
+						{item}
+						value="all"
+						label="All scripts/flows"
+						tooltip={pathsOnly
+							? 'Expose every script and flow in this workspace that the connecting user has permission to run'
+							: 'Make all your scripts and flows available as tools'}
+					/>
+				{/if}
 				<ToggleButton
 					{item}
 					value="folder"
 					label="Folders"
-					tooltip="Make all scripts and flows in the selected folders available as tools"
+					tooltip={pathsOnly
+						? 'Expose scripts and flows in the selected folders that the connecting user has permission to run'
+						: 'Make all scripts and flows in the selected folders available as tools'}
 				/>
 				<ToggleButton
 					{item}

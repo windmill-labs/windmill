@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::parser::{IdentRef, Symbol};
 
@@ -14,16 +14,32 @@ impl Db {
         std::fs::create_dir_all(cache_dir)
             .with_context(|| format!("creating cache dir: {}", cache_dir.display()))?;
         let db_path = cache_dir.join("index.db");
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .with_context(|| format!("opening db: {}", db_path.display()))?;
+        // Another process may be opening or writing the same cache.
+        conn.busy_timeout(Duration::from_secs(5))?;
 
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS files (
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        // Take the write lock before reading the version, so two processes
+        // cannot both decide to migrate and drop each other's tables.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if version < 1 {
+            // A files table from before the nanosecond mtime keeps its
+            // mtime_secs column (CREATE TABLE IF NOT EXISTS leaves it alone),
+            // so the new insert would fail; drop the cache and rebuild it.
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS refs;
+                 DROP TABLE IF EXISTS symbols;
+                 DROP TABLE IF EXISTS files;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS files (
                  id INTEGER PRIMARY KEY,
                  path TEXT NOT NULL UNIQUE,
-                 mtime_secs INTEGER NOT NULL
+                 mtime_nanos INTEGER NOT NULL,
+                 size INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS symbols (
                  id INTEGER PRIMARY KEY,
@@ -46,8 +62,10 @@ impl Db {
              CREATE INDEX IF NOT EXISTS idx_symbols_kind ON symbols(kind);
              CREATE INDEX IF NOT EXISTS idx_files_path ON files(path);
              CREATE INDEX IF NOT EXISTS idx_refs_name ON refs(name);
-             CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);",
+             CREATE INDEX IF NOT EXISTS idx_refs_file ON refs(file_id);
+             PRAGMA user_version = 1;",
         )?;
+        tx.commit()?;
 
         Ok(Self { conn })
     }
@@ -65,7 +83,8 @@ impl Db {
     pub fn upsert_file(
         &self,
         path: &str,
-        mtime_secs: i64,
+        mtime_nanos: i64,
+        size: i64,
         symbols: &[Symbol],
         refs: &[IdentRef],
     ) -> Result<()> {
@@ -83,8 +102,8 @@ impl Db {
 
         // Insert new file
         self.conn.execute(
-            "INSERT INTO files (path, mtime_secs) VALUES (?1, ?2)",
-            params![path, mtime_secs],
+            "INSERT INTO files (path, mtime_nanos, size) VALUES (?1, ?2, ?3)",
+            params![path, mtime_nanos, size],
         )?;
         let file_id = self.conn.last_insert_rowid();
 
@@ -129,12 +148,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn all_indexed_paths(&self) -> Result<Vec<(String, i64)>> {
+    pub fn all_indexed_paths(&self) -> Result<Vec<(String, i64, i64)>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT path, mtime_secs FROM files")?;
+            .prepare("SELECT path, mtime_nanos, size FROM files")?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -390,13 +409,14 @@ pub struct SearchResult {
     pub path: String,
 }
 
-pub fn mtime_secs(path: &Path) -> Result<i64> {
+pub fn file_stamp(path: &Path) -> Result<(i64, i64)> {
     let meta = std::fs::metadata(path)?;
     let mtime = meta
         .modified()?
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
-    Ok(mtime.as_secs() as i64)
+    // The size catches an edit within one mtime tick.
+    Ok((mtime.as_nanos() as i64, meta.len() as i64))
 }
 
 pub fn cache_dir_for(root: &Path) -> PathBuf {

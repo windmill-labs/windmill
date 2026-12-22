@@ -1,4 +1,4 @@
-//! The AI session's GLOBAL toolset, run on the server for both of its callers: the
+//! The AI session's toolset, run on the server for both of its callers: the
 //! in-app chat (`POST /w/{workspace}/ai_session_tools/{name}`) and the Windmill MCP
 //! server (`/api/mcp`, tokens with `mcp:all`).
 //!
@@ -63,15 +63,17 @@ mod apps;
 mod data;
 mod deploy;
 mod flows;
+mod forks;
 mod guidance;
 mod images;
 #[cfg(feature = "mcp")]
 mod instructions;
 mod items;
 mod misc;
-mod runs;
+pub(crate) mod runs;
 mod secrets;
 mod settings;
+mod storage;
 mod views;
 mod workspace;
 
@@ -158,6 +160,7 @@ const DESTRUCTIVE: &[&str] = &[
     "test_run_app_runnable",
     "test_run_code",
     "cancel_job",
+    "approve_run",
     "exec_datatable_sql",
     "create_datatable_migration",
     "run_datatable_migrations",
@@ -166,18 +169,23 @@ const DESTRUCTIVE: &[&str] = &[
     "rebase_draft",
     "delete_app_file",
     "delete_app_runnable",
+    "set_app_access",
+    "delete_s3_file",
+    "move_s3_file",
 ];
 
 /// Tools that reach a system outside Windmill on the workspace's behalf: running code can
-/// reach any system the workspace can, and `get_db_schema` connects to a resource's
-/// database, and `search_npm_packages` queries the npm registry, which Windmill does not
-/// control. Reading Windmill's own hub and docs does not count.
+/// reach any system the workspace can, `get_db_schema` connects to a resource's database,
+/// the storage tools reach the workspace's object storage bucket, and `search_npm_packages`
+/// queries the npm registry, which Windmill does not control. Reading Windmill's own hub
+/// and docs does not count.
 #[cfg(any(test, feature = "mcp"))]
 const OPEN_WORLD: &[&str] = &[
     "search_npm_packages",
     "run_script",
     "run_flow",
     "run_agent",
+    "approve_run",
     "test_run_script",
     "test_run_flow",
     "test_run_agent",
@@ -185,14 +193,20 @@ const OPEN_WORLD: &[&str] = &[
     "test_run_app_runnable",
     "test_run_code",
     "get_db_schema",
+    "list_s3_files",
+    "read_s3_file",
+    "query_s3_table",
+    "delete_s3_file",
+    "move_s3_file",
 ];
 
 /// Tools the session counts as reads that still start a job. A read-only token runs
 /// nothing on the tools server, so it runs nothing here either.
 const RUNS_A_JOB: &[&str] = &["get_db_schema"];
 
-/// Tools that run a deployed script, flow or agent, the one write a read-and-run token keeps.
-const RUNS_DEPLOYED: &[&str] = &["run_script", "run_flow", "run_agent"];
+/// Tools that run a deployed script, flow or agent, or resume one waiting on an approval: the
+/// writes a read-and-run token keeps.
+const RUNS_DEPLOYED: &[&str] = &["run_script", "run_flow", "run_agent", "approve_run"];
 
 fn allowed(def: &ToolDef, access: SessionAccess) -> bool {
     let read = def.read_only && !RUNS_A_JOB.contains(&def.name.as_str());
@@ -219,7 +233,9 @@ macro_rules! groups {
         }
     };
 }
-groups!(guidance, workspace, items, misc, flows, apps, runs, deploy, data, settings, secrets);
+groups!(
+    guidance, workspace, items, misc, flows, apps, runs, deploy, data, settings, secrets, storage
+);
 
 /// A tool as a client lists it.
 #[cfg(feature = "mcp")]
@@ -268,6 +284,7 @@ pub(crate) struct ToolImage {
 /// The caller, and the API reached as them.
 pub(crate) struct Ctx<'a> {
     pub auth: &'a ApiAuthed,
+    pub db: &'a windmill_common::DB,
     pub w_id: &'a str,
     pub base_internal_url: &'a str,
     pub access: SessionAccess,
@@ -291,12 +308,14 @@ pub(crate) struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     pub(crate) fn new(
         auth: &'a ApiAuthed,
+        db: &'a windmill_common::DB,
         w_id: &'a str,
         base_internal_url: &'a str,
         access: SessionAccess,
     ) -> Self {
         Ctx {
             auth,
+            db,
             w_id,
             base_internal_url,
             access,
@@ -639,9 +658,14 @@ fn guarded_url(
         .strip_prefix("/w/")
         .and_then(|rest| rest.strip_prefix(w_id))
         .is_some_and(|rest| rest.starts_with('/'));
+    // `delete_fork` deletes the workspace it is called in, and no other.
+    let deletes_this_workspace =
+        method == "DELETE" && route == format!("/workspaces/delete/{w_id}");
     if path.contains('#')
         || !is_plain_workspace_id(w_id)
-        || !(in_workspace || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
+        || !(in_workspace
+            || deletes_this_workspace
+            || INSTANCE_ROUTES.iter().any(|r| route.starts_with(r)))
     {
         return Err(refused());
     }
@@ -653,9 +677,15 @@ fn guarded_url(
     }
     // Runs of deployed items by path only: the preview routes take code, so they are writes.
     // A run also stores its secret arguments as expiring variables; the write tools that
-    // could create other variables are not offered to a read-and-run token.
+    // could create other variables are not offered to a read-and-run token. Answering an
+    // approval resumes a run already started.
     let run_writes = method == "POST"
-        && ["jobs/run/p/", "jobs/run/f/", "jobs/run/agent/"]
+        && [
+            "jobs/run/p/",
+            "jobs/run/f/",
+            "jobs/run/agent/",
+            "jobs_u/flow/resume_suspended/",
+        ]
             .iter()
             .any(|run| route.starts_with(&format!("/w/{w_id}/{run}")))
         || method == "POST" && route == format!("/w/{w_id}/variables/create");
@@ -690,6 +720,19 @@ pub(super) fn pretty(value: &Value) -> String {
 /// Percent-encode one query-string value.
 pub(super) fn enc(value: &str) -> String {
     urlencoding::encode(value).into_owned()
+}
+
+/// `path?k=v&...` over the parameters that are set.
+pub(super) fn with_query(path: String, params: &[(&str, Option<&str>)]) -> String {
+    let query: Vec<String> = params
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(v))))
+        .collect();
+    if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{}", query.join("&"))
+    }
 }
 
 pub(super) fn bool_arg(args: &Value, name: &str) -> bool {
@@ -861,6 +904,10 @@ pub(crate) use views::{
     allowed as view_allowed, definitions as view_definitions, APP_ONLY, LOAD_FILE,
 };
 
+/// The tools that create and delete a fork, which only MCP clients are offered.
+#[cfg(feature = "mcp")]
+pub(crate) use forks::{definitions as fork_definitions, TOOLS as FORK_TOOLS};
+
 pub(crate) async fn call_session_tool(
     ctx: &Ctx<'_>,
     name: &str,
@@ -868,6 +915,9 @@ pub(crate) async fn call_session_tool(
 ) -> Result<ToolOutcome, CallRefused> {
     if ctx.surface == Surface::Mcp && views::TOOLS.contains(&name) {
         return Ok(outcome(views::call(ctx, name, &args).await));
+    }
+    if ctx.surface == Surface::Mcp && forks::TOOLS.contains(&name) {
+        return Ok(outcome(forks::call(ctx, name, &args).await));
     }
     let result = call_generated_tool(ctx, name, &args).await?;
     Ok(outcome(result))
@@ -941,11 +991,23 @@ mod tests {
         assert!(url("POST", "/w/ws/jobs/run/p/u/a/b", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/jobs/run/f/u/a/b", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/jobs/run/agent/u/a/b", ReadAndRun).is_ok());
+        assert!(url("POST", "/w/ws/jobs_u/flow/resume_suspended/0191", ReadAndRun).is_ok());
+        assert!(url("POST", "/w/ws/jobs_u/flow/resume_suspended/0191", ReadOnly).is_err());
         assert!(url("POST", "/w/ws/jobs/run/preview", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/drafts/update", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/variables/create", ReadAndRun).is_ok());
         assert!(url("POST", "/w/ws/variables/update/u/a/b", ReadAndRun).is_err());
         assert!(url("POST", "/w/ws/variables/create", ReadOnly).is_err());
+        // The one route outside the workspace that deletes: this workspace, by a full session.
+        assert!(url(
+            "DELETE",
+            "/workspaces/delete/ws?only_delete_forks=true",
+            Full
+        )
+        .is_ok());
+        assert!(url("DELETE", "/workspaces/delete/other", Full).is_err());
+        assert!(url("POST", "/workspaces/delete/ws", Full).is_err());
+        assert!(url("DELETE", "/workspaces/delete/ws", ReadAndRun).is_err());
     }
 
     #[test]
@@ -970,7 +1032,7 @@ mod tests {
                 "`{name}` is not a session tool any more"
             );
         }
-        for name in views::TOOLS {
+        for name in views::TOOLS.iter().chain(forks::TOOLS) {
             assert!(
                 !TOOL_DEFS.iter().any(|def| def.name == *name),
                 "`{name}` is generated too"

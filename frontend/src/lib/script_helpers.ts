@@ -149,7 +149,7 @@ export async function main(
 }
 `
 
-const BUN_INIT_BLOCK = `// there are multiple modes to add as header: //nobundling //native //npm //nodejs
+const BUN_INIT_BLOCK = `// there are multiple modes to add as header: //nobundling //native //npm //nodejs //dev //prod //aot
 // https://www.windmill.dev/docs/getting_started/scripts_quickstart/typescript#modes
 
 // import { toWords } from "number-to-words@1"
@@ -773,6 +773,8 @@ type TriggerEvent =
       partition: number;
       offset: number;
       group_id: string;
+      key?: string;
+      headers?: Record<string, string[]>;
     }
   | {
       kind: "nats";
@@ -949,6 +951,8 @@ class KafkaEvent(TypedDict):
     partition: int
     offset: int
     group_id: str
+    key: Optional[str]
+    headers: Optional[dict[str, list[str]]]
 
 
 class NatsEvent(TypedDict):
@@ -1110,7 +1114,8 @@ export const PHP_PREPROCESSOR_MODULE_CODE = `function preprocessor(object $event
     //
     // Kafka event:
     // ['kind' => 'kafka', 'trigger_path' => '...', 'payload' => '...', 'brokers' => [...], 'topic' => '...',
-    //  'partition' => 0, 'offset' => 0, 'group_id' => '...']
+    //  'partition' => 0, 'offset' => 0, 'group_id' => '...', 'key' => '...',
+    //  'headers' => [...]]
     //
     // NATS event:
     // ['kind' => 'nats', 'trigger_path' => '...', 'payload' => '...', 'servers' => [...], 'subject' => '...',

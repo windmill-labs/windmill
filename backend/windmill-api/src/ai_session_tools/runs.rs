@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use windmill_common::flows::normalize_agent_ref;
 
 use super::chat::{Effect, RunPhase};
 use super::images::{
-    decode_inline_image, image_from_bytes, not_image, read_slot, too_large, unreadable, Attachment,
-    Fit, ReadSlot, Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS, MODEL_FIT,
+    decode_inline_image, not_image, read_slot, too_large, unreadable, Attachment, Fit, ReadSlot,
+    Unattached, MAX_IMAGE_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_CHARS, MODEL_FIT,
 };
+use super::storage::{has_image_extension, read_s3_image};
 use super::workspace::{
     api_message, get_draft, infer_script_schema, load_flow, load_script_to_run, path_enc,
 };
@@ -28,6 +30,8 @@ pub(super) const TOOLS: &[&str] = &[
     "list_runs",
     "get_run",
     "cancel_job",
+    "list_pending_approvals",
+    "approve_run",
 ];
 
 pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult {
@@ -43,6 +47,8 @@ pub(super) async fn call(ctx: &Ctx<'_>, name: &str, args: &Value) -> ToolResult 
         "list_runs" => list_runs(ctx, args).await,
         "get_run" => get_run(ctx, args).await,
         "cancel_job" => cancel_job(ctx, args).await,
+        "list_pending_approvals" => list_pending_approvals(ctx, args).await,
+        "approve_run" => approve_run(ctx, args).await,
         _ => unreachable!("{name} is not a runs tool"),
     }
 }
@@ -602,6 +608,7 @@ fn has_properties(schema: Option<&Value>) -> bool {
 /// declares fields and speaks for the entrypoint about to run, else inferred from the
 /// code. `None` when this build has no parser for the language.
 fn schema_for_test_run(
+    w_id: &str,
     language: &str,
     content: &str,
     stored: Option<Value>,
@@ -610,7 +617,7 @@ fn schema_for_test_run(
     if entrypoint.is_none() && has_properties(stored.as_ref()) {
         return stored;
     }
-    infer_script_schema(language, content, None, entrypoint)
+    infer_script_schema(w_id, language, content, None, entrypoint)
 }
 
 async fn conclude(
@@ -980,6 +987,7 @@ async fn test_run_script(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
         async |mut resolved: Resolved| {
             let (code, lang) = (resolved.code.clone(), resolved.lang.clone());
             resolved.schema = schema_for_test_run(
+                ctx.w_id,
                 &lang.unwrap_or_default(),
                 &code.unwrap_or_default(),
                 resolved.schema,
@@ -1023,7 +1031,7 @@ async fn test_run_code(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 resolved.code.clone().unwrap_or_default(),
                 resolved.lang.clone().unwrap_or_default(),
             );
-            let schema = infer_script_schema(&lang, &code, None, None);
+            let schema = infer_script_schema(ctx.w_id, &lang, &code, None, None);
             let prepared =
                 match prepare_args(ctx, "code", proposed_args(args), schema.as_ref(), "code").await
                 {
@@ -1553,11 +1561,6 @@ fn agent_test_transforms(
     out
 }
 
-fn normalize_agent_ref(agent: &str) -> &str {
-    let agent = agent.strip_prefix("$res:").unwrap_or(agent);
-    agent.strip_prefix("res://").unwrap_or(agent)
-}
-
 fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {
     let value = &module["value"];
     if value["type"] != "aiagent" {
@@ -1574,46 +1577,73 @@ fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {
     }
 }
 
+/// Inline the drafts of the linked agents in `module` and its tools. A draft's own tools are left
+/// as they are: two drafts linking each other would otherwise expand without end. The flow editor's
+/// `inlineAgentDrafts` swaps only the links the flow itself has, too.
 fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
-    let value = &mut module["value"];
-    if value["type"] != "aiagent" {
+    if inline_one_agent_draft(module, drafts) {
         return;
     }
-    let draft = value["agent"]
-        .as_str()
-        .and_then(|agent| drafts.get(normalize_agent_ref(agent)));
-    if let (Some(draft), Some(map)) = (draft, value.as_object_mut()) {
-        map.shift_remove("agent");
-        let mut transforms = Map::new();
-        for (key, arg) in draft.as_object().into_iter().flatten() {
-            if key != "tools" && !AGENT_HISTORY_KEYS.contains(&key.as_str()) {
-                transforms.insert(key.clone(), json!({ "type": "static", "value": arg }));
-            }
-        }
-        for key in AGENT_FLOW_LOCAL_KEYS.into_iter().chain(AGENT_OVERRIDE_KEYS) {
-            if let Some(own) = map
-                .get("input_transforms")
-                .and_then(|t| t.get(key))
-                .filter(|t| truthy(Some(t)))
-            {
-                transforms.insert(key.to_string(), own.clone());
-            }
-        }
-        map.insert(
-            "tools".into(),
-            draft
-                .get("tools")
-                .filter(|t| !t.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        );
-        map.insert("input_transforms".into(), Value::Object(transforms));
-    }
-    if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+    if let Some(tools) = module["value"]
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+    {
         for tool in tools {
             inline_agent_draft(tool, drafts);
         }
     }
+}
+
+/// Replace `module`, when it links an agent that has a draft, with the step the draft would run
+/// as. Returns whether it did.
+pub(crate) fn inline_one_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) -> bool {
+    let value = &mut module["value"];
+    if value["type"] != "aiagent" {
+        return false;
+    }
+    let draft = value["agent"]
+        .as_str()
+        .and_then(|agent| drafts.get(normalize_agent_ref(agent)));
+    let (Some(draft), Some(map)) = (draft, value.as_object_mut()) else {
+        return false;
+    };
+    map.shift_remove("agent");
+    let mut transforms = Map::new();
+    for (key, arg) in draft.as_object().into_iter().flatten() {
+        if key != "tools" && !AGENT_HISTORY_KEYS.contains(&key.as_str()) {
+            transforms.insert(key.clone(), json!({ "type": "static", "value": arg }));
+        }
+    }
+    // A per-user MCP server reaches the step in an input of its own, as in `inlineAgentDraft`.
+    let mcp_inputs: Vec<&str> = draft["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["value"]["input"].as_str())
+        .collect();
+    for key in AGENT_FLOW_LOCAL_KEYS
+        .into_iter()
+        .chain(AGENT_OVERRIDE_KEYS)
+        .chain(mcp_inputs)
+    {
+        if let Some(own) = map
+            .get("input_transforms")
+            .and_then(|t| t.get(key))
+            .filter(|t| truthy(Some(t)))
+        {
+            transforms.insert(key.to_string(), own.clone());
+        }
+    }
+    map.insert(
+        "tools".into(),
+        draft
+            .get("tools")
+            .filter(|t| !t.is_null())
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    );
+    map.insert("input_transforms".into(), Value::Object(transforms));
+    true
 }
 
 /// Replace every linked agent that has an unsaved draft with the draft's own
@@ -1626,7 +1656,12 @@ async fn with_agent_drafts(ctx: &Ctx<'_>, module: &mut Value) -> Result<(), Stri
         let route = ctx.ws(&format!("resources/get/{}?get_draft=true", path_enc(&path)));
         match ctx.get(&route).await {
             Ok(resource) => {
-                if let Some(draft) = resource.get("draft").filter(|d| !d.is_null()) {
+                // Only an agent's draft may stand in: a link can name any resource, and a draft of
+                // a database resource would inline its credentials into the run.
+                let draft = resource.get("draft").filter(|d| !d.is_null()).filter(|d| {
+                    d.get("resource_type").unwrap_or(&resource["resource_type"]) == "ai_agent"
+                });
+                if let Some(draft) = draft {
                     drafts.insert(
                         path,
                         draft.get("args").cloned().unwrap_or_else(|| json!({})),
@@ -1805,6 +1840,7 @@ async fn test_run_step(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
                 "rawscript" | "script" => {
                     let (code, lang) = (resolved.code.clone(), resolved.lang.clone());
                     resolved.schema = schema_for_test_run(
+                        ctx.w_id,
                         &lang.unwrap_or_default(),
                         &code.unwrap_or_default(),
                         resolved.schema.filter(|_| value["type"] == "script"),
@@ -1942,6 +1978,146 @@ async fn cancel_job(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             ),
         },
     )
+}
+
+async fn list_pending_approvals(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let listed = ctx.get(&ctx.ws("jobs/approvals/waiting?all=true")).await?;
+    let path = opt_str_arg(args, "path");
+    let approvals: Vec<Value> = listed["approvals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| path.is_none_or(|p| a["flow_path"].as_str() == Some(p)))
+        .cloned()
+        .collect();
+    let total = listed["total"].as_u64().unwrap_or(approvals.len() as u64);
+    let mut out = json!({ "approvals": approvals });
+    // The server returns the most recent of what it lists; a path filter applies to those only.
+    if total > listed["approvals"].as_array().map_or(0, |a| a.len() as u64) {
+        out["note"] = format!(
+            "Only the {} most recent of {total} waiting approvals were read.",
+            listed["approvals"].as_array().map_or(0, Vec::len)
+        )
+        .into();
+    }
+    Ok(pretty(&out))
+}
+
+/// An approval step's form as the approval page reads it: a flow step's `resume_form` nests the
+/// schema under `schema`, and a workflow as code may give the field map alone, with no
+/// `properties`, which would otherwise read as a step without a form.
+fn approval_form(form_schema: &Value) -> Value {
+    let raw = form_schema.get("schema").unwrap_or(form_schema);
+    match raw.as_object() {
+        Some(fields) if !fields.is_empty() && !fields.contains_key("properties") => json!({
+            "properties": raw,
+            "order": fields.keys().collect::<Vec<_>>(),
+        }),
+        _ => raw.clone(),
+    }
+}
+
+async fn approve_run(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
+    let id = str_arg(args, "id")?;
+    let approved = args
+        .get("approved")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let given_payload = match args.get("payload") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m.clone()),
+        Some(_) => return Err("`payload` must be an object".to_string()),
+    };
+    let info = ctx
+        .get(&ctx.ws(&format!("jobs_u/flow/approval_info/{}", enc(id))))
+        .await
+        .map_err(|e| {
+            format!(
+                "Could not read the approval of run {id}: {}",
+                api_message(&e)
+            )
+        })?;
+    if info["can_approve"].as_bool() == Some(false) {
+        return Err(format!(
+            "You cannot approve or deny run {id}: its approval step limits who may answer it."
+        ));
+    }
+    let form = &approval_form(&info["form_schema"]);
+    let has_form = form["properties"]
+        .as_object()
+        .is_some_and(|p| !p.is_empty());
+    // What the approval page shows the user: the form prefilled with the step's defaults,
+    // its fields' options, and the step's description.
+    let form_text = || {
+        let mut out = json!({ "schema": form });
+        for key in ["default_args", "enums", "description"] {
+            if !info[key].is_null() {
+                out[key] = info[key].clone();
+            }
+        }
+        out.to_string()
+    };
+    let mut payload = Map::new();
+    if approved {
+        // The form is the flow's next steps' inputs: the model is shown it before approving,
+        // as the user would be, rather than approving past it with empty values.
+        if has_form && given_payload.is_none() {
+            return Err(format!(
+                "Run {id} was not approved: its approval step has a form. Fill it with the user and pass its values in `payload` (`{{}}` keeps the defaults). The form: {}",
+                form_text()
+            ));
+        }
+        // As the approval page submits it: the step's defaults, under the values given.
+        if let Some(defaults) = info["default_args"].as_object() {
+            payload.extend(defaults.clone());
+        }
+    }
+    payload.extend(given_payload.unwrap_or_default());
+    if let Some(reason) = opt_str_arg(args, "reason").filter(|r| !r.trim().is_empty()) {
+        payload.insert("reason".into(), reason.into());
+    }
+    if approved {
+        let missing: Vec<&str> = form["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|k| payload.get(*k).is_none_or(Value::is_null))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Run {id} was not approved: its approval form requires {}. Ask the user for them and pass them in `payload`. The form: {}",
+                missing.join(", "),
+                form_text()
+            ));
+        }
+    }
+    let body = json!({ "approved": approved, "payload": Value::Object(payload) });
+    ctx.post(
+        &ctx.ws(&format!("jobs_u/flow/resume_suspended/{}", enc(id))),
+        body,
+    )
+    .await
+    .map_err(|e| {
+        let verb = if approved { "approve" } else { "deny" };
+        if e.starts_with("404") {
+            format!("Failed to {verb} run {id}: it is not waiting on an approval (it may have finished, been canceled or been answered already).")
+        } else {
+            format!("Failed to {verb} run {id}: {}", api_message(&e))
+        }
+    })?;
+    let given = info["approvers"].as_array().map_or(0, Vec::len) as u64 + 1;
+    Ok(match info["required_events"].as_u64() {
+        _ if !approved => format!("Run {id} was denied: its flow stops at the approval step."),
+        Some(required) if given < required => format!(
+            "Your approval of run {id} was recorded ({given} of {required} required); the run stays suspended until the rest approve."
+        ),
+        Some(_) => format!("Run {id} was approved and resumes."),
+        // A workflow as code does not say how many approvals its step needs.
+        None => format!(
+            "Your approval of run {id} was recorded; the run resumes once it has every approval it needs."
+        ),
+    })
 }
 
 /// Per-entry result budget asked of the server for the tree view.
@@ -2813,8 +2989,6 @@ fn jsonb_text_len(value: &Value) -> u64 {
 /// The images one answer carries at most, and their bytes together.
 const MAX_IMAGES: usize = 4;
 const MAX_IMAGES_BYTES: usize = 2 * MAX_IMAGE_BYTES;
-/// The object storage files the run page draws as an image, and GIFs, which models read.
-const IMAGE_EXTENSIONS: [&str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
 
 /// Where an image result's bytes are.
 #[derive(Debug, PartialEq)]
@@ -2866,11 +3040,6 @@ fn s3_file(value: &Value) -> Option<(&str, Option<&str>)> {
 fn s3_image(value: &Value) -> Option<ImageRef<'_>> {
     let (key, storage) = s3_file(value)?;
     has_image_extension(key).then_some(ImageRef::S3 { key, storage })
-}
-
-fn has_image_extension(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    IMAGE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
 /// A one-key result's value as text, bare or as a file's `content`: how a script returns
@@ -3047,36 +3216,6 @@ async fn read_swapped_image(
         Some(ImageRef::Inline { data, .. }) => decode_inline_image(data, slot, MODEL_FIT).await,
         _ => Err(not_image("its content is not base64")),
     })
-}
-
-/// A file of the workspace's object storage, read as the caller through the route the run
-/// page previews it with, so the same storage permission rules apply.
-async fn read_s3_image(
-    ctx: &Ctx<'_>,
-    key: &str,
-    storage: Option<&str>,
-    fit: Fit,
-) -> Result<Attachment, Unattached> {
-    if !cfg!(all(feature = "private", feature = "parquet")) {
-        let why = "reading object storage needs Windmill Enterprise Edition";
-        return Err(unreadable(why.to_string()));
-    }
-    let storage = storage
-        .map(|s| format!("&storage={}", enc(s)))
-        .unwrap_or_default();
-    let route = ctx.ws(&format!(
-        "job_helpers/load_image_preview?file_key={}{storage}",
-        enc(key)
-    ));
-    let slot = read_slot().await?;
-    match ctx.get_bytes(&route, MAX_SOURCE_BYTES).await {
-        Ok(Some(bytes)) => image_from_bytes(bytes.into(), Some(slot), fit).await,
-        Ok(None) => Err(too_large()),
-        Err(error) => Err(unreadable(format!(
-            "object storage answered: {}",
-            js_head(api_message(&error), 300)
-        ))),
-    }
 }
 
 /// The images of a finished step's result. Its entry carries the whole result when it is
@@ -3861,6 +4000,20 @@ fn step_result(response: &Value, step: &str, images: Option<&ImageNote>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A workflow as code may hand over its form as a bare field map: read as a schema with no
+    // `properties`, it would be approved past with empty values.
+    #[test]
+    fn approval_form_reads_every_shape_the_approval_page_does() {
+        let fields = json!({ "budget": { "type": "number" } });
+        let as_form = json!({ "properties": fields, "order": ["budget"] });
+        assert_eq!(approval_form(&fields), as_form);
+        assert_eq!(approval_form(&json!({ "schema": fields })), as_form);
+        let flow = json!({ "schema": { "properties": fields, "required": ["budget"] } });
+        assert_eq!(approval_form(&flow), flow["schema"]);
+        assert_eq!(approval_form(&Value::Null), Value::Null);
+        assert_eq!(approval_form(&json!({})), json!({}));
+    }
 
     // The text is all a client that draws no card shows of a run: it must carry the outcome
     // and the link, and a running run must not invite the model to poll by showing it again.

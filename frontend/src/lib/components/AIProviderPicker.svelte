@@ -14,6 +14,8 @@
 	import Toggle from './Toggle.svelte'
 	import { saveConfig, removeConfig, isSameAsStoredConfig } from './aiProviderStorage'
 	import AIReasoningEffortPicker from './AIReasoningEffortPicker.svelte'
+	import { customAiLevelsFromResource } from './copilot/reasoningRegistry'
+	import { resource } from 'runed'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import AISourceSwitch from './copilot/AISourceSwitch.svelte'
 	import { SourceBrowsing } from './copilot/sourceBrowsing.svelte'
@@ -39,6 +41,9 @@
 		/** Offer the decision providers (TypeSafe, Cloudflare, OpenAI) and their decision models in
 		 *  place of the chat ones, for an AI decision. */
 		decision?: boolean
+		/** For a script's `AiProvider` input: only what the SDK's `getAiConnection` can build a client
+		 *  for, so no Bedrock and no federated resource, which hold no key a script can send. */
+		script?: boolean
 	}
 
 	let {
@@ -46,7 +51,8 @@
 		disabled = false,
 		actions,
 		workspace = undefined,
-		decision = false
+		decision = false,
+		script = false
 	}: Props = $props()
 
 	let effectiveWorkspace = $derived(workspace ?? $operatingWorkspace ?? '')
@@ -68,13 +74,15 @@
 	// One list for the component's life: it is what the picker queries with.
 	const offeredProviders = Object.keys(
 		untrack(() => decision) ? DECISION_AI_PROVIDERS : AI_PROVIDERS
-	)
+	).filter((p) => !untrack(() => script) || p !== 'aws_bedrock')
 	// Federated resources authenticate a provider without a key of their own.
 	const providerResourceTypes = [
 		...offeredProviders,
-		...(offeredProviders.includes('anthropic') ? ['anthropic_federated'] : []),
+		...(offeredProviders.includes('anthropic') && !untrack(() => script)
+			? ['anthropic_federated']
+			: []),
 		// Gemini decisions are served by the Gemini API only, never by Vertex.
-		...(offeredProviders.includes('googleai') && !untrack(() => decision)
+		...(offeredProviders.includes('googleai') && !untrack(() => decision || script)
 			? ['vertex_ai_federated']
 			: [])
 	].join(',')
@@ -103,6 +111,27 @@
 	let workspaceInfo = $derived(
 		effectiveWorkspace ? getWorkspaceCopilotInfo(effectiveWorkspace) : undefined
 	)
+	// The reasoning levels a Custom AI step's resource translates: the server lists the AI
+	// settings' own, and the step's own resource is read here, since its author can read it.
+	const customAiResource = resource(
+		() =>
+			value?.kind === 'customai' && pickedPath && effectiveWorkspace
+				? { workspace: effectiveWorkspace, path: pickedPath }
+				: undefined,
+		async (source, _, { signal }) => {
+			if (!source) return undefined
+			const resourceValue = await ResourceService.getResourceValue(source).catch(() => undefined)
+			if (signal.aborted) throw new DOMException('superseded', 'AbortError')
+			return { path: source.path, levels: customAiLevelsFromResource(resourceValue) }
+		}
+	)
+	let customAiLevels = $derived(
+		onWorkspace
+			? workspaceInfo?.customAiReasoningLevels
+			: customAiResource.current?.path === pickedPath
+				? customAiResource.current?.levels
+				: undefined
+	)
 	// The workspace turned workspace models off for flows and agents: only AI resources are offered.
 	let workspaceOff = $derived(workspaceInfo?.workspaceModelsDisabled === true)
 	let viewWorkspace = $derived(!workspaceOff && browsing.showsWorkspace)
@@ -110,7 +139,9 @@
 		!workspaceInfo && !!effectiveWorkspace && workspaceCopilotInfoFailed(effectiveWorkspace)
 	)
 	let workspaceLoading = $derived(!workspaceInfo && !!effectiveWorkspace && !workspaceFailed)
-	let offeredWorkspaceModels = $derived(workspaceModels(workspaceInfo, decision))
+	let offeredWorkspaceModels = $derived(
+		workspaceModels(workspaceInfo, decision).filter((m) => !script || m.provider !== 'aws_bedrock')
+	)
 	const modelKey = (provider: string, model: string) => `${provider}:${model}`
 
 	let savedWorkspaceModel = $derived(
@@ -490,19 +521,21 @@
 		</div>
 	{/if}
 
-	{#if value?.model && !decision && (viewWorkspace ? onWorkspace : listsPicked)}
+	<!-- A script gets the effort in `llm` but the SDK applies none, so the picker offers none. -->
+	{#if value?.model && !decision && !script && (viewWorkspace ? onWorkspace : listsPicked)}
 		<div class="flex flex-col gap-1">
 			<span class="text-xs font-normal text-secondary">Reasoning effort</span>
 			<AIReasoningEffortPicker
 				bind:value={() => value?.reasoning_effort, (v) => value && (value.reasoning_effort = v)}
 				providerConfig={value}
+				customAi={customAiLevels}
 				{disabled}
 			/>
 		</div>
 	{/if}
 
 	<!-- The default seeds new agents, which a decision provider cannot run. -->
-	{#if !decision}
+	{#if !decision && !script}
 		<div class="flex justify-end">
 			<Toggle
 				disabled={disabled || !value?.kind || !value?.resource || !value?.model}

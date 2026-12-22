@@ -6,11 +6,35 @@ const TEMP_SCRIPT_REFS = TEMP_SCRIPT_REFS_PLACEHOLDER;
 // resolve(), 8.3 short filenames, drive letter prefixes). The virtual namespace
 // approach is likely better on all fronts but we keep the original .url-file loader
 // on Linux to avoid breaking back-compat.
+
+// For the builders only, ahead of `p`: a build reads the script's own directory (its sources,
+// node_modules) and the packages of NODE_PATH, no other file.
+const wmBuildSourceGuard = {
+  name: "windmill-build-source-guard",
+  setup(build) {
+    const { resolve } = require("node:path");
+    const norm = (s) => s.replace(/\\/g, "/").toLowerCase();
+    const roots = [resolve("./"), ...(process.env.NODE_PATH ?? "").split(";").filter(Boolean)]
+      .map((d) => norm(resolve(d)).replace(/\/$/, "") + "/");
+    build.onLoad({ filter: /.*/ }, (args) => {
+      const path = norm(args.path);
+      if (roots.some((r) => path.startsWith(r))) {
+        return undefined;
+      }
+      throw new Error(
+        `Cannot import ${args.path}: only files of the script and its dependencies can be imported`
+      );
+    });
+  },
+};
+
 const p = {
   name: "windmill-relative-resolver",
-  async setup(build) {
-    const { readFileSync } = await import("fs");
-    const { resolve, dirname } = await import("node:path");
+  // Synchronous: as a runtime plugin (`bun run -r loader.bun.js`), hooks registered after an
+  // `await` in setup miss the entry's imports, which bun has already resolved by then.
+  setup(build) {
+    const { readFileSync } = require("fs");
+    const { resolve, dirname } = require("node:path");
 
     const base_internal_url = "BASE_INTERNAL_URL".replace(
       "localhost",

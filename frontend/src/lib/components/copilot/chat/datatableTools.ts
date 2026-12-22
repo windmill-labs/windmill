@@ -17,8 +17,7 @@ import { callSessionTool, runOnServer } from './global/backendSessionTools'
  * endpoints used here (`list_datatable_tables`, `get_datatable_table_schema`)
  * and SQL execution (`datatable://<name>`) need no app context: the server
  * decides what the caller reaches, as the datatable role they name or its
- * default. This is the unrestricted counterpart to the app-mode datatable
- * tools in `app/core.ts`, which additionally filter by the app's whitelist.
+ * default.
  */
 
 // ============= Utility =============
@@ -207,7 +206,7 @@ export function formatChatJobCompletion(
 }
 
 /**
- * The unrestricted workspace datatable tools, for registration in global mode.
+ * The unrestricted workspace datatable tools.
  * Helper-free: each tool reads `workspace` directly from the tool call params.
  */
 export function getDatatableTools(): SessionTool<{}>[] {

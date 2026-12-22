@@ -14,13 +14,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
-use windmill_common::client_ip::{AttributedClientIp, ClientIp};
+use windmill_common::client_ip::ClientIp;
 
 use windmill_api_auth::ApiAuthed;
 
 pub use windmill_api_auth::Tokened;
 
-use argon2::{Argon2, PasswordVerifier};
+use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use axum::{
     extract::{Extension, Path, Query},
     response::{IntoResponse, Response},
@@ -223,6 +223,9 @@ pub struct User {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub added_via: Option<serde_json::Value>,
     pub is_service_account: bool,
+    /// Whether `email` has an instance account (a `password` row). A member without one cannot
+    /// log in until a superadmin creates it, or until they first sign in through SSO.
+    pub has_instance_account: bool,
 }
 
 #[derive(Serialize)]
@@ -450,7 +453,8 @@ async fn list_users(
         "
         SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-               added_via, is_service_account
+               added_via, is_service_account,
+               EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
           FROM usr
          WHERE workspace_id = $1
          ORDER BY email
@@ -695,11 +699,31 @@ struct LogoutQuery {
     rd: Option<String>,
 }
 async fn logout(
+    method: http::Method,
+    headers: http::HeaderMap,
     Tokened { token }: Tokened,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Query(LogoutQuery { rd }): Query<LogoutQuery>,
 ) -> Result<Response> {
+    // A GET logout ends the session it rides on, so an image or a frame pointing at it must not:
+    // only a page load (a link, a typed URL, a sign-out redirect) or a script may.
+    if method == http::Method::GET {
+        let is = |name: &str, values: &[&str]| {
+            headers.get(name).map_or(true, |v| {
+                values
+                    .iter()
+                    .any(|x| v.as_bytes().eq_ignore_ascii_case(x.as_bytes()))
+            })
+        };
+        if !(is("sec-fetch-dest", &["document", "empty"])
+            && is("sec-fetch-mode", &["navigate", "cors", "same-origin"]))
+        {
+            return Err(Error::PermissionDenied(
+                "logout must be opened as a page or sent by a script, not loaded as an image or a frame".to_string(),
+            ));
+        }
+    }
     let mut cookie = Cookie::new(COOKIE_NAME, "");
     cookie.set_path(COOKIE_PATH);
     if COOKIE_DOMAIN.is_some() {
@@ -934,7 +958,10 @@ async fn global_whoami(
             super_admin: user.super_admin && !super_admin_withheld,
             ..user
         }))
-    } else if std::env::var("SUPERADMIN_SECRET").ok() == Some(token) {
+    } else if windmill_api_auth::is_superadmin_secret(
+        windmill_api_auth::SUPERADMIN_SECRET.as_deref(),
+        &token,
+    ) {
         Ok(Json(GlobalUserInfo {
             email: email.clone(),
             login_type: Some("superadmin_secret".to_string()),
@@ -1422,7 +1449,8 @@ async fn get_workspace_user(
         User,
         "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled,
                 COALESCE(workspace_role, CASE WHEN operator THEN 'operator' ELSE 'developer' END) AS role,
-                added_via, is_service_account
+                added_via, is_service_account,
+                EXISTS(SELECT 1 FROM password WHERE password.email = usr.email) AS \"has_instance_account!\"
          FROM usr WHERE username = $1 AND workspace_id = $2",
         &username_to_update,
         &w_id
@@ -3054,12 +3082,19 @@ async fn verify_password_login<'c>(
     .fetch_optional(&mut *tx)
     .await?;
 
+    // An unknown email is checked against a hash of its own, so it takes as long to refuse as a
+    // wrong password and does not tell which addresses have an account.
+    let matched = match &row {
+        Some((_, hash, _, _)) => argon2
+            .verify_password(password.as_bytes(), hash.as_str())
+            .is_ok(),
+        None => {
+            let _ = argon2.verify_password(password.as_bytes(), unknown_account_hash(argon2));
+            false
+        }
+    };
     match row {
-        Some((email, hash, super_admin, totp_enabled))
-            if argon2
-                .verify_password(password.as_bytes(), hash.as_str())
-                .is_ok() =>
-        {
+        Some((email, _, super_admin, totp_enabled)) if matched => {
             Ok((tx, PasswordAccount { email, super_admin, totp_enabled }))
         }
         _ => {
@@ -3073,14 +3108,26 @@ async fn verify_password_login<'c>(
                 None,
             )
             .await?;
+            tx.commit().await?;
             windmill_common::login_rate_limit::record_login_failure(email);
             Err(Error::BadRequest("Invalid login".to_string()))
         }
     }
 }
 
-/// Audits a wrong two-factor code and commits, unlike a wrong password: the transaction holds
-/// the wrong-code count, and a guessed code must leave a trace.
+/// A hash no password matches, minted with the parameters new passwords are hashed with.
+fn unknown_account_hash(argon2: &Argon2<'_>) -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        argon2
+            .hash_password(rd_string(32).as_bytes())
+            .map(|h| h.to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// Audits a wrong two-factor code and commits: the transaction holds the wrong-code count, and
+/// a guessed code must leave a trace.
 async fn reject_totp_code(mut tx: Transaction<'_, Postgres>, email: &str) -> Error {
     let committed = async {
         audit_log(
@@ -3138,7 +3185,7 @@ async fn start_password_session(
 
 #[allow(unreachable_code, unused_variables)]
 async fn login(
-    AttributedClientIp(client_ip): AttributedClientIp,
+    ClientIp(client_ip): ClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -3197,7 +3244,7 @@ struct LoginTotpSetup {
 }
 
 async fn login_totp_setup(
-    AttributedClientIp(client_ip): AttributedClientIp,
+    ClientIp(client_ip): ClientIp,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     Json(LoginTotpSetup { email, password }): Json<LoginTotpSetup>,
@@ -3223,7 +3270,7 @@ struct LoginRecoveryCodes {
 /// Turns the second factor on and starts the session in one step, so the account is never
 /// left logged in without it.
 async fn login_totp_enable(
-    AttributedClientIp(client_ip): AttributedClientIp,
+    ClientIp(client_ip): ClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
@@ -3292,6 +3339,14 @@ async fn refresh_token(
                     .to_string(),
             ));
         }
+    }
+    // Only a session renews into a session: any other token keeps the expiry it was given.
+    if !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "This token is not a session and cannot be refreshed: create a token with the \
+             expiry you need instead"
+                .to_string(),
+        ));
     }
     let t_hash = windmill_common::auth::hash_token(&token);
     // Only a live, non-impersonation row may be exchanged for a session: an impersonation must
@@ -3651,6 +3706,7 @@ async fn create_token(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
     OptJobAuthed { job_id, .. }: OptJobAuthed,
+    Tokened { token }: Tokened,
     Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
@@ -3690,13 +3746,23 @@ async fn create_token(
         ));
     }
 
-    token_config.expiration = cap_token_expiration(
-        &db,
-        &authed.email,
-        token_config.workspace_id.as_deref(),
-        token_config.expiration,
-    )
-    .await?;
+    // A session acts as its user, who may create tokens outliving it; any other token's
+    // tokens expire no later than it does.
+    let caller_expiry = if authed.is_session_token {
+        None
+    } else {
+        windmill_api_auth::caller_credential_expiry(&db, &authed, &token).await?
+    };
+    token_config.expiration = windmill_api_auth::expiry_within(
+        cap_token_expiration(
+            &db,
+            &authed.email,
+            token_config.workspace_id.as_deref(),
+            token_config.expiration,
+        )
+        .await?,
+        caller_expiry,
+    );
 
     let mut tx = db.begin().await?;
 
@@ -4260,7 +4326,7 @@ struct LoginLinkQuery {
 }
 
 async fn consume_login_link(
-    AttributedClientIp(client_ip): AttributedClientIp,
+    ClientIp(client_ip): ClientIp,
     cookies: Cookies,
     Extension(db): Extension<DB>,
     Path(token): Path<String>,
@@ -4801,6 +4867,7 @@ struct UpdateTokenLimitsRequest {
 async fn update_token_limits(
     Extension(db): Extension<DB>,
     authed: ApiAuthed,
+    Tokened { token: caller_token }: Tokened,
     Path(token_prefix): Path<String>,
     Json(req): Json<UpdateTokenLimitsRequest>,
 ) -> Result<String> {
@@ -4855,8 +4922,26 @@ async fn update_token_limits(
                 (Some(old), Some(new)) => new > old,
             };
             let expiration = if widens {
-                cap_token_expiration(&db, &authed.email, token.workspace_id.as_deref(), requested)
-                    .await?
+                let capped = cap_token_expiration(
+                    &db,
+                    &authed.email,
+                    token.workspace_id.as_deref(),
+                    requested,
+                )
+                .await?;
+                // As on create, only a session gives a token a life longer than its own. Refused
+                // rather than shortened: the caller's expiry may be earlier than the stored one.
+                if !authed.is_session_token {
+                    let caller_expiry =
+                        windmill_api_auth::caller_credential_expiry(&db, &authed, &caller_token)
+                            .await?;
+                    if windmill_api_auth::expiry_within(capped, caller_expiry) != capped {
+                        return Err(Error::BadRequest(
+                            "a token cannot extend a token's expiration beyond its own".to_string(),
+                        ));
+                    }
+                }
+                capped
             } else {
                 requested
             };
@@ -5482,8 +5567,18 @@ async fn is_password_login_disabled() -> JsonResult<bool> {
     ))
 }
 
+/// Seconds during which an account that was just sent a reset link is sent no other, so a
+/// stranger can neither flood its inbox nor keep voiding the link it just received.
+static PASSWORD_RESET_EMAIL_COOLDOWN_SECS: LazyLock<i64> = LazyLock::new(|| {
+    std::env::var("PASSWORD_RESET_EMAIL_COOLDOWN_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(300)
+});
+
 /// Request a password reset email
 async fn request_password_reset(
+    ClientIp(client_ip): ClientIp,
     Extension(db): Extension<DB>,
     Json(req): Json<RequestPasswordReset>,
 ) -> Result<Json<PasswordResetResponse>> {
@@ -5495,83 +5590,116 @@ async fn request_password_reset(
         ));
     }
 
+    windmill_common::auth_rate_limit::check(
+        windmill_common::auth_rate_limit::AuthLimit::PasswordResetRequest,
+        client_ip,
+    )?;
+
     let email = req.email.to_lowercase();
 
-    // Check if SMTP is configured
     let smtp = windmill_common::server::load_smtp_config(&db).await?;
     let smtp = smtp.ok_or_else(|| {
         Error::BadRequest("SMTP is not configured. Password reset is not available.".to_string())
     })?;
 
-    // Check if user exists with password login type
-    let user_exists = sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM password WHERE email = $1 AND login_type = 'password')",
-        &email
-    )
-    .fetch_one(&db)
-    .await?
-    .unwrap_or(false);
-
-    // Always return success to prevent email enumeration
-    // But only send email if user exists
-    if user_exists {
-        // Generate a secure token
-        let token = rd_string(32);
-
-        // Delete any existing tokens for this email
-        sqlx::query!("DELETE FROM magic_link WHERE email = $1", &email)
-            .execute(&db)
-            .await?;
-
-        // Insert new token with 1 hour expiration
-        sqlx::query!(
-            "INSERT INTO magic_link (email, token, expiration) VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
-            &email,
-            &token
-        )
-        .execute(&db)
-        .await?;
-
-        // Get the base URL for the reset link
-        let base_url = (**BASE_URL.load()).clone();
-        let base_url = if base_url.is_empty() {
-            std::env::var("BASE_URL").unwrap_or_else(|_| "http://localhost".to_string())
-        } else {
-            base_url
-        };
-
-        let reset_link = format!("{}/user/reset-password?token={}", base_url, token);
-
-        // Send the email
-        let subject = "Windmill Password Reset";
-        let content = format!(
-            "You have requested a password reset for your Windmill account.\n\n\
-            Click the link below to reset your password:\n\
-            {}\n\n\
-            This link will expire in 1 hour.\n\n\
-            If you did not request this password reset, you can safely ignore this email.",
-            reset_link
-        );
-
-        // Send the email - don't fail the request if email fails
-        if let Err(e) = windmill_common::email_oss::send_email_plain_text(
-            subject,
-            &content,
-            vec![email.clone()],
-            smtp,
-            Some(Duration::from_secs(10)),
-        )
-        .await
-        {
-            tracing::error!("Failed to send password reset email to {}: {:?}", email, e);
+    // Nothing the reply carries or how long it takes may depend on the account: everything
+    // that looks at it runs after the reply.
+    tokio::spawn(async move {
+        if let Err(e) = send_password_reset(&db, &email, smtp).await {
+            tracing::error!("Failed to process password reset request for {email}: {e:#}");
         }
-    }
+    });
 
-    // Always return success to prevent email enumeration
     Ok(Json(PasswordResetResponse {
         message: "If an account with that email exists, a password reset link has been sent."
             .to_string(),
     }))
+}
+
+/// Issues a reset link to a password account and mails it, unless one was issued within the
+/// cooldown. The account's `password` row is locked while deciding, so concurrent requests on
+/// any server issue one link.
+async fn send_password_reset(
+    db: &DB,
+    email: &str,
+    smtp: windmill_common::server::Smtp,
+) -> Result<()> {
+    let mut tx = db.begin().await?;
+    let is_password_account = sqlx::query_scalar!(
+        "SELECT 1 FROM password WHERE email = $1 AND login_type = 'password' FOR NO KEY UPDATE",
+        email
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .is_some();
+    if !is_password_account {
+        return Ok(());
+    }
+
+    // A link expires an hour after it is issued, so a link issued within the cooldown expires
+    // more than an hour minus the cooldown from now.
+    let recently_sent = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM magic_link WHERE email = $1 \
+         AND expiration > NOW() + INTERVAL '1 hour' - make_interval(secs => $2))",
+        email,
+        *PASSWORD_RESET_EMAIL_COOLDOWN_SECS as f64
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    if recently_sent {
+        tracing::info!("Password reset for {email} not sent: one was sent within the cooldown");
+        return Ok(());
+    }
+
+    let token = rd_string(32);
+    sqlx::query!("DELETE FROM magic_link WHERE email = $1", email)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query!(
+        "INSERT INTO magic_link (email, token, expiration) VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
+        email,
+        &token
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let base_url = (**BASE_URL.load()).clone();
+    let base_url = if base_url.is_empty() {
+        std::env::var("BASE_URL").unwrap_or_else(|_| "http://localhost".to_string())
+    } else {
+        base_url
+    };
+    let reset_link = format!("{}/user/reset-password?token={}", base_url, token);
+    let subject = "Windmill Password Reset";
+    let content = format!(
+        "You have requested a password reset for your Windmill account.\n\n\
+        Click the link below to reset your password:\n\
+        {}\n\n\
+        This link will expire in 1 hour.\n\n\
+        If you did not request this password reset, you can safely ignore this email.",
+        reset_link
+    );
+    let sent = windmill_common::email_oss::send_email_plain_text(
+        subject,
+        &content,
+        vec![email.to_string()],
+        smtp,
+        Some(Duration::from_secs(10)),
+    )
+    .await;
+    if sent.is_err() {
+        // A link that never arrived must not hold the cooldown against a retry.
+        sqlx::query!(
+            "DELETE FROM magic_link WHERE email = $1 AND token = $2",
+            email,
+            &token
+        )
+        .execute(db)
+        .await?;
+    }
+    sent
 }
 
 // NOTE: reset_password is in windmill-api (depends on users_oss::hash_password EE dispatch)

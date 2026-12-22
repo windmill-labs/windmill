@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import { Badge, DrawerContent } from '$lib/components/common'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import Drawer from '$lib/components/common/drawer/Drawer.svelte'
@@ -225,7 +226,7 @@
 				{/snippet}
 				<CopyableCodeBlock
 					code={`token=${emptyString(token) ? '' : token}; \\
-curl -X POST "${apiBaseUrl('cli')}/api/w/${$operatingWorkspace!}/openapi/generate" \\
+curl -X POST "${apiBaseUrl('cli')}/api/w/${encodePathParam('workspace', $operatingWorkspace! ?? '')}/openapi/generate" \\
 -H "Authorization: Bearer $token" \\
 -H "Content-Type: application/json" \\
 -d '${JSON.stringify(obj)}'`}

@@ -1152,8 +1152,8 @@
 				{/if}
 				{#if basePostForkScript}
 					<Alert type="info" size="xs" title="This fork runs {basePostForkScript}">
-						{baseWorkspaceId} runs <code>{basePostForkScript}</code> in each new fork once its data
-						tables are copied, as the group g/post_fork_script. Its run shows in the fork's runs.
+						{baseWorkspaceId} runs <code>{basePostForkScript}</code> in each new fork once its data tables
+						are copied, as the group g/post_fork_script. Its run shows in the fork's runs.
 					</Alert>
 				{/if}
 				{#if baseWorkspaceId && createAsDevWorkspace}
@@ -1268,7 +1268,12 @@
 								<ToggleButton value="deepseek" label="DeepSeek" {item} />
 							{/snippet}
 						</ToggleButtonGroup>
-						<div class="flex flex-row gap-1">
+						<TestAIKey
+							apiKey={aiKey}
+							disabled={!aiKey}
+							aiProvider={selected}
+							model={AI_PROVIDERS[selected].defaultModels[0]}
+						>
 							<input
 								id="ai-key"
 								class="flex-1 min-w-0"
@@ -1277,13 +1282,7 @@
 								bind:value={aiKey}
 								onkeyup={handleKeyUp}
 							/>
-							<TestAIKey
-								apiKey={aiKey}
-								disabled={!aiKey}
-								aiProvider={selected}
-								model={AI_PROVIDERS[selected].defaultModels[0]}
-							/>
-						</div>
+						</TestAIKey>
 					</div>
 
 					{#if aiKey}

@@ -7,6 +7,7 @@
  */
 
 use crate::db::{ApiAuthed, DB};
+use crate::utils::{build_scope_path_predicate, check_scopes};
 
 use axum::{
     extract::{Extension, Path, Query},
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use windmill_api_flows::flows::validate_operator_flow;
 use windmill_audit::{audit_oss::audit_log, ActionKind};
 use windmill_common::roles::AuthorLevel;
+use windmill_common::workspaces::BuilderKind;
 use windmill_common::{
     db::UserDB,
     error::{Error, Result},
@@ -41,6 +43,44 @@ pub fn workspaced_service() -> Router {
         .route("/move/{kind}/{*path}", post(move_draft))
         .route("/migrate_legacy/{kind}/{*path}", post(migrate_legacy_draft))
         .route("/transfer", post(transfer_drafts))
+        .route("/linked", post(linked_drafts))
+}
+
+#[derive(Deserialize)]
+struct LinkedFlow {
+    value: FlowValue,
+}
+
+/// What a test run would execute: a flow, and workspace scripts named by path.
+#[derive(Deserialize)]
+struct LinkedDraftsRequest {
+    flow: Option<LinkedFlow>,
+    #[serde(default)]
+    scripts: Vec<String>,
+}
+
+/// The caller's drafts a `use_drafts` test run of the request would use.
+async fn linked_drafts(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Path(w_id): Path<String>,
+    Json(req): Json<LinkedDraftsRequest>,
+) -> Result<Json<Vec<crate::draft_overlay::LinkedDraft>>> {
+    let mut overlay = crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id);
+    // The same role gates as the previews that run them: a flow preview overlays only for a
+    // full flow builder, an app preview only for a role that may code.
+    let caps = windmill_common::roles::caller_capabilities(&db, &w_id, &authed).await?;
+    if let Some(mut flow) = req
+        .flow
+        .filter(|_| caps.level(BuilderKind::Flows) == AuthorLevel::Full)
+    {
+        overlay.overlay_flow(&mut flow.value).await?;
+    }
+    for path in req.scripts.iter().filter(|_| caps.code) {
+        overlay.script_code(path).await?;
+    }
+    Ok(Json(overlay.used.into_iter().collect()))
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -117,6 +157,7 @@ async fn list_drafts(
     Query(query): Query<ListDraftsQuery>,
 ) -> Result<Json<Vec<DraftListItem>>> {
     let all_users = query.all_users.unwrap_or(false);
+    let in_scope = build_scope_path_predicate(&authed, "drafts", "read");
     // Only honor `compare_to_workspace` when it is genuinely this workspace's
     // parent (a fork comparing against its source). Any other value is dropped
     // so the value-equality subquery can't be used to probe an unrelated
@@ -138,12 +179,13 @@ async fn list_drafts(
         }
         None => None,
     };
-    let rows = sqlx::query_as::<_, DraftListItem>(&list_drafts_query(all_users))
+    let mut rows = sqlx::query_as::<_, DraftListItem>(&list_drafts_query(all_users))
         .bind(&w_id)
         .bind(&authed.email)
         .bind(&compare_to_workspace)
         .fetch_all(&db)
         .await?;
+    rows.retain(|row| in_scope(&row.path));
     // Per-row permission gating:
     //  - own drafts (incl. legacy no-owner rows, `mine = true`): the actionable
     //    gate is write permission — run the exact check deploy/discard enforce so
@@ -472,6 +514,13 @@ async fn validate_composed_draft(
             .await?
             .unwrap_or(false);
         if is_agent {
+            let hub = windmill_api_auth::composed::resolve_agent_hub_naming(
+                &draft.args,
+                authed,
+                db,
+                w_id,
+            )
+            .await?;
             let mut tx = user_db.clone().begin(authed).await?;
             windmill_api_auth::composed::validate_operator_agent(
                 &draft.args,
@@ -479,6 +528,7 @@ async fn validate_composed_draft(
                 db,
                 &mut tx,
                 w_id,
+                &hub,
             )
             .await?;
             tx.commit().await?;
@@ -513,6 +563,22 @@ async fn validate_composed_draft(
     Ok(())
 }
 
+/// A draft is its owner's working copy, which their editors load as their own, so a job someone
+/// else started that runs as the owner does not write one.
+async fn refuse_draft_write_from_others_job(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<()> {
+    if crate::apps::job_started_by_other(db, authed, w_id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::PermissionDenied(
+            "A job started by another user cannot write your drafts. Save drafts from the \
+             editor, or deploy the item from the job instead."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply the current user's draft: non-null `value` upserts, `null` (or
 /// omitted) deletes. Either way, when the existing row is newer than
 /// `last_sync` (and `force` is false) the op is skipped and the response is
@@ -530,6 +596,7 @@ async fn update_draft(
 ) -> Result<Json<SaveDraftResponse>> {
     let email = &authed.email;
     let url_path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{url_path}"))?;
     // Saving a draft requires write permission on the underlying path. Deleting
     // (discarding) one's OWN draft does not: the email-scoped row belongs to the
     // authed user, so they can always discard it even after losing write access
@@ -541,6 +608,9 @@ async fn update_draft(
     // `legacy` targets the workspace-level row and is delete-only: an upsert writes the
     // caller's own row whatever it says. Every read of that rule goes through this.
     let legacy_delete = req.value.is_none() && req.legacy;
+    if req.value.is_some() {
+        refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
+    }
 
     // Whose row this write is for: the caller's, or the workspace-level one on a legacy
     // DELETE (`legacy` is delete-only, so an upsert is the caller's own row either way).
@@ -801,6 +871,9 @@ async fn move_draft(
 ) -> Result<String> {
     let path = path.to_path();
     let new_path = req.new_path.as_str();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
+    check_scopes(&authed, || format!("drafts:write:{new_path}"))?;
+    refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
     // Only the full-page editor kinds, which is exactly the set that has a typed
     // path to rewrite. Reading the movable set off the same mapping the rewrite
     // uses keeps them from drifting apart: a resource, a variable or a trigger
@@ -1085,6 +1158,9 @@ async fn transfer_drafts(
     Path(w_id): Path<String>,
     Json(req): Json<TransferDraftsRequest>,
 ) -> Result<Json<TransferDraftsResponse>> {
+    for item in &req.items {
+        check_scopes(&authed, || format!("drafts:write:{}", item.path))?;
+    }
     let items: Vec<(UserDraftItemKind, String)> =
         req.items.iter().map(|i| (i.kind, i.path.clone())).collect();
     let kinds: Vec<&str> = items.iter().map(|(k, _)| k.as_str()).collect();
@@ -1352,6 +1428,7 @@ async fn migrate_legacy_draft(
         ));
     }
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
     match req.action {
         MigrateLegacyDraftAction::Delete => {
             sqlx::query!(
@@ -1366,6 +1443,7 @@ async fn migrate_legacy_draft(
             Ok(format!("Deleted legacy draft at {path}"))
         }
         MigrateLegacyDraftAction::AssignToSelf => {
+            refuse_draft_write_from_others_job(&db, &authed, &w_id).await?;
             // Take ownership: move the legacy value onto the admin's own row
             // (replacing any existing own draft) and drop the legacy row, in one
             // statement. `ON CONFLICT` matches the partial unique index that
@@ -1420,6 +1498,7 @@ async fn delete_draft_for_user(
         ));
     }
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:write:{path}"))?;
     let username = query.username.as_deref();
     let owner_email = match username {
         Some(username) => Some(
@@ -1527,6 +1606,7 @@ async fn get_draft_for_user(
     axum::extract::Query(query): axum::extract::Query<GetDraftQuery>,
 ) -> Result<Json<DraftForUser>> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:read:{path}"))?;
     // Drawer kinds keep drafts private to their owner (see
     // `shares_drafts_across_users`) — also what blocks reading another user's
     // secret-variable `$encrypted:` ciphertext.
@@ -1594,6 +1674,7 @@ async fn get_own_draft(
     Path((w_id, kind, path)): Path<(String, UserDraftItemKind, windmill_common::utils::StripPath)>,
 ) -> Result<Json<Option<DraftForUser>>> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("drafts:read:{path}"))?;
     require_can_read_path(&authed, Some(&db), &user_db, &w_id, kind, path).await?;
     let row = sqlx::query_as!(
         DraftForUser,
@@ -1744,7 +1825,7 @@ async fn with_current_folders(authed: ApiAuthed, w_id: &str, db: &DB) -> Result<
 ///
 /// `refresh_from` re-reads the folder set when `path`'s folder is missing from it; a caller
 /// checking many paths passes `None` after refreshing `authed` once itself.
-async fn require_can_read_path(
+pub(crate) async fn require_can_read_path(
     authed: &ApiAuthed,
     refresh_from: Option<&DB>,
     user_db: &UserDB,

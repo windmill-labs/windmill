@@ -326,7 +326,7 @@ pub fn all_tools() -> Vec<EndpointTool> {
         "properties": {
                 "decrypt_secret": {
                         "type": "boolean",
-                        "description": "ask to decrypt secret if this variable is secret\n(if not secret no effect, default: true)\n"
+                        "description": "ask to decrypt secret if this variable is secret\n(if not secret no effect). Defaults to true when the caller's role may load\nsecret values, false otherwise; true is refused for a role that may not.\n"
                 },
                 "include_encrypted": {
                         "type": "boolean",
@@ -379,7 +379,7 @@ pub fn all_tools() -> Vec<EndpointTool> {
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "label": {
                         "type": "string",
@@ -573,7 +573,7 @@ pub fn all_tools() -> Vec<EndpointTool> {
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "resource_type": {
                         "type": "string",
@@ -650,7 +650,7 @@ pub fn all_tools() -> Vec<EndpointTool> {
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "order_desc": {
                         "type": "boolean",
@@ -980,7 +980,7 @@ is, a different one moves it there and archives the old path"),
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "order_desc": {
                         "type": "boolean",
@@ -1222,7 +1222,7 @@ is, a different one moves it there and archives the old path"),
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "path_start": {
                         "type": "string",
@@ -1711,7 +1711,7 @@ is, a different one moves it there and archives the old path"),
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "all_workspaces": {
                         "type": "boolean",
@@ -1845,7 +1845,7 @@ is, a different one moves it there and archives the old path"),
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "trigger_kind": {
                         "type": "string",
@@ -2455,7 +2455,7 @@ You should get the schema of the script or flow before updating the schedule to 
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "args": {
                         "type": "string",
@@ -2520,7 +2520,7 @@ You should get the schema of the script or flow before updating the schedule to 
                 },
                 "per_page": {
                         "type": "integer",
-                        "description": "number of items to return for a given page (default 30, max 100)"
+                        "description": "number of items to return for a given page (default 1000, max 10000 on most listings)"
                 },
                 "ping_since": {
                         "type": "integer",

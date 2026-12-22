@@ -3,6 +3,7 @@ use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    path::Path,
     process::Stdio,
     sync::Arc,
 };
@@ -13,7 +14,6 @@ use itertools::Itertools;
 use serde_json::value::RawValue;
 
 use uuid::Uuid;
-use windmill_parser_ts::{remove_pinned_import_specifiers, remove_pinned_imports};
 
 use windmill_queue::{append_logs, CanceledBy, MiniPulledJob, PrecomputedAgentInfo};
 
@@ -24,7 +24,7 @@ use crate::{
         get_reserved_and_workspace_variables, get_reserved_variables, parse_npm_config, read_file,
         read_file_content, read_result, resolve_nsjail_timeout, resolve_nsjail_tmp_mount_block,
         resolve_nsjail_tmpfs_size_bytes, script_envars, start_child_process, write_file_binary,
-        MaybeLock, OccupancyMetrics, StreamNotifier, DEV_CONF_NSJAIL,
+        JobStagingDir, MaybeLock, OccupancyMetrics, StreamNotifier, DEV_CONF_NSJAIL,
     },
     get_proxy_envs_for_lang, get_run_proxy_envs,
     handle_child::handle_child,
@@ -104,6 +104,7 @@ fn render_relative_loader(
 
 const NSJAIL_CONFIG_RUN_BUN_CONTENT: &str = include_str!("../nsjail/run.bun.config.proto");
 const NSJAIL_CONFIG_INSTALL_BUN_CONTENT: &str = include_str!("../nsjail/install.bun.config.proto");
+const NSJAIL_CONFIG_BUILD_BUN_CONTENT: &str = include_str!("../nsjail/build.bun.config.proto");
 
 pub const BUN_LOCK_SPLIT: &str = "\n//bun.lock\n";
 pub const BUN_LOCKB_SPLIT: &str = "\n//bun.lockb\n";
@@ -146,8 +147,14 @@ pub struct TsScriptCodegen {
 /// This is the same logic that was used on main in `start_worker`.
 #[cfg(any(feature = "private", test))]
 pub fn compute_ts_codegen(content: &str) -> TsScriptCodegen {
-    let sig =
-        windmill_parser_ts::parse_deno_signature(content, true, false, None).unwrap_or_default();
+    let sig = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        content,
+        true,
+        false,
+        None,
+    )
+    .unwrap_or_default();
     let arg_names: Vec<&str> = sig.args.iter().map(|a| a.name.as_str()).collect();
     let spread = arg_names.join(", ");
 
@@ -163,7 +170,8 @@ pub fn compute_ts_codegen(content: &str) -> TsScriptCodegen {
         })
         .join("\n    ");
 
-    let pre_sig = windmill_parser_ts::parse_deno_signature(
+    let pre_sig = windmill_parse_helper::ts_signature_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
         content,
         true,
         false,
@@ -303,6 +311,9 @@ function errorJson(e) {{
     return {STRINGIFY_ERROR_JS};
 }}
 
+// Results are told from the job's own output by a marker the worker sends first.
+let __wmRes = "wm_res";
+
 const scripts = new Map();
 {functions}
 {registrations}
@@ -312,6 +323,11 @@ console.log('start');
 for await (const line of Readline.createInterface({{ input: process.stdin }})) {{
     if (line.startsWith("env:")) {{
         _wmSetJobEnv(line.slice("env:".length));
+        continue;
+    }}
+
+    if (line.startsWith("marker:")) {{
+        __wmRes = line.slice("marker:".length);
         continue;
     }}
 
@@ -328,17 +344,17 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 
         try {{
             if (!entry.getPreArgs) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
                 continue;
             }}
             const preArgs = entry.getPreArgs(argsJson);
             const preprocessedArgs = await entry.module.preprocessor(...preArgs);
-            console.log("wm_res[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
             const mainArgs = entry.getArgs(JSON.stringify(preprocessedArgs ?? {{}}));
             const res = await entry.module.main(...mainArgs);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -350,9 +366,9 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
         try {{
             const args = entry.getArgs(argsJson);
             const res = await entry.module.main(...args);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -362,7 +378,7 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
         const rest = line.slice("exec_preprocess:".length);
         const colonIdx = rest.indexOf(":");
         if (colonIdx === -1) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Malformed exec_preprocess command: missing colon separator", name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Malformed exec_preprocess command: missing colon separator", name: "Error" }}));
             continue;
         }}
         const scriptPath = rest.slice(0, colonIdx);
@@ -370,23 +386,23 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 
         const entry = scripts.get(scriptPath);
         if (!entry) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
             continue;
         }}
 
         try {{
             if (!entry.getPreArgs) {{
-                console.log("wm_res[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
+                console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "preprocessor function is missing", name: "Error" }}));
                 continue;
             }}
             const preArgs = entry.getPreArgs(argsJson);
             const preprocessedArgs = await entry.module.preprocessor(...preArgs);
-            console.log("wm_res[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[preprocessed_args]:" + JSON.stringify(preprocessedArgs ?? {{}}, (key, value) => typeof value === 'undefined' ? null : value));
             const mainArgs = entry.getArgs(JSON.stringify(preprocessedArgs ?? {{}}));
             const res = await entry.module.main(...mainArgs);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -395,7 +411,7 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
         const rest = line.slice("exec:".length);
         const colonIdx = rest.indexOf(":");
         if (colonIdx === -1) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Malformed exec command: missing colon separator", name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Malformed exec command: missing colon separator", name: "Error" }}));
             continue;
         }}
         const scriptPath = rest.slice(0, colonIdx);
@@ -403,16 +419,16 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 
         const entry = scripts.get(scriptPath);
         if (!entry) {{
-            console.log("wm_res[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
+            console.log(__wmRes + "[error]:" + JSON.stringify({{ message: "Script not found: " + scriptPath, name: "Error" }}));
             continue;
         }}
 
         try {{
             const args = entry.getArgs(argsJson);
             const res = await entry.module.main(...args);
-            console.log("wm_res[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
+            console.log(__wmRes + "[success]:" + JSON.stringify(res ?? null, (key, value) => typeof value === 'undefined' ? null : value));
         }} catch (e) {{
-            console.log("wm_res[error]:" + errorJson(e));
+            console.log(__wmRes + "[error]:" + errorJson(e));
         }}
         continue;
     }}
@@ -537,19 +553,17 @@ pub async fn gen_bun_lockfile(
 
         gen_bunfig(job_dir, job_id, w_id, db).await?;
 
-        let mut child_cmd = Command::new(&*BUN_PATH);
-        child_cmd
-            .current_dir(job_dir)
-            .env_clear()
-            .envs(common_bun_proc_envs.clone())
-            .args(vec!["run", "build.js"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        child_cmd.env("SystemRoot", SYSTEM_ROOT.as_str());
-
-        let child_process = start_child_process(child_cmd, &*BUN_PATH, false).await?;
+        let build = bun_build_command(
+            job_dir,
+            "build.js",
+            &common_bun_proc_envs,
+            job_id,
+            w_id,
+            db,
+            None,
+        )
+        .await?;
+        let mut child_process = start_child_process(build.cmd, &build.program, false).await?;
 
         if let Some(db) = db {
             let mut quiet_buf = String::new();
@@ -559,7 +573,7 @@ pub async fn gen_bun_lockfile(
                 mem_peak,
                 canceled_by,
                 child_process,
-                false,
+                build.jailed,
                 worker_name,
                 w_id,
                 "bun build",
@@ -581,7 +595,12 @@ pub async fn gen_bun_lockfile(
             }
             result?;
         } else {
-            let output = Box::into_pin(child_process.wait_with_output()).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if !output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -591,6 +610,7 @@ pub async fn gen_bun_lockfile(
                 )));
             }
         }
+        take_bun_build_outputs(build.staging, job_dir, &["package.json", "out/main.js"]).await?;
 
         let new_package_json = read_file_content(&format!("{job_dir}/package.json")).await?;
         empty_deps = new_package_json
@@ -811,15 +831,26 @@ fn optional_bind_mount(path: &str, rw: bool) -> String {
     )
 }
 
-/// node-gyp's header cache under HOME. Kept across jailed installs like the package
-/// caches: without it every native build downloads the headers again, which a worker
-/// with no internet access cannot.
+/// node-gyp's header cache under HOME.
 const NODE_GYP_CACHE: &str = ".cache/node-gyp";
 
+/// The node-gyp cache of one jailed install, in the job dir: a copy of the worker's, so that
+/// headers already there (a worker with no internet access cannot download them) serve
+/// every install, while what one install writes there reaches no other.
+const INSTALL_NODE_GYP_CACHE: &str = ".wm-node-gyp";
+/// npm's cache of one jailed install, in the job dir, starting empty like
+/// [`BUN_JAIL_CACHE`].
+const INSTALL_NPM_CACHE: &str = ".wm-npm-cache";
+
 /// The install jail's HOME: a private tmpfs at the worker's HOME path, with the
-/// package manager's user config read-only and the caches kept there writable (npm's
-/// `~/.npm` in npm mode, node-gyp's headers in both).
-fn install_home_mount_block(home: &str, npm_mode: bool, tmpfs_size_bytes: &str) -> String {
+/// package manager's user config read-only and this install's own caches (npm's `~/.npm`
+/// in npm mode, node-gyp's headers in both) bound there from `job_dir`.
+fn install_home_mount_block(
+    home: &str,
+    job_dir: &str,
+    npm_mode: bool,
+    tmpfs_size_bytes: &str,
+) -> String {
     let home = home.trim_end_matches('/');
     let mut block = String::new();
     // A HOME under /tmp is already private: the jail's /tmp is.
@@ -834,12 +865,26 @@ fn install_home_mount_block(home: &str, npm_mode: bool, tmpfs_size_bytes: &str) 
     }
     block.push_str(&optional_bind_mount(&format!("{home}/.npmrc"), false));
     block.push_str(&optional_bind_mount(&format!("{home}/.bunfig.toml"), false));
-    block.push_str(&optional_bind_mount(
-        &format!("{home}/{NODE_GYP_CACHE}"),
-        true,
+    let bind = |src: String, dst: String| {
+        if [&src, &dst]
+            .iter()
+            .any(|p| p.contains(['"', '\\', '\n', '\r']))
+        {
+            return String::new();
+        }
+        format!(
+            "mount {{\n    src: \"{src}\"\n    dst: \"{dst}\"\n    is_bind: true\n    rw: true\n}}\n"
+        )
+    };
+    block.push_str(&bind(
+        format!("{job_dir}/{INSTALL_NODE_GYP_CACHE}"),
+        format!("{home}/{NODE_GYP_CACHE}"),
     ));
     if npm_mode {
-        block.push_str(&optional_bind_mount(&format!("{home}/.npm"), true));
+        block.push_str(&bind(
+            format!("{job_dir}/{INSTALL_NPM_CACHE}"),
+            format!("{home}/.npm"),
+        ));
     }
     block
 }
@@ -873,7 +918,7 @@ fn expand_npmrc_value(value: &str, home: &str, envs: &HashMap<String, String>) -
 /// names one: the worker's env, its HOME config, and `registry_file`, the job dir file the
 /// worker just wrote from the registry settings. Any other `.npmrc` or `bunfig.toml` in the
 /// job dir is the job's own and is never read for mounts.
-fn install_ca_mounts(
+pub(crate) fn install_ca_mounts(
     job_dir: &str,
     registry_file: Option<&str>,
     home: &str,
@@ -1318,18 +1363,20 @@ fn parse_npm_refused_fetch(
 /// env, including files redirected by `npm_config_userconfig` / `globalconfig`): `npm config
 /// ls` lists only those. A check that fails counts as set, so it never relaxes the policy.
 async fn npm_config_sets(key: &str, job_dir: &str, envs: &HashMap<String, String>) -> bool {
-    let output = Command::new(&*NPM_PATH)
-        .current_dir(job_dir)
+    let mut cmd = Command::new(&*NPM_PATH);
+    cmd.current_dir(job_dir)
         .env_clear()
         .envs(envs)
         // The config can set `json` or `long`: JSON output hides an explicit value from
         // `npm_config_ls_sets`, and `long` also lists npm's defaults.
-        .args(["config", "ls", "--json=false", "--long=false"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(30), output).await {
-        Ok(Ok(o)) if o.status.success() => {
+        .args(["config", "ls", "--json=false", "--long=false"]);
+    let output = windmill_common::child_process::output_with_timeout(
+        cmd,
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    match output {
+        Ok(Some(o)) if o.status.success() => {
             npm_config_ls_sets(&String::from_utf8_lossy(&o.stdout), key)
         }
         _ => true,
@@ -1524,9 +1571,14 @@ pub async fn install_bun_lockfile(
     if sandboxed {
         // Bind-mounted into the jail, so they must exist before nsjail builds the mount
         // tree.
-        let _ = std::fs::create_dir_all(format!("{home}/{NODE_GYP_CACHE}"));
+        let gyp_cache = format!("{job_dir}/{INSTALL_NODE_GYP_CACHE}");
+        new_empty_dir(&gyp_cache)?;
+        let worker_gyp_cache = format!("{home}/{NODE_GYP_CACHE}");
+        if fs::symlink_metadata(&worker_gyp_cache).is_ok_and(|m| m.is_dir()) {
+            copy_for_install(worker_gyp_cache.as_ref(), gyp_cache.as_ref(), &[])?;
+        }
         if npm_mode {
-            let _ = std::fs::create_dir_all(format!("{home}/.npm"));
+            new_empty_dir(&format!("{job_dir}/{INSTALL_NPM_CACHE}"))?;
         } else {
             new_empty_dir(&jail_cache)?;
             staging = bun_staging_dir(&jail_cache, job_dir);
@@ -1558,7 +1610,13 @@ pub async fn install_bun_lockfile(
                 copy_for_install(
                     job_dir.as_ref(),
                     copy.as_ref(),
-                    &[BUN_INSTALL_COPY, BUN_JAIL_CACHE, "node_modules"],
+                    &[
+                        BUN_INSTALL_COPY,
+                        BUN_JAIL_CACHE,
+                        INSTALL_NODE_GYP_CACHE,
+                        INSTALL_NPM_CACHE,
+                        "node_modules",
+                    ],
                 )?;
                 if !npm_mode {
                     let _ = fs::remove_dir_all(&jail_cache);
@@ -1586,6 +1644,7 @@ pub async fn install_bun_lockfile(
                     "{HOME_MOUNT_BLOCK}",
                     &install_home_mount_block(
                         &home,
+                        job_dir,
                         npm_mode,
                         &resolve_nsjail_tmpfs_size_bytes().await,
                     ),
@@ -1614,7 +1673,7 @@ pub async fn install_bun_lockfile(
             // Only this attempt's debug log may decide the fallback.
             let _ = tokio::fs::remove_dir_all(&npm_logs_dir).await;
         }
-        let child_process =
+        let mut child_process =
             start_child_process(make_cmd(&fallback_flags), child_executable, false).await?;
         let result = if let Some(db) = db {
             let mut quiet_buf = String::new();
@@ -1649,7 +1708,12 @@ pub async fn install_bun_lockfile(
             }
             result.map(|_| ())
         } else {
-            let output = Box::into_pin(child_process.wait_with_output()).await?;
+            let output = crate::handle_child::capped_output(
+                child_process.stdout().take(),
+                child_process.stderr().take(),
+                Box::into_pin(child_process.wait()),
+            )
+            .await?;
             if output.status.success() {
                 Ok(())
             } else {
@@ -1692,6 +1756,11 @@ pub async fn install_bun_lockfile(
     if npm_mode {
         let _ = tokio::fs::remove_dir_all(&npm_logs_dir).await;
     }
+    if sandboxed {
+        for d in [INSTALL_NODE_GYP_CACHE, INSTALL_NPM_CACHE] {
+            let _ = tokio::fs::remove_dir_all(format!("{job_dir}/{d}")).await;
+        }
+    }
     result?;
 
     // The jail never had the job dir. Leave it as an install in place would have: what the
@@ -1717,6 +1786,162 @@ pub async fn install_bun_lockfile(
     Ok(())
 }
 
+/// What a builder script (`build.js`, `node_builder.ts`) reads from the job dir besides
+/// `node_modules` and the root `package.json`: the entrypoint, the wrapper, the builder and
+/// the module files.
+const BUN_BUILD_SOURCE_EXTENSIONS: [&str; 8] =
+    ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+/// Copy the job dir's source files (and its root `package.json`) into `dst`, keeping their
+/// layout. Dot entries, `node_modules` and the previous build's `out` are left out, a
+/// symlink is never followed.
+fn copy_bun_build_sources(src: &Path, dst: &Path, root: bool) -> std::io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (name, typ) = (entry.file_name(), entry.file_type()?);
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') || (root && (name_str == "node_modules" || name_str == "out"))
+        {
+            continue;
+        }
+        if typ.is_dir() {
+            fs::create_dir(dst.join(&name))?;
+            copy_bun_build_sources(&entry.path(), &dst.join(&name), false)?;
+        } else if typ.is_file() {
+            let is_source = name_str.rsplit_once('.').is_some_and(|(_, ext)| {
+                BUN_BUILD_SOURCE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+            });
+            if is_source || (root && name_str == "package.json") {
+                fs::copy(entry.path(), dst.join(&name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A `bun run` of a builder script in the job dir.
+///
+/// With sandboxing on, it runs under nsjail in a [`JobStagingDir`] holding a copy of the
+/// job's source files, bound at the job dir's path, with `node_modules` read-only: the
+/// build reaches no other file of the worker, and the worker takes back only the outputs it
+/// names ([`take_bun_build_outputs`]). Either way bun reads no `bunfig.toml` from the job dir.
+struct BunBuild {
+    cmd: Command,
+    program: String,
+    jailed: bool,
+    staging: Option<JobStagingDir>,
+}
+
+async fn bun_build_command(
+    job_dir: &str,
+    builder: &str,
+    envs: &HashMap<String, String>,
+    job_id: &Uuid,
+    w_id: &str,
+    db: Option<&Connection>,
+    timeout: Option<i32>,
+) -> Result<BunBuild> {
+    let mut bun_args = vec!["run"];
+    #[cfg(unix)]
+    bun_args.push("--config=/dev/null");
+    bun_args.push(builder);
+
+    if !is_sandboxing_enabled() {
+        let mut cmd = Command::new(&*BUN_PATH);
+        cmd.current_dir(job_dir)
+            .env_clear()
+            .envs(envs)
+            .args(&bun_args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.env("SystemRoot", SYSTEM_ROOT.as_str());
+        return Ok(BunBuild { cmd, program: BUN_PATH.to_string(), jailed: false, staging: None });
+    }
+
+    let staging = JobStagingDir::new(job_dir, "bun-build").await?;
+    {
+        let (src, dst) = (job_dir.to_string(), staging.path.clone());
+        tokio::task::spawn_blocking(move || {
+            copy_bun_build_sources(Path::new(&src), Path::new(&dst), true)
+        })
+        .await
+        .map_err(|e| error::Error::internal_err(format!("copy task failed: {e}")))??;
+    }
+
+    let mut deps_mounts = String::new();
+    let node_modules = format!("{job_dir}/node_modules");
+    if fs::symlink_metadata(&node_modules).is_ok_and(|m| m.is_dir()) {
+        fs::create_dir(staging.entry("node_modules"))?;
+        deps_mounts.push_str(&format!(
+            "mount {{\n    src: \"{node_modules}\"\n    dst: \"{node_modules}\"\n    is_bind: true\n}}\n"
+        ));
+    }
+    if let Some(node_path) = NODE_PATH.as_ref() {
+        for p in node_path.split(':') {
+            deps_mounts.push_str(&optional_bind_mount(p, false));
+        }
+    }
+
+    let nsjail_timeout = match db {
+        Some(conn) => resolve_nsjail_timeout(conn, w_id, *job_id, timeout).await,
+        None => "0".to_string(),
+    };
+    write_file(
+        job_dir,
+        "build.config.proto",
+        &NSJAIL_CONFIG_BUILD_BUN_CONTENT
+            .replace("{TIMEOUT}", &nsjail_timeout)
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{STAGING_DIR}", &staging.path)
+            .replace("{DEPS_MOUNTS}", &deps_mounts)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace(
+                "{TMP_MOUNT_BLOCK}",
+                &resolve_nsjail_tmp_mount_block(job_dir).await,
+            ),
+    )?;
+
+    let mut cmd = Command::new(NSJAIL_PATH.as_str());
+    cmd.current_dir(job_dir)
+        .env_clear()
+        .envs(envs)
+        .args(["--config", "build.config.proto", "--", BUN_PATH.as_str()])
+        .args(&bun_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(BunBuild { cmd, program: NSJAIL_PATH.to_string(), jailed: true, staging: Some(staging) })
+}
+
+/// Copy the files a jailed build left at `outputs` (paths relative to the job dir) back into
+/// the job dir, refusing anything but a regular file reached through real directories.
+async fn take_bun_build_outputs(
+    staging: Option<JobStagingDir>,
+    job_dir: &str,
+    outputs: &[&str],
+) -> Result<()> {
+    let Some(staging) = staging else {
+        return Ok(());
+    };
+    crate::common::ensure_regular_job_files(&staging.path, outputs)?;
+    for rel in outputs {
+        let src = staging.entry(rel);
+        if fs::symlink_metadata(&src).is_err() {
+            continue;
+        }
+        let dst = format!("{job_dir}/{rel}");
+        if let Some(parent) = Path::new(&dst).parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        // Never written through: a cached bundle is linked into the job dir under its name.
+        let _ = tokio::fs::remove_file(&dst).await;
+        crate::common::copy_regular_file(&src, &dst).await?;
+    }
+    Ok(())
+}
+
 #[derive(PartialEq)]
 pub enum LoaderMode {
     Node,
@@ -1725,6 +1950,8 @@ pub enum LoaderMode {
     NodeBundle,
     BrowserBundle,
 }
+/// [`build_loader_with_node_env`] with the instance's default `NODE_ENV`, for a caller with no
+/// script annotations to resolve it from.
 pub async fn build_loader(
     job_dir: &str,
     base_internal_url: &str,
@@ -1733,6 +1960,30 @@ pub async fn build_loader(
     current_path: &str,
     mode: LoaderMode,
     temp_script_refs: &Option<HashMap<String, String>>,
+) -> Result<()> {
+    let node_env = resolve_node_env(&Default::default()).await;
+    build_loader_with_node_env(
+        job_dir,
+        base_internal_url,
+        token,
+        w_id,
+        current_path,
+        mode,
+        temp_script_refs,
+        node_env,
+    )
+    .await
+}
+
+pub async fn build_loader_with_node_env(
+    job_dir: &str,
+    base_internal_url: &str,
+    token: &str,
+    w_id: &str,
+    current_path: &str,
+    mode: LoaderMode,
+    temp_script_refs: &Option<HashMap<String, String>>,
+    node_env: &str,
 ) -> Result<()> {
     // Use forward slashes in JS strings to avoid backslash escape issues on Windows
     let job_dir_js = job_dir.replace('\\', "/");
@@ -1767,9 +2018,11 @@ try {{
         entrypoints: ["{job_dir_js}/wrapper.mjs"],
         outdir: "./",
         target: "node",
-        plugins: [p],
+        plugins: [wmBuildSourceGuard, p],
         external: fileNames,
         minify: true,
+        macros: false,
+        define: {{ "process.env.NODE_ENV": '"{node_env}"' }},
     }});
 }} catch(err) {{
     console.log(err);
@@ -1815,8 +2068,10 @@ try {{
         entrypoints: ["{job_dir_js}/main.ts"],
         outdir: "./",
         target: "{}",
-        plugins: [p],
+        plugins: [wmBuildSourceGuard, p],
         external: ["electron"],
+        macros: false,
+        define: {{ "process.env.NODE_ENV": '"{node_env}"' }},
         minify: {{
             identifiers: false,
             syntax: true,
@@ -1859,27 +2114,24 @@ pub async fn generate_wrapper_mjs(
     common_bun_proc_envs: &HashMap<String, String>,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> Result<()> {
-    let mut child = Command::new(&*BUN_PATH);
-    child
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(common_bun_proc_envs.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .args(vec!["run", "node_builder.ts"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    child.env("SystemRoot", SYSTEM_ROOT.as_str());
-
-    let child_process = start_child_process(child, &*BUN_PATH, false).await?;
+    let build = bun_build_command(
+        job_dir,
+        "node_builder.ts",
+        common_bun_proc_envs,
+        job_id,
+        w_id,
+        Some(db),
+        timeout,
+    )
+    .await?;
+    let child_process = start_child_process(build.cmd, &build.program, false).await?;
     handle_child(
         job_id,
         db,
         mem_peak,
         canceled_by,
         child_process,
-        false,
+        build.jailed,
         worker_name,
         w_id,
         "bun build",
@@ -1890,6 +2142,7 @@ pub async fn generate_wrapper_mjs(
         None,
     )
     .await?;
+    take_bun_build_outputs(build.staging, job_dir, &["wrapper.js"]).await?;
     fs::rename(
         format!("{job_dir}/wrapper.js"),
         format!("{job_dir}/wrapper.mjs"),
@@ -1910,20 +2163,17 @@ pub async fn generate_bun_bundle(
     common_bun_proc_envs: &HashMap<String, String>,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
 ) -> Result<()> {
-    let mut child = Command::new(&*BUN_PATH);
-    child
-        .current_dir(job_dir)
-        .env_clear()
-        .envs(common_bun_proc_envs.clone())
-        .env("PATH", PATH_ENV.as_str())
-        .args(vec!["run", "node_builder.ts"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    child.env("SystemRoot", SYSTEM_ROOT.as_str());
-
-    let child_process = start_child_process(child, &*BUN_PATH, false).await?;
+    let build = bun_build_command(
+        job_dir,
+        "node_builder.ts",
+        common_bun_proc_envs,
+        job_id,
+        w_id,
+        db,
+        timeout,
+    )
+    .await?;
+    let mut child_process = start_child_process(build.cmd, &build.program, false).await?;
     if let Some(db) = db {
         handle_child(
             job_id,
@@ -1931,7 +2181,7 @@ pub async fn generate_bun_bundle(
             mem_peak,
             canceled_by,
             child_process,
-            false,
+            build.jailed,
             worker_name,
             w_id,
             "bun build",
@@ -1944,9 +2194,13 @@ pub async fn generate_bun_bundle(
         .warn_after_seconds_for(60, "bun build")
         .await?;
     } else {
-        let output = Box::into_pin(child_process.wait_with_output())
-            .warn_after_seconds_for(60, "bun build")
-            .await?;
+        let output = crate::handle_child::capped_output(
+            child_process.stdout().take(),
+            child_process.stderr().take(),
+            Box::into_pin(child_process.wait()),
+        )
+        .warn_after_seconds_for(60, "bun build")
+        .await?;
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1956,7 +2210,241 @@ pub async fn generate_bun_bundle(
             )));
         }
     }
-    Ok(())
+    take_bun_build_outputs(build.staging, job_dir, &["main.js"]).await
+}
+
+const BUN_AOT_OBJECT_STORE_PREFIX: &str = "bun_aot/";
+const BUN_AOT_MIN_VERSION: (u32, u32) = (1, 5);
+
+static BUN_VERSION: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+
+/// The version of the bun at [`BUN_PATH`], asked once per worker.
+async fn bun_version() -> Option<&'static str> {
+    BUN_VERSION
+        .get_or_init(|| async {
+            let out = Command::new(&*BUN_PATH).arg("--version").output().await;
+            match out {
+                Ok(o) if o.status.success() => {
+                    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+                }
+                Ok(o) => {
+                    tracing::warn!("bun --version exited with {}", o.status);
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("could not run bun --version: {e}");
+                    None
+                }
+            }
+        })
+        .await
+        .as_deref()
+}
+
+fn bun_version_supports_aot(version: &str) -> bool {
+    let mut parts = version.split(['.', '-']).map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= BUN_AOT_MIN_VERSION,
+        _ => false,
+    }
+}
+
+/// Opt-in per script only: a compiled program cannot see its own location (see
+/// `reads_module_location`), which no check of the source can rule out for every script.
+fn bun_aot_requested(annotation_aot: bool) -> bool {
+    !cfg!(windows) && annotation_aot
+}
+
+/// A compiled program resolves `import.meta` paths inside its own virtual filesystem and fixes
+/// `__dirname` at compile time, so code that locates files next to itself breaks under AOT.
+/// A best-effort catch for the script's own code, not a guarantee: dependencies' uses
+/// (`createRequire(import.meta.url)`) compile fine, and imported workspace scripts or indirect
+/// access go unchecked, which is why AOT is only ever the script author's choice.
+fn reads_module_location(code: &str) -> bool {
+    lazy_static::lazy_static! {
+        static ref RE: regex::Regex = regex::Regex::new(
+            r"\bimport\.meta\.(url|dir|dirname|path|filename|resolve)\b|\bimport\.meta\s*[\[;,)}]|=\s*import\.meta\b|\b__dirname\b|\b__filename\b"
+        )
+        .unwrap();
+    }
+    RE.is_match(code)
+}
+
+/// Follows the rendered loader, for its `wmBuildSourceGuard`: this build resolves whatever the
+/// bundle left external, so it must be held to the job dir like every other build.
+const BUN_AOT_BUILDER: &str = r#"
+let result;
+try {
+    result = await Bun.build({
+        entrypoints: ["./wrapper.mjs"],
+        plugins: [wmBuildSourceGuard],
+        macros: false,
+        define: { "process.env.NODE_ENV": '"__WM_NODE_ENV__"' },
+        compile: { aot: true, runtime: false, outfile: "./wrapper.aot" },
+    });
+} catch (err) {
+    console.log(err);
+    process.exit(1);
+}
+if (!result?.success) {
+    for (const log of result?.logs ?? []) if (log.level === "error") console.log(log);
+    process.exit(1);
+}
+"#;
+
+/// `node_env` is the bundle's: left to bun, the wrapper would be built for production.
+fn render_bun_aot_builder(node_env: &str) -> Result<String> {
+    let loader = render_relative_loader("", "", "", "", "raw_unpinned", &None)?;
+    let builder = BUN_AOT_BUILDER.replace("__WM_NODE_ENV__", node_env);
+    Ok(format!("{loader}\n{builder}"))
+}
+
+struct BunAotProgram {
+    /// `wrapper.aot` is in the job dir: run it rather than the bundle.
+    ready: bool,
+    logs: String,
+}
+
+impl BunAotProgram {
+    fn bundle(logs: impl Into<String>) -> Self {
+        Self { ready: false, logs: logs.into() }
+    }
+}
+
+/// Leave `wrapper.aot` in the job dir: `wrapper.mjs` and the bundle it imports compiled to
+/// machine code by bun, for `bun --aot-program-file`. When bun is too old or the program does not
+/// compile, the job runs the bundle and the logs say why.
+///
+/// The program only runs on the bun build that compiled it, so its cache name covers the bun
+/// version and the platform as well as the bundle and the wrapper, which differs per entrypoint.
+async fn prepare_bun_aot_program(
+    job_dir: &str,
+    bundle_local_path: &str,
+    job_id: &Uuid,
+    w_id: &str,
+    worker_name: &str,
+    conn: &Connection,
+    timeout: Option<i32>,
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    common_bun_proc_envs: &HashMap<String, String>,
+    occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+    node_env: &str,
+) -> Result<BunAotProgram> {
+    let Some(version) = bun_version().await else {
+        return Ok(BunAotProgram::bundle(
+            "aot: could not read the bun version, running the bundle\n",
+        ));
+    };
+    if !bun_version_supports_aot(version) {
+        return Ok(BunAotProgram::bundle(format!(
+            "aot: bun {version} cannot compile ahead of time (needs >= {}.{}), running the bundle\n",
+            BUN_AOT_MIN_VERSION.0, BUN_AOT_MIN_VERSION.1
+        )));
+    }
+    let bundle_name = Path::new(bundle_local_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let wrapper = read_file_content(&format!("{job_dir}/wrapper.mjs")).await?;
+    let hash = windmill_common::utils::calculate_hash(&format!(
+        "aot-v1\0{version}\0{}\0{}\0{bundle_name}\0{wrapper}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let local_path = format!("{}/aot_{hash}", *BUN_BUNDLE_CACHE_DIR);
+    let remote_path = format!("{BUN_AOT_OBJECT_STORE_PREFIX}{hash}");
+    let failed_marker = format!("{local_path}.failed");
+    let program = format!("{job_dir}/wrapper.aot");
+
+    if fs::metadata(&failed_marker).is_ok() {
+        return Ok(BunAotProgram::bundle(
+            "aot: this program failed to compile on this worker before, running the bundle\n",
+        ));
+    }
+
+    let (cached, cache_logs) = crate::global_cache::load_cache(&local_path, &remote_path, false)
+        .warn_after_seconds_for(60, "aot cache load")
+        .await;
+    if cached {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&local_path, &program)?;
+        return Ok(BunAotProgram { ready: true, logs: format!("aot program {cache_logs}") });
+    }
+
+    // A cached bundle is linked into the job dir, and a jailed build copies regular files only.
+    let main_js = format!("{job_dir}/main.js");
+    if fs::symlink_metadata(&main_js).is_ok_and(|m| m.file_type().is_symlink()) {
+        let target = fs::read_link(&main_js)?;
+        fs::remove_file(&main_js)?;
+        fs::copy(&target, &main_js)?;
+    }
+    write_file(
+        job_dir,
+        "aot_builder.js",
+        &render_bun_aot_builder(node_env)?,
+    )?;
+    let started = std::time::Instant::now();
+    let build = bun_build_command(
+        job_dir,
+        "aot_builder.js",
+        common_bun_proc_envs,
+        job_id,
+        w_id,
+        Some(conn),
+        timeout,
+    )
+    .await?;
+    let child = start_child_process(build.cmd, &build.program, false).await?;
+    let built = handle_child(
+        job_id,
+        conn,
+        mem_peak,
+        canceled_by,
+        child,
+        build.jailed,
+        worker_name,
+        w_id,
+        "bun aot compile",
+        timeout,
+        false,
+        occupancy_metrics,
+        None,
+        None,
+    )
+    .await;
+    if let Err(e) = built {
+        // Only bun's own exit is a verdict on the program. A timeout, cancel or kill ends the
+        // job: the bundle would start over with a fresh timeout, and the marker never expires.
+        // nsjail reports a killed child as its own exit code 128 + signal.
+        if !matches!(e, error::Error::ExitStatus(_, code) if code < 128) {
+            return Err(e);
+        }
+        tracing::warn!("aot compile of bundle {bundle_name} failed, running the bundle: {e:#}");
+        let _ = write_file(
+            BUN_BUNDLE_CACHE_DIR.as_str(),
+            &format!("aot_{hash}.failed"),
+            "",
+        );
+        return Ok(BunAotProgram::bundle(
+            "aot: compiling failed (see above), running the bundle instead\n",
+        ));
+    }
+    take_bun_build_outputs(build.staging, job_dir, &["wrapper.aot"]).await?;
+    if fs::metadata(&program).is_err() {
+        return Ok(BunAotProgram::bundle(
+            "aot: bun wrote no program, running the bundle instead\n",
+        ));
+    }
+    let mut logs = format!("aot: compiled in {}ms\n", started.elapsed().as_millis());
+    match save_cache(&local_path, &remote_path, &program, false)
+        .warn_after_seconds_for(60, "aot cache save")
+        .await
+    {
+        Ok(l) => logs.push_str(&l),
+        Err(e) => tracing::error!("could not save {local_path} to aot cache: {e:?}"),
+    }
+    Ok(BunAotProgram { ready: true, logs })
 }
 
 /// [`generate_bun_bundle`], built once more with the version pins dropped from the import
@@ -2002,9 +2490,12 @@ async fn generate_bun_bundle_unpinning_imports(
         .await
         .ok()
         .and_then(|main| {
-            remove_pinned_import_specifiers(&main)
-                .ok()
-                .filter(|u| *u != main)
+            windmill_parse_helper::ts_remove_pinned_import_specifiers_blocking(
+                &windmill_parse_helper::ParseCtx::NONE,
+                &main,
+            )
+            .ok()
+            .filter(|u| *u != main)
         })
     else {
         return built;
@@ -2036,6 +2527,8 @@ async fn generate_bun_bundle_unpinning_imports(
 
 struct PulledCodebase {
     is_esm: bool,
+    /// The cache file `{job_dir}/main.js` was linked to, when it was.
+    linked_main_js: Option<String>,
 }
 async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCodebase> {
     let path = windmill_object_store::bundle(&w_id, &id);
@@ -2053,9 +2546,11 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
         if is_tar { "codebase.tar" } else { "main.js" }
     );
 
+    let mut linked = false;
     if std::fs::metadata(&bun_cache_path).is_ok() {
         tracing::info!("loading {bun_cache_path} from cache");
         extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+        linked = true;
     } else {
         #[cfg(all(feature = "enterprise", feature = "parquet"))]
         let object_store = windmill_object_store::get_object_store().await;
@@ -2105,11 +2600,12 @@ async fn pull_codebase(w_id: &str, id: &str, job_dir: &str) -> Result<PulledCode
                     false,
                 )?;
                 extract_saved_codebase(job_dir, &bun_cache_path, is_tar, &dst, false)?;
+                linked = true;
             }
         }
     }
 
-    Ok(PulledCodebase { is_esm })
+    Ok(PulledCodebase { is_esm, linked_main_js: (linked && !is_tar).then_some(bun_cache_path) })
 }
 
 /// Unpack a codebase tar into the job dir, refusing anything but regular files and
@@ -2175,7 +2671,9 @@ pub async fn prebundle_bun_script(
     temp_script_refs: &Option<HashMap<String, String>>,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> Result<()> {
-    let (local_path, remote_path) = compute_bundle_local_and_remote_path(
+    let annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
+    let node_env = resolve_node_env(&annotation).await;
+    let (local_path, remote_path) = compute_bundle_local_and_remote_path_for(
         inner_content,
         lock,
         script_path,
@@ -2183,18 +2681,21 @@ pub async fn prebundle_bun_script(
         w_id,
         temp_script_refs,
         modules,
+        node_env,
     )
     .await;
     if exists_in_cache(&local_path, &remote_path).await {
         return Ok(());
     }
-    let annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
     if annotation.nobundling || *DISABLE_BUNDLING {
         return Ok(());
     }
     let origin = format!("{job_dir}/main.js");
 
-    let mut content = remove_pinned_imports(inner_content)?;
+    let mut content = windmill_parse_helper::ts_remove_pinned_imports_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     if crate::wac_executor::is_wac_v2_ts(inner_content) {
         content = crate::wac_executor::inject_wac_task_names(&content);
         content = format!("export {{ WorkflowCtx, StepSuspend, setWorkflowCtx }} from \"windmill-client\";\n{content}");
@@ -2203,7 +2704,7 @@ pub async fn prebundle_bun_script(
     // Remove any stale main.js so we never confuse a leftover (e.g. unbundled TS source
     // a caller dropped at this path) with a fresh Bun bundle output.
     let _ = std::fs::remove_file(&origin);
-    build_loader(
+    build_loader_with_node_env(
         job_dir,
         base_internal_url,
         &token,
@@ -2217,6 +2718,7 @@ pub async fn prebundle_bun_script(
             LoaderMode::BunBundle
         },
         temp_script_refs,
+        node_env,
     )
     .await?;
 
@@ -2365,10 +2867,41 @@ pub async fn compute_bundle_local_and_remote_path(
     temp_script_refs: &Option<HashMap<String, String>>,
     modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> (String, String) {
+    let node_env = resolve_node_env(&windmill_common::worker::TypeScriptAnnotations::parse(
+        inner_content,
+    ))
+    .await;
+    compute_bundle_local_and_remote_path_for(
+        inner_content,
+        lock,
+        script_path,
+        db,
+        w_id,
+        temp_script_refs,
+        modules,
+        node_env,
+    )
+    .await
+}
+
+pub async fn compute_bundle_local_and_remote_path_for(
+    inner_content: &str,
+    lock: &str,
+    script_path: &str,
+    db: Option<&DB>,
+    w_id: &str,
+    temp_script_refs: &Option<HashMap<String, String>>,
+    modules: Option<&HashMap<String, windmill_common::scripts::ScriptModule>>,
+    node_env: &str,
+) -> (String, String) {
     // The loader inlines workspace scripts the import list cannot see (`import()`,
     // `require()`, bare specifiers) from the job's workspace, relative to its path: a bundle
     // is only ever the one of that workspace and path.
-    let mut input_src = format!("{w_id}\0{script_path}\0{inner_content}{lock}");
+    // The leading version names how bundles are built: bump it when a change to the build
+    // must not serve bundles built before it. Development bundles keep `v2`, the key they had
+    // before production mode existed.
+    let version = if node_env == "production" { "v3" } else { "v2" };
+    let mut input_src = format!("{version}\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
         // The bundle inlines the whole transitive relative-import closure, so a
@@ -2419,6 +2952,11 @@ pub async fn compute_bundle_local_and_remote_path(
     // The loader resolves relative imports against the module files in the job dir, so
     // their content is inlined into the bundle this name covers.
     let hash = crate::worker::artifact_cache_name(input_src, modules);
+    let hash = if node_env == "production" {
+        format!("{PRODUCTION_BUNDLE_PREFIX}{hash}")
+    } else {
+        hash
+    };
     let local_path = format!("{}/{hash}", *BUN_BUNDLE_CACHE_DIR);
 
     #[cfg(windows)]
@@ -2456,6 +2994,56 @@ async fn write_lock(splitted_lockb_2: &str, job_dir: &str, is_binary: bool) -> R
     Ok(())
 }
 
+/// The `NODE_ENV` a script is bundled and run with: `//dev` or `//prod` when it says so, else
+/// the `bun_production_mode` instance setting's, development by default.
+fn node_env(
+    annotation: &windmill_common::worker::TypeScriptAnnotations,
+    instance_production: bool,
+) -> &'static str {
+    if annotation.dev {
+        "development"
+    } else if annotation.prod || instance_production {
+        "production"
+    } else {
+        "development"
+    }
+}
+
+/// Names a production bundle, so the mode can be read back from a key computed elsewhere.
+const PRODUCTION_BUNDLE_PREFIX: &str = "prod_";
+
+/// The mode a bundle key was computed for.
+fn bundle_node_env(bundle_path: &str) -> &'static str {
+    let name = Path::new(bundle_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if name.starts_with(PRODUCTION_BUNDLE_PREFIX) {
+        "production"
+    } else {
+        "development"
+    }
+}
+
+/// Resolve once per job and pass the result on: the bundle cache key and the build must agree.
+pub async fn resolve_node_env(
+    annotation: &windmill_common::worker::TypeScriptAnnotations,
+) -> &'static str {
+    node_env(
+        annotation,
+        crate::BUN_PRODUCTION_MODE.read().await.unwrap_or(false),
+    )
+}
+
+/// Bundles inline `process.env.NODE_ENV`, so a run sets the same value: a preview,
+/// `//nobundling`, codebase, `//nodejs` or dedicated-worker run then behaves as the deployed
+/// bundle does. A value the script's own env sets is kept.
+fn with_node_env(mut envs: HashMap<String, String>, node_env: &str) -> HashMap<String, String> {
+    envs.entry("NODE_ENV".to_string())
+        .or_insert_with(|| node_env.to_string());
+    envs
+}
+
 #[tracing::instrument(level = "trace", skip_all)]
 pub async fn handle_bun_job(
     maybe_lock: MaybeLock,
@@ -2479,6 +3067,13 @@ pub async fn handle_bun_job(
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
 ) -> error::Result<Box<RawValue>> {
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
+    let node_env = match &precomputed_agent_info {
+        // The server keyed this bundle with its own copy of the setting, which an agent's can
+        // lag behind: build in the mode of the key, or the cache gets the other mode's bundle.
+        Some(PrecomputedAgentInfo::Bun { local, .. }) => bundle_node_env(local),
+        _ => resolve_node_env(&annotation).await,
+    };
+    let envs = with_node_env(envs, node_env);
 
     // Preview jobs may carry _TEMP_SCRIPT_REFS so relative imports resolve from
     // not-yet-deployed local content uploaded to raw_script_temp. Extracted up
@@ -2524,7 +3119,12 @@ pub async fn handle_bun_job(
                 (format!("{script_dir}/{stem}"), module.content.as_str())
             }))
             .flat_map(|(path, code)| {
-                windmill_parser_ts::parse_runtime_relative_imports(code, &path).unwrap_or_default()
+                windmill_parse_helper::ts_runtime_relative_imports_blocking(
+                    &crate::common::parse_ctx(job),
+                    code,
+                    &path,
+                )
+                .unwrap_or_default()
             });
         crate::check_no_network_imports(
             imports,
@@ -2540,7 +3140,7 @@ pub async fn handle_bun_job(
     ) {
         let (local_path, remote_path) = match conn {
             Connection::Sql(db) => {
-                compute_bundle_local_and_remote_path(
+                compute_bundle_local_and_remote_path_for(
                     inner_content,
                     lock,
                     job.runnable_path(),
@@ -2548,6 +3148,7 @@ pub async fn handle_bun_job(
                     &job.workspace_id,
                     &temp_script_refs,
                     modules.as_ref(),
+                    node_env,
                 )
                 .await
             }
@@ -2623,7 +3224,9 @@ pub async fn handle_bun_job(
     let inner_content = inner_content.as_str();
 
     let mut format = BundleFormat::Cjs;
+    let mut linked_main_js = None;
     if has_bundle_cache {
+        linked_main_js = Some(local_path.clone());
         let target;
         let symlink;
 
@@ -2648,6 +3251,7 @@ pub async fn handle_bun_job(
         if pulled_codebase.is_esm {
             format = BundleFormat::Esm;
         }
+        linked_main_js = pulled_codebase.linked_main_js;
     } else {
         match &maybe_lock {
             MaybeLock::Resolved { lock } => {
@@ -2736,7 +3340,14 @@ pub async fn handle_bun_job(
     let mut init_logs = if let Some(ref replay_header) = wac_replay_info {
         // WAC v2 replay: use concise header, but still write main.ts if needed
         if !annotation.native && !has_bundle_cache && codebase.is_none() {
-            write_file(job_dir, "main.ts", &remove_pinned_imports(inner_content)?)?;
+            write_file(
+                job_dir,
+                "main.ts",
+                &windmill_parse_helper::ts_remove_pinned_imports_blocking(
+                    &crate::common::parse_ctx(job),
+                    inner_content,
+                )?,
+            )?;
         }
         replay_header.clone()
     } else if annotation.native {
@@ -2756,10 +3367,24 @@ pub async fn handle_bun_job(
     } else if annotation.native {
         "\n\n--- NATIVE CODE EXECUTION ---\n".to_string()
     } else if annotation.nodejs {
-        write_file(job_dir, "main.ts", &remove_pinned_imports(inner_content)?)?;
+        write_file(
+            job_dir,
+            "main.ts",
+            &windmill_parse_helper::ts_remove_pinned_imports_blocking(
+                &crate::common::parse_ctx(job),
+                inner_content,
+            )?,
+        )?;
         "\n\n--- NODE CODE EXECUTION ---\n".to_string()
     } else {
-        write_file(job_dir, "main.ts", &remove_pinned_imports(inner_content)?)?;
+        write_file(
+            job_dir,
+            "main.ts",
+            &windmill_parse_helper::ts_remove_pinned_imports_blocking(
+                &crate::common::parse_ctx(job),
+                inner_content,
+            )?,
+        )?;
         // Module inlining has two phases:
         // 1. BUILD phase: loader.bun.js checks for local module files on disk (written by
         //    write_module_files) and resolves them directly, so they get inlined into the bundle.
@@ -2773,7 +3398,11 @@ pub async fn handle_bun_job(
                 // The bundle holds the user's code too, so only the specifiers are rewritten, and
                 // a bundle the parser rejects still runs as built, pins and all.
                 let bundled = std::fs::read_to_string(&bundle_path)?;
-                let unpinned = remove_pinned_import_specifiers(&bundled).unwrap_or_else(|e| {
+                let unpinned = windmill_parse_helper::ts_remove_pinned_import_specifiers_blocking(
+                    &crate::common::parse_ctx(job),
+                    &bundled,
+                )
+                .unwrap_or_else(|e| {
                     tracing::warn!(
                         job_id = %job.id,
                         "could not unpin the modules bundle, running it as built: {e:#}"
@@ -2804,11 +3433,18 @@ pub async fn handle_bun_job(
         // let mut start = Instant::now();
         let args = if is_wac_v2 {
             // For WAC v2, try to parse "main" args; if that fails, try the default export
-            windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)
-                .unwrap_or_default()
-                .args
+            windmill_parse_helper::ts_signature_blocking(
+                &crate::common::parse_ctx(job),
+                inner_content,
+                true,
+                false,
+                None,
+            )
+            .unwrap_or_default()
+            .args
         } else {
-            windmill_parser_ts::parse_deno_signature(
+            windmill_parse_helper::ts_signature_blocking(
+                &crate::common::parse_ctx(job),
                 inner_content,
                 true,
                 false,
@@ -2819,7 +3455,8 @@ pub async fn handle_bun_job(
 
         let pre_args = if apply_preprocessor {
             Some(
-                windmill_parser_ts::parse_deno_signature(
+                windmill_parse_helper::ts_signature_blocking(
+                    &crate::common::parse_ctx(job),
                     inner_content,
                     true,
                     false,
@@ -3001,6 +3638,9 @@ try {{
     process.exit(0);
 }} catch(e) {{
     console.error(e);
+    if (process.env.NODE_ENV === "production") {{
+        console.error("Hint: this script ran with NODE_ENV=production. Some libraries give more detailed errors in development mode: add a //dev line at the top of the script to bundle and run it that way.");
+    }}
     let err = {{ message: e.message, name: e.name, stack: e.stack }};
     let step_id = process.env.WM_FLOW_STEP_ID;
     if (step_id) {{
@@ -3075,6 +3715,9 @@ try {{
     await run();
 }} catch(e) {{
     console.error(e);
+    if (process.env.NODE_ENV === "production") {{
+        console.error("Hint: this script ran with NODE_ENV=production. Some libraries give more detailed errors in development mode: add a //dev line at the top of the script to bundle and run it that way.");
+    }}
     let err = {{ message: e.message, name: e.name, stack: e.stack }};
     let step_id = process.env.WM_FLOW_STEP_ID;
     if (step_id) {{
@@ -3138,7 +3781,7 @@ try {{
 
     let write_loader_f = async {
         if build_cache {
-            build_loader(
+            build_loader_with_node_env(
                 job_dir,
                 base_internal_url,
                 &client.token,
@@ -3152,12 +3795,13 @@ try {{
                     LoaderMode::BunBundle
                 },
                 &temp_script_refs,
+                node_env,
             )
             .await?;
 
             Ok(())
         } else if !codebase.is_some() && !has_bundle_cache {
-            build_loader(
+            build_loader_with_node_env(
                 job_dir,
                 base_internal_url,
                 // Bun's run step reads this loader (Node's builds on the host), and could hand
@@ -3175,6 +3819,7 @@ try {{
                     LoaderMode::Bun
                 },
                 &temp_script_refs,
+                node_env,
             )
             .await
         } else {
@@ -3283,6 +3928,7 @@ try {{
     if annotation.native {
         #[cfg(not(feature = "deno_core"))]
         {
+            let _ = linked_main_js;
             tracing::error!(
                 r#""deno_core" feature is not activated, but "//native" annotation used. Returning empty value..."#
             );
@@ -3296,7 +3942,11 @@ try {{
                 &reserved_variables,
                 annotation.no_network,
             );
-            let js_code = read_file_content(&format!("{job_dir}/main.js")).await?;
+            // A cached bundle or codebase is linked in as main.js, which read_file_content
+            // refuses: read the cache file the worker linked rather than follow a link in the
+            // job dir.
+            let main_js = linked_main_js.unwrap_or_else(|| format!("{job_dir}/main.js"));
+            let js_code = read_file_content(&main_js).await?;
             let started_at = Instant::now();
             let args = crate::common::build_args_map(job, client, conn)
                 .await?
@@ -3400,6 +4050,47 @@ try {{
             return Ok(result);
         }
     }
+    let aot_candidate = has_bundle_cache
+        && !local_path.is_empty()
+        && !annotation.nodejs
+        && !crate::wac_executor::is_wac_v2_ts(inner_content)
+        && bun_aot_requested(annotation.aot);
+    let reads_own_location = aot_candidate
+        && (reads_module_location(inner_content)
+            || modules
+                .iter()
+                .flat_map(|m| m.values())
+                .any(|m| reads_module_location(&m.content)));
+    if reads_own_location {
+        init_logs.push_str(
+            "aot: the script reads its own location (import.meta paths, __dirname or __filename), which a compiled program moves inside itself, running the bundle\n",
+        );
+    }
+    let run_aot = if aot_candidate && !reads_own_location {
+        let aot = prepare_bun_aot_program(
+            job_dir,
+            &local_path,
+            &job.id,
+            &job.workspace_id,
+            worker_name,
+            conn,
+            job.timeout,
+            mem_peak,
+            canceled_by,
+            &common_bun_proc_envs,
+            &mut Some(occupancy_metrics),
+            node_env,
+        )
+        .await?;
+        init_logs.push_str(&aot.logs);
+        aot.ready
+    } else {
+        false
+    };
+    if run_aot {
+        init_logs.push_str("\n--- BUN AOT PROGRAM EXECUTION ---\n");
+    }
+
     append_logs(&job.id, &job.workspace_id, init_logs, conn).await;
 
     //do not cache local dependencies
@@ -3415,6 +4106,15 @@ try {{
                 "--",
                 &NODE_BIN_PATH,
                 "/tmp/nodejs/wrapper.mjs",
+            ]
+        } else if run_aot {
+            vec![
+                "--config",
+                "run.config.proto",
+                "--",
+                &BUN_PATH,
+                "--aot-program-file",
+                "/tmp/bun/wrapper.aot",
             ]
         } else if codebase.is_some() || has_bundle_cache {
             vec![
@@ -3525,8 +4225,11 @@ try {{
             bun_cmd
         } else {
             let script_path = format!("{job_dir}/wrapper.mjs");
+            let program_path = format!("{job_dir}/wrapper.aot");
 
-            let args: Vec<&str> = if codebase.is_some() || has_bundle_cache {
+            let args: Vec<&str> = if run_aot {
+                vec!["--aot-program-file", &program_path]
+            } else if codebase.is_some() || has_bundle_cache {
                 vec!["run", &script_path]
             } else {
                 vec![
@@ -3576,6 +4279,7 @@ try {{
 
     let stream_notifier = StreamNotifier::new(conn, job);
 
+    let _workflow = is_wac_v2.then(|| crate::handle_child::mark_workflow_job(job.id));
     let handle_result = handle_child(
         &job.id,
         conn,
@@ -3937,7 +4641,31 @@ pub async fn handle_wac_v2_output(
                 windmill_common::jobs::sanitize_untrusted_args(&mut args);
                 args
             };
-            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            // The workflow's own identity: a task's runnable is chosen by the workflow's code, so
+            // starting it is held to what this identity may start.
+            let starter: windmill_common::db::Authed =
+                match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
+                    Some(perms) => perms.into(),
+                    None => {
+                        windmill_common::auth::fetch_authed_from_permissioned_as(
+                            &job.permissioned_as,
+                            &job.permissioned_as_email,
+                            &job.workspace_id,
+                            db,
+                        )
+                        .await?
+                    }
+                };
+            let not_readable = |runnable: &RunnableRef, e: error::Error| match e {
+                error::Error::NotFound(_) => windmill_common::runnable_access::not_readable(
+                    runnable,
+                    &job.permissioned_as_email,
+                ),
+                e => e,
+            };
+            let mut resolved = Vec::with_capacity(num_steps);
+            let mut targets = vec![];
+            let mut target_steps = vec![];
             for step in &steps {
                 let (runnable, on_behalf_of) = match step.dispatch_type.as_str() {
                     "script" if step.script.starts_with("./") => {
@@ -3954,12 +4682,22 @@ pub async fn handle_wac_v2_output(
                         let (payload, _, _, _, _, on_behalf_of) = script_path_to_payload(
                             &script,
                             RunOrigin::Deployed,
-                            None, // no authed db for background workers
+                            None, // checked below, as the workflow's identity
                             db.clone(),
                             &job.workspace_id,
                             Some(true), // skip preprocessor
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&script, e))?;
+                        let hash = match &payload {
+                            JobPayload::ScriptHash { hash, .. } => Some(hash.0),
+                            _ => None,
+                        };
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: script,
+                            hash,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     "flow" => {
@@ -3971,7 +4709,8 @@ pub async fn handle_wac_v2_output(
                             flow.path(),
                             true,
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| not_readable(&flow, e))?;
                         let payload = JobPayload::Flow {
                             path: flow.path().to_string(),
                             dedicated_worker: flow_info.dedicated_worker,
@@ -3981,12 +4720,35 @@ pub async fn handle_wac_v2_output(
                             job_token_scopes: flow_info.job_token_scopes.clone(),
                         };
                         let on_behalf_of = flow_info.on_behalf_of(&job.workspace_id, db).await?;
+                        targets.push(windmill_common::runnable_access::StartTarget {
+                            runnable: flow,
+                            hash: None,
+                        });
+                        target_steps.push(step);
                         (ChildRunnable::Deployed(payload), on_behalf_of)
                     }
                     // "inline" — re-run parent with _executing_key
                     _ => (ChildRunnable::Parent, None),
                 };
+                resolved.push((runnable, on_behalf_of));
+            }
+            windmill_common::runnable_access::check_can_start(
+                db,
+                &job.workspace_id,
+                &starter,
+                job.job_token_scopes.as_deref(),
+                &targets,
+            )
+            .await
+            .map_err(|(i, e)| match (i.and_then(|i| target_steps.get(i)), e) {
+                (Some(step), error::Error::PermissionDenied(msg)) => {
+                    error::Error::PermissionDenied(format!("Task `{}`: {msg}", step.name))
+                }
+                (_, e) => e,
+            })?;
 
+            let mut children: Vec<ResolvedChild> = Vec::with_capacity(num_steps);
+            for (step, (runnable, on_behalf_of)) in steps.iter().zip(resolved) {
                 // The workflow received its own args resolved, so a reference in a task's
                 // args was produced by its code, and the task would resolve it as the
                 // workflow's identity.
@@ -4028,13 +4790,15 @@ pub async fn handle_wac_v2_output(
                     .as_deref()
                     .filter(|t| !t.is_empty() && *t != job.tag.as_str())
                 {
-                    let is_super_admin =
-                        windmill_common::auth::is_super_admin_email(db, &email).await?;
+                    // The workflow's identity picks the tag, whichever identity the task runs as.
+                    let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(
+                        &job.permissioned_as_email,
+                    );
                     let step_args =
                         (!matches!(runnable, ChildRunnable::Parent)).then(|| own_args(step));
                     let args =
                         PushArgs { args: step_args.as_ref().unwrap_or(&parent_args), extra: None };
-                    check_tag_available_for_push(
+                    let checked = check_tag_available_for_push(
                         db,
                         &job.workspace_id,
                         tag,
@@ -4043,8 +4807,8 @@ pub async fn handle_wac_v2_output(
                         None,
                     )
                     .warn_after_seconds_with_sql(1, "check_tag_available_for_push".to_string())
-                    .await
-                    .map_err(|e| match e {
+                    .await;
+                    checked.map_err(|e| match e {
                         error::Error::BadRequest(msg) => error::Error::BadRequest(format!(
                             "task '{}' cannot run on tag '{tag}': {msg}",
                             step.name
@@ -4184,10 +4948,30 @@ pub async fn handle_wac_v2_output(
                             _ => {}
                         }
                     }
-                    if step.concurrent_limit.is_some()
+                    let sets_concurrency = step.concurrent_limit.is_some()
                         || step.concurrency_key.is_some()
-                        || step.concurrency_time_window_s.is_some()
-                    {
+                        || step.concurrency_time_window_s.is_some();
+                    // A deployed script's own concurrency limit is its author's: a task may set
+                    // one only on a script that has none, so it never moves a job out of the limit.
+                    let target_limited = matches!(
+                        &job_payload,
+                        JobPayload::ScriptHash { concurrency_settings, .. }
+                            if concurrency_settings.concurrent_limit.is_some()
+                    );
+                    if sets_concurrency && target_limited {
+                        append_logs(
+                            &job.id,
+                            &job.workspace_id,
+                            format!(
+                                "\nTask `{}`: {} has a concurrency limit of its own, so the \
+                                 task's concurrency options are not applied.\n",
+                                step.name, step.script
+                            ),
+                            conn,
+                        )
+                        .await;
+                    }
+                    if sets_concurrency && !target_limited {
                         match &mut job_payload {
                             JobPayload::ScriptHash { concurrency_settings: ref mut cs, .. }
                             | JobPayload::FlowScript { concurrency_settings: ref mut cs, .. } => {
@@ -4811,7 +5595,11 @@ pub fn build_nativets_env_code(
 
 #[cfg(feature = "private")]
 use crate::{
-    common::build_envs_map, dedicated_worker_oss::handle_dedicated_process, JobCompletedSender,
+    common::{build_envs_map, proto_str},
+    dedicated_worker_oss::{
+        dedicated_envars, handle_dedicated_process, touch_job_io_files, DedicatedCommand,
+    },
+    JobCompletedSender,
 };
 #[cfg(feature = "private")]
 use tokio::sync::mpsc::Receiver;
@@ -4863,14 +5651,21 @@ async fn handle_dedicated_bunnative(
         use windmill_runtime_nativets::PrewarmedIsolate;
 
         let ann = windmill_runtime_nativets::get_annotation(inner_content);
-        let parsed_args =
-            windmill_parser_ts::parse_deno_signature(inner_content, true, false, None)?.args;
+        let parsed_args = windmill_parse_helper::ts_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            inner_content,
+            true,
+            false,
+            None,
+        )?
+        .args;
         let arg_names: Vec<String> = parsed_args.into_iter().map(|x| x.name).collect();
 
         let env_code = format!("{env_code}{}", crate::common::JOB_ENV_NATIVE_JS);
         let js_code = js_code.to_string();
 
-        let pre_arg_names: Option<Vec<String>> = windmill_parser_ts::parse_deno_signature(
+        let pre_arg_names: Option<Vec<String>> = windmill_parse_helper::ts_signature_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
             inner_content,
             true,
             false,
@@ -5144,6 +5939,8 @@ pub async fn start_worker(
         get_common_bun_proc_envs(Some(&base_internal_url)).await;
 
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
+    let node_env = resolve_node_env(&annotation).await;
+    let envs = with_node_env(envs, node_env);
 
     let context = variables::get_reserved_variables(
         &Connection::from(db.clone()),
@@ -5170,7 +5967,10 @@ pub async fn start_worker(
 
     if annotation.native {
         // Native (V8) dedicated worker: bundle the code and dispatch to V8 instead of a subprocess.
-        let main_code = remove_pinned_imports(inner_content)?;
+        let main_code = windmill_parse_helper::ts_remove_pinned_imports_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            inner_content,
+        )?;
         write_file(job_dir, "main.ts", &main_code)?;
 
         if let Some(reqs) = requirements_o.as_ref() {
@@ -5197,7 +5997,7 @@ pub async fn start_worker(
             }
         }
 
-        build_loader(
+        build_loader_with_node_env(
             job_dir,
             base_internal_url,
             token,
@@ -5205,6 +6005,7 @@ pub async fn start_worker(
             script_path,
             LoaderMode::BrowserBundle,
             &None,
+            node_env,
         )
         .await?;
         generate_bun_bundle(
@@ -5326,7 +6127,10 @@ pub async fn start_worker(
         .await?;
     }
 
-    let main_code = remove_pinned_imports(inner_content)?;
+    let main_code = windmill_parse_helper::ts_remove_pinned_imports_blocking(
+        &windmill_parse_helper::ParseCtx::NONE,
+        inner_content,
+    )?;
     let _ = write_file(job_dir, "main.ts", &main_code)?;
 
     let codegen = compute_ts_codegen(inner_content);
@@ -5349,7 +6153,7 @@ pub async fn start_worker(
     }
 
     if !codebase.is_some() || format == BundleFormat::Esm {
-        build_loader(
+        build_loader_with_node_env(
             job_dir,
             base_internal_url,
             token,
@@ -5361,6 +6165,7 @@ pub async fn start_worker(
                 LoaderMode::Bun
             },
             &None,
+            node_env,
         )
         .await?;
     }
@@ -5381,64 +6186,256 @@ pub async fn start_worker(
         .await?;
     }
 
-    if annotation.nodejs {
-        let wrapper_path = format!("{job_dir}/wrapper.mjs");
+    let cmd = dedicated_bun_command(
+        job_dir,
+        annotation.nodejs,
+        annotation.no_network,
+        &[],
+        envs,
+        [&context_envs, &common_bun_proc_envs],
+    )
+    .await?;
+    handle_dedicated_process(
+        &cmd.program,
+        job_dir,
+        context_envs,
+        cmd.envs.clone(),
+        context,
+        common_bun_proc_envs,
+        cmd.args(),
+        killpill_rx,
+        job_completed_tx,
+        base_internal_url,
+        jobs_rx,
+        worker_name,
+        db,
+        script_path,
+        if annotation.nodejs { "nodejs" } else { "bun" },
+        false,
+        concurrency_semaphore,
+    )
+    .await
+}
 
-        handle_dedicated_process(
-            &*NODE_BIN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![&wrapper_path],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "nodejs",
-            false,
-            concurrency_semaphore,
-        )
-        .await
+/// The command of a dedicated bun (or node) process running `wrapper.mjs` from `job_dir`.
+/// Jailed, the run profile binds the job dir's files under `/tmp/<lang>`, plus `extra_files`
+/// (a runner group's scripts), over a `/tmp` on the worker's disk, and sets no time limit.
+#[cfg(feature = "private")]
+pub(crate) async fn dedicated_bun_command<'a>(
+    job_dir: &str,
+    nodejs: bool,
+    no_network: bool,
+    extra_files: &[String],
+    envs: HashMap<String, String>,
+    launcher_envs: impl IntoIterator<Item = &'a HashMap<String, String>>,
+) -> Result<DedicatedCommand> {
+    let jailed = cfg!(unix) && is_sandboxing_enabled();
+    let lang = if nodejs { "nodejs" } else { "bun" };
+    let root = if jailed {
+        format!("/tmp/{lang}")
     } else {
-        handle_dedicated_process(
-            &*BUN_PATH,
-            job_dir,
-            context_envs,
-            envs,
-            context,
-            common_bun_proc_envs,
-            vec![
+        job_dir.to_string()
+    };
+    // A runner group runs scripts of either mode in one process, and so passes no `NODE_ENV`.
+    let envs = with_node_env(envs, resolve_node_env(&Default::default()).await);
+    let (program, args): (&str, Vec<String>) = if nodejs {
+        (&NODE_BIN_PATH, vec![format!("{root}/wrapper.mjs")])
+    } else {
+        (
+            &BUN_PATH,
+            [
                 "run",
                 "--preserve-symlinks",
                 "-i",
                 "--prefer-offline",
                 "-r",
                 "./loader.bun.js",
-                &format!("{job_dir}/wrapper.mjs"),
-            ],
-            killpill_rx,
-            job_completed_tx,
-            base_internal_url,
-            jobs_rx,
-            worker_name,
-            db,
-            script_path,
-            "bun",
-            false,
-            concurrency_semaphore,
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .chain([format!("{root}/wrapper.mjs")])
+            .collect(),
         )
-        .await
+    };
+    if !jailed {
+        return Ok(DedicatedCommand::direct(program, args, envs));
     }
+    let mut cmd = DedicatedCommand::jailed(program, args)?;
+    touch_job_io_files(job_dir)?;
+    let tmp_mount = cmd.jail_tmp(job_dir).await;
+    let extra_mounts = extra_files
+        .iter()
+        .map(|f| {
+            format!(
+                "mount {{\n    src: {}\n    dst: {}\n    is_bind: true\n}}\n",
+                proto_str(&format!("{job_dir}/{f}")),
+                proto_str(&format!("{root}/{f}"))
+            )
+        })
+        .collect::<String>();
+    write_file(
+        job_dir,
+        "run.config.proto",
+        &NSJAIL_CONFIG_RUN_BUN_CONTENT
+            .replace("{LANG}", lang)
+            .replace("{JOB_DIR}", job_dir)
+            .replace("{CLONE_NEWUSER}", &(!*DISABLE_NUSER).to_string())
+            .replace("{CLONE_NEWNET}", nsjail_clone_newnet(no_network))
+            .replace("{UIDGIDMAP}", if *DISABLE_NUSER { "" } else {
+                "uidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}\n\ngidmap {\n    inside_id: \"1000\"\n    outside_id: \"\"\n    count: 1\n}"
+            })
+            .replace("{SHARED_MOUNT}", &extra_mounts)
+            .replace("{TRACING_PROXY_CA_CERT_PATH}", &*TRACING_PROXY_CA_CERT_PATH)
+            .replace("#{DEV}", DEV_CONF_NSJAIL)
+            .replace("{TMP_MOUNT_BLOCK}", &tmp_mount)
+            .replace("{TIMEOUT}", "0")
+            .replace("{ENVARS}", &dedicated_envars(&envs, launcher_envs)),
+    )?;
+    Ok(cmd)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aot_skips_scripts_that_read_their_own_location() {
+        assert!(reads_module_location(
+            r#"readFileSync(new URL("./a.json", import.meta.url))"#
+        ));
+        assert!(reads_module_location("path.join(__dirname, 'a')"));
+        assert!(reads_module_location("Bun.file(import.meta.dir + '/a')"));
+        assert!(reads_module_location("const { dir } = import.meta;"));
+        assert!(reads_module_location(r#"import.meta["dir"]"#));
+        assert!(reads_module_location(
+            r#"Bun.file(import.meta.resolve("./a"))"#
+        ));
+        assert!(!reads_module_location(
+            "export function main() { return import.meta.env }"
+        ));
+    }
+
+    #[test]
+    fn bun_aot_needs_bun_1_5() {
+        for v in ["1.5.0", "1.5.1", "1.6.0-canary.3", "2.0.0"] {
+            assert!(bun_version_supports_aot(v), "{v}");
+        }
+        for v in ["1.4.5", "1.4.12", "0.9.0", "", "garbage"] {
+            assert!(!bun_version_supports_aot(v), "{v}");
+        }
+    }
+
+    /// Every builder disables macros and loads the source guard first, and bun is run with
+    /// no config file from the job dir.
+    #[tokio::test]
+    async fn bun_builds_disable_macros_and_cwd_config() {
+        // A run sets the same `NODE_ENV` (`with_node_env`), so a preview or an
+        // unbundled run behaves as the deployed bundle does.
+        const PRODUCTION_DEFINE: &str = r#"define: { "process.env.NODE_ENV": '"production"' }"#;
+        assert!(RELATIVE_BUN_BUILDER
+            .contains(r#"define: { "process.env.NODE_ENV": "globalThis.process.env.NODE_ENV" }"#));
+        assert!(RELATIVE_BUN_BUILDER.contains("macros: false"));
+        assert!(RELATIVE_BUN_BUILDER.contains("plugins: [wmBuildSourceGuard, p]"));
+        let aot_builder = render_bun_aot_builder("development").unwrap();
+        assert!(aot_builder.contains("const wmBuildSourceGuard"));
+        assert!(aot_builder.contains("plugins: [wmBuildSourceGuard]"));
+        assert!(aot_builder.contains("macros: false"));
+        assert!(aot_builder.contains(r#"define: { "process.env.NODE_ENV": '"development"' }"#));
+        for loader in [
+            include_str!("../loader.bun.js"),
+            include_str!("../loader.bun.windows.js"),
+        ] {
+            assert!(loader.contains("const wmBuildSourceGuard"));
+        }
+
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+        for mode in [
+            LoaderMode::Node,
+            LoaderMode::BunBundle,
+            LoaderMode::NodeBundle,
+            LoaderMode::BrowserBundle,
+        ] {
+            build_loader_with_node_env(
+                job_dir,
+                "http://x",
+                "",
+                "w",
+                "u/a/s",
+                mode,
+                &None,
+                "production",
+            )
+            .await
+            .unwrap();
+            let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
+            assert!(builder.contains("macros: false"), "{builder}");
+            assert!(builder.contains(PRODUCTION_DEFINE), "{builder}");
+            assert!(
+                builder.contains("plugins: [wmBuildSourceGuard, p]"),
+                "{builder}"
+            );
+        }
+        build_loader_with_node_env(
+            job_dir,
+            "http://x",
+            "",
+            "w",
+            "u/a/s",
+            LoaderMode::BunBundle,
+            &None,
+            "development",
+        )
+        .await
+        .unwrap();
+        let builder = fs::read_to_string(job.path().join("node_builder.ts")).unwrap();
+        assert!(builder.contains(r#"define: { "process.env.NODE_ENV": '"development"' }"#));
+
+        let parse = windmill_common::worker::TypeScriptAnnotations::parse;
+        for (script, instance_production, expected) in [
+            ("", false, "development"),
+            ("", true, "production"),
+            ("//prod\n", false, "production"),
+            ("//dev\n", true, "development"),
+        ] {
+            assert_eq!(
+                node_env(&parse(script), instance_production),
+                expected,
+                "{script:?}"
+            );
+        }
+
+        if !is_sandboxing_enabled() {
+            let build = bun_build_command(
+                job_dir,
+                "build.js",
+                &HashMap::new(),
+                &Uuid::nil(),
+                "w",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let args: Vec<_> = build.cmd.as_std().get_args().collect();
+            let expected: &[&str] = if cfg!(unix) {
+                &["run", "--config=/dev/null", "build.js"]
+            } else {
+                &["run", "build.js"]
+            };
+            assert_eq!(args, expected);
+        }
+    }
+
+    /// A jailed install's caches are its own, in the job dir, never the worker's.
+    #[test]
+    fn install_caches_are_bound_from_the_job_dir() {
+        let block = install_home_mount_block("/home/w", "/job", true, "1");
+        assert!(block.contains("src: \"/job/.wm-node-gyp\"\n    dst: \"/home/w/.cache/node-gyp\""));
+        assert!(block.contains("src: \"/job/.wm-npm-cache\"\n    dst: \"/home/w/.npm\""));
+        assert!(!block.contains("src: \"/home/w/.npm\""));
+        assert!(!block.contains("src: \"/home/w/.cache/node-gyp\""));
+    }
 
     #[test]
     fn bun_install_stages_only_self_contained_manifests() {
@@ -5769,6 +6766,26 @@ export function main(x: number) { return x; }"#;
         // An absent map and an empty one are the same script, so they share a slot.
         assert_eq!(key_for(None).await, key_for(Some(&HashMap::new())).await);
         assert_ne!(key_for(None).await, attacker);
+    }
+
+    /// An agent worker builds a bundle in the mode it reads back from the key the server sent.
+    #[tokio::test]
+    async fn bundle_cache_key_names_its_node_env() {
+        for node_env in ["production", "development"] {
+            let (local, remote) = compute_bundle_local_and_remote_path_for(
+                "export function main() {}",
+                "{}\n//bun.lock\n<empty>",
+                "u/a/s",
+                None,
+                "w",
+                &None,
+                None,
+                node_env,
+            )
+            .await;
+            assert_eq!(bundle_node_env(&local), node_env);
+            assert_eq!(bundle_node_env(&remote), node_env);
+        }
     }
 
     /// The loader inlines workspace imports the key's import list does not see, from the

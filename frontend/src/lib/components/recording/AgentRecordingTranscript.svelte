@@ -64,7 +64,6 @@ Shared by the recorder and the Hub page so the two cannot show different things.
 	<AIChatMessage
 		{message}
 		{messageIndex}
-		availableContext={[]}
 		editingMessageIndex={null}
 		isLast={messageIndex === shown.length - 1}
 		{inGroup}

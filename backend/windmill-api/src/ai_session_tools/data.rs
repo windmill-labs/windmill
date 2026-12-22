@@ -10,7 +10,9 @@ use super::runs::{
     RunTarget,
 };
 use super::workspace::{api_message, path_enc};
-use super::{array, enc, js_str, non_null, opt_str_arg, pretty, str_arg, truthy, Ctx, ToolResult};
+use super::{
+    array, enc, js_str, non_null, opt_str_arg, pretty, str_arg, truthy, with_query, Ctx, ToolResult,
+};
 
 pub(super) const TOOLS: &[&str] = &[
     "list_datatables",
@@ -87,19 +89,6 @@ fn role_arg(args: &Value) -> Result<Option<&str>, String> {
             ))
         }
         _ => Ok(role),
-    }
-}
-
-/// `path?k=v&...` over the parameters that are set.
-fn with_query(path: String, params: &[(&str, Option<&str>)]) -> String {
-    let query: Vec<String> = params
-        .iter()
-        .filter_map(|(k, v)| v.map(|v| format!("{k}={}", enc(v))))
-        .collect();
-    if query.is_empty() {
-        path
-    } else {
-        format!("{path}?{}", query.join("&"))
     }
 }
 

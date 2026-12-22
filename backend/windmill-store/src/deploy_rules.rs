@@ -12,7 +12,6 @@ use windmill_common::{
     db::DB,
     error::{Error, Result},
     job_provenance::job_provenance,
-    jobs::JobKind,
     workspaces::{check_deploy_rules, RuleCheckResult},
 };
 
@@ -42,16 +41,10 @@ pub(crate) async fn check_runtime_write_deploy_rules(
         return Ok(false);
     };
     if let Some(job_id) = authed.job_id {
-        // Provenance counts hub code as stored, but a hub script run on its own was never
-        // deployed here: anyone may pick one that writes the path and value it is given.
-        if job_provenance(db, &job_id, w_id).await?.is_some_and(|p| {
-            p.deployed
-                && p.root_kind != JobKind::Script_Hub
-                && !p
-                    .root_path
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("hub/"))
-        }) {
+        if job_provenance(db, &job_id, w_id)
+            .await?
+            .is_some_and(|p| p.deployed)
+        {
             return Ok(true);
         }
     }

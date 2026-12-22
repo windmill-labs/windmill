@@ -186,7 +186,7 @@ async fn list_worker_groups(
             }
         }
     }
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         for config in configs_raw.iter_mut() {
             obfuscate_worker_config(&mut config.config);
         }
@@ -210,7 +210,7 @@ async fn get_config(
     .await?
     .map(|c| c.config);
 
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         if let Some(config) = config.as_mut() {
             obfuscate_worker_config(config);
         }
@@ -550,15 +550,28 @@ async fn set_autoscaling_recording(
 }
 
 #[cfg(all(feature = "enterprise", feature = "private"))]
+#[derive(Deserialize)]
+struct KubernetesHealthcheckQuery {
+    worker_group: Option<String>,
+    #[serde(flatten)]
+    target: windmill_autoscaling::autoscaling_ee::KubernetesTarget,
+}
+
+#[cfg(all(feature = "enterprise", feature = "private"))]
 async fn native_kubernetes_autoscaling_healthcheck(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
+    Query(query): Query<KubernetesHealthcheckQuery>,
 ) -> Result<(), windmill_autoscaling::kubernetes_integration_ee::KubeError> {
     require_devops_role(&db, &authed).await.map_err(|e| {
         windmill_autoscaling::kubernetes_integration_ee::KubeError::Other(e.to_string())
     })?;
 
-    windmill_autoscaling::kubernetes_integration_ee::kubernetes_healthcheck().await
+    windmill_autoscaling::kubernetes_integration_ee::kubernetes_healthcheck(
+        query.worker_group.as_deref(),
+        &query.target,
+    )
+    .await
 }
 
 #[cfg(not(all(feature = "enterprise", feature = "private")))]
@@ -637,7 +650,7 @@ async fn list_configs(
     let mut configs = sqlx::query_as!(Config, "SELECT name, config FROM config")
         .fetch_all(&db)
         .await?;
-    if !is_instance_admin(&authed) {
+    if !is_instance_admin(&db, &authed).await? {
         for config in configs.iter_mut() {
             obfuscate_worker_config(&mut config.config);
         }

@@ -160,6 +160,7 @@ pub async fn handle_resume_action(
     // Call the appropriate function based on the action
     let res = if action == "resume" {
         resume_suspended_job(
+            crate::csrf::CrossSiteGetGuard::SERVER_CALL,
             authed,
             opt_tokened,
             Extension(db.clone()),
@@ -175,6 +176,7 @@ pub async fn handle_resume_action(
         .await
     } else {
         cancel_suspended_job(
+            crate::csrf::CrossSiteGetGuard::SERVER_CALL,
             authed,
             opt_tokened,
             Extension(db.clone()),

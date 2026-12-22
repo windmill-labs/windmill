@@ -47,8 +47,9 @@ use windmill_common::scopes::scope_contains;
 
 // Re-export key auth types and functions
 pub use auth::{
-    get_end_user_email, invalidate_token_from_cache, is_no_auth, AuthCache, ExpiringAuthCache,
-    OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE,
+    get_end_user_email, invalidate_token_from_cache, is_no_auth, is_superadmin_secret, AuthCache,
+    ExpiringAuthCache,
+    OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE, SUPERADMIN_SECRET,
 };
 
 // ------------ ApiAuthed & OptJobAuthed types ------------
@@ -113,7 +114,8 @@ pub struct ApiAuthed {
     /// must not regain them.
     pub admin_withheld: bool,
     /// The token row this identity came from does not carry its owner's superadmin rights
-    /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
+    /// (`token.super_admin`, sessions excepted), or it was rebuilt from a stored run identity
+    /// ([`fetch_api_authed_from_permissioned_as`]). Superadmin gates key off the account's email,
     /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
     pub super_admin_withheld: bool,
 }
@@ -154,21 +156,31 @@ impl ApiAuthed {
     }
 
     /// The `trigger_kind` a run started through a `/jobs/run*` route is stamped with: a trigger
-    /// that built its own metadata always wins, and a run driven by any other token — webhooks,
-    /// the CLI, the SDKs — is `webhook`, matching the `wm_trigger.kind` the preprocessor already
-    /// reports for these routes. Derived from the token, never from the request, because the
-    /// column is authority-bearing for other kinds (`app` marks a file as app-produced).
+    /// that built its own metadata always wins, a run started with a job's own `WM_TOKEN` is
+    /// [`JobTriggerKind::Job`] and names that job, and a run driven by any other token —
+    /// webhooks, the CLI, the SDKs outside a job — is `webhook`, matching the `wm_trigger.kind`
+    /// the preprocessor already reports for these routes. Derived from the token, never from the
+    /// request, because the column is authority-bearing for other kinds (`app` marks a file as
+    /// app-produced).
     ///
-    /// A browser session is [`JobTriggerKind::Ui`], left unstamped until every worker can decode
-    /// that label: an older one would strand the jobs carrying it.
+    /// A browser session is [`JobTriggerKind::Ui`]. Until every worker can decode those two
+    /// labels, a session's run is left unstamped and a job's is `webhook`: an older worker
+    /// would strand the jobs carrying them.
     pub fn trigger_or_fallback(&self, trigger: Option<TriggerMetadata>) -> Option<TriggerMetadata> {
         if trigger.is_some() {
             return trigger;
         }
+        let any_kind_decodes = || {
+            windmill_common::min_version::MIN_VERSION_SUPPORTS_ANY_TRIGGER_KIND.met_conservatively()
+        };
         if self.is_session_token {
-            return windmill_common::min_version::MIN_VERSION_SUPPORTS_UI_TRIGGER_KIND
-                .met_conservatively()
-                .then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
+            return any_kind_decodes().then(|| TriggerMetadata::new(None, JobTriggerKind::Ui));
+        }
+        if let Some(job_id) = self.job_id.filter(|_| any_kind_decodes()) {
+            return Some(TriggerMetadata::new(
+                Some(job_id.to_string()),
+                JobTriggerKind::Job,
+            ));
         }
         Some(TriggerMetadata::new(None, JobTriggerKind::Webhook))
     }
@@ -358,20 +370,70 @@ pub async fn is_super_admin_authed(db: &DB, authed: &ApiAuthed) -> error::Result
     is_super_admin_email(db, &authed.email).await
 }
 
-/// Instance-global admin predicate, job-token-aware. `ApiAuthed::is_admin` is a
-/// *workspace*-admin claim (also true for superadmins), and a `WM_TOKEN` is capped
-/// at workspace admin (GHSA-hfh4-cx4h-3fcr). Routes with no workspace binding that
-/// treat `is_admin` as instance authorization (worker-group config, arbitrary
-/// workspace unarchive, global concurrency pruning) must use this instead of the
-/// raw `authed.is_admin`, so a job token can't wield a workspace-admin claim as an
-/// instance action. Interactive admins are unaffected.
-pub fn is_instance_admin(authed: &ApiAuthed) -> bool {
-    authed.is_admin && authed.job_id.is_none()
+/// The caller's row in a workspace other than the one the request was authenticated against.
+pub struct OtherWorkspaceMembership {
+    pub username: String,
+    /// Already false when the presented token withholds admin rights.
+    pub is_admin: bool,
+    pub operator: bool,
+    pub workspace_role: Option<String>,
 }
 
-/// Hard-gate variant of [`is_instance_admin`] for instance-global routes: rejects
-/// a job token (`WM_TOKEN`) explicitly, then requires admin.
-pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
+/// Looks up the caller's membership in `workspace_id`, a workspace other than the request's own,
+/// by their email. That membership speaks for the caller only under their own credentials: a job
+/// token carries the identity its runnable runs as, which the admins of the job's workspace
+/// choose, so it is refused here rather than matched by email in another workspace.
+pub async fn own_membership_in_other_workspace(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> error::Result<Option<OtherWorkspaceMembership>> {
+    if authed.job_id.is_some() {
+        return Err(Error::PermissionDenied(format!(
+            "A job token ($WM_TOKEN) acts only in its own workspace and cannot act on \
+             workspace '{workspace_id}'. Use a token of your own for this request."
+        )));
+    }
+    let row = sqlx::query!(
+        "SELECT username, is_admin, operator, workspace_role FROM usr
+         WHERE workspace_id = $1 AND email = $2 AND disabled = false",
+        workspace_id,
+        &authed.email
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|r| OtherWorkspaceMembership {
+        username: r.username,
+        is_admin: r.is_admin && !authed.admin_withheld,
+        operator: r.operator,
+        workspace_role: r.workspace_role,
+    }))
+}
+
+/// Whether the caller, under their own credentials, is an admin of `workspace_id` (a workspace
+/// other than the request's own) or a superadmin. Refuses a job token, as
+/// [`own_membership_in_other_workspace`] does.
+pub async fn is_own_admin_of_other_workspace(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> error::Result<bool> {
+    Ok(own_membership_in_other_workspace(db, authed, workspace_id)
+        .await?
+        .is_some_and(|m| m.is_admin)
+        || is_super_admin_authed(db, authed).await?)
+}
+
+/// Whether the caller may act at instance level: a superadmin account, under a credential that
+/// carries its superadmin rights. Decided from the account, as every other global gate is, and
+/// never from `ApiAuthed::is_admin`, which is a workspace claim: a token bound to workspaces may
+/// carry it, and a job token is capped at workspace admin.
+pub async fn is_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<bool> {
+    is_super_admin_authed(db, authed).await
+}
+
+/// Hard-gate variant of [`is_instance_admin`] for instance-global routes.
+pub async fn require_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<()> {
     if authed.job_id.is_some() {
         return Err(Error::NotAuthorized(
             "This endpoint cannot be called with a job token ($WM_TOKEN): it is an \
@@ -381,8 +443,10 @@ pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
                 .to_owned(),
         ));
     }
-    if !authed.is_admin {
-        return Err(Error::RequireAdmin(authed.username.clone()));
+    if !is_super_admin_authed(db, authed).await? {
+        return Err(Error::PermissionDenied(
+            "This endpoint is an instance-level action and requires superadmin rights".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -419,10 +483,13 @@ pub async fn forbid_superadmin_job_token(
 ///
 /// The gates that cap `$WM_TOKEN` key off `ApiAuthed::job_id`, which only a job
 /// token carries. A token minted from one is an ordinary database-backed token with
-/// no such provenance, so it passes every one of those gates by email alone — the
-/// cap would last only until the script exchanged its token for a fresh one
-/// (GHSA-hfh4-cx4h-3fcr). Narrower than rejecting all job tokens: a script running
-/// as an unprivileged identity has nothing to launder and still mints freely.
+/// no such provenance, so it passes every one of those gates by email alone.
+///
+/// This refuses only the instance-level identities, so a job running as anyone else
+/// still mints. Such a token is no longer tied to the job either, so it also passes
+/// the gates that hold every job token to its own workspace
+/// ([`own_membership_in_other_workspace`]) unless it is bound to one. The MCP client
+/// approval, which can produce an unbound token, refuses every job token instead.
 pub async fn forbid_elevated_job_token(
     db: &DB,
     email: &str,
@@ -441,6 +508,58 @@ pub async fn forbid_elevated_job_token(
     Ok(())
 }
 
+/// When the credential `token` that authenticated `authed` stops being valid, `None` if it does
+/// not expire. A token minted from it expires no later: a job token's expiry bounds its job, and
+/// a short-lived token must not be renewable into a longer one.
+pub async fn caller_credential_expiry(
+    db: &DB,
+    authed: &ApiAuthed,
+    token: &str,
+) -> error::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if let Some(expiry) = authed.credential_expiry {
+        return Ok(Some(expiry));
+    }
+    if token.starts_with("jwt_ext_") {
+        return Ok(None);
+    }
+    if let Some(jwt) = token.strip_prefix("jwt_") {
+        let claims = windmill_common::jwt::decode_with_internal_secret::<
+            windmill_common::auth::JWTAuthClaims,
+        >(jwt)
+        .await
+        .map_err(|e| Error::NotAuthorized(format!("invalid token: {e}")))?;
+        return Ok(chrono::DateTime::from_timestamp(claims.exp as i64, 0));
+    }
+    let row = sqlx::query_scalar!(
+        "SELECT expiration FROM token WHERE token_hash = $1",
+        windmill_common::auth::hash_token(token)
+    )
+    .fetch_optional(db)
+    .await?;
+    match row {
+        Some(expiration) => Ok(expiration),
+        // The only credentials without a row that never expire.
+        None if is_no_auth() || is_superadmin_secret(SUPERADMIN_SECRET.as_deref(), token) => {
+            Ok(None)
+        }
+        // The auth cache serves a token for a while after its row was deleted or swept at expiry.
+        None => Err(Error::NotAuthorized(
+            "this token has expired or was deleted".to_string(),
+        )),
+    }
+}
+
+/// `requested`, no later than `ceiling`.
+pub fn expiry_within(
+    requested: Option<chrono::DateTime<chrono::Utc>>,
+    ceiling: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match (requested, ceiling) {
+        (Some(r), Some(c)) => Some(r.min(c)),
+        (r, c) => r.or(c),
+    }
+}
+
 /// Forbid an irreversible action against the *account* a job token runs as.
 ///
 /// A job token borrows an `on_behalf_of` identity to do the runnable's work, and a
@@ -457,6 +576,44 @@ pub fn forbid_job_token_account_destruction(authed: &ApiAuthed) -> error::Result
              there and used explicitly instead of $WM_TOKEN."
                 .to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Require the caller to hold every right of the account: not a job, read-only, scoped or
+/// IP-restricted token, and not one withholding admin or superadmin rights the account has.
+/// For actions that yield a credential carrying none of those limits, such as choosing the
+/// password a later login is checked against.
+pub async fn require_unrestricted_credentials(
+    db: &DB,
+    authed: &ApiAuthed,
+    action: &str,
+) -> error::Result<()> {
+    if authed.job_id.is_some()
+        || authed.read_only
+        || !is_effectively_unscoped(authed.scopes.as_deref())
+        || authed.allowed_ips.is_some()
+    {
+        return Err(Error::NotAuthorized(format!(
+            "{action} requires your own session or an unscoped token without restrictions"
+        )));
+    }
+    if authed.admin_withheld || authed.super_admin_withheld {
+        let lifts_withheld = sqlx::query_scalar!(
+            "SELECT ($2 AND EXISTS(SELECT 1 FROM usr WHERE email = $1 AND is_admin))
+                OR ($3 AND COALESCE((SELECT super_admin FROM password WHERE email = $1), false))",
+            &authed.email,
+            authed.admin_withheld,
+            authed.super_admin_withheld,
+        )
+        .fetch_one(db)
+        .await?
+        .unwrap_or(true);
+        if lifts_withheld {
+            return Err(Error::NotAuthorized(format!(
+                "{action} requires a credential carrying all of the account's rights"
+            )));
+        }
     }
     Ok(())
 }
@@ -1158,7 +1315,7 @@ pub async fn gate_operator_writes(
 /// prefix is, so a run route added later is gated without its author doing anything; the
 /// exceptions are code tooling gated by `code` (dependency locks, inline dynamic selects) or steps
 /// of a run already started (workflow-as-code), which a view-only member's scheduled or triggered
-/// runs still need.
+/// runs still need. A deployed dynamic select checks `run` in its handler, which tells it apart.
 fn starts_run(path: &str) -> bool {
     let mut segments = path.trim_start_matches('/').split('/');
     match (segments.next(), segments.next()) {
@@ -1367,7 +1524,10 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 capabilities: None,
                 allowed_ips: None,
                 admin_withheld: false,
-                super_admin_withheld: false,
+                // A stored identity (a trigger's, an app's, a capture's) is named by whoever
+                // edited the definition, not by the person it names acting: it must not pass a
+                // superadmin gate or lift the tag restrictions as their own session would.
+                super_admin_withheld: true,
             };
 
             API_AUTHED_CACHE.insert(
@@ -1681,6 +1841,54 @@ pub fn get_perm_in_extra_perms_for_authed(
     }
 }
 
+/// Write access granted by the path itself: admin, the owner of `u/<name>` or `f/<folder>`,
+/// a member of the group of `g/<group>`, or a writer of the folder.
+async fn is_namespace_writer<'e>(
+    authed: &ApiAuthed,
+    path: &str,
+    w_id: &str,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<bool> {
+    if authed.is_admin || require_owner_of_path(authed, path).is_ok() {
+        return Ok(true);
+    }
+    let mut parts = path.split('/');
+    let (kind, name) = (parts.next(), parts.next());
+    if let (Some("g"), Some(group)) = (kind, name) {
+        return Ok(authed.groups.iter().any(|g| g == group));
+    }
+    if let (Some("f"), Some(folder)) = (kind, name) {
+        let extra_perms = sqlx::query_scalar!(
+            "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
+            folder,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?;
+        if let Some(perms) = extra_perms {
+            return Ok(get_perm_in_extra_perms_for_authed(perms, authed).unwrap_or(false));
+        }
+    }
+    Ok(false)
+}
+
+/// For the path an item is renamed to. The moved row keeps its own `extra_perms`, so whether
+/// the destination may be written is decided from the path alone.
+pub async fn require_rename_destination_writer<'e>(
+    authed: &ApiAuthed,
+    path: &str,
+    w_id: &str,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<()> {
+    if is_namespace_writer(authed, path, w_id, db).await? {
+        Ok(())
+    } else {
+        Err(Error::NotAuthorized(format!(
+            "You don't have write permission at path {path}"
+        )))
+    }
+}
+
 pub async fn require_is_writer(
     authed: &ApiAuthed,
     path: &str,
@@ -1693,25 +1901,8 @@ pub async fn require_is_writer(
         return Ok(());
     }
     if !path.is_empty() {
-        if require_owner_of_path(authed, path).is_ok() {
+        if is_namespace_writer(authed, path, w_id, &db).await? {
             return Ok(());
-        }
-        if path.starts_with("f/") && path.split('/').count() >= 2 {
-            let folder = path.split('/').nth(1).unwrap();
-            let extra_perms = sqlx::query_scalar!(
-                "SELECT extra_perms FROM folder WHERE name = $1 AND workspace_id = $2",
-                folder,
-                w_id
-            )
-            .fetch_optional(&db)
-            .await?;
-            if let Some(perms) = extra_perms {
-                let is_folder_writer =
-                    get_perm_in_extra_perms_for_authed(perms, authed).unwrap_or(false);
-                if is_folder_writer {
-                    return Ok(());
-                }
-            }
         }
         let extra_perms = sqlx::query_scalar(query)
             .bind(path)
@@ -1813,6 +2004,9 @@ pub fn require_path_read_access_for_preview(
 }
 
 #[cfg(test)]
+mod route_classes_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1899,10 +2093,11 @@ mod tests {
         );
     }
 
-    /// A browser session is the one shape stamped `ui`, and only once every worker can decode
-    /// it. Every other label — every shape a member can pass to `create_token` — is `webhook`.
+    /// A browser session is the one shape stamped `ui` and a job's token the one stamped `job`,
+    /// each only once every worker can decode it. Every other label — every shape a member can
+    /// pass to `create_token` — is `webhook`.
     #[test]
-    fn only_a_browser_session_is_stamped_ui() {
+    fn only_sessions_and_job_tokens_are_not_stamped_webhook() {
         use windmill_common::min_version::MIN_VERSION;
         let kind_of = |label: Option<&str>| {
             ApiAuthed {
@@ -1920,6 +2115,15 @@ mod tests {
         assert_eq!(kind_of(Some("session")), None, "a worker predates ui");
         MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 776, 0)));
         assert_eq!(kind_of(Some("session")).as_deref(), Some("ui"));
+        let job_id = uuid::Uuid::from_u128(1);
+        let from_job = ApiAuthed { job_id: Some(job_id), ..Default::default() };
+        let stamped = from_job.trigger_or_fallback(None).unwrap();
+        assert_eq!(stamped.trigger_kind.to_string(), "job");
+        assert_eq!(stamped.trigger_path, Some(job_id.to_string()));
+        MIN_VERSION.store(std::sync::Arc::new(semver::Version::new(1, 775, 0)));
+        let stamped = from_job.trigger_or_fallback(None).unwrap();
+        assert_eq!(stamped.trigger_kind.to_string(), "webhook");
+        assert_eq!(stamped.trigger_path, None);
         MIN_VERSION.store(before);
 
         for label in [
@@ -1930,7 +2134,7 @@ mod tests {
             Some("ephemeral-webhook-google-abc12"),
             Some("mcp-oauth-mcp-client-9f3a1c"),
             Some(""),
-            // A label-less token: the job WM_TOKEN, and any token created without one.
+            // A token created without a label.
             None,
         ] {
             assert_eq!(

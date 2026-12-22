@@ -23,9 +23,7 @@ use axum::{
 };
 use hyper::StatusCode;
 use serde::Deserialize;
-use windmill_api_auth::{
-    forbid_elevated_job_token, forbid_superadmin_job_token, require_super_admin,
-};
+use windmill_api_auth::{forbid_superadmin_job_token, require_super_admin};
 use windmill_api_users::users::revoke_mcp_oauth_grants;
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
@@ -218,13 +216,12 @@ async fn set_password(
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     authed: ApiAuthed,
     Tokened { token }: Tokened,
-    OptJobAuthed { job_id, .. }: OptJobAuthed,
     Json(ep): Json<EditPassword>,
 ) -> Result<String> {
-    // Choosing the password of the elevated account this job runs as is a credential
-    // mint by another name: logging in with it yields a session with no `job_id`
-    // (GHSA-hfh4-cx4h-3fcr).
-    forbid_elevated_job_token(&db, &authed.email, job_id).await?;
+    // Logging in with the new password yields a session with every right of the account and
+    // no job provenance, so only a credential already holding all of that may choose it.
+    windmill_api_auth::require_unrestricted_credentials(&db, &authed, "Setting your password")
+        .await?;
     let email = authed.email.clone();
     let res = crate::users_oss::set_password(db.clone(), argon2, authed, &email, ep).await?;
     sqlx::query!(
@@ -250,6 +247,10 @@ async fn set_password_of_user(
 ) -> Result<String> {
     require_super_admin(&db, &authed).await?;
     forbid_superadmin_job_token(&db, &authed.email, job_id).await?;
+    if email.eq_ignore_ascii_case(&authed.email) {
+        windmill_api_auth::require_unrestricted_credentials(&db, &authed, "Setting your password")
+            .await?;
+    }
     let res = crate::users_oss::set_password(db.clone(), argon2, authed, &email, ep).await?;
     sqlx::query!(
         "DELETE FROM token WHERE email = $1 AND label = 'session'",
@@ -924,6 +925,15 @@ async fn update_username_in_workpsace<'c>(
     .unwrap();
 
     sqlx::query!(
+        "UPDATE flow_version SET created_by = $1 WHERE created_by = $2 AND workspace_id = $3",
+        new_username,
+        old_username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query!(
         "UPDATE script SET extra_perms = extra_perms - ('u/' || $2) || jsonb_build_object(('u/' || $1), extra_perms->('u/' || $2)) WHERE extra_perms ? ('u/' || $2) AND workspace_id = $3",
         new_username,
         old_username,
@@ -976,6 +986,14 @@ async fn update_username_in_workpsace<'c>(
         old_username,
         w_id
     ).execute(&mut **tx)
+    .await?;
+
+    windmill_common::materialization::move_materializations_by_prefix(
+        tx,
+        w_id,
+        &format!("u/{old_username}/"),
+        &format!("u/{new_username}/"),
+    )
     .await?;
 
     sqlx::query!(
@@ -1157,6 +1175,30 @@ async fn update_username_in_workpsace<'c>(
         .await?;
     }
 
+    sqlx::query(
+        "UPDATE mcp_toolset SET
+            path = CASE WHEN starts_with(path, 'u/' || $2 || '/')
+                THEN 'u/' || $1 || substr(path, char_length($2) + 3) ELSE path END,
+            scripts = ARRAY(SELECT CASE WHEN starts_with(elem, 'u/' || $2 || '/')
+                THEN 'u/' || $1 || substr(elem, char_length($2) + 3) ELSE elem END FROM unnest(scripts) AS elem),
+            flows = ARRAY(SELECT CASE WHEN starts_with(elem, 'u/' || $2 || '/')
+                THEN 'u/' || $1 || substr(elem, char_length($2) + 3) ELSE elem END FROM unnest(flows) AS elem),
+            edited_by = CASE WHEN edited_by = $2 THEN $1 ELSE edited_by END,
+            extra_perms = CASE WHEN extra_perms ? ('u/' || $2)
+                THEN extra_perms - ('u/' || $2) || jsonb_build_object('u/' || $1, extra_perms->('u/' || $2))
+                ELSE extra_perms END
+        WHERE workspace_id = $3
+          AND (starts_with(path, 'u/' || $2 || '/')
+               OR EXISTS (SELECT 1 FROM unnest(scripts) AS s WHERE starts_with(s, 'u/' || $2 || '/'))
+               OR EXISTS (SELECT 1 FROM unnest(flows) AS f WHERE starts_with(f, 'u/' || $2 || '/'))
+               OR edited_by = $2 OR extra_perms ? ('u/' || $2))",
+    )
+    .bind(new_username)
+    .bind(old_username)
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+
     // ---- run-as principal ----
     // Canonicalised, not `'u/' || name`: an email-shaped username is stored bare, so the
     // prefixed form would miss those rows and leave them naming a user that no longer exists.
@@ -1316,6 +1358,7 @@ async fn update_username_in_workpsace<'c>(
 
 /// Reset password using a token
 async fn reset_password(
+    windmill_common::client_ip::ClientIp(client_ip): windmill_common::client_ip::ClientIp,
     Extension(db): Extension<DB>,
     Extension(argon2): Extension<Arc<Argon2<'_>>>,
     Json(req): Json<ResetPassword>,
@@ -1327,6 +1370,11 @@ async fn reset_password(
             "Password login is disabled on this instance".to_string(),
         ));
     }
+
+    windmill_common::auth_rate_limit::check(
+        windmill_common::auth_rate_limit::AuthLimit::TokenRedeem,
+        client_ip,
+    )?;
 
     let mut tx = db.begin().await?;
 

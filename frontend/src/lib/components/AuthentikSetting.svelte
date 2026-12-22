@@ -66,8 +66,11 @@
 				<input type="text" placeholder="Authentik base url" bind:value={org} required />
 			</label>
 			<label>
-				<span class="text-emphasis font-semibold text-xs">Custom Name</span>
-				<input type="text" placeholder="Custom Name" bind:value={value['display_name']} />
+				<span class="text-emphasis font-semibold text-xs">Display name</span>
+				<span class="block text-secondary font-normal text-xs"
+					>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
+				>
+				<input type="text" placeholder="authentik" bind:value={value['display_name']} />
 			</label>
 			<label>
 				<span class="text-emphasis font-semibold text-xs">Client Id</span>

@@ -26,6 +26,7 @@
 		AzureTriggerService,
 		EmailTriggerService
 	} from '$lib/gen'
+	import { existsMcpToolset } from '$lib/components/mcp/mcpToolsetApi'
 	import { superadmin, type UserExt } from '$lib/stores'
 	import { createEventDispatcher, getContext, untrack } from 'svelte'
 	import { writable } from 'svelte/store'
@@ -45,14 +46,13 @@
 	import Select from './select/Select.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import InputError from './InputError.svelte'
+	import { useActingUser } from '$lib/actingUser.svelte'
 	import {
-		useOperatingUser,
 		useOperatingWorkspace,
 		useOperatingWorkspaceHref
 	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const operatingUser = useOperatingUser()
 	const operatingHref = useOperatingWorkspaceHref()
 
 	type PathKind =
@@ -74,6 +74,7 @@
 		| 'gcp_trigger'
 		| 'azure_trigger'
 		| 'email_trigger'
+		| 'mcp_toolset'
 	let meta: Meta | undefined = $state(undefined)
 	interface Props {
 		fullNamePlaceholder?: string | undefined
@@ -131,10 +132,11 @@
 	}: Props = $props()
 
 	let ws = $derived(workspaceOverride ?? $operatingWorkspace)
+	const wsUser = useActingUser(() => ws)
 	// Sole place this component falls back to an ambient user, and only for a caller that passed
 	// none: the one acting in `ws`, never the navigation user, whose memberships belong to
 	// another workspace. Everything below reads `user`.
-	let user = $derived(actingUser === undefined ? operatingUser.in(ws) : (actingUser ?? undefined))
+	let user = $derived(actingUser === undefined ? wsUser.in(ws) : (actingUser ?? undefined))
 
 	$effect.pre(() => {
 		if (path == undefined) {
@@ -359,6 +361,8 @@
 				workspace: ws!,
 				path: path
 			})
+		} else if (kind === 'mcp_toolset') {
+			return await existsMcpToolset(ws!, path)
 		} else {
 			return false
 		}
@@ -566,6 +570,7 @@
 					<label class="block grow">
 						<FolderPicker
 							bind:folderName={meta.owner}
+							workspace={ws}
 							{initialPath}
 							{disabled}
 							{disableEditing}

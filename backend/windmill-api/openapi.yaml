@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.902.0
+  version: 1.918.0
   title: Windmill API
 
   contact:
@@ -2270,6 +2270,10 @@ paths:
                   accent_color: {}
                   api_base_url: {}
                   api_base_url_applies_to: {}
+                  public_app_domain:
+                    type: string
+                    nullable: true
+                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
@@ -2363,6 +2367,78 @@ paths:
             application/json:
               schema:
                 type: boolean
+
+  /settings/check_email_domain:
+    post:
+      summary: check whether emails sent to a domain can reach the email triggers of this instance (require superadmin)
+      operationId: checkEmailDomain
+      tags:
+        - setting
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain:
+                  type: string
+              required:
+                - domain
+      responses:
+        "200":
+          description: the result of each check, in the order to fix them
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/EmailDomainCheckStep"
+
+  /settings/email_domain_test:
+    post:
+      summary: start a test of the saved email domain, which waits for an email to a one-time address (require superadmin)
+      operationId: startEmailDomainTest
+      tags:
+        - setting
+      responses:
+        "200":
+          description: the one-time address, valid until the next test starts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EmailDomainTest"
+
+  /settings/email_domain_test/{id}:
+    get:
+      summary: the email received for an email domain test, null while none has arrived (require superadmin)
+      operationId: getEmailDomainTestEmail
+      tags:
+        - setting
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: the first email received at the one-time address
+          content:
+            application/json:
+              schema:
+                type: object
+                nullable: true
+                properties:
+                  from:
+                    type: string
+                  received_at:
+                    type: string
+                    format: date-time
+                required:
+                  - from
+                  - received_at
 
   /settings/test_smtp:
     post:
@@ -3004,6 +3080,24 @@ paths:
                     type: number
                   cu_over_cap:
                     type: boolean
+                    description: Current CU is over the cap, within the grace or not.
+                  cu_ceiling:
+                    type: number
+                    description: CU above which the license is invalid at once, without grace.
+                  cu_blocked:
+                    type: boolean
+                    description: CU is over the cap outside the grace, so the license is invalid.
+                  cu_grace_until:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: Over the cap within the grace, when the grace ends if usage stays over.
+                  cu_grace_used_secs:
+                    type: integer
+                    description: Seconds spent over the CU cap in the last 7 days.
+                  cu_grace_budget_secs:
+                    type: integer
+                    description: Seconds over the CU cap allowed in any 7 days.
 
   /settings/instance_hash:
     get:
@@ -3626,6 +3720,9 @@ paths:
               properties:
                 job_token:
                   type: string
+                repo_url:
+                  type: string
+                  description: the repository url the job holds; the credential is issued only when the repository resource names this same url
               required:
                 - job_token
       responses:
@@ -3856,6 +3953,114 @@ paths:
                     type: string
                     enum:
                       - gitlab
+
+  /w/{workspace}/git_sync/fork_pull_requests:
+    get:
+      tags:
+        - Git Sync
+      summary: Pull requests opened from this fork's branch
+      description: >-
+        For each git-sync repository of this fork or dev workspace that Windmill
+        holds a credential for, the pull/merge requests whose head is the branch
+        the workspace deploys to: every open one, then the most recently
+        updated of any state. Empty for a workspace that is neither a fork nor
+        a dev workspace. Operators are refused. Answers are cached per
+        workspace for a few minutes unless `fresh` is set.
+      operationId: listForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: fresh
+          description: ask the git host now rather than serve a cached answer
+          in: query
+          required: false
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: the fork's pull requests, per repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ForkRepoPullRequests"
+
+  /w/{workspace}/git_sync/delete_fork_branch:
+    post:
+      tags:
+        - Git Sync
+      summary: Delete this fork's git branch
+      description: >-
+        Deletes the `wm-fork/**` branch this fork deploys to from each of its
+        git-sync repositories that Windmill holds a credential for. The branch is
+        derived from the workspace, never taken from the request. Deleting it
+        closes any pull request still open from it. Refused for a dev workspace.
+        Requires workspace admin.
+      operationId: deleteForkBranch
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: what happened to the branch in each repository
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    branch:
+                      type: string
+                    deleted:
+                      type: boolean
+                      description: False when the branch was already gone.
+                    error:
+                      type: string
+                  required:
+                    - git_repo_resource_path
+                    - branch
+                    - deleted
+
+  /w/{workspace}/git_sync/close_fork_pull_requests:
+    post:
+      tags:
+        - Git Sync
+      summary: Close this fork's pull requests once it is deployed
+      description: >-
+        Closes, with a comment, the open pull requests from the branch this fork
+        deploys to, once the fork has nothing left to deploy to its parent as the
+        caller sees it. Closes nothing after a partial deploy, or for a caller
+        who cannot see every change. The parent's own git sync carries the
+        deployed changes to the repository. Skips dev workspaces. Operators are
+        refused.
+      operationId: closeForkPullRequests
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the pull requests closed, or that the host refused to close
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    git_repo_resource_path:
+                      type: string
+                    number:
+                      type: integer
+                    url:
+                      type: string
+                    error:
+                      type: string
+                      description: Set when the host refused; the request is still open.
+                  required:
+                    - git_repo_resource_path
+                    - number
+                    - url
 
   /w/{workspace}/git_sync/credential:
     post:
@@ -4775,6 +4980,13 @@ paths:
                     type: string
                   slack_oauth_client_secret:
                     type: string
+                  slack_connection_notice:
+                    type: string
+                    description: Why Slack needs to be reconnected, until it is.
+                  slack_connection_kind:
+                    type: string
+                    enum: [instance, own, unconfirmed]
+                    description: Which Slack app's signing secret verifies the connection's requests.
                   teams_team_id:
                     type: string
                   teams_command_script:
@@ -5266,6 +5478,10 @@ paths:
                     type: string
                     nullable: true
                     description: Masked with *** if set
+                  slack_app_token:
+                    type: string
+                    nullable: true
+                    description: The app-level token for Socket Mode, masked with *** if set
     post:
       summary: set workspace slack oauth config
       operationId: setWorkspaceSlackOauthConfig
@@ -5327,6 +5543,33 @@ paths:
               type: object
               properties:
                 slack_signing_secret:
+                  type: string
+                  nullable: true
+      responses:
+        "200":
+          description: status
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/workspaces/slack_app_token:
+    post:
+      summary: set the app-level token of the workspace's own slack app, for Socket Mode
+      operationId: setWorkspaceSlackAppToken
+      tags:
+        - workspace
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        description: The Slack app's app-level token (xapp-...), null or empty to remove it
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                slack_app_token:
                   type: string
                   nullable: true
       responses:
@@ -8145,7 +8388,8 @@ paths:
       description: |
         Tightening (an earlier expiration, a narrower IP list) is always allowed on a token you
         created. Widening is allowed only as far as the calling token could mint a new token
-        with the same rights, and a later expiration is capped by `max_token_expiration_days`.
+        with the same rights: a later expiration is capped by `max_token_expiration_days`, and
+        refused when it is past the calling token's own (a browser session has no such limit).
       operationId: updateTokenLimits
       tags:
         - user
@@ -8589,7 +8833,8 @@ paths:
         - name: decrypt_secret
           description: |
             ask to decrypt secret if this variable is secret
-            (if not secret no effect, default: true)
+            (if not secret no effect). Defaults to true when the caller's role may load
+            secret values, false otherwise; true is refused for a role that may not.
           in: query
           schema:
             type: boolean
@@ -9592,6 +9837,35 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/TokenResponse"
+
+  /oauth/connect_return:
+    get:
+      summary: where a failed connect's error goes back to
+      description: >
+        The result channel and opener origin of the connect the signed-in user started in
+        this browser with this state, for the callback page to report a failure to the
+        window that started it. 404 when no such connect exists.
+      operationId: connectReturn
+      tags:
+        - oauth
+      parameters:
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: where to report the connect's result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    type: string
+                  opener_origin:
+                    type: string
 
   /w/{workspace}/oauth/create_account:
     post:
@@ -11390,6 +11664,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/CustomPath"
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -11489,6 +11764,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts. A Hub that predates it ignores it; one up to windmillhub#245 must be updated to windmillhub#250, since it reads "*" as an integration name and refuses "none"'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: hub scripts list
@@ -11521,6 +11802,9 @@ paths:
                           type: number
                         views:
                           type: number
+                        read_only:
+                          type: boolean
+                          description: Whether the Hub marks the script read-only. Absent from a Hub that predates the flag.
                       required:
                         - id
                         - ask_id
@@ -11562,6 +11846,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: allowed
+          description: 'a role''s Hub list as JSON, {"<integration>" | "*": "none" | "read" | "write"}, "*" being the level of every integration it does not name; returns only the scripts it allows, a "read" integration admitting only read-only scripts'
+          in: query
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           description: script details
@@ -11586,6 +11876,9 @@ paths:
                       type: string
                     kind:
                       $ref: "#/components/schemas/HubScriptKind"
+                    read_only:
+                      type: boolean
+                      description: Whether the Hub marks the script read-only. False when the Hub does not say.
                     score:
                       type: number
                   required:
@@ -11595,6 +11888,7 @@ paths:
                     - summary
                     - app
                     - kind
+                    - read_only
                     - score
 
   /w/{workspace}/scripts/list_search:
@@ -12094,6 +12388,50 @@ paths:
                       $ref: "#/components/schemas/DraftItemRef"
                 required: [copied, removed, conflicts]
 
+  /w/{workspace}/drafts/linked:
+    post:
+      summary: list the current user's drafts a test run would use
+      description: Given what a test run would execute (a flow, workspace scripts by path), returns the authed user's own drafts that a preview with `use_drafts` runs in place of the deployed items, scripts and linked AI agents. Saves and runs nothing.
+      operationId: listLinkedDrafts
+      tags:
+        - draft
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                flow:
+                  type: object
+                  properties:
+                    value:
+                      $ref: "#/components/schemas/FlowValue"
+                  required: [value]
+                scripts:
+                  type: array
+                  description: workspace scripts a runnable names by path
+                  items:
+                    type: string
+      responses:
+        "200":
+          description: the drafts, sorted by kind then path
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind:
+                      type: string
+                      enum: [agent, script]
+                    path:
+                      type: string
+                  required: [kind, path]
+
   /w/{workspace}/drafts/migrate_legacy/{kind}/{path}:
     post:
       summary: resolve a legacy (workspace-level) draft (admin only)
@@ -12169,6 +12507,13 @@ paths:
       responses:
         "201":
           description: script created
+          headers:
+            x-windmill-warning:
+              description: >-
+                What the deploy saved the script without, such as a CI test reference to an item
+                the deployer cannot write. One header per warning, percent-encoded, commas included.
+              schema:
+                type: string
           content:
             text/plain:
               schema:
@@ -12214,6 +12559,13 @@ paths:
       responses:
         "201":
           description: new script version created
+          headers:
+            x-windmill-warning:
+              description: >-
+                What the deploy saved the script without, such as a CI test reference to an item
+                the deployer cannot write. One header per warning, percent-encoded, commas included.
+              schema:
+                type: string
           content:
             text/plain:
               schema:
@@ -12974,7 +13326,10 @@ paths:
         importing them, once nothing those tests read (the tested items, the test scripts and
         their imports) still has a dependency job queued or running. While one does, nothing is
         queued and `pending` lists those paths: call again later, or pass `ignore_pending` to
-        queue them anyway. The tests run as the caller, who must be able to deploy each item.
+        queue them anyway. The caller must be able to deploy each item. Each test runs as its
+        own script's identity (its on-behalf-of identity, else its last deployer); a test whose
+        identity is no longer an active member, or cannot write the tested item, is not queued
+        and is listed in `skipped` with the reason.
       operationId: triggerCiTestsBatch
       tags:
         - script
@@ -13018,7 +13373,19 @@ paths:
                     items:
                       type: string
                       format: uuid
-                required: [pending, job_ids]
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        test_script_path:
+                          type: string
+                        tested_item:
+                          type: string
+                        reason:
+                          type: string
+                      required: [test_script_path, tested_item, reason]
+                required: [pending, job_ids, skipped]
   /w/{workspace}/scripts/check_schema_contracts:
     post:
       summary: check a script's asset references against captured producer schemas
@@ -13236,7 +13603,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/RunRetry"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a workspace script (not a hub script), a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -14061,6 +14428,13 @@ paths:
         - job
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
+        - name: all
+          in: query
+          description: >
+            also list approval steps not set to show on Home (by default only those with
+            `show_on_home` are listed)
+          schema:
+            type: boolean
       responses:
         "200":
           description: runs waiting for the caller's approval
@@ -14094,6 +14468,9 @@ paths:
                           type: string
                         step_summary:
                           type: string
+                        step_id:
+                          type: string
+                          description: the approval step's id in the flow of `job_id`
                         started_by:
                           type: string
                         created_at:
@@ -16031,13 +16408,19 @@ paths:
           in: query
           schema:
             type: string
-            enum: [day, user, model]
+            enum: [day, user, model, agent]
         - name: scope
           in: query
           description: workspace-wide usage (admin only) or the calling user's own
           schema:
             type: string
             enum: [workspace, self]
+        - name: source
+          in: query
+          description: only the browser AI chat's usage, only AI agent and decision steps', or only scripts' calls through the SDK; all when omitted
+          schema:
+            type: string
+            enum: [chat, agent, script]
       responses:
         "200":
           description: usage buckets
@@ -16858,6 +17241,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -16911,6 +17296,8 @@ paths:
                       type: array
                       items:
                         type: string
+                    icon:
+                      $ref: "#/components/schemas/AppIcon"
                     skip_draft_deletion:
                       type: boolean
                       description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17030,6 +17417,7 @@ paths:
         - $ref: "#/components/parameters/WorkspaceId"
         - $ref: "#/components/parameters/ScriptPath"
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -17037,6 +17425,208 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EmbedTokenResponse"
+
+  /w/{workspace}/apps/editor_trust/p/{path}:
+    get:
+      summary: what the app editors ask before running the app's code in the page
+      operationId: getAppEditorTrust
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - name: version
+          description: the app version the editor loaded; the live version when omitted
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: editor trust
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  trust_prompt:
+                    type: object
+                    description: >
+                      Set when the caller did not deploy the version, or on the cloud
+                      when they did and the app is not sandboxed. The answer is
+                      remembered per deployer, shared with the viewer's prompt; for a
+                      version of the caller's own, per version.
+                    properties:
+                      version:
+                        type: integer
+                      deployed_by:
+                        type: string
+                      deployer_key:
+                        type: string
+                        description: >
+                          The deploying member's account, which a reused username
+                          never repeats. Absent when that account is gone, disabled or
+                          the caller's own.
+                      deployed_by_viewer:
+                        type: boolean
+                        description: >
+                          The version is attributed to the caller (asked about on the
+                          cloud only); the answer then holds for this version.
+                      works_isolated:
+                        type: boolean
+                        description: >
+                          The app's code shows no use of what only the page's origin
+                          gives, so it is opened isolated without asking.
+                    required:
+                      - version
+                      - deployed_by
+                      - works_isolated
+                  version:
+                    type: integer
+                    description: The version this answer is about.
+                  viewer_isolates:
+                    type: boolean
+                    description: >
+                      Whether the app viewer renders this app isolated for the
+                      caller.
+                  viewer_email:
+                    type: string
+                required:
+                  - viewer_isolates
+                  - viewer_email
+
+  /w/{workspace}/apps/run_approval/p/{path}:
+    get:
+      summary: what a viewer approves before an app's runnables run as them
+      description: >
+        An app in Viewer mode runs its runnables as whoever opens it, and a raw
+        app's frontend SDK token acts as them. Each viewer approves each
+        deployed version once, with its settings and the version of each script
+        or flow its settings name, unless they or a current workspace admin
+        deployed each of those.
+      operationId: getAppRunApproval
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      responses:
+        "200":
+          description: the live version and what it runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs_as_viewer:
+                    type: boolean
+                  approved:
+                    type: boolean
+                    description: Nothing to approve for the caller.
+                  version:
+                    type: integer
+                  settings_digest:
+                    type: string
+                    description: Covers the version, its settings and the versions of the runnables it names; a POST names it back.
+                  deployed_by:
+                    type: string
+                  deployed_at:
+                    type: string
+                    format: date-time
+                  settings_edited_by:
+                    type: string
+                    description: Who changed the app's settings since this version was deployed, without deploying one.
+                  runnables:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          description: "`inline`, or `script` or `flow` for a runnable the app's settings name by path"
+                        name:
+                          type: string
+                        path:
+                          type: string
+                        language:
+                          type: string
+                        content:
+                          type: string
+                        hash:
+                          type: string
+                          description: The version a script runnable is locked to.
+                        deployed_by:
+                          type: string
+                          description: Who deployed the version of a runnable named by path that would run.
+                      required:
+                        - kind
+                        - name
+                  sdk_scopes:
+                    type: array
+                    items:
+                      type: string
+                  changes:
+                    type: object
+                    description: What changed since the version the caller approved last.
+                    properties:
+                      since_version:
+                        type: integer
+                      added:
+                        type: array
+                        items:
+                          type: string
+                      removed:
+                        type: array
+                        items:
+                          type: string
+                      changed:
+                        type: array
+                        items:
+                          type: string
+                      settings_changed:
+                        type: boolean
+                    required:
+                      - since_version
+                      - added
+                      - removed
+                      - changed
+                      - settings_changed
+                required:
+                  - runs_as_viewer
+                  - approved
+                  - version
+                  - settings_digest
+                  - deployed_by
+                  - deployed_at
+                  - runnables
+    post:
+      summary: approve an app's live version to run as the caller
+      description: >
+        Refused with 409 when another version, other settings or another
+        version of a runnable it names is live than the ones read, and to
+        anything but a sign-in session or an external JWT.
+      operationId: approveAppRun
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                settings_digest:
+                  type: string
+              required:
+                - version
+                - settings_digest
+      responses:
+        "204":
+          description: approved
 
   /w/{workspace}/apps/get/lite/{path}:
     get:
@@ -17054,6 +17644,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppWithLastVersion"
+
+  /w/{workspace}/apps/icon/{path}:
+    get:
+      summary: get the app's uploaded icon image
+      description: "Kept by the browser for a year when `v` is the image's current hash, as the app list returns it; revalidated on every load otherwise."
+      operationId: getAppIcon
+      tags:
+        - app
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/ScriptPath"
+        - name: v
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the icon image
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
 
   /w/{workspace}/apps/history/p/{path}:
     get:
@@ -17194,6 +17808,7 @@ paths:
           schema:
             type: string
         - $ref: "#/components/parameters/SdkConsent"
+        - $ref: "#/components/parameters/EmbedIsolate"
       responses:
         "200":
           description: embed token
@@ -17325,6 +17940,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17397,6 +18017,8 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17466,6 +18088,11 @@ paths:
                   type: array
                   items:
                     type: string
+                icon:
+                  description: "Absent keeps the icon; null removes it."
+                  nullable: true
+                  allOf:
+                    - $ref: "#/components/schemas/AppIcon"
                 skip_draft_deletion:
                   type: boolean
                   description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17500,12 +18127,15 @@ paths:
               properties:
                 app:
                   type: object
+                  required:
+                    - value
                   properties:
                     path:
                       type: string
                     summary:
                       type: string
-                    value: {}
+                    value:
+                      description: "The new version's value. Required: js and css are stored under the version this update creates. Change only metadata through updateApp."
                     policy:
                       $ref: "#/components/schemas/Policy"
                     deployment_message:
@@ -17519,6 +18149,11 @@ paths:
                       type: array
                       items:
                         type: string
+                    icon:
+                      description: "Absent keeps the icon; null removes it."
+                      nullable: true
+                      allOf:
+                        - $ref: "#/components/schemas/AppIcon"
                     skip_draft_deletion:
                       type: boolean
                       description: "When true (set by the CLI / git sync), deploying this app does not delete an existing user draft at the same path."
@@ -17613,6 +18248,9 @@ paths:
                 #flow: flow/<path>
                 path:
                   type: string
+                hash:
+                  type: string
+                  description: "The version of a `script/<path>` runnable to run. Honored in preview only: a deployed app runs the version its policy pins."
                 version:
                   type: integer
                 args: {}
@@ -17669,6 +18307,9 @@ paths:
                   type: string
                   nullable: true
                   description: "Preview mode (force_viewer_static_fields set) only: run as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
+                use_drafts:
+                  type: boolean
+                  description: "Preview mode only: run the caller's own draft of the workspace script a `script/<path>` runnable names, instead of its deployed version. `/drafts/linked` lists which drafts that is."
                 viewer_data_access:
                   type: boolean
                   nullable: true
@@ -17746,9 +18387,9 @@ paths:
                     type: string
                   delete_token:
                     type: string
+                    description: deletes the uploaded file; absent when the storage cannot be read to check it
                 required:
                   - file_key
-                  - delete_token
 
   /w/{workspace}/apps_u/delete_s3_file:
     delete:
@@ -18062,7 +18703,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18130,7 +18771,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the run invisible to the flow owner. For a deployed flow, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18245,7 +18886,7 @@ paths:
         - $ref: "#/components/parameters/NewJobId"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the flow owner (default false)
+          description: "make the restarted run invisible to the flow owner (a restarted flow preview keeps it as sent). A restart runs as its caller; for a deployed flow, a restart of one deployed visible to its runner only is invisible to its owner whatever this says, and a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18327,7 +18968,7 @@ paths:
         - $ref: "#/components/parameters/RunRetry"
         - $ref: "#/components/parameters/IncludeHeader"
         - name: invisible_to_owner
-          description: make the run invisible to the the script owner (default false)
+          description: "make the run invisible to the script owner. For a deployed script, a run of one deployed visible to its runner only is invisible to its owner whatever this says, and a run executing as the on-behalf-of identity rather than the caller ignores it; a token scoped to specific runnables cannot set another value than the deployed one"
           in: query
           schema:
             type: boolean
@@ -18850,6 +19491,86 @@ paths:
               schema:
                 type: string
                 format: uuid
+        "428":
+          description: the caller has not approved the deployed version's dynamic select functions
+
+  /w/{workspace}/jobs/dynamic_select_approval:
+    get:
+      summary: get whether the caller approved a deployed runnable's dynamic select functions
+      description: >-
+        A deployed runnable's dynamic select functions run as their caller when a form opens, so a
+        caller who did not deploy its current version approves that version first. Returns the code
+        that would run, for the caller to read before approving.
+      operationId: getDynamicSelectApproval
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: runnable_kind
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/RunnableKind"
+      responses:
+        "200":
+          description: approval state of the current version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                  version:
+                    type: string
+                    description: a script hash or flow version id, as a string
+                  author:
+                    type: string
+                  language:
+                    $ref: "#/components/schemas/ScriptLang"
+                  code:
+                    type: string
+                required:
+                  - approved
+                  - version
+                  - author
+                  - language
+                  - code
+    post:
+      summary: approve a deployed runnable's dynamic select functions to run as the caller
+      operationId: approveDynamicSelect
+      tags:
+        - job
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                runnable_kind:
+                  $ref: "#/components/schemas/RunnableKind"
+                version:
+                  type: string
+                  description: the version read from getDynamicSelectApproval
+              required:
+                - path
+                - runnable_kind
+                - version
+      responses:
+        "204":
+          description: approved
+        "409":
+          description: another version was deployed since the one given
 
   /w/{workspace}/jobs/queue/list:
     get:
@@ -21790,6 +22511,66 @@ paths:
       responses:
         "201":
           description: default error handler set
+
+  /w/{workspace}/schedules/default_handlers:
+    get:
+      summary: get the default error, recovery and success handlers of new schedules
+      operationId: getDefaultScheduleHandlers
+      tags:
+        - schedule
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: default handlers, null where the workspace sets none
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: object
+                    nullable: true
+                    properties:
+                      wsErrorHandlerMuted:
+                        type: boolean
+                        nullable: true
+                      errorHandlerPath:
+                        type: string
+                      errorHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                      failedTimes:
+                        type: integer
+                        nullable: true
+                      failedExact:
+                        type: boolean
+                        nullable: true
+                  recovery:
+                    type: object
+                    nullable: true
+                    properties:
+                      recoveryHandlerPath:
+                        type: string
+                      recoveryHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                      recoveredTimes:
+                        type: integer
+                        nullable: true
+                  success:
+                    type: object
+                    nullable: true
+                    properties:
+                      successHandlerPath:
+                        type: string
+                      successHandlerExtraArgs:
+                        type: object
+                        nullable: true
+                required:
+                  - error
+                  - recovery
+                  - success
 
   /w/{workspace}/openapi/generate:
     post:
@@ -26700,6 +27481,12 @@ paths:
                       type: string
                     tag:
                       type: string
+                    namespace:
+                      description: kubernetes only, defaults to the server's own namespace
+                      type: string
+                    deployment:
+                      description: kubernetes only, defaults to windmill-workers-<worker group>
+                      type: string
                   required:
                     - type
               required:
@@ -26723,6 +27510,22 @@ paths:
       operationId: nativeKubernetesAutoscalingHealthcheck
       tags:
         - config
+      parameters:
+        - name: worker_group
+          description: Also check that the group's deployment exists
+          in: query
+          schema:
+            type: string
+        - name: namespace
+          description: Namespace to check, defaults to the server's own namespace
+          in: query
+          schema:
+            type: string
+        - name: deployment
+          description: Deployment to check, defaults to windmill-workers-<worker_group>
+          in: query
+          schema:
+            type: string
       responses:
         "200":
           description: Kubernetes autoscaling is healthy
@@ -29615,6 +30418,17 @@ paths:
                     provider_path:
                       type: string
                       description: path of the `// macros` library script
+                    not_loaded:
+                      type: string
+                      description: >-
+                        set when DuckDB jobs do not load this macro: why, and what makes
+                        them load it
+                    refused_name:
+                      type: boolean
+                      description: >-
+                        set when the name is one a macro may not take (a DuckDB keyword, or a
+                        built-in or extension function), so `<name>(` in a script is ordinary
+                        SQL rather than a call to this macro
 
   /w/{workspace}/assets/pipelines:
     get:
@@ -30126,6 +30940,195 @@ paths:
                     parameters:
                       type: object
                       description: The JSON Schema of its arguments.
+                  required: [name, description, parameters]
+
+  /w/{workspace}/mcp_toolsets/list:
+    get:
+      summary: list defined MCP toolsets
+      operationId: listMcpToolsets
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: path_start
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: list of MCP toolsets
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/McpToolset"
+
+  /w/{workspace}/mcp_toolsets/get/{path}:
+    get:
+      summary: get an MCP toolset
+      operationId: getMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: MCP toolset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpToolset"
+
+  /w/{workspace}/mcp_toolsets/exists/{path}:
+    get:
+      summary: check if an MCP toolset exists at path
+      operationId: existsMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: whether the toolset exists
+          content:
+            application/json:
+              schema:
+                type: boolean
+
+  /w/{workspace}/mcp_toolsets/create:
+    post:
+      summary: create an MCP toolset
+      operationId: createMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMcpToolset"
+      responses:
+        "200":
+          description: created toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/update/{path}:
+    post:
+      summary: update an MCP toolset
+      operationId: updateMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMcpToolset"
+      responses:
+        "200":
+          description: updated toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/set_enabled/{path}:
+    post:
+      summary: enable or disable an MCP toolset
+      operationId: setMcpToolsetEnabled
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled:
+                  type: boolean
+              required: [enabled]
+      responses:
+        "200":
+          description: updated toolset path
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/delete/{path}:
+    delete:
+      summary: delete an MCP toolset
+      operationId: deleteMcpToolset
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: deletion confirmation
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/mcp_toolsets/preview_tools:
+    post:
+      summary: preview the runnable MCP tools matched by a script/flow selection
+      operationId: previewMcpToolsetTools
+      tags:
+        - mcp_toolset
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                scripts:
+                  type: array
+                  items:
+                    type: string
+                flows:
+                  type: array
+                  items:
+                    type: string
+              required: [scripts, flows]
+      responses:
+        "200":
+          description: resolved tools
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    description:
+                      type: string
+                    parameters:
+                      type: object
                   required: [name, description, parameters]
 
   /mcp/gateway/oauth/server/client/{client_id}:
@@ -31042,6 +32045,15 @@ components:
         it the response only advertises the declared sdk_scopes.
       schema:
         type: boolean
+    EmbedIsolate:
+      name: isolate
+      in: query
+      required: false
+      description: >
+        The viewer declined the trust prompt: render the app isolated even
+        where its policy would run it with the viewer's session.
+      schema:
+        type: boolean
     PathId:
       name: id
       in: path
@@ -31068,7 +32080,7 @@ components:
         type: integer
     PerPage:
       name: per_page
-      description: number of items to return for a given page (default 30, max 100)
+      description: number of items to return for a given page (default 1000, max 10000 on most listings)
       in: query
       schema:
         type: integer
@@ -31114,13 +32126,13 @@ components:
         format: uuid
     WorkerTag:
       name: tag
-      description: Override the tag to use
+      description: Override the tag to use. A token scoped to specific runnables cannot set it on a run route.
       in: query
       schema:
         type: string
     CacheTtl:
       name: cache_ttl
-      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl
+      description: Override the cache time to live (in seconds). Can not be used to disable caching, only override with a new cache ttl. A token scoped to specific runnables cannot set it, and it is ignored for a runnable that runs as its deployed on-behalf-of identity rather than the caller.
       in: query
       schema:
         type: string
@@ -31880,6 +32892,9 @@ components:
           type: string
           format: date-time
           nullable: true
+        skipped_reason:
+          type: string
+          description: Why the test would not run for this item if it were deployed now, and how to have it run. Absent when it would run.
       required:
         - test_script_path
 
@@ -33046,6 +34061,18 @@ components:
             maximum: 2000000
         free_tier:
           $ref: "#/components/schemas/FreeTierInfo"
+        custom_ai_reasoning_levels:
+          type: object
+          readOnly: true
+          description: >
+            Response-only. The reasoning effort levels the Custom AI resource's
+            request_overrides translates, keyed by model id or `*`; null for an entry
+            that translates none.
+          additionalProperties:
+            type: array
+            nullable: true
+            items:
+              type: string
         model_pricing:
           type: object
           additionalProperties:
@@ -33145,6 +34172,9 @@ components:
         record:
           type: object
           additionalProperties: true
+        older_cipher:
+          type: boolean
+          description: the record was opened with the cipher from before the instance-derived one; the browser carries none of its approvals over
 
     AISessionBackup:
       type: object
@@ -33179,6 +34209,9 @@ components:
         moved:
           type: boolean
           description: the backup kept changing while this page was read, so it may mix two versions; the browser starts the session over
+        older_cipher:
+          type: boolean
+          description: the head was opened with the cipher from before the instance-derived one, which anyone holding the workspace key can also write; the browser keeps no arrangement (pin) it carries
 
     AISessionBackupCursor:
       type: object
@@ -33319,7 +34352,13 @@ components:
       properties:
         key:
           type: string
-          description: the grouped dimension's value; empty when grouping by model
+          description: the grouped dimension's value (the step, when grouping by agent); empty when grouping by model
+        source:
+          type: string
+          enum: [chat, agent, script]
+        agent:
+          type: string
+          description: when grouping by agent, the saved agent the step ran as (empty for an inline step), or for a script row `script:<path>` or `app:<path>`, empty for an inline script; empty otherwise
         provider:
           type: string
         model:
@@ -33338,6 +34377,8 @@ components:
           type: integer
       required:
         - key
+        - source
+        - agent
         - provider
         - model
         - input_tokens
@@ -33515,7 +34556,7 @@ components:
       description: |
         A row in the merged runnables listing. `type` is the discriminator;
         kind-specific fields (hash/language/kind for scripts, execution_mode/
-        version for apps, agent_memory/ws_specific for agents) are present only
+        version/icon for apps, agent_memory/ws_specific for agents) are present only
         for that kind. An agent is an `ai_agent` resource whose description is
         reported as `summary`. `edited_at` is the unified last-updated time (a
         script's created_at, a flow/app/agent's edit time).
@@ -33594,6 +34635,8 @@ components:
         version:
           type: integer
           format: int64
+        icon:
+          $ref: "#/components/schemas/AppIcon"
         agent_memory:
           description: agent-only. The agent's `memory` setting.
         ws_specific:
@@ -34045,6 +35088,9 @@ components:
           type: boolean
         success:
           type: boolean
+        resolved:
+          type: boolean
+          description: A failed run that was marked as handled.
       required:
         - id
         - name
@@ -34190,7 +35236,7 @@ components:
           $ref: "#/components/schemas/JobTriggerKind"
         trigger_path:
           type: string
-          description: Path of the trigger, schedule or app that started the job, if any
+          description: Path of the trigger, schedule or app that started the job, or the id of the job that did, if any
         token_prefix:
           type: string
           description: >-
@@ -34350,7 +35396,7 @@ components:
           $ref: "#/components/schemas/JobTriggerKind"
         trigger_path:
           type: string
-          description: Path of the trigger, schedule or app that started the job, if any
+          description: Path of the trigger, schedule or app that started the job, or the id of the job that did, if any
         token_prefix:
           type: string
           description: >-
@@ -34753,6 +35799,9 @@ components:
             - $ref: "#/components/schemas/UserSource"
         is_service_account:
           type: boolean
+        has_instance_account:
+          type: boolean
+          description: "Set by the workspace user list and get: false when the member's email has no account on the instance, so they cannot log in until one is created (or until they first sign in through SSO). Service accounts never have one."
         non_member:
           type: boolean
           description: "True when this is a superadmin viewing a workspace they are not a member of (is_admin/role reflect the superadmin fallback, not an actual membership)."
@@ -34781,6 +35830,9 @@ components:
         group:
           type: string
           description: "The instance group name (when source is 'instance_group')"
+        self_joined:
+          type: boolean
+          description: "False when another person added the user (source is 'manual')"
       required:
         - source
 
@@ -35362,6 +36414,10 @@ components:
           type: string
         is_linked:
           type: boolean
+          description: A resource owns this variable, at the variable's own path or as one of its `<resource path>_<field>` secrets
+        linked_resource:
+          type: string
+          description: Path of the resource that owns this variable, when is_linked
         is_refreshed:
           type: boolean
         expires_at:
@@ -35538,6 +36594,33 @@ components:
         - networks
         - hosts
         - cloudflare
+
+    EmailDomainCheckStep:
+      type: object
+      properties:
+        label:
+          type: string
+        status:
+          type: string
+          enum: [ok, warning, error]
+        message:
+          type: string
+      required:
+        - label
+        - status
+        - message
+
+    EmailDomainTest:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        address:
+          type: string
+      required:
+        - id
+        - address
 
     ClientIpDiagnostics:
       type: object
@@ -36263,6 +37346,11 @@ components:
           description: >-
             The name the product goes by, e.g. "Google Sheets" for gsheets.
             Absent where nobody named the type.
+        deprecated:
+          type: boolean
+          description: >-
+            Set by the hub sync for a type the hub has deprecated; its
+            description names the replacement. Absent when false.
       required:
         - name
 
@@ -36725,7 +37813,6 @@ components:
       type: string
       enum:
         - webhook
-        - default_email
         - email
         - schedule
         - http
@@ -36745,6 +37832,7 @@ components:
         - freshness
         - app
         - ui
+        - job
 
     TriggerMode:
       description: job trigger mode
@@ -40086,6 +41174,9 @@ components:
                 description: The member's workspace role.
               capabilities:
                 $ref: "#/components/schemas/RoleCapabilities"
+              hub:
+                description: The role's own Hub setting, absent for an admin or a role that sets none.
+                $ref: "#/components/schemas/RoleHub"
             required:
               - id
               - name
@@ -40542,6 +41633,14 @@ components:
           type: string
           nullable: true
           description: "Run the preview as this identity (an email, `u/<username>` or `g/<group>`) instead of the caller. Naming anyone other than yourself requires being an admin or a member of wm_deployers."
+        use_drafts:
+          type: boolean
+          description: "Run the caller's own drafts of the AI agents the flow's steps link and of the workspace scripts they name (unpinned, outside hub), instead of their deployed versions. `/drafts/linked` lists which drafts that is."
+        agent_overrides:
+          type: object
+          description: "AI agents to run in place of the ones the flow's steps link, by agent path. Each value is the agent's configuration, as the agent's editor saves it. Applied before `use_drafts`, so a step linking an agent sent here does not take that agent's draft."
+          additionalProperties:
+            type: object
 
       required:
         - value
@@ -40625,11 +41724,13 @@ components:
         sandbox:
           type: boolean
           description: >
-            Publisher opt-in to app sandbox isolation (alpha). When true the app
-            is isolated from each viewer's Windmill session. When false/absent
-            the app runs same-origin with the session of viewers who are members
-            of the app's workspace; anonymous viewers and everyone else always
-            get the isolated render.
+            App sandbox isolation. When true or absent the app is isolated from
+            each viewer's Windmill session. New apps always run isolated: the
+            server stores true on create and refuses false, except on an app
+            that was not isolated when this rule came in (`sandbox_optional`), where false runs the
+            app same-origin with the session of viewers who are members of the
+            app's workspace; anonymous viewers and everyone else always get the
+            isolated render.
         frontend_sdk_scopes:
           type: array
           items:
@@ -40647,6 +41748,32 @@ components:
             flow_conversations:write). Every such token can call whoami without
             consent, whether `users:read` is declared or not.
 
+    AppIcon:
+      type: object
+      description: |
+        The icon an app's author picks: a Lucide icon on a color, or an uploaded image.
+        An image carries `src` where the image itself is sent or read whole (create, update,
+        the full get) and `hash` where it is not (the app list, the lite get): the image is
+        then at `/apps/icon/{path}?v={hash}`. An update may name an image by `hash` alone to
+        set the image the app stores under it: setting a Lucide icon keeps the stored image,
+        and removing the icon (`null`) deletes it.
+      properties:
+        kind:
+          type: string
+          enum: [lucide, image]
+        name:
+          type: string
+          description: Lucide icon name, kebab-case.
+        color:
+          type: string
+          description: Background color, `#rrggbb`.
+        src:
+          type: string
+          description: Base64 PNG, JPEG or WebP data URL, up to 64 KB.
+        hash:
+          type: string
+      required:
+        - kind
     ListableApp:
       type: object
       properties:
@@ -40679,6 +41806,8 @@ components:
           items:
             type: string
           default: []
+        icon:
+          $ref: "#/components/schemas/AppIcon"
         is_draft:
           type: boolean
           description: |
@@ -41016,6 +42145,14 @@ components:
           items:
             type: string
           default: []
+        icon:
+          $ref: "#/components/schemas/AppIcon"
+        sandbox_optional:
+          type: boolean
+          description: |
+            The app was not isolated when new apps started running isolated, so its deployer may turn
+            `policy.sandbox` off. Absent means false: the app always runs isolated.
+            Returned by the get-app-by-path endpoints (full and lite) only.
       required:
         - id
         - workspace_id
@@ -41110,8 +42247,80 @@ components:
           type: string
           nullable: true
           description: >
-            The caller's own email, returned alongside sdk_scopes so the viewer
-            can key its stored "do not ask again" per person.
+            The caller's own email, returned alongside sdk_scopes and
+            trust_prompt so the viewer can key its stored answer per person.
+        trust_prompt:
+          type: object
+          nullable: true
+          description: >
+            Set when the app runs with this viewer's session and the viewer did
+            not deploy its live version (on the cloud, also when they did): the
+            viewer is asked before its code runs, or to open it isolated.
+          properties:
+            version:
+              type: integer
+              description: The live app version.
+            deployed_by:
+              type: string
+            deployer_key:
+              type: string
+              description: >
+                The deploying member's account, which a reused username never
+                repeats; an answer is remembered under it. Absent when that account
+                is gone or disabled, or is the viewer's own, and the answer is then
+                kept for this version.
+            deployed_by_viewer:
+              type: boolean
+              description: >
+                The version is attributed to the viewer (asked about on the cloud
+                only); the answer then holds for this version.
+            works_isolated:
+              type: boolean
+              description: >
+                The app's code shows no use of what only the page's origin gives:
+                the viewer opens it isolated without asking.
+          required:
+            - version
+            - deployed_by
+            - works_isolated
+        trust_version:
+          type: integer
+          nullable: true
+          description: >
+            The app version trust_prompt (or its absence) was decided on, when
+            the app renders with the viewer's session. The viewer renders that
+            version only, and asks again for any other.
+        icon:
+          $ref: "#/components/schemas/AppIcon"
+          description: >
+            The app's icon, an image with its `src` data URL. Returned by the
+            public and custom-path routes, for the page's tab icon; absent when
+            the app has none.
+        moved_to:
+          type: string
+          nullable: true
+          description: >
+            On Windmill Cloud, asked for an anonymous app off the public app
+            domain: the domain the app is served from, and nothing else is set.
+        run_approval:
+          type: object
+          nullable: true
+          description: >
+            Set when the app's runnables run as this viewer (Viewer mode, or a
+            raw app's frontend SDK token) and the viewer has yet to approve its
+            live version. Read the details and approve through
+            `apps/run_approval`; runs are refused until then.
+          properties:
+            version:
+              type: integer
+            settings_digest:
+              type: string
+            deployed_by:
+              type: string
+          required:
+            - version
+            - settings_digest
+            - deployed_by
       required:
         - raw_app
         - sandbox
@@ -41172,6 +42381,18 @@ components:
             Resource fields the provider's `connect_fields` picked on connect
             (Salesforce's instance_url, Docusign's account_id and base_uri,
             QuickBooks' realmId), for the connect dialog to prefill.
+        channel:
+          type: string
+          description: >
+            The result channel the opening window named when it started the
+            connect, for the callback page to answer on when it has no
+            `window.opener`.
+        opener_origin:
+          type: string
+          description: >
+            The origin of the window that started the connect, which can
+            differ from the base URL's the callback page runs on, for the
+            callback page to post the result to.
 
       required:
         - access_token
@@ -41412,7 +42633,7 @@ components:
           type: string
     DatatableMigrationWithStatus:
       type: object
-      required: [timestamp, name, code_up, status]
+      required: [timestamp, name, code_up, status, modified_since_run]
       properties:
         timestamp:
           type: integer
@@ -41438,6 +42659,9 @@ components:
           type: integer
           format: int64
           description: when not run, the earliest pending migration that must be applied first; when run, the latest applied migration that must be rolled back first
+        modified_since_run:
+          type: boolean
+          description: ran, and its up SQL has been rewritten since, so this data table ran an earlier version of it
     DataTableSchema:
       type: object
       required: [datatable_name, schemas]
@@ -41658,6 +42882,54 @@ components:
         - useSSL
         - pathStyle
 
+    ForkRepoPullRequests:
+      type: object
+      properties:
+        git_repo_resource_path:
+          type: string
+        branch:
+          type: string
+          description: The branch the workspace deploys to; every listed request has it as its head.
+        pull_requests:
+          type: array
+          items:
+            $ref: "#/components/schemas/BranchPullRequest"
+        error:
+          type: string
+          description: Set when the git host could not be asked.
+      required:
+        - git_repo_resource_path
+        - branch
+        - pull_requests
+
+    BranchPullRequest:
+      type: object
+      properties:
+        number:
+          type: integer
+          description: GitHub's PR number or GitLab's project-scoped iid.
+        title:
+          type: string
+        url:
+          type: string
+        state:
+          type: string
+          enum:
+            - open
+            - draft
+            - merged
+            - closed
+        base:
+          type: string
+        updated_at:
+          type: string
+      required:
+        - number
+        - title
+        - url
+        - state
+        - base
+
     WorkspaceGitSyncSettings:
       type: object
       properties:
@@ -41785,6 +43057,9 @@ components:
         ai_review_prs:
           type: boolean
           description: review every pull request against the tracked branch with the workspace's AI
+        fail_ci_tests_check_without_workspace:
+          type: boolean
+          description: fail the "Windmill CI tests" check, instead of skipping it, on pull requests whose branch has no live fork or dev workspace (GitHub App repositories only)
         open_pr_error:
           type: string
           description: server-owned, last failure opening a PR for a deploy branch of this repo
@@ -42363,9 +43638,12 @@ components:
         fork:
           type: boolean
           description: Fork the workspace.
+        fork_data:
+          type: boolean
+          description: Fork with the rows of data tables, not only their schema. Withheld unless set; an admin always holds it. Never covers a data table under roles.
         visibility:
           $ref: "#/components/schemas/RoleVisibility"
-      required: [code, flows, apps, manage_schedules, manage_triggers, run, fork, visibility]
+      required: [code, flows, apps, manage_schedules, manage_triggers, run, fork, fork_data, visibility]
 
     RoleCapabilitiesPatch:
       type: object
@@ -42380,10 +43658,87 @@ components:
         manage_triggers: { type: boolean }
         run: { type: boolean }
         fork: { type: boolean }
+        fork_data: { type: boolean }
         visibility:
           type: object
           additionalProperties:
             type: boolean
+
+    McpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        workspace_id:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        edited_by:
+          type: string
+        email:
+          type: string
+        edited_at:
+          type: string
+          format: date-time
+        extra_perms:
+          type: object
+          additionalProperties:
+            type: boolean
+      required: [path, workspace_id, scripts, flows, enabled, edited_by, email, edited_at, extra_perms]
+
+    CreateMcpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+      required: [path, scripts, flows]
+
+    UpdateMcpToolset:
+      type: object
+      properties:
+        path:
+          type: string
+        summary:
+          type: string
+        instructions:
+          type: string
+        scripts:
+          type: array
+          items:
+            type: string
+        flows:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+      required: [scripts, flows, enabled]
 
     McpWorkspaceAccess:
       type: object
@@ -42430,6 +43785,24 @@ components:
           description: With `runnables`, sent to the AI client when it connects, after the server's own instructions. A request to the model, not a permission.
       required: [access]
 
+    HubAccess:
+      type: string
+      enum: [none, read, write]
+      description: What a role without code may do with the Hub scripts of one integration. `read` allows only the scripts an approver marked read-only on the Hub; `write` implies `read`; `none` excludes an integration under a `*` default.
+
+    HubAccessList:
+      type: object
+      description: Hub integrations (lowercased) with the level allowed. The `*` key sets the level of every integration the list does not name, those the Hub adds later included; without it, they get nothing. A key may not contain `/`.
+      additionalProperties:
+        $ref: "#/components/schemas/HubAccess"
+
+    RoleHub:
+      description: What members of a role without `code` may use from the Hub, applied only to a role that composes flows or apps or manages schedules or triggers. `all` is every integration at `write`, those the Hub adds later included, like a list with `*` at `write`; a list allows its integrations; `{}` allows nothing. Unset falls through to the layer below, and with none set the role allows nothing.
+      oneOf:
+        - type: string
+          enum: [all]
+        - $ref: "#/components/schemas/HubAccessList"
+
     RoleDefinition:
       type: object
       description: One entry of the `workspace_roles` instance setting.
@@ -42442,6 +43815,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
       required: [name]
 
     RoleOverride:
@@ -42453,6 +43828,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilitiesPatch"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
 
     RoleOverrides:
       type: object
@@ -42471,6 +43848,8 @@ components:
           $ref: "#/components/schemas/RoleCapabilities"
         mcp:
           $ref: "#/components/schemas/McpRoleSetting"
+        hub:
+          $ref: "#/components/schemas/RoleHub"
         source:
           type: string
           enum: [instance, workspace]
@@ -42492,6 +43871,11 @@ components:
           description: The instance's own MCP limit of each role that has one (EE). In `roles` a workspace override replaces it.
           additionalProperties:
             $ref: "#/components/schemas/McpRoleSetting"
+        instance_hub:
+          type: object
+          description: The instance's own Hub setting of each role that has one. In `roles` a workspace override replaces it.
+          additionalProperties:
+            $ref: "#/components/schemas/RoleHub"
         custom_roles_enabled:
           type: boolean
           description: Whether this workspace may add roles of its own.
@@ -42500,7 +43884,7 @@ components:
           nullable: true
         my_capabilities:
           $ref: "#/components/schemas/RoleCapabilities"
-      required: [roles, overrides, instance_mcp, custom_roles_enabled, my_capabilities]
+      required: [roles, overrides, instance_mcp, instance_hub, custom_roles_enabled, my_capabilities]
 
     WorkspaceComparison:
       type: object
@@ -43031,6 +44415,7 @@ components:
             - missing_dimension_column
             - non_aggregate_measure
             - suppressed
+            - incomplete
         asset_path:
           type: string
         column:

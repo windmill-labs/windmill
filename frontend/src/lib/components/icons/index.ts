@@ -83,6 +83,7 @@ import AuthentikIcon from './AuthentikIcon.svelte'
 import AutheliaIcon from './AutheliaIcon.svelte'
 import KanidmIcon from './KanidmIcon.svelte'
 import AsanaIcon from './AsanaIcon.svelte'
+import ElevenlabsIcon from './ElevenlabsIcon.svelte'
 import BitbucketIcon from './BitbucketIcon.svelte'
 import DynatraceIcon from './DynatraceIcon.svelte'
 import EdgeDbIcon from './EdgeDbIcon.svelte'
@@ -192,6 +193,7 @@ import TwitterIcon from './TwitterIcon.svelte'
 import VercelIcon from './VercelIcon.svelte'
 import WebflowIcon from './WebflowIcon.svelte'
 import WhatsappBusinessIcon from './WhatsappBusinessIcon.svelte'
+import WiseIcon from './WiseIcon.svelte'
 import WooCommerceIcon from './WooCommerceIcon.svelte'
 import WordpressIcon from './WordpressIcon.svelte'
 import XataIcon from './XataIcon.svelte'
@@ -336,6 +338,10 @@ import TufinIcon from './TufinIcon.svelte'
 import ZabbixIcon from './ZabbixIcon.svelte'
 import EricssonIcon from './EricssonIcon.svelte'
 import LinkupIcon from './LinkupIcon.svelte'
+import NangoIcon from './NangoIcon.svelte'
+import SvixIcon from './SvixIcon.svelte'
+import AutumnIcon from './AutumnIcon.svelte'
+import InvopopIcon from './InvopopIcon.svelte'
 import SapIcon from './SapIcon.svelte'
 import type { Component } from 'svelte'
 /**
@@ -459,6 +465,7 @@ export const APP_TO_ICON_COMPONENT = {
 	authelia: AutheliaIcon,
 	kanidm: KanidmIcon,
 	asana: AsanaIcon,
+	elevenlabs: ElevenlabsIcon,
 	bitbucket: BitbucketIcon,
 	dynatrace: DynatraceIcon,
 	edgedb: EdgeDbIcon,
@@ -573,6 +580,7 @@ export const APP_TO_ICON_COMPONENT = {
 	vercel: VercelIcon,
 	webflow: WebflowIcon,
 	whatsapp_business: WhatsappBusinessIcon,
+	wise: WiseIcon,
 	woocommerce: WooCommerceIcon,
 	wordpress: WordpressIcon,
 	xata: XataIcon,
@@ -723,6 +731,10 @@ export const APP_TO_ICON_COMPONENT = {
 	zabbix: ZabbixIcon,
 	ericsson_ep5g: EricssonIcon,
 	linkup: LinkupIcon,
+	nango: NangoIcon,
+	svix: SvixIcon,
+	autumn: AutumnIcon,
+	invopop: InvopopIcon,
 	sap: SapIcon,
 	oauth_client_credentials: OauthIcon
 } as unknown as Record<string, Component> // to generate correct svelte package types
@@ -817,6 +829,7 @@ export {
 	AutheliaIcon,
 	KanidmIcon,
 	AsanaIcon,
+	ElevenlabsIcon,
 	BitbucketIcon,
 	DynatraceIcon,
 	EdgeDbIcon,
@@ -922,6 +935,7 @@ export {
 	TwitterIcon,
 	VercelIcon,
 	WebflowIcon,
+	WiseIcon,
 	WooCommerceIcon,
 	WordpressIcon,
 	XataIcon,
@@ -1059,6 +1073,10 @@ export {
 	ZabbixIcon,
 	EricssonIcon,
 	LinkupIcon,
+	NangoIcon,
+	SvixIcon,
+	AutumnIcon,
+	InvopopIcon,
 	SapIcon,
 	OauthIcon
 }

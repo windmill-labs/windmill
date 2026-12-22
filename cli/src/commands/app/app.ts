@@ -9,7 +9,7 @@ import { stat } from "node:fs/promises";
 import * as windmillUtils from "@windmill-labs/shared-utils";
 import { yamlParseFile } from "../../utils/yaml.ts";
 import * as wmill from "../../../gen/services.gen.ts";
-import { ListableApp, Policy } from "../../../gen/types.gen.ts";
+import { AppIcon, ListableApp, Policy } from "../../../gen/types.gen.ts";
 
 import { GlobalOptions, isSuperset } from "../../types.ts";
 import {
@@ -17,7 +17,7 @@ import {
   mergeConfigWithConfigFile,
   readEffectiveSyncBehavior,
 } from "../../core/conf.ts";
-import { readInlinePathSync } from "../../utils/utils.ts";
+import { deepEqual, readInlinePathSync } from "../../utils/utils.ts";
 import devCommand from "./dev.ts";
 import lintCommand from "./lint.ts";
 import bundleCommand from "./bundle_command.ts";
@@ -37,6 +37,7 @@ export interface AppFile {
   custom_path?: string;
   summary: string;
   policy: Policy;
+  icon?: AppIcon;
   // Mirrors granular ACLs on the app path. Omitted from app.yaml when no
   // perms are set. The CLI applies diffs through /acls/add and /acls/remove
   // (see applyExtraPermsDiff) — never through update_app — so a perm-only
@@ -122,6 +123,21 @@ export function stripEditorState(app: any) {
     delete app.value.parent_version;
   }
 }
+/** The icon an update sends: the file's, or none, which keeps the deployed one. App files
+ *  written before icons existed, or not pulled since one was set in the UI, carry no icon, and
+ *  pushing them must not clear it. */
+export function iconForUpdate(local: AppIcon | undefined): AppIcon | undefined {
+  return local;
+}
+
+/** An app whose file has no icon keeps the deployed one, so only an icon in the file can differ. */
+export function iconUpToDate(
+  local: AppIcon | undefined,
+  deployed: { icon?: AppIcon } | undefined,
+): boolean {
+  return local === undefined || deepEqual(local, deployed?.icon ?? null);
+}
+
 /** The backend requires admin for any update that carries `custom_path`, even
  * an unchanged one, so a value read from a checkout must only be sent when it
  * differs from the deployed one or a non-admin can no longer deploy the app. */
@@ -269,6 +285,47 @@ export function statedIsolation(
   return sandbox === undefined ? undefined : { sandbox, frontendApi: scopes };
 }
 
+export function newAppsRunIsolatedMessage(path: string): string {
+  return `App ${path} runs isolated and cannot turn it off, so \`sandbox: false\` is not accepted. ` +
+    "Remove it from the policy. A full-code app reaches Windmill through the frontend SDK " +
+    "token and the scopes it declares; a low-code app through its components.";
+}
+
+// Same scan as the server's `may_need_main_origin`: a match only means the code may rely on
+// what an isolated render takes away.
+const MAIN_ORIGIN =
+  /document\.cookie|localstorage|sessionstorage|indexeddb|\b(top|parent|opener)\s*\.\s*(location|document|window|postmessage)|window\s*\.\s*(top|parent|opener)\b|\/api\/|customcomponent/i;
+
+/** Refuses `sandbox: false` where the server would, before anything is uploaded: on an app
+ * that does not exist yet, and on one the server holds isolated. Only apps that were not
+ * isolated when new apps started running isolated (`sandbox_optional` on the deployed app)
+ * may turn it off. A new app that states nothing is isolated by the server, which this
+ * says in one line. */
+export function checkIsolationForPush(
+  remotePath: string,
+  policy: Policy | undefined,
+  deployed: { policy?: Policy; sandbox_optional?: boolean } | undefined,
+  value: unknown,
+) {
+  if (policy?.sandbox === false) {
+    // A server that predates the marker sends none: there only an app it already
+    // holds isolated is refused, which is what the marker allows on a new server too.
+    const held = !deployed ||
+      (deployed.sandbox_optional !== true && deployed.policy?.sandbox === true);
+    if (held) {
+      throw new Error(newAppsRunIsolatedMessage(remotePath));
+    }
+  }
+  if (!deployed && policy?.sandbox !== true) {
+    const scan = MAIN_ORIGIN.test(JSON.stringify(value ?? ""))
+      ? " Its code uses the page's cookies, storage, parent window, /api/ or a custom component: check that it works isolated."
+      : "";
+    log.info(
+      colors.yellow(`App ${remotePath} is new in this workspace and runs isolated, as new apps do.${scan}`),
+    );
+  }
+}
+
 /** Whether the deployed policy already has the stated isolation. The file's two
  * keys are kept out of the superset comparison against the deployed app, which
  * could not see a key the file dropped. */
@@ -291,6 +348,28 @@ export function isolationUpToDate(
     deployed.length === isolation.frontendApi.length &&
     deployed.every((s, i) => s === isolation.frontendApi[i])
   );
+}
+
+/** Whether the regenerated policy matches the deployed one. The run-as identity
+ * is left out: the server stamps it on every deploy, so the regenerated policy
+ * lacks it unless the push claims it, and comparing it would make every push of
+ * an unchanged app write a new version. Isolation is `isolationUpToDate`'s. */
+export function policyUpToDate(
+  regenerated: Policy | undefined,
+  deployedPolicy: Policy | undefined,
+): boolean {
+  const comparable = (policy: Policy | undefined) => {
+    const {
+      on_behalf_of: _onBehalfOf,
+      on_behalf_of_email: _onBehalfOfEmail,
+      sandbox: _sandbox,
+      frontend_sdk_scopes: _frontendSdkScopes,
+      ...rest
+    } = policy ?? {};
+    // Drops `undefined` fields, which the deployed policy never has.
+    return JSON.parse(JSON.stringify(rest));
+  };
+  return deepEqual(comparable(regenerated), comparable(deployedPolicy));
 }
 
 export async function pushApp(
@@ -349,6 +428,12 @@ export async function pushApp(
     basePolicy(localApp, deployedPolicy, !!preserveFields.preserve_on_behalf_of),
     isolation
   );
+  checkIsolationForPush(
+    remotePath,
+    localApp.policy as Policy | undefined,
+    app ? { policy: deployedPolicy, sandbox_optional: app.sandbox_optional } : undefined,
+    localApp.value,
+  );
 
   // extra_perms goes through /acls/* — strip from the body so a perms-only
   // edit never bumps the app version (see applyExtraPermsDiff for details).
@@ -364,8 +449,11 @@ export async function pushApp(
   const customPath = customPathFromFile ? localCustomPath : undefined;
 
   if (app) {
+    const { policy: localPolicy, ...localTracked } = localAppBody;
     if (
-      isSuperset(localAppBody, app) &&
+      isSuperset(localTracked, app) &&
+      iconUpToDate(localApp.icon, app) &&
+      policyUpToDate(localPolicy, deployedPolicy) &&
       changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, false)
     ) {
@@ -378,6 +466,7 @@ export async function pushApp(
         requestBody: {
           deployment_message: message,
           ...localAppBody,
+          icon: iconForUpdate(localApp.icon),
           custom_path: changedCustomPath(customPath, app),
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).

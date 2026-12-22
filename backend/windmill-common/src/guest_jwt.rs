@@ -242,6 +242,11 @@ pub fn verify(
             "guest JWT refused: email is not a valid, bounded email address".to_string(),
         ));
     }
+    if crate::users::is_reserved_email(&claims.email) {
+        return Err(Error::NotAuthorized(
+            "guest JWT refused: email is a reserved address".to_string(),
+        ));
+    }
     // The app path is spliced into `apps:read:<path>` and `apps:run:<path>` scopes, whose
     // grammar reserves `:`, `,`, `*` and a leading `/`; refuse those, the same guard
     // `guest_session_scopes` applies at the mint. App paths may carry spaces and `@`.

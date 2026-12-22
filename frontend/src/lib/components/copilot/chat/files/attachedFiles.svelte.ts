@@ -1,5 +1,5 @@
 /**
- * Session-scoped store of files/folders the user has linked to the GLOBAL AI chat.
+ * Session-scoped store of files/folders the user has linked to the AI chat.
  *
  * Persistence model (survives reload, keyed by session in ./attachedFilesDB):
  *  - FILES are always stored as a full-byte Blob snapshot — same on every browser,

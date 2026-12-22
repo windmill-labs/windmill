@@ -1,12 +1,12 @@
 import { AppService, HelpersService, OpenAPI } from '$lib/gen'
 import { getHeaders } from '$lib/gen/core/request'
+import { apiPath } from '$lib/apiPathParams'
 import { ColumnIdentity, type ColumnDef } from './apps/components/display/dbtable/utils'
 import type { IDbTableOps } from './dbOps'
 
 /** Files the server can page through as a table, without reading them whole. */
 export function serverTableFormat(fileKey: string): 'parquet' | 'csv' | undefined {
-	// The parquet reader requires the lower-case extension; the CSV reader takes any case.
-	if (fileKey.endsWith('.parquet')) return 'parquet'
+	if (/\.parquet$/i.test(fileKey)) return 'parquet'
 	if (/\.(csv|tsv|jsonl|ndjson)$/i.test(fileKey)) return 'csv'
 	return undefined
 }
@@ -185,9 +185,9 @@ export async function fetchJsonTableRows(
 	const query = new URLSearchParams({ file_key: source.fileKey })
 	if (source.storage) query.set('storage', source.storage)
 	if (source.s3ResourcePath) query.set('s3_resource_path', source.s3ResourcePath)
-	const apiPath = `/w/${source.workspace}/job_helpers/download_s3_file?${query}`
-	const headers = await getHeaders(OpenAPI, { method: 'GET', url: apiPath })
-	const response = await fetch(`${OpenAPI.BASE}${apiPath}`, {
+	const url = apiPath`/w/${source.workspace}/job_helpers/download_s3_file?${query}`
+	const headers = await getHeaders(OpenAPI, { method: 'GET', url })
+	const response = await fetch(`${OpenAPI.BASE}${url}`, {
 		headers,
 		credentials: OpenAPI.CREDENTIALS
 	})

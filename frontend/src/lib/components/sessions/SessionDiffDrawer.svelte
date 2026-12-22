@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { itemRoute } from '$lib/itemPath'
 	import WorkspaceDiffDrawer from './WorkspaceDiffDrawer.svelte'
 	import { ArrowRight, GitFork, Pencil } from 'lucide-svelte'
 	import { userWorkspaces } from '$lib/stores'
@@ -69,11 +70,11 @@
 	function editUrlFor(item: DeployItem): string | undefined {
 		const ws = encodeURIComponent(workspaceId)
 		const path = item.path
-		if (item.deployKind === 'flow') return `/flows/edit/${path}?workspace=${ws}`
-		if (item.deployKind === 'script') return `/scripts/edit/${path}?workspace=${ws}`
-		if (item.deployKind === 'app') return `/apps/edit/${path}?workspace=${ws}`
-		if (item.deployKind === 'raw_app') return `/apps_raw/edit/${path}?workspace=${ws}`
-		if (isAgent(item)) return `/agents/edit/${path}?workspace=${ws}`
+		if (item.deployKind === 'flow') return `${itemRoute('/flows/edit', path)}?workspace=${ws}`
+		if (item.deployKind === 'script') return `${itemRoute('/scripts/edit', path)}?workspace=${ws}`
+		if (item.deployKind === 'app') return `${itemRoute('/apps/edit', path)}?workspace=${ws}`
+		if (item.deployKind === 'raw_app') return `${itemRoute('/apps_raw/edit', path)}?workspace=${ws}`
+		if (isAgent(item)) return `${itemRoute('/agents/edit', path)}?workspace=${ws}`
 		return undefined
 	}
 

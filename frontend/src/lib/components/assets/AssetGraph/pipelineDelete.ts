@@ -1,3 +1,4 @@
+import { apiPath } from '$lib/apiPathParams'
 import { DraftService, OpenAPI, ScriptService, type RunnableItem } from '$lib/gen'
 import { discardDraft } from '$lib/utils_draft_deploy'
 import { PIPELINE_DRAFT_KIND, pipelineBundlePath, pipelineLocalMirrorKey } from '$lib/pipelinePaths'
@@ -30,7 +31,7 @@ async function listPipelineScripts(workspace: string, folder: string): Promise<R
  * triggers of the folder's ordinary scripts and flows, which are not the pipeline's. */
 async function listNativeTriggers(workspace: string, folder: string, scripts: ReadonlySet<string>) {
 	const res = await fetch(
-		`${OpenAPI.BASE ?? ''}/w/${workspace}/assets/graph?${new URLSearchParams({ folder })}`,
+		(OpenAPI.BASE ?? '') + apiPath`/w/${workspace}/assets/graph?${new URLSearchParams({ folder })}`,
 		{ credentials: 'include' }
 	)
 	if (!res.ok) throw new Error(`GET /assets/graph → ${res.status}`)

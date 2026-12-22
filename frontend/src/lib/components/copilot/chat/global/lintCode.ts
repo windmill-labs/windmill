@@ -1,5 +1,3 @@
-import type { LintIssue } from '../shared'
-
 /** The languages the chat lints without an editor: those the editor checks with Monaco's own
  * TypeScript worker. The editor checks deno with Deno's language server, whose globals and
  * import rules the worker does not have. */
@@ -45,11 +43,39 @@ export type WorkerDiagnostic = {
 }
 type DiagnosticMessageChain = { messageText: string; next?: DiagnosticMessageChain[] }
 
+export type LintIssue = { startLineNumber: number; startColumn: number; message: string }
+
 export type CodeLintResult = {
 	errorCount: number
 	warningCount: number
 	errors: LintIssue[]
 	warnings: LintIssue[]
+}
+
+/** The lint result as the model reads it. */
+export function formatLintResult(lintResult: CodeLintResult): string {
+	let response = ''
+	const hasIssues = lintResult.errorCount > 0 || lintResult.warningCount > 0
+
+	if (hasIssues) {
+		if (lintResult.errorCount > 0) {
+			response += `❌ **${lintResult.errorCount} error(s)** found that must be fixed:\n`
+			for (const error of lintResult.errors) {
+				response += `- Line ${error.startLineNumber}: ${error.message}\n`
+			}
+		}
+
+		if (lintResult.warningCount > 0) {
+			response += `\n⚠️ **${lintResult.warningCount} warning(s)** found:\n`
+			for (const warning of lintResult.warnings) {
+				response += `- Line ${warning.startLineNumber}: ${warning.message}\n`
+			}
+		}
+	} else {
+		response = '✅ No lint issues found.'
+	}
+
+	return response
 }
 
 const CATEGORY_WARNING = 0

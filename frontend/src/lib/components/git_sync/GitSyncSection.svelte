@@ -7,6 +7,7 @@
 	import EEOnly from '$lib/components/EEOnly.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from '$lib/components/workspaceSettings/workspaceSettings'
 	import { setGitSyncContext } from './GitSyncContext.svelte'
 	import GitSyncRepositoryCard from './GitSyncRepositoryCard.svelte'
 	import type { GitSyncRepository } from './GitSyncContext.svelte'
@@ -219,11 +220,7 @@
 		<div class="text-sm text-secondary">Loading git sync settings...</div>
 	</div>
 {:else}
-	<SettingsPageHeader
-		title="Git Sync"
-		description="Connect the Windmill workspace to a Git repository: each deploy commits scripts, flows, and apps to the repository, and new commits to the repository can automatically deploy into the workspace."
-		link="https://www.windmill.dev/docs/advanced/git_sync"
-	>
+	<SettingsPageHeader {...sectionHeaderProps('git_sync')}>
 		{#snippet actions()}
 			{#if (gitSyncAllowed || gitSyncStatus.user_count != null) && gitSyncContext?.repositories != undefined}
 				<Button
@@ -288,7 +285,8 @@
 					{#if promotionRows.length > 0}
 						<!-- The two kinds deploy differently, so the list says which is which rather than
 						     leaving it to each row's own line. -->
-						<div class="px-4 pt-3 pb-1 text-2xs font-semibold text-hint">Promotion repositories</div>
+						<div class="px-4 pt-3 pb-1 text-2xs font-semibold text-hint">Promotion repositories</div
+						>
 						{#each promotionRows as { repo, idx } (idx)}
 							{@render repoRow(repo, idx)}
 						{/each}

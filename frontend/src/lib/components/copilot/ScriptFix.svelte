@@ -11,6 +11,7 @@
 	import { AIBtnClasses } from './chat/AIButtonStyle'
 	import { getContext } from 'svelte'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
+	import { DEFAULT_AI_FIX_REQUEST, userAiFixRequest } from '$lib/aiStore'
 
 	let {
 		lang,
@@ -38,13 +39,14 @@
 	const handoff = getOpenInSessionHandoff()
 	const seedPrompt = $derived.by(() => {
 		const what = moduleId ? `step \`${moduleId}\`` : 'this script'
+		const request = $userAiFixRequest || DEFAULT_AI_FIX_REQUEST
 		if (jobId) {
-			return `The last test run of ${what} failed (job \`${jobId}\`). Read its logs, then fix the code.`
+			return `The last test run of ${what} failed (job \`${jobId}\`). ${request}`
 		}
 		// No job to read: the error text has to travel with the request.
 		return error
-			? `Fix this error in ${what}:\n\n\`\`\`\n${error}\n\`\`\``
-			: `Fix the error from the last run of ${what}.`
+			? `The last run of ${what} failed with this error:\n\n\`\`\`\n${error}\n\`\`\`\n\n${request}`
+			: `The last run of ${what} failed. ${request}`
 	})
 	// Anonymous counter for a failing run being handed to AI, keyed by where the run was. All
 	// three branches below report the same action: which one is on screen follows the session

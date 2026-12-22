@@ -69,6 +69,7 @@
 	import Cell from '../table/Cell.svelte'
 	import SettingsFooter from './SettingsFooter.svelte'
 	import SettingsPageHeader from '../settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import { WorkspaceService } from '$lib/gen'
 	import { workspaceStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
@@ -107,11 +108,7 @@
 	}
 </script>
 
-<SettingsPageHeader
-	title="dbt warehouses"
-	description={`Where dbt projects in this workspace run. A project picks a warehouse by name with <span class='font-mono'>profile.warehouse</span> in its descriptor, and gets <span class='font-mono'>${DEFAULT_WAREHOUSE}</span> when it names none. Point each warehouse at a Windmill connection resource, or at a <span class='font-mono'>dbt_profile</span> resource holding a <span class='font-mono'>profiles.yml</span> target for any other adapter. Anyone who can run a dbt script builds with these warehouses without being granted the resource.`}
-	link="https://www.windmill.dev/docs/getting_started/scripts_quickstart/dbt"
-/>
+<SettingsPageHeader {...sectionHeaderProps('dbt')} />
 
 <DataTable>
 	<Head>

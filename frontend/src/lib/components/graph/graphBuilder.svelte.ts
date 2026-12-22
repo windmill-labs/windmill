@@ -648,7 +648,6 @@ export function graphBuilder(
 					eventHandlers,
 					simplifiedTriggerView: simplifiableFlow?.simplifiedFlow,
 					disableMoveIds: options?.disableMoveIds,
-					enableTrigger: sourceId === 'Input',
 					index,
 					// Only what the edge renderer reads. Anything listed here lands on every edge,
 					// so a value that changes each poll invalidates the whole edge set and makes

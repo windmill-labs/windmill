@@ -4,7 +4,8 @@
 //! `ALTER DATABASE ... SET search_path`, through which the bookkeeping table is found. Either one
 //! alone makes the fork list every applied migration as pending, and running them fails on
 //! objects that already exist. The source's `DateStyle` differs from the copy's while the rows
-//! are written, so they must not travel in its text form.
+//! are written, so they must not travel in its text form. The checksum of the SQL each migration
+//! ran travels with them, so a migration rewritten since still shows as modified in the copy.
 
 use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
@@ -65,9 +66,11 @@ async fn a_forked_copy_keeps_its_applied_migrations(db: Pool<Postgres>) -> anyho
              CREATE SCHEMA app; \
              CREATE TABLE app.foo (id int); \
              CREATE TABLE app._wm_migrations (datatable TEXT NOT NULL, version BIGINT NOT NULL, \
-                 installed_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY (datatable, version)); \
-             INSERT INTO app._wm_migrations (datatable, version, installed_at) \
-                 VALUES ('main', 1, '2026-01-31 10:00:00+00'); \
+                 installed_at TIMESTAMPTZ NOT NULL DEFAULT now(), checksum TEXT, \
+                 PRIMARY KEY (datatable, version)); \
+             INSERT INTO app._wm_migrations (datatable, version, installed_at, checksum) \
+                 VALUES ('main', 1, '2026-01-31 10:00:00+00', \
+                         encode(sha256('CREATE TABLE foo (id bigint)'), 'hex')); \
              ALTER DATABASE {source} SET search_path = app; \
              ALTER DATABASE {source} SET datestyle = 'SQL, DMY';"
         ))
@@ -122,6 +125,11 @@ async fn a_forked_copy_keeps_its_applied_migrations(db: Pool<Postgres>) -> anyho
         .json()
         .await?;
         anyhow::ensure!(status["migrations"][0]["status"] == "ran", "{status}");
+        // The source ran other SQL than its definition: the copy must still say so.
+        anyhow::ensure!(
+            status["migrations"][0]["modified_since_run"] == true,
+            "{status}"
+        );
 
         let copied: Vec<String> = sqlx::query_scalar(
             "SELECT unnest(setconfig) FROM pg_db_role_setting \

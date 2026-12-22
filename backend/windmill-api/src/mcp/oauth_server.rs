@@ -19,7 +19,6 @@ use windmill_common::{
 };
 
 use crate::db::ApiAuthed;
-use windmill_api_auth::forbid_elevated_job_token;
 use windmill_mcp::{common::SESSION_SCOPE, parse_mcp_scopes};
 
 /// Token expiration for MCP OAuth tokens (1 week in seconds)
@@ -341,6 +340,27 @@ pub async fn protected_resource_metadata_by_path(
         &oauth_prefix,
         &base_url,
     ))
+}
+
+/// GET /.well-known/oauth-protected-resource/api/mcp/w/:workspace_id/mcp/*path
+pub async fn protected_resource_metadata_by_toolset_path(
+    Path((workspace_id, path)): Path<(String, String)>,
+) -> Json<ProtectedResourceMetadata> {
+    let base_url = BASE_URL.load();
+    let encoded_path = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| urlencoding::encode(seg))
+        .collect::<Vec<_>>()
+        .join("/");
+    let resource_path = format!("/api/mcp/w/{}/mcp/{}", workspace_id, encoded_path);
+    let oauth_prefix = format!("/api/w/{}/mcp/oauth/server", workspace_id);
+    let mut meta = build_protected_resource_metadata(&resource_path, &oauth_prefix, &base_url);
+    if super::external_idp::configured().is_none() {
+        meta.scopes_supported = Some(vec![format!("mcp:toolset:{encoded_path}")]);
+    }
+    Json(meta)
 }
 
 /// Schemes that a browser executes as script or uses to read local content. The
@@ -912,12 +932,17 @@ async fn oauth_approve_inner(
     workspace_id: Option<&str>,
     form: ApprovalForm,
 ) -> Result<Json<ApprovalResponse>> {
-    // The code approved here is exchanged for a database token carrying only this
-    // email, so an elevated job token would launder its identity into a credential
-    // with no `job_id` — and the MCP gateway would then re-enter the API uncapped
-    // (GHSA-hfh4-cx4h-3fcr). Guarded at the shared inner fn: both the workspaced and
-    // the gateway approve route reach the exchange through here.
-    forbid_elevated_job_token(db, &authed.email, authed.job_id).await?;
+    // Approval is the user's consent, and the code is exchanged for a token holding only this
+    // email, with no `job_id`: the checks that keep a job token to its own job would not apply
+    // to it. Both approve routes reach the exchange through here.
+    if authed.job_id.is_some() {
+        return Err(Error::NotAuthorized(
+            "A job token ($WM_TOKEN) cannot approve an MCP client. Approve it from the consent \
+             page in a signed-in browser session, or with a personal token created from the \
+             User settings drawer."
+                .to_string(),
+        ));
+    }
     // The exchanged token carries no IP restriction, so approving would lift the caller's.
     if authed.allowed_ips.is_some() {
         return Err(Error::NotAuthorized(
@@ -993,6 +1018,19 @@ async fn oauth_approve_inner(
     }
     windmill_api_auth::ensure_mcp_scopes_unmixed(Some(&scopes))?;
 
+    // What is approved here is an MCP client's access: an empty grant would mint a token the
+    // auth layer treats as unscoped (the full API), and any other scope reaches past MCP.
+    if scopes.is_empty() {
+        return Err(Error::BadRequest(
+            "An MCP client must be granted at least one MCP (mcp:*) scope".to_string(),
+        ));
+    }
+    if let Some(other) = scopes.iter().find(|s| !s.starts_with("mcp:")) {
+        return Err(Error::BadRequest(format!(
+            "An MCP client can only be granted MCP (mcp:*) scopes, not '{other}'"
+        )));
+    }
+
     // The approver's own token bounds what it may grant: a scope-restricted MCP
     // token must not approve a broader one (e.g. mcp:scripts:f/x -> mcp:all). An
     // unrestricted approver (interactive session, scopes None) grants freely,
@@ -1000,18 +1038,6 @@ async fn oauth_approve_inner(
     // path, so it uses MCP-pattern containment rather than the byte-identical
     // rule ensure_scopes_within_caller applies on the generic token endpoints.
     if caller_restricted {
-        // An empty grant would mint a token the auth layer treats as unscoped
-        // (full privileges), so a restricted approver must not produce one.
-        if scopes.is_empty() {
-            return Err(Error::NotAuthorized(
-                "A scope-restricted token cannot approve an empty scope grant".to_string(),
-            ));
-        }
-        if scopes.iter().any(|s| !s.starts_with("mcp:")) {
-            return Err(Error::NotAuthorized(
-                "A scope-restricted token can only approve MCP (mcp:*) scopes".to_string(),
-            ));
-        }
         let caller_config = parse_mcp_scopes(authed.scopes.as_deref().unwrap_or(&[]))
             .map_err(|e| Error::InternalErr(format!("Failed to parse caller MCP scopes: {e}")))?;
         let requested_config = parse_mcp_scopes(&scopes)

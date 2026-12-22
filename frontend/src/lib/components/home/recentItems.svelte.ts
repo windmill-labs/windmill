@@ -4,6 +4,7 @@ import { cacheIdentity } from '$lib/persistedCache.svelte'
 import { readSessionHint, sameSessionSince } from '$lib/lastSession'
 import { onUserChange, scopedKey } from '$lib/userScopedStorage'
 import { latestRequest } from '$lib/utils/latestRequest'
+import { sameAppIcon, asAppIconRef, type AppIconRef } from '$lib/components/apps/appIcon'
 
 export type RecentKind = 'script' | 'flow' | 'app' | 'raw_app' | 'agent'
 
@@ -19,6 +20,8 @@ export type RecentItem = {
 	/** Epoch ms of the last time it was renamed in place. A check sent before then must not
 	 * drop it: it asked about the path the item has just left. */
 	movedAt?: number
+	/** An app's icon as of its page's last visit or the last check, without image data. */
+	icon?: AppIconRef
 }
 
 export type RecentVia = 'edit' | 'view'
@@ -106,7 +109,9 @@ class RecentItems {
 		return fresh(read(workspace))
 	}
 
-	/** Records an item as just opened. A missing summary keeps the one already stored. */
+	/** Records an item as just opened. A missing summary keeps the one already stored, and so
+	 * does an absent `icon` key: an app's page passes the icon it read, undefined for none, and
+	 * its editors pass none. */
 	record(workspace: string, item: RecordedItem): void {
 		if (!workspace || !item.path) return
 		if (!this.#whenUserKnown(workspace, () => this.record(workspace, item))) return
@@ -116,6 +121,7 @@ class RecentItems {
 		const next: RecentItem = {
 			...item,
 			summary: item.summary || existing?.summary,
+			icon: 'icon' in item ? asAppIconRef(item.icon) : existing?.icon,
 			at: Date.now()
 		}
 		write(workspace, [next, ...previous.filter((x) => x !== existing)].slice(0, MAX_ITEMS))
@@ -172,7 +178,7 @@ class RecentItems {
 	 * deleted or archived, from this browser or anywhere else. Only what was asked about is
 	 * dropped, and only if it was neither opened nor moved since the question was sent. A reply
 	 * for another user or session, or one a later check superseded, is ignored, and a failed
-	 * check drops nothing.
+	 * check drops nothing. The apps it finds get their current icon.
 	 */
 	async prune(workspace: string): Promise<void> {
 		const identity = cacheIdentity()
@@ -202,12 +208,25 @@ class RecentItems {
 		const found = new Set(live.items.map((x) => itemKey(x.type, x.path)))
 		// Re-read: what changed while the check was out is newer than the snapshot it asked about.
 		const items = read(workspace)
+		const asOfCheck = (x: RecentItem) => x.at < sentAt && (x.movedAt ?? 0) < sentAt
 		const kept = items.filter((x) => {
 			const key = itemKey(x.kind, x.path)
-			return !checked.has(key) || found.has(key) || x.at >= sentAt || (x.movedAt ?? 0) >= sentAt
+			return !checked.has(key) || found.has(key) || !asOfCheck(x)
 		})
-		if (kept.length === items.length) return
-		write(workspace, kept)
+		const icons = new Map(
+			live.items.flatMap((x) =>
+				itemKind(x.type) === 'app' ? [[itemKey(x.type, x.path), asAppIconRef(x.icon)]] : []
+			)
+		)
+		let changed = kept.length !== items.length
+		const next = kept.map((x) => {
+			const key = itemKey(x.kind, x.path)
+			if (!icons.has(key) || !asOfCheck(x) || sameAppIcon(icons.get(key), x.icon)) return x
+			changed = true
+			return { ...x, icon: icons.get(key) }
+		})
+		if (!changed) return
+		write(workspace, next)
 		this.#bump()
 	}
 }

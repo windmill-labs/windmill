@@ -539,6 +539,14 @@ async fn insert_flow(db: &Pool<Postgres>, path: &str, version: i64, value: serde
     .execute(db)
     .await
     .unwrap();
+    // A deployed flow's dependency job writes its lite row. Without one, every flow transition
+    // misses the lite fetch (misses are not cached) and pays a query production does not.
+    sqlx::query("INSERT INTO flow_version_lite (id, value) VALUES ($1, $2)")
+        .bind(version)
+        .bind(&value)
+        .execute(db)
+        .await
+        .unwrap();
 }
 
 fn flow_payload(path: &str, version: i64) -> JobPayload {
@@ -598,4 +606,42 @@ async fn perf_flow_bash(db: Pool<Postgres>) {
     let value = json!({"modules": [step("a"), step("b"), step("c")]});
     insert_flow(&db, "f/perf/bashflow", 910002, value).await;
     profile_workload(db, "flow_bash", || flow_payload("f/perf/bashflow", 910002)).await;
+}
+
+/// Each step's argument is an expression off the fast path, evaluated in a parse helper
+/// process as the server does (in this process with `PARSE_HELPER_POOL_SIZE=0`).
+#[sqlx::test(fixtures("base"))]
+#[ignore = "profiling harness, see docs/perf-profiling.md"]
+async fn perf_flow_expressions(db: Pool<Postgres>) {
+    windmill_parse_helper::enable(env!("CARGO_BIN_EXE_windmill").into());
+    let step = |id: &str| {
+        json!({"id": id, "value": {"type": "rawscript", "language": "bash",
+            "content": "echo \"$1\"\n", "input_transforms": {
+                "x": {"type": "javascript", "expr": "`${flow_input.n ?? 1}-${Object.keys(results).length}`"}
+            }}})
+    };
+    let value = json!({"modules": [step("a"), step("b"), step("c")]});
+    insert_flow(&db, "f/perf/expressions", 910004, value).await;
+    profile_workload(db, "flow_expressions", || {
+        flow_payload("f/perf/expressions", 910004)
+    })
+    .await;
+}
+
+#[sqlx::test(fixtures("base"))]
+#[ignore = "profiling harness, see docs/perf-profiling.md"]
+async fn perf_flow_parallel_loop(db: Pool<Postgres>) {
+    let iterations: Vec<i32> = (0..20).collect();
+    let value = json!({"modules": [{"id": "a", "value": {
+        "type": "forloopflow",
+        "iterator": {"type": "static", "value": iterations},
+        "skip_failures": false,
+        "parallel": true,
+        "modules": [{"id": "b", "value": {"type": "identity"}}],
+    }}]});
+    insert_flow(&db, "f/perf/parallel_loop", 910003, value).await;
+    profile_workload(db, "flow_parallel_loop", || {
+        flow_payload("f/perf/parallel_loop", 910003)
+    })
+    .await;
 }

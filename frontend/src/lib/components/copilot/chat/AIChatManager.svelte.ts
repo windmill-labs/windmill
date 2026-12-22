@@ -1,23 +1,7 @@
 import type { AttachedBlob } from './blobUtils'
 import { SecretCheckFailed, checkSubmission, checkText, saveSecretRequest } from './secretRequest'
 import type { ChatViewHost } from './chatViewHost'
-import type { ScriptLang } from '$lib/gen/types.gen'
 import { JobService, type CompletedJob } from '$lib/gen'
-import type { FlowOptions, ScriptOptions } from './ContextManager.svelte'
-import { getAiAgentProviderCatalog } from './flow/aiAgentProviderCatalog'
-import { formatAiAgentProvidersPrompt } from './flow/aiAgentProviders'
-import {
-	flowTools,
-	prepareFlowSystemMessage,
-	prepareFlowUserMessage,
-	type FlowAIChatHelpers
-} from './flow/core'
-import {
-	getAppTools,
-	prepareAppSystemMessage,
-	prepareAppUserMessage,
-	type AppAIChatHelpers
-} from './app/core'
 import ContextManager from './ContextManager.svelte'
 import HistoryManager from './HistoryManager.svelte'
 import {
@@ -25,10 +9,13 @@ import {
 	type Tool,
 	type ToolCallbacks,
 	type ToolDisplayMessage,
+	type OutboundTarget,
 	type UserQuestionDisplay,
 	type SecretRequest,
 	type SecretSubmission,
 	type SecretRequestOutcome,
+	type ApprovalAnswer,
+	type ApprovalRequestDisplay,
 	type RunFormAnswer,
 	type RunFormDisplay,
 	type RunFormDraft,
@@ -47,21 +34,13 @@ import type {
 	ChatCompletionMessageParam,
 	ChatCompletionSystemMessageParam
 } from 'openai/resources/chat/completions.mjs'
-import { prepareScriptSystemMessage, prepareScriptTools } from './script/core'
-import type { ScriptLintResult } from './shared'
-import { navigatorTools, prepareNavigatorSystemMessage } from './navigator/core'
-import { loadApiTools } from './api/apiTools'
-import {
-	prepareScriptUserMessage,
-	resolveResourceTypeSync,
-	type ResourceTypeSync
-} from './script/core'
-import { prepareNavigatorUserMessage } from './navigator/core'
+import { resolveResourceTypeSync, type ResourceTypeSync } from './script/core'
 import { sendUserToast } from '$lib/toast'
 import { AI_PROVIDERS, workspaceAIClients, getStreamedCompletionText } from '../lib'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { logDisplayBlocks } from '$lib/components/display/displayTelemetry'
 import { modelSupportsVision } from '../modelConfig'
+import { summarizeProviderError, type ProviderErrorContext } from '../providerError'
 import { getEffectiveModelContextWindow } from '../modelConfig'
 import {
 	getCompactionSummaryPrompt,
@@ -69,13 +48,11 @@ import {
 	buildSummaryMessageContent,
 	toolExchangesAsText
 } from './compactionPrompt'
-import { dfs } from '$lib/components/flows/previousResults'
 import { redactFileArgs, redactSecretArgs } from '$lib/components/job_args'
 import { SvelteMap, SvelteSet } from 'svelte/reactivity'
 import { createLongHash } from '$lib/editorLangUtils'
 import type { AIProvider, UserDraftItemKind } from '$lib/gen'
 import { maskKey } from '$lib/components/sessions/modifiedItemsMask'
-import { getStringError } from './utils'
 import { type PasteAttachment } from './pasteTokens'
 import {
 	type AttachedImage,
@@ -93,13 +70,11 @@ import {
 	withAttachedTextFileIds,
 	type AttachedTextFile
 } from './textFileUtils'
-import type { FlowModuleState, FlowState } from '$lib/components/flows/flowState'
-import type { CurrentEditor, ExtendedOpenFlow } from '$lib/components/flows/types'
 import { untrack } from 'svelte'
 import { fromStore, get } from 'svelte/store'
 import type { ProviderToolSummary } from './agentContext'
 import { BROWSER } from 'esm-env'
-import { roleCapabilities, workspaceStore, type DBSchemas } from '$lib/stores'
+import { workspaceStore } from '$lib/stores'
 import {
 	copilotInfo,
 	copilotSessionModel,
@@ -113,25 +88,17 @@ import {
 	type CopilotInfo
 } from '$lib/aiStore'
 import type { ReasoningProviderModel } from '../reasoningRegistry'
-import { askTools, prepareAskSystemMessage, prepareAskUserMessage } from './ask/core'
-import { readDocsPageTool, searchDocsTool } from './docs/core'
 import { withWebSearchFallback } from './web/core'
 import { prefersInstantReveal, TypewriterReveal } from './typewriterReveal'
-import { triggerablesByAi } from './sharedChatState.svelte'
 import {
-	createAppBackendRunnableContextElement,
-	createAppFrontendFileContextElement,
-	flattenDatatablesToAppContextElements,
 	isMentionContext,
 	isPickContext,
 	isSameContextElement,
 	type CodeSelection,
 	type ContextElement,
-	type PickContext,
-	type AppDatatableElement
+	type PickContext
 } from './context'
 import type AIChatInput from './AIChatInput.svelte'
-import { prepareApiSystemMessage, prepareApiUserMessage } from './api/core'
 import {
 	closeInterruptedToolBatch,
 	runChatLoop,
@@ -143,17 +110,13 @@ import { FREE_TIER_OUTPUT_TOKEN_LIMIT_MESSAGE, OutputTokenLimitError } from './o
 import { sanitizeToolCallArguments } from './toolCallArguments'
 import { billedTokens, normalizeContextUsage, type ChatTokenUsage } from './tokenUsage'
 import { logAiUsage } from '$lib/utils/aiUsageReporter'
-import type { ReviewChangesOpts } from './monaco-adapter'
 import {
 	getCurrentModel,
-	tryGetCurrentModel,
-	getCombinedCustomPrompt,
 	getCustomPromptParts,
 	getUserCustomPrompts,
 	setUserCustomPrompts,
 	isWebSearchEnabledForProvider
 } from '$lib/aiStore'
-import type { WorkspaceMutationTarget } from './workspaceTools'
 import { resolveSessionAccess } from './global/sessionAccess'
 import {
 	canBuild,
@@ -210,15 +173,23 @@ import type { GroupingTools } from './toolGroups'
 import { chatGroupingTools } from './groupingTools'
 import { formatChatJobCompletion } from './datatableTools'
 import { loadMcpServers, type McpServer } from './global/mcpTools'
+import { isPinnable, pinFor, pinKey, type PinnedMessage } from './pinnedMessages'
+import { randomUUID } from '$lib/utils/uuid'
 import type { PipelineAIChatHelpers } from './pipeline/core'
 import { scopedKey, onUserChange, migrateLegacyLocalStorage } from '$lib/userScopedStorage'
+import { getWorkspaceRole } from '$lib/user'
 import { getLocalSetting, storeLocalSetting } from '$lib/utils'
 import { AttachedFilesStore } from './files/attachedFiles.svelte'
 import { SessionArtifactsStore } from './artifacts/artifactsState.svelte'
-import type { ArtifactVersionTarget, ImageSource } from '$lib/components/sessions/previewRouter'
+import type {
+	ArtifactVersionTarget,
+	ImageSource,
+	S3FileRef
+} from '$lib/components/sessions/previewRouter'
 import { appendAttachedFilesRoster } from './files/fileTools'
 import { ENTER_PLAN_MODE_TOOL, EXIT_PLAN_MODE_TOOL } from './planMode'
 import { PlanModeController, type PlanModeHost } from './planModeController.svelte'
+import { allowTargetInWorkspace, targetAllowedInWorkspace } from './outboundAllowances'
 
 // Compaction of the stored history: once the projected request size
 // (contextTokens — the provider's report when current, a fresh chars/4
@@ -288,7 +259,6 @@ function isLocalCommand(text: string): boolean {
 	return COMPACT_COMMAND_RE.test(trimmed) || CLEAR_COMMAND_RE.test(trimmed)
 }
 const AI_AUTONOMY_MODE_STORAGE_KEY = 'ai-chat-autonomy-mode'
-const LEGACY_AUTO_ACCEPT_TOOL_CONFIRMATIONS_STORAGE_KEY = 'ai-chat-yolo-mode'
 const WEB_SEARCH_ERROR_HINT =
 	'Web search is unavailable for this provider/model/key. Disable web search in workspace settings and try again.'
 // The full explanation is shown once per browser; afterwards the hidden
@@ -307,81 +277,37 @@ function reasoningSummaryUnavailableMessage(provider: string): string {
 	return `This model is reasoning, but your ${providerDisplayName(provider)} organization is not verified to generate reasoning summaries, so its thinking stays hidden. ${verifyHint}`
 }
 
-export enum AIMode {
-	SCRIPT = 'script',
-	FLOW = 'flow',
-	APP = 'app',
-	NAVIGATOR = 'navigator',
-	API = 'API',
-	GLOBAL = 'global',
-	ASK = 'ask'
+export interface FlowEditorHandle {
+	/** The path this editor's draft is stored under. */
+	getStoragePath: () => string | undefined
+	/** Run a test of the current flow using the UI's preview mechanism */
+	testFlow: (args?: Record<string, any>, conversationId?: string) => Promise<string | undefined>
 }
 
 export enum AIAutonomyMode {
 	DEFAULT = 'default',
-	ACCEPT_EDIT = 'acceptedit',
 	YOLO = 'yolo'
 }
 
-const ALL_AI_MODES = Object.values(AIMode)
 const ALL_AI_AUTONOMY_MODES = Object.values(AIAutonomyMode)
-const AUTO_ACCEPT_EDIT_MODES = new Set<AIMode>([AIMode.SCRIPT, AIMode.FLOW])
-const AUTO_ACCEPT_TOOL_CONFIRMATION_MODES = new Set<AIMode>([
-	AIMode.SCRIPT,
-	AIMode.FLOW,
-	AIMode.APP,
-	AIMode.GLOBAL
-])
-const PLAN_MODES = new Set<AIMode>([AIMode.GLOBAL])
-
-export function isAIMode(mode: unknown): mode is AIMode {
-	return ALL_AI_MODES.includes(mode as AIMode)
-}
 
 export function isAIAutonomyMode(mode: unknown): mode is AIAutonomyMode {
 	return ALL_AI_AUTONOMY_MODES.includes(mode as AIAutonomyMode)
 }
 
-export function supportsAutoAcceptEdits(mode: AIMode): boolean {
-	return AUTO_ACCEPT_EDIT_MODES.has(mode)
-}
-
-export function supportsAutoAcceptToolConfirmations(mode: AIMode): boolean {
-	return AUTO_ACCEPT_TOOL_CONFIRMATION_MODES.has(mode)
-}
-
-export function supportsPlanMode(mode: AIMode): boolean {
-	return PLAN_MODES.has(mode)
-}
-
-const navCapabilities = fromStore(roleCapabilities)
-
-function isWorkspacePath(path: string | undefined): path is string {
-	return path?.startsWith('f/') === true || path?.startsWith('u/') === true
-}
-
 // The autonomy mode is namespaced by the logged-in user's email (scopedKey).
 // It controls whether tool calls auto-execute, so leaking it across users on a
 // shared browser is a safety concern (user B inheriting user A's YOLO mode).
-// Returns the safe ACCEPT_EDIT default when no user is known yet — the
-// module-level singleton (constructed at import, before the email resolves)
-// re-reads via onUserChange once it does.
+// Returns the safe DEFAULT when no user is known yet — the module-level
+// singleton (constructed at import, before the email resolves) re-reads via
+// onUserChange once it does.
 function getPersistedAutonomyMode(): AIAutonomyMode {
 	const key = scopedKey(AI_AUTONOMY_MODE_STORAGE_KEY)
 	if (!BROWSER || !key) {
-		return AIAutonomyMode.ACCEPT_EDIT
+		return AIAutonomyMode.DEFAULT
 	}
 	const persistedMode = getLocalSetting(key)
-	if (isAIAutonomyMode(persistedMode)) {
-		return persistedMode
-	}
-	// No stored preference: default to auto-accepting edits (tool calls still
-	// require confirmation; only YOLO bypasses those). Note this means users who
-	// never opened the autonomy picker now start with edit auto-accept on.
-	const legacyKey = scopedKey(LEGACY_AUTO_ACCEPT_TOOL_CONFIRMATIONS_STORAGE_KEY)
-	return legacyKey && getLocalSetting(legacyKey) === 'true'
-		? AIAutonomyMode.YOLO
-		: AIAutonomyMode.ACCEPT_EDIT
+	return isAIAutonomyMode(persistedMode) ? persistedMode : AIAutonomyMode.DEFAULT
 }
 
 function persistAutonomyMode(mode: AIAutonomyMode) {
@@ -390,16 +316,6 @@ function persistAutonomyMode(mode: AIAutonomyMode) {
 		return
 	}
 	storeLocalSetting(key, mode)
-}
-
-// Claim the pre-namespacing autonomy keys for the first user to log in on a
-// previously single-user browser.
-function migrateLegacyAutonomyKeys() {
-	migrateLegacyLocalStorage(AI_AUTONOMY_MODE_STORAGE_KEY, scopedKey(AI_AUTONOMY_MODE_STORAGE_KEY))
-	migrateLegacyLocalStorage(
-		LEGACY_AUTO_ACCEPT_TOOL_CONFIRMATIONS_STORAGE_KEY,
-		scopedKey(LEGACY_AUTO_ACCEPT_TOOL_CONFIRMATIONS_STORAGE_KEY)
-	)
 }
 
 function appendWebSearchErrorHint(message: string, shouldAppend: boolean): string {
@@ -514,14 +430,8 @@ export class AIChatManager implements ChatViewHost {
 	readonly supportsMidTurnMessages = true
 	// The copilot turn is the attachments themselves when there is no text.
 	requiresMessageText = false
-	// Attachments and linked folders are GLOBAL-mode affordances. Declared as
-	// getters because `mode` changes under a mounted composer.
-	get supportsMessageAttachments() {
-		return this.mode === AIMode.GLOBAL
-	}
-	get supportsLinkedFolders() {
-		return this.mode === AIMode.GLOBAL
-	}
+	readonly supportsMessageAttachments = true
+	readonly supportsLinkedFolders = true
 	// The copilot reads attachments in the browser, so non-image files decode to text.
 	attachmentsAsBlobs = false
 	// The copilot decodes its attachments, so nothing ever lands in the blob lane.
@@ -530,7 +440,7 @@ export class AIChatManager implements ChatViewHost {
 	// the message — text files after a content sniff).
 	attachmentAccept =
 		'image/*,text/*,.txt,.csv,.tsv,.json,.jsonl,.ndjson,.md,.markdown,.log,.yaml,.yml,.toml,.ini,.cfg,.conf,.env,.xml,.html,.htm,.css,.js,.mjs,.cjs,.ts,.tsx,.jsx,.py,.rb,.rs,.go,.java,.kt,.c,.h,.cpp,.cc,.cs,.php,.sh,.bash,.zsh,.sql,.svelte,.vue,.dockerfile'
-	/** Files the user attached to the current GLOBAL-mode conversation. */
+	/** Files the user attached to the current conversation. */
 	attachedFiles = new AttachedFilesStore()
 	/** Markdown artifacts the copilot created for the current session. */
 	artifacts = new SessionArtifactsStore()
@@ -538,7 +448,7 @@ export class AIChatManager implements ChatViewHost {
 	// Flag to skip Responses API if it's not available (e.g., Azure region doesn't support it)
 	skipResponsesApi = $state(false)
 
-	mode = $state<AIMode>(AIMode.NAVIGATOR)
+	readonly isCopilot = true
 	// One per mounted pipeline editor; a session can have several folders open.
 	#pipelineEditors = new Set<PipelineAIChatHelpers>()
 	// Resolved when a pipeline editor registers its tools. open_preview(pipeline)
@@ -551,7 +461,6 @@ export class AIChatManager implements ChatViewHost {
 	#pipelineReopener: ((folder: string) => void) | undefined = undefined
 	#openedPipelineFolders = new Set<string>()
 	instructions = $state<string>('')
-	pendingPrompt = $state<string>('')
 	// Message queued while a turn is streaming. There is only ever one queued
 	// draft; pressing Enter again appends another line to it. Auto-sent when
 	// the turn finishes (clean completion or user cancel). Ephemeral — never
@@ -580,11 +489,6 @@ export class AIChatManager implements ChatViewHost {
 	 * queue and the session's model can change after the mark. */
 	#queueWaitsForTurnEnd(): boolean {
 		if (isLocalCommand(this.queuedMessage)) return true
-		if (
-			(this.queuedImages.length > 0 || this.queuedFiles.length > 0) &&
-			this.mode !== AIMode.GLOBAL
-		)
-			return true
 		const model = this.currentModel
 		return (
 			this.queuedImages.length > 0 && !!model && !modelSupportsVision(model.provider, model.model)
@@ -611,6 +515,10 @@ export class AIChatManager implements ChatViewHost {
 	// when the chat is idle, an auto-resume turn started for them (see
 	// #maybeAutoResumeFromJobs). Ephemeral like queuedMessage — not persisted.
 	pendingJobNotes = $state<string[]>([])
+	/** The workspaces the jobs behind `pendingJobNotes` ran in, cleared with them. */
+	#pendingNoteWorkspaces = new Set<string>()
+	/** A held auto-resume was already offered to the user as a draft. */
+	#heldResumeOffered = false
 	// Notes about something that happened outside a turn, delivered with the job notes.
 	// Persisted on the chat record, unlike the job notes, because nothing re-derives
 	// them after a reload.
@@ -622,6 +530,36 @@ export class AIChatManager implements ChatViewHost {
 			this.historyManager.getCurrentChatId(),
 			this.#modelNotes
 		)
+	}
+	/** Messages pinned in this chat, oldest pin first. Sessions only: the side-panel chat
+	 * has nowhere to list them. */
+	pinnedMessages = $state<PinnedMessage[]>([])
+	#pinnedKeys = $derived(new Set(this.pinnedMessages.map(pinKey)))
+	get supportsPinning(): boolean {
+		return this.isSessionChat
+	}
+	isPinned = (message: DisplayMessage): boolean => this.#pinnedKeys.has(pinKey(message))
+	togglePin = (message: DisplayMessage) => {
+		if (!isPinnable(message)) return
+		const key = pinKey(message)
+		if (this.#pinnedKeys.has(key)) {
+			this.#changePins((pins) => pins.filter((p) => pinKey(p) !== key))
+		} else {
+			const pin = pinFor(message, randomUUID())
+			this.#changePins((pins) => (pins.some((p) => pinKey(p) === key) ? pins : [...pins, pin]))
+			logFeatureUsage('ai_session', 'pin', { key: pin.role, workspace: this.operatingWorkspace })
+		}
+	}
+	unpinMessage(id: string) {
+		this.#changePins((pins) => pins.filter((p) => p.id !== id))
+	}
+	// Shown at once, then replaced by the stored pins, which may include another tab's.
+	#changePins(change: (pins: PinnedMessage[]) => PinnedMessage[]) {
+		this.pinnedMessages = change(this.pinnedMessages)
+		const chatId = this.historyManager.getCurrentChatId()
+		void this.historyManager.updatePinnedMessages(chatId, change).then((pins) => {
+			if (this.historyManager.getCurrentChatId() === chatId) this.pinnedMessages = pins
+		})
 	}
 	// Guards #maybeAutoResumeFromJobs against re-entering while its own turn spins up.
 	#autoResuming = false
@@ -691,6 +629,7 @@ export class AIChatManager implements ChatViewHost {
 	/** Show an image in the session's preview panel. Set by a session runtime only. */
 	openImage?: (source: ImageSource, label: string) => void
 	closeArtifact?: (artifactId: string) => void
+	openS3File?: (file: S3FileRef) => void
 	#loading = $state<boolean>(false)
 	get loading(): boolean {
 		return this.#loading
@@ -829,13 +768,7 @@ export class AIChatManager implements ChatViewHost {
 	// tool views derive from it.
 	private sessionAccess = $state<SessionAccess | undefined>(undefined)
 	private sessionAccessGeneration = 0
-	autoAcceptEditsAvailable = $derived(supportsAutoAcceptEdits(this.mode))
-	autoAcceptEditsActive = $derived(
-		this.autoAcceptEditsAvailable &&
-			(this.autonomyMode === AIAutonomyMode.ACCEPT_EDIT ||
-				this.autonomyMode === AIAutonomyMode.YOLO)
-	)
-	autoAcceptToolConfirmationsAvailable = $derived(supportsAutoAcceptToolConfirmations(this.mode))
+	readonly autoAcceptToolConfirmationsAvailable = true
 	/** Use, Plan or Build. A session keeps its own: the runtime seeds it from the session record
 	 * and stores each change through `onWorkModeChanged`. */
 	workMode = $state<AIWorkMode>(AIWorkMode.BUILD)
@@ -858,7 +791,7 @@ export class AIChatManager implements ChatViewHost {
 	get directIn(): string | undefined {
 		return this.directInResolver?.()
 	}
-	workModesAvailable = $derived(this.isSessionChat && supportsPlanMode(this.mode))
+	workModesAvailable = $derived(this.isSessionChat)
 	/** Use is the only mode: the workspace is protected, or the user's role builds nothing in it. */
 	#useOnly = $derived(this.workModesAvailable && !canBuild(this.sessionAccess))
 	// A plan ends in edits, which neither case allows. The user's own Use mode leaves Plan open:
@@ -867,9 +800,7 @@ export class AIChatManager implements ChatViewHost {
 	planModeActive = $derived(this.workMode === AIWorkMode.PLAN && this.planModeAvailable)
 	// Not while planning: approving the plan is the user's to do, and Yolo applies once they have.
 	autoAcceptToolConfirmationsActive = $derived(
-		this.autonomyMode === AIAutonomyMode.YOLO &&
-			this.autoAcceptToolConfirmationsAvailable &&
-			!this.planModeActive
+		this.autonomyMode === AIAutonomyMode.YOLO && !this.planModeActive
 	)
 	/** The chat is in Use, by the user's pick or because Use is the only mode. */
 	useModeActive = $derived(
@@ -898,7 +829,8 @@ export class AIChatManager implements ChatViewHost {
 	/** What the tools and the prompt are built for. */
 	#toolAccess = $derived(
 		!this.useModeActive
-			? this.sessionAccess
+			? // A session whose access is not resolved yet offers only what every role may call.
+				(this.sessionAccess ?? (this.isSessionChat ? NO_RUN_ACCESS : undefined))
 			: this.#useReason === 'view_only'
 				? NO_RUN_ACCESS
 				: USE_MODE_ACCESS
@@ -911,7 +843,7 @@ export class AIChatManager implements ChatViewHost {
 		role: 'system',
 		content: ''
 	})
-	/** The sources the current mode assembled, concatenated. Private, because neither view
+	/** The sources the last toolset rebuild assembled, concatenated. Private, because neither view
 	 * over it is this list: a consumer reading it would advertise a tool set no request ever
 	 * carries. Raw: every write replaces the list, and a deep proxy would reach the tool
 	 * defs, which the session filter copies with `structuredClone` — that throws on a proxy. */
@@ -969,41 +901,16 @@ export class AIChatManager implements ChatViewHost {
 			: []
 	}
 	helpers = $state<any | undefined>(undefined)
-
-	scriptEditorOptions = $state<ScriptOptions | undefined>(undefined)
-	flowOptions = $state<FlowOptions | undefined>(undefined)
-	scriptEditorApplyCode = $state<
-		((code: string, opts?: ReviewChangesOpts) => void | Promise<void>) | undefined
-	>(undefined)
-	scriptEditorShowDiffMode = $state<(() => void) | undefined>(undefined)
-	scriptEditorGetLintErrors = $state<(() => ScriptLintResult) | undefined>(undefined)
-	/** The editor a FLOW-mode chat belongs to: the page owning the chat names itself here, and a
-	 * nested editor (a subflow drawer) takes it over while it is open. Unset in a session chat,
-	 * which keeps every open editor tab mounted and could only name an arbitrary one — a session
-	 * resolves an editor by its storage path through `flowEditorFor`. */
-	flowAiChatHelpers = $state<FlowAIChatHelpers | undefined>(undefined)
-	/** Every mounted flow editor. */
-	#flowEditors = new Set<FlowAIChatHelpers>()
-	appAiChatHelpers = $state<AppAIChatHelpers | undefined>(undefined)
-	/** Datatable creation policy: enabled flag, datatable name, optional schema, and the role the
-	 * app uses each data table through */
-	datatableCreationPolicy = $state<{
-		enabled: boolean
-		datatable: string | undefined
-		schema: string | undefined
-		roles?: Record<string, string>
-	}>({ enabled: false, datatable: undefined, schema: undefined, roles: undefined })
-	pendingNewCode = $state<string | undefined>(undefined)
-	apiTools = $state<Tool<any>[]>([])
+	/** Every mounted flow editor, so a session's test run reaches the one its draft is open in. */
+	#flowEditors = new Set<FlowEditorHandle>()
 	aiChatInput = $state<AIChatInput | null>(null)
-	/** Cached datatables for app context (fetched asynchronously) */
-	cachedDatatables = $state<AppDatatableElement[]>([])
 
 	private confirmationCallbacks = new Map<
 		string,
-		{ resolve: (value: boolean) => void; toolName?: string }
+		{ resolve: (value: boolean) => void; toolName?: string; everyPosture?: boolean }
 	>()
 	private userQuestionCallbacks = new Map<string, (choices: string[] | undefined) => void>()
+	#approvalCallbacks = new Map<string, (answer: ApprovalAnswer | undefined) => void>()
 	// An open secret card. The manager runs its save, so it alone settles it: the card is a
 	// form, and Stop cannot withdraw a save already sent.
 	#secretRequests = new Map<
@@ -1032,14 +939,12 @@ export class AIChatManager implements ChatViewHost {
 	 * `draft` keeps its identity across a replacement, which is what the form is bound to.
 	 */
 	#runForms = new SvelteMap<string, PendingRunForm>()
-	private appDatatablesRefreshTimeout: ReturnType<typeof setTimeout> | undefined = undefined
 
-	disabledModes: Partial<Record<AIMode, boolean>> = $state({})
 	// The session this manager belongs to (session chats only). Carried into the
-	// tool `helpers` in GLOBAL mode so the preview/deploy tools dispatch to THIS
+	// tool `helpers` so the preview/deploy tools dispatch to THIS
 	// session rather than the UI-active one — keeps backgrounded sessions isolated.
 	sessionId: string | undefined = undefined
-	// Live session facts (fork vs live workspace) for the GLOBAL system prompt.
+	// Live session facts (fork vs live workspace) for the system prompt.
 	// A resolver set by the session runtime — copilot must not import the
 	// sessions modules — and re-read on every system-message rebuild; the send
 	// path rebuilds after beforeSend, so a fork committed there is picked up.
@@ -1072,10 +977,8 @@ export class AIChatManager implements ChatViewHost {
 			logWorkingScope(`scope:${scopeKind(roots)}:manual`, this.operatingWorkspace)
 		}
 		if (this.#turnScope) return
-		if (this.mode === AIMode.GLOBAL) {
-			void this.refreshGlobalFolderInstructions()
-			this.configureGlobalMode()
-		}
+		void this.refreshGlobalFolderInstructions()
+		this.rebuildToolset()
 	}
 	/** The card's "Allow writes in <root>": unlike the picker, it applies to the running turn. */
 	#addToScope = (root: string) => {
@@ -1083,11 +986,11 @@ export class AIChatManager implements ChatViewHost {
 		if (!roots || roots.includes(root)) return
 		const next = [...roots, root]
 		this.onWorkingInChanged?.(next, 'manual')
-		if (!this.#turnScope || this.mode !== AIMode.GLOBAL) return
+		if (!this.#turnScope) return
 		this.#turnScope = { roots: next }
 		// The gate widened for this turn, so its prompt and skills widen with it.
 		void this.refreshGlobalFolderInstructions()
-		this.configureGlobalMode()
+		this.rebuildToolset()
 	}
 	/** What a picker row badges: the instructions, skills and MCP servers under it. */
 	get scopeResources(): {
@@ -1107,7 +1010,7 @@ export class AIChatManager implements ChatViewHost {
 	// Use writes nothing, so a scope there would only narrow listing and swap skills without
 	// guarding anything: the session works as if no folder were picked.
 	#workingScope = (): WorkingScope | undefined =>
-		this.mode === AIMode.GLOBAL && this.workingInResolver && !this.useModeActive
+		this.workingInResolver && !this.useModeActive
 			? new WorkingScope(
 					this.#turnScope ? this.#turnScope.roots : this.workingIn,
 					this.globalIdentity
@@ -1638,7 +1541,10 @@ export class AIChatManager implements ChatViewHost {
 		// either the user's next message or an idle auto-resume (fired by the poller).
 		const note = backgroundJobCompletionNote(job.jobId, job.label, completed, formatted?.llmText)
 		if (this.#handOffs > 0) this.#queueHandedOffNotes(note)
-		else this.pendingJobNotes = [...this.pendingJobNotes, note]
+		else {
+			this.pendingJobNotes = [...this.pendingJobNotes, note]
+			this.#pendingNoteWorkspaces.add(job.workspace)
+		}
 	}
 
 	/**
@@ -1654,6 +1560,12 @@ export class AIChatManager implements ChatViewHost {
 	 * spawn another job resumes again when that one finishes, which is the point.
 	 */
 	#autoResumeRetry: ReturnType<typeof setTimeout> | undefined
+
+	#clearPendingJobNotes() {
+		this.pendingJobNotes = []
+		this.#pendingNoteWorkspaces.clear()
+		this.#heldResumeOffered = false
+	}
 
 	#scheduleAutoResumeRetry() {
 		clearTimeout(this.#autoResumeRetry)
@@ -1687,7 +1599,7 @@ export class AIChatManager implements ChatViewHost {
 	handOffAutoResume(): () => void {
 		if (this.pendingJobNotes.length > 0) {
 			this.#queueHandedOffNotes(...this.pendingJobNotes)
-			this.pendingJobNotes = []
+			this.#clearPendingJobNotes()
 		}
 		this.#handOffs++
 		const release = this.holdAutoResume()
@@ -1702,8 +1614,6 @@ export class AIChatManager implements ChatViewHost {
 
 	async #maybeAutoResumeFromJobs() {
 		if (this.#autoResuming || this.#autoResumeHolds > 0) return
-		// Global/sessions chat only (the only mode with a jobs tray + preamble).
-		if (this.mode !== AIMode.GLOBAL) return
 		// Mid-turn: the notes will ride that turn's preamble, so don't start another.
 		if (this.loading) return
 		if (this.pendingJobNotes.length === 0) return
@@ -1721,11 +1631,25 @@ export class AIChatManager implements ChatViewHost {
 			this.#scheduleAutoResumeRetry()
 			return
 		}
+		const count = this.pendingJobNotes.length
+		const line =
+			count === 1 ? 'A background job just finished.' : `${count} background jobs just finished.`
+		// A job started in another workspace than the one the chat now works in: the turn would
+		// carry its result here, so the user decides, from a draft, whether to send it.
+		const elsewhere = [...this.#pendingNoteWorkspaces].find((w) => w !== this.operatingWorkspace)
+		if (elsewhere !== undefined) {
+			if (!this.#heldResumeOffered) {
+				this.#heldResumeOffered = true
+				this.restoreToInput(line)
+				sendUserToast(
+					`A background job started in ${elsewhere} finished. Send the draft to continue in this workspace.`
+				)
+			}
+			return
+		}
 		this.#autoResuming = true
 		try {
-			const count = this.pendingJobNotes.length
-			this.instructions =
-				count === 1 ? 'A background job just finished.' : `${count} background jobs just finished.`
+			this.instructions = line
 			await this.sendRequest({ synthetic: true })
 		} catch (e) {
 			console.error('Auto-resume after background job failed', e)
@@ -1758,7 +1682,7 @@ export class AIChatManager implements ChatViewHost {
 		this.#autoResumeRetry = undefined
 		this.#jobUpdateReaders.clear()
 		this.backgroundJobs = []
-		this.pendingJobNotes = []
+		this.#clearPendingJobNotes()
 		this.#modelNotes = []
 	}
 
@@ -1790,8 +1714,8 @@ export class AIChatManager implements ChatViewHost {
 	}
 
 	// The `ai_skill` resources this user turned on for the operating workspace,
-	// advertised in the GLOBAL system prompt and surfaced as slash commands in
-	// session chat. Loaded asynchronously when entering GLOBAL mode and again
+	// advertised in the system prompt and surfaced as slash commands in
+	// session chat. Loaded asynchronously at the start of each send and again
 	// whenever the picker changes the selection; the system message is rebuilt
 	// once they resolve.
 	globalSkills = $state<AiSkillListItem[]>([])
@@ -1802,6 +1726,9 @@ export class AIChatManager implements ChatViewHost {
 	// one's body the first time a call touches its folder, recording which call did.
 	private globalFolderInstructions = $state<FolderInstruction[]>([])
 	private globalFolderInstructionsRefreshId = 0
+	get folderInstructions(): readonly FolderInstruction[] {
+		return this.globalFolderInstructions
+	}
 	private folderInstructionsDeliveredBy = new Map<string, FolderInstructionsDelivery>()
 
 	// External MCP servers the user connected (resources of type `mcp`). Loaded
@@ -1811,7 +1738,7 @@ export class AIChatManager implements ChatViewHost {
 	mcpServers = $state<McpServer[]>([])
 	private mcpServersRefreshId = 0
 
-	// The GLOBAL prompt's path conventions and folder ACLs, for this chat's operating
+	// The system prompt's path conventions and folder ACLs, for this chat's operating
 	// workspace (`GlobalPromptIdentity`). Resolved asynchronously alongside skills, never
 	// read from the ambient user store.
 	private globalIdentity = $state<GlobalPromptIdentity | undefined>(undefined)
@@ -1845,28 +1772,6 @@ export class AIChatManager implements ChatViewHost {
 			.filter((s) => !this.sessionBuiltinCommands.some((b) => b.name === s.name))
 			.map((s) => ({ ...s, kind: 'skill' as const }))
 	])
-
-	// The flow, app and script builders all write code, which the backend refuses from a role
-	// that only composes: leaving them reachable would only produce work that cannot be deployed.
-	allowedModes: Record<AIMode, boolean> = $derived({
-		script:
-			this.flowAiChatHelpers === undefined &&
-			this.scriptEditorOptions !== undefined &&
-			!this.disabledModes.script &&
-			navCapabilities.current.code,
-		flow:
-			this.flowAiChatHelpers !== undefined &&
-			!this.disabledModes.flow &&
-			navCapabilities.current.flows === 'full',
-		app:
-			this.appAiChatHelpers !== undefined &&
-			!this.disabledModes.app &&
-			navCapabilities.current.apps === 'full',
-		navigator: !this.disabledModes.navigator,
-		ask: !this.disabledModes.ask,
-		API: !this.disabledModes.API,
-		global: true
-	})
 
 	// one token is ~ 4 characters
 	private estimateMessagesTokens = (messages: ChatCompletionMessageParam[]) => {
@@ -2319,23 +2224,16 @@ export class AIChatManager implements ChatViewHost {
 		}
 	}
 
-	loadApiTools = async () => {
-		try {
-			this.apiTools = await loadApiTools()
-			if (this.mode === AIMode.API) {
-				this.#assembledTools = [searchDocsTool, readDocsPageTool, ...this.apiTools]
-			}
-		} catch (err) {
-			console.error('Error loading api tools', err)
-			this.apiTools = []
-		}
-	}
-
 	/** enter_plan_mode never qualifies: YOLO means "stop asking and run it", and a research
 	 * posture inverts that. Nor does a switch between Use and Use & build, which only the user
 	 * picks. Every accept path asks here rather than carrying its own copy. */
 	private autoAcceptsTool = (toolName: string | undefined) =>
-		toolName !== ENTER_PLAN_MODE_TOOL && !isWorkModeSwitchTool(toolName)
+		!this.#outsider && toolName !== ENTER_PLAN_MODE_TOOL && !isWorkModeSwitchTool(toolName)
+
+	/** The session operates a workspace its user is not a member of (an instance superadmin
+	 * visiting it): that workspace's admin chose the model answering, so nothing it asks for is
+	 * accepted unseen. */
+	#outsider = $state(false)
 
 	/** Asked before the confirmation wait is skipped, so a tool the posture will not answer
 	 * for still gets a card rather than running unasked. */
@@ -2343,14 +2241,46 @@ export class AIChatManager implements ChatViewHost {
 		this.autoAcceptToolConfirmationsActive && this.autoAcceptsTool(toolName)
 
 	// Request confirmation from user for a tool call
-	requestConfirmation = (toolId: string, toolName?: string): Promise<boolean> => {
-		if (this.autoAcceptToolConfirmationsActive) {
+	requestConfirmation = (
+		toolId: string,
+		toolName?: string,
+		opts?: { everyPosture?: boolean }
+	): Promise<boolean> => {
+		const everyPosture = opts?.everyPosture === true
+		if (this.autoAcceptToolConfirmationsActive && !everyPosture) {
 			return Promise.resolve(this.autoAcceptsTool(toolName))
 		}
 
 		return new Promise((resolve) => {
-			this.confirmationCallbacks.set(toolId, { resolve, toolName })
+			this.confirmationCallbacks.set(toolId, { resolve, toolName, everyPosture })
 		})
+	}
+
+	/** Allowed when the user wrote it in one of their own messages, allowed it on an earlier
+	 * card of this chat (read from the transcript, so it lasts as long as the chat does), or
+	 * allowed it for every chat in the workspace. */
+	outboundTargetAllowed = (target: OutboundTarget): boolean => {
+		if (targetAllowedInWorkspace(this.operatingWorkspace, target.key)) return true
+		const mention = target.mention.toLowerCase()
+		return this.displayMessages.some((m) =>
+			m.role === 'tool'
+				? m.allowedTarget === target.key || !!m.allowedTargets?.includes(target.key)
+				: m.role === 'user' &&
+					!m.fromBackup &&
+					!!mention &&
+					m.content.toLowerCase().includes(mention)
+		)
+	}
+
+	startedJob = (jobId: string): boolean => this.backgroundJobs.some((j) => j.jobId === jobId)
+
+	/** The transcript was last sent from another workspace than the one operated now. A
+	 * transcript whose messages name no workspace predates the record and is not judged. */
+	#transcriptHeldElsewhere(): boolean {
+		if (this.messages.length === 0) return false
+		const last = this.displayMessages.findLast((m) => m.role === 'user')
+		const sentFrom = last?.role === 'user' ? last.workspace : undefined
+		return sentFrom !== undefined && sentFrom !== this.operatingWorkspace
 	}
 
 	requestScopeDecision = (toolId: string): Promise<ScopeDecision | undefined> =>
@@ -2380,6 +2310,16 @@ export class AIChatManager implements ChatViewHost {
 		if (before < 2 && after >= 2) logWorkingScope('written:2+', this.operatingWorkspace)
 	}
 
+	/** Records the card's target for every chat in the workspace, then confirms the card. */
+	allowTargetInWorkspace = (toolId: string, targetKeys: string[]) => {
+		const ws = this.operatingWorkspace
+		const recorded = targetKeys.filter((key) => !!ws && allowTargetInWorkspace(ws, key))
+		if (recorded.length < targetKeys.length) {
+			sendUserToast('Could not remember this for the workspace; allowed for this chat only.', true)
+		}
+		this.handleToolConfirmation(toolId, true)
+	}
+
 	// Handle confirmation response for a specific tool
 	handleToolConfirmation = (toolId: string, confirmed: boolean) => {
 		const confirmationCallback = this.confirmationCallbacks.get(toolId)
@@ -2390,15 +2330,10 @@ export class AIChatManager implements ChatViewHost {
 	}
 
 	private acceptPendingToolConfirmations = () => {
-		for (const { resolve, toolName } of this.confirmationCallbacks.values()) {
+		for (const [toolId, { resolve, toolName, everyPosture }] of this.confirmationCallbacks) {
+			if (everyPosture) continue
 			resolve(this.autoAcceptsTool(toolName))
-		}
-		this.confirmationCallbacks.clear()
-	}
-
-	private acceptPendingFlowEdits = (flowHelpers = this.flowAiChatHelpers) => {
-		if (flowHelpers?.hasPendingChanges()) {
-			flowHelpers.acceptAllModuleActions()
+			this.confirmationCallbacks.delete(toolId)
 		}
 	}
 
@@ -2416,9 +2351,6 @@ export class AIChatManager implements ChatViewHost {
 		persistAutonomyMode(mode)
 		if (this.autoAcceptToolConfirmationsActive) {
 			this.acceptPendingToolConfirmations()
-		}
-		if (this.autoAcceptEditsActive) {
-			this.acceptPendingFlowEdits()
 		}
 	}
 
@@ -2451,8 +2383,8 @@ export class AIChatManager implements ChatViewHost {
 			this.acceptPendingToolConfirmations()
 		}
 		// The helpers and the system prompt are built for one access; the tool list follows alone.
-		if (useChanges && this.mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
+		if (useChanges) {
+			this.rebuildToolset()
 		}
 	}
 
@@ -2461,27 +2393,15 @@ export class AIChatManager implements ChatViewHost {
 	}
 
 	// Re-read the autonomy mode from the user-scoped key when the logged-in
-	// email resolves or changes. Claims legacy un-namespaced keys on first
+	// email resolves or changes. Claims the legacy un-namespaced key on first
 	// login; falls back to the safe default when logged out so we never leave a
 	// prior user's YOLO mode active. Registered only for the module-level
 	// singleton (constructed before the email is known) — per-session managers
 	// are constructed post-login and read the scoped value directly.
 	hydrateUserScopedAutonomy = () => {
-		migrateLegacyAutonomyKeys()
+		migrateLegacyLocalStorage(AI_AUTONOMY_MODE_STORAGE_KEY, scopedKey(AI_AUTONOMY_MODE_STORAGE_KEY))
 		this.autonomyMode = getPersistedAutonomyMode()
 		this.planMode.resetRound()
-	}
-
-	applyScriptEditorCode = async (code: string, opts?: ReviewChangesOpts) => {
-		if (this.autoAcceptEditsActive && opts?.mode === 'revert') {
-			return
-		}
-
-		const effectiveOpts =
-			this.autoAcceptEditsActive && (opts?.mode ?? 'apply') === 'apply'
-				? ({ ...opts, mode: 'apply', applyAll: true } satisfies ReviewChangesOpts)
-				: opts
-		await this.scriptEditorApplyCode?.(code, effectiveOpts)
 	}
 
 	requestUserQuestion = (
@@ -2525,6 +2445,25 @@ export class AIChatManager implements ChatViewHost {
 		callback(choices)
 		this.userQuestionCallbacks.delete(toolId)
 		return true
+	}
+
+	requestApproval = (
+		toolId: string,
+		_request: ApprovalRequestDisplay
+	): Promise<ApprovalAnswer | undefined> =>
+		new Promise((resolve) => {
+			// The tool reads the approval step before it asks, so a stop during that read has
+			// already settled every open card: this one would park the turn for good.
+			if (this.abortController?.signal.aborted) return resolve(undefined)
+			this.#approvalCallbacks.set(toolId, resolve)
+		})
+
+	/** The card's answer, or undefined when the user dismissed it. The tool settles the card. */
+	answerApproval = (toolId: string, answer: ApprovalAnswer | undefined): void => {
+		const resolve = this.#approvalCallbacks.get(toolId)
+		if (!resolve) return
+		this.#approvalCallbacks.delete(toolId)
+		resolve(answer)
 	}
 
 	requestSecret = (
@@ -2965,14 +2904,8 @@ export class AIChatManager implements ChatViewHost {
 	/** Give back the mentions a send carried when its text returns to the composer,
 	 * so its `@` tokens still have entries to bind to. Additive, unlike the pick
 	 * restore above: dropping the entries this send did not carry would strand the
-	 * tokens naming them in a draft whose text now shares the same composer.
-	 *
-	 * `originMode` is the mode the send was submitted in, and is required: the
-	 * composer only consumes in GLOBAL, so reading the mode at restore time would
-	 * strand a send whose mode changed mid-turn and resurrect chips for one that
-	 * never consumed. Every caller states which mode it means. */
-	#restoreMentionContext(context: ContextElement[] | undefined, originMode: AIMode) {
-		if (originMode !== AIMode.GLOBAL) return
+	 * tokens naming them in a draft whose text now shares the same composer. */
+	#restoreMentionContext(context: ContextElement[] | undefined) {
 		const mentions = (context ?? []).filter(isMentionContext)
 		if (mentions.length === 0) return
 		const selection = this.contextManager?.getSelectedContext() ?? []
@@ -3019,10 +2952,7 @@ export class AIChatManager implements ChatViewHost {
 		// is selected now. If its text was prepended onto an existing draft, that
 		// draft's chips are kept too — both instructions now share one composer.
 		this.#restorePickContext(queued.context, mergedIntoDraft)
-		// The queue aggregates several enqueues into one entry and records no
-		// originating mode, so the mode now is the closest signal available. A
-		// recall after a mid-turn mode switch can therefore miss a restore.
-		this.#restoreMentionContext(queued.context, this.mode)
+		this.#restoreMentionContext(queued.context)
 	}
 
 	/** Put what the user typed back where they can see it, with its picks: into the input
@@ -3052,141 +2982,6 @@ export class AIChatManager implements ChatViewHost {
 		}
 	}
 
-	updateMode(currentMode: AIMode) {
-		if (
-			!this.allowedModes[currentMode] &&
-			Object.keys(this.allowedModes).filter((k) => this.allowedModes[k]).length === 1
-		) {
-			const firstKey = Object.keys(this.allowedModes).filter((k) => this.allowedModes[k])[0]
-			this.changeMode(firstKey as AIMode)
-		}
-	}
-
-	private getScriptWorkspaceMutationTarget = (): WorkspaceMutationTarget => {
-		const path = this.scriptEditorOptions?.path
-		const workspacePath = isWorkspacePath(path) ? path : undefined
-		return {
-			kind: 'script',
-			path: workspacePath,
-			deployed:
-				workspacePath !== undefined && this.scriptEditorOptions?.lastDeployedCode !== undefined
-		}
-	}
-
-	private getFlowWorkspaceMutationTarget = (): WorkspaceMutationTarget => {
-		return {
-			kind: 'flow',
-			path: this.flowOptions?.path,
-			deployed:
-				!!this.flowOptions?.path &&
-				!!this.flowOptions.lastDeployedFlow &&
-				!this.flowOptions.lastDeployedFlow.draft_only
-		}
-	}
-
-	changeMode(
-		mode: AIMode,
-		pendingPrompt?: string,
-		options?: {
-			closeScriptSettings?: boolean
-			lang?: ScriptLang | 'bunnative'
-			isPreprocessor?: boolean
-			workflowAsCode?: boolean
-		}
-	) {
-		// A session chat is GLOBAL for its whole life, and two things read that mode: moving it
-		// lifts the plan gate on a session the user still has set to Plan, and hands the
-		// capability filter tools that declare no `requires`, so it fails closed to nothing.
-		if (this.isSessionChat && mode !== AIMode.GLOBAL) {
-			console.error(`Refusing to move a session chat to ${mode} mode: sessions are GLOBAL-only.`)
-			return
-		}
-		if (mode === AIMode.SCRIPT && !tryGetCurrentModel()) return
-		this.mode = mode
-		this.pendingPrompt = pendingPrompt ?? ''
-		if (mode === AIMode.SCRIPT) {
-			const currentModel = getCurrentModel()
-			const customPrompt = getCombinedCustomPrompt(mode)
-			const lang = options?.lang ?? this.scriptEditorOptions?.lang ?? 'bun'
-			const workflowAsCode =
-				options?.workflowAsCode ??
-				(options?.lang ? false : (this.scriptEditorOptions?.workflowAsCode ?? false))
-			const context = this.contextManager.getSelectedContext()
-			this.systemMessage = prepareScriptSystemMessage(
-				currentModel,
-				lang,
-				{ isPreprocessor: options?.isPreprocessor, workflowAsCode },
-				customPrompt
-			)
-			this.systemMessage.content = this.systemMessage.content
-			this.#assembledTools = [...prepareScriptTools(currentModel, lang, context)]
-			this.helpers = {
-				getScriptOptions: () => {
-					return {
-						code: this.scriptEditorOptions?.getCode() ?? '',
-						lang: lang,
-						path: this.scriptEditorOptions?.path ?? '',
-						args: this.scriptEditorOptions?.args ?? {}
-					}
-				},
-				getWorkspaceMutationTarget: this.getScriptWorkspaceMutationTarget,
-				applyCode: (code: string, opts?: ReviewChangesOpts) => {
-					return this.applyScriptEditorCode(code, opts)
-				},
-				getLintErrors: () => {
-					if (this.scriptEditorGetLintErrors) {
-						return this.scriptEditorGetLintErrors()
-					}
-					return { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
-				}
-			}
-			if (options?.closeScriptSettings) {
-				const closeComponent = triggerablesByAi['close-script-builder-settings']
-				if (closeComponent) {
-					closeComponent.onTrigger?.()
-				}
-			}
-		} else if (mode === AIMode.FLOW) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareFlowSystemMessage(customPrompt)
-			this.systemMessage.content = this.systemMessage.content
-			this.appendFlowAiAgentProviders(this.systemMessage)
-			this.#assembledTools = [...flowTools]
-			this.helpers = {
-				...(this.flowAiChatHelpers ?? {}),
-				getWorkspaceMutationTarget: this.getFlowWorkspaceMutationTarget
-			}
-		} else if (mode === AIMode.NAVIGATOR) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareNavigatorSystemMessage(customPrompt)
-			this.#assembledTools = [this.changeModeTool, ...navigatorTools]
-			this.helpers = {}
-		} else if (mode === AIMode.ASK) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareAskSystemMessage(customPrompt)
-			this.#assembledTools = [...askTools]
-			this.helpers = {}
-		} else if (mode === AIMode.API) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareApiSystemMessage(customPrompt)
-			this.#assembledTools = [searchDocsTool, readDocsPageTool, ...this.apiTools]
-			this.helpers = {}
-		} else if (mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
-			void this.refreshGlobalIdentity()
-			void this.refreshGlobalSkills()
-			void this.refreshGlobalFolderInstructions()
-			void this.refreshMcpServers()
-		} else if (mode === AIMode.APP) {
-			const customPrompt = getCombinedCustomPrompt(mode)
-			this.systemMessage = prepareAppSystemMessage(customPrompt)
-			this.#assembledTools = [...getAppTools()]
-			this.helpers = this.appAiChatHelpers
-		}
-	}
-
-	// Public because it is purely local, unlike `changeMode(GLOBAL)`, which also
-	// fires the three network refreshes.
 	setPipelineReopener = (reopen: (folder: string) => void) => {
 		this.#pipelineReopener = reopen
 	}
@@ -3206,7 +3001,18 @@ export class AIChatManager implements ChatViewHost {
 		return (await this.waitForPipelineHelpers(folder)) ? find() : undefined
 	}
 
-	configureGlobalMode = () => {
+	/** Builds the toolset and prompt, and refreshes what they are built from. */
+	#rebuildAndRefresh() {
+		this.rebuildToolset()
+		void this.refreshGlobalIdentity()
+		void this.refreshGlobalSkills()
+		void this.refreshGlobalFolderInstructions()
+		void this.refreshMcpServers()
+	}
+
+	// Public because it is purely local, unlike `#rebuildAndRefresh`, which also
+	// fires the network refreshes.
+	rebuildToolset = () => {
 		const hasPipelines = this.#pipelineFolders().length > 0
 		const opts = this.globalAssemblyOpts()
 		const baseHelpers: GlobalToolHelpers = {
@@ -3222,19 +3028,20 @@ export class AIChatManager implements ChatViewHost {
 						access: this.#toolAccess,
 						getChatId: () => this.historyManager.getCurrentChatId(),
 						openArtifact: this.openArtifact,
+						openS3File: this.openS3File,
 						openImage: this.openImage
 					}
 				: {}),
 			testActiveFlow: async (storagePath: string, args?: Record<string, any>, memoryId?: string) =>
 				this.flowEditorFor(storagePath)?.testFlow(args, memoryId),
 			attachedFiles: this.attachedFiles,
-			getUserInstructions: () => getUserCustomPrompts()[AIMode.GLOBAL] ?? '',
+			getUserInstructions: () => getUserCustomPrompts().global ?? '',
 			setUserInstructions: (instructions: string) => {
 				const prompts = getUserCustomPrompts()
 				if (instructions.trim()) {
-					prompts[AIMode.GLOBAL] = instructions
+					prompts.global = instructions
 				} else {
-					delete prompts[AIMode.GLOBAL]
+					delete prompts.global
 				}
 				setUserCustomPrompts(prompts)
 				this.rebuildGlobalSystemMessage()
@@ -3249,10 +3056,7 @@ export class AIChatManager implements ChatViewHost {
 					ensurePipeline: this.#ensurePipeline
 				}
 			: baseHelpers
-		this.systemMessage = assembleGlobalSystemMessage(
-			getCustomPromptParts(AIMode.GLOBAL, this.aiInfo?.customPrompts ?? {}),
-			opts
-		)
+		this.systemMessage = assembleGlobalSystemMessage(this.#customPromptParts(), opts)
 		this.syncArtifactsSession()
 	}
 
@@ -3284,9 +3088,9 @@ export class AIChatManager implements ChatViewHost {
 		return { ...ctx, useMode: reason }
 	}
 
-	// Fetch the workspace's AI skills and, if GLOBAL mode is still active, rebuild
-	// the system message so the next chat-loop iteration advertises them. Ignore
-	// stale resolves so workspace changes cannot overwrite newer skills.
+	// Fetch the workspace's AI skills and rebuild the system message so the next
+	// chat-loop iteration advertises them. Ignore stale resolves so workspace changes
+	// cannot overwrite newer skills.
 	refreshGlobalSkills = async (workspace = this.operatingWorkspace ?? '') => {
 		const refreshId = ++this.globalSkillsRefreshId
 		const skills = await loadWorkspaceSkills(workspace)
@@ -3298,9 +3102,7 @@ export class AIChatManager implements ChatViewHost {
 		// skills to a chat now acting elsewhere. Same check the identity and MCP
 		// refreshes make.
 		this.globalSkills = workspace === (this.operatingWorkspace ?? '') ? skills : []
-		if (this.mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
-		}
+		this.rebuildToolset()
 	}
 
 	// Same shape as refreshGlobalSkills.
@@ -3348,9 +3150,7 @@ export class AIChatManager implements ChatViewHost {
 						paths: blocks.map((b) => b.instruction.path)
 					}
 				: undefined
-		if (this.mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
-		}
+		this.rebuildToolset()
 	}
 
 	// Same shape as refreshGlobalSkills. An identity that resolves after the operating
@@ -3362,12 +3162,10 @@ export class AIChatManager implements ChatViewHost {
 			return
 		}
 		this.globalIdentity = workspace === (this.operatingWorkspace ?? '') ? identity : undefined
-		if (this.mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
-		}
+		this.rebuildToolset()
 	}
 
-	// Same shape as refreshGlobalSkills: rebuild GLOBAL mode once the connected
+	// Same shape as refreshGlobalSkills: rebuild the toolset once the connected
 	// MCP servers resolve so the next chat-loop iteration advertises their tools,
 	// ignoring stale resolves so a workspace change cannot overwrite newer ones.
 	//
@@ -3385,23 +3183,7 @@ export class AIChatManager implements ChatViewHost {
 		// workspace's servers installed would go on advertising its paths against
 		// the workspace switched to.
 		this.mcpServers = workspace === (this.operatingWorkspace ?? '') ? servers : []
-		if (this.mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
-		}
-	}
-
-	// The workspace's AI provider resources and their models exist only at run time, so they are
-	// appended once the catalog resolves. The chat loop re-reads this.systemMessage on every
-	// iteration, so a send that beats the fetch still picks them up on the next one.
-	private appendFlowAiAgentProviders = async (target: ChatCompletionSystemMessageParam) => {
-		const catalog = await getAiAgentProviderCatalog(this.operatingWorkspace)
-		// Flow mode's tools are flowTools, which carry no askUserQuestion.
-		const section = formatAiAgentProvidersPrompt(catalog, { canAskUser: false })
-		// A mode switch or a rebuild since the fetch started owns the message now.
-		if (section === '' || this.systemMessage !== target) {
-			return
-		}
-		this.systemMessage = { ...target, content: `${target.content}\n\n${section}` }
+		this.rebuildToolset()
 	}
 
 	/** Resolved per send with the rest of the pre-flight; see `resolveResourceTypeSync`. */
@@ -3416,31 +3198,46 @@ export class AIChatManager implements ChatViewHost {
 			return
 		}
 		const generation = ++this.sessionAccessGeneration
-		const access = await resolveSessionAccess(workspace, {
-			direct: this.directIn === workspace
-		})
+		const [access, lookup] = await Promise.all([
+			resolveSessionAccess(workspace, { direct: this.directIn === workspace }),
+			getWorkspaceRole(workspace)
+		])
 		if (generation !== this.sessionAccessGeneration) return
-		this.sessionAccess = workspace === (this.operatingWorkspace ?? '') ? access : undefined
-		if (this.mode === AIMode.GLOBAL) {
-			this.configureGlobalMode()
-		}
+		const current = workspace === (this.operatingWorkspace ?? '')
+		this.sessionAccess = current ? access : undefined
+		this.#outsider = current && lookup.kind === 'resolved' && !!lookup.user.non_member
+		this.rebuildToolset()
 	}
 
-	// Rebuild the GLOBAL system message in place so an updated user instruction (persisted by
+	// Rebuild the system message in place so an updated user instruction (persisted by
 	// the update_user_instructions tool) is picked up on the next chat-loop iteration, which
 	// re-reads this.systemMessage via a getter.
 	rebuildGlobalSystemMessage = () => {
-		if (this.mode !== AIMode.GLOBAL) {
-			return
-		}
 		this.systemMessage = assembleGlobalSystemMessage(
-			getCustomPromptParts(AIMode.GLOBAL, this.aiInfo?.customPrompts ?? {}),
+			this.#customPromptParts(),
 			this.globalAssemblyOpts()
 		)
 	}
 
+	// The user's instructions are in localStorage, which nothing observes: the prompt's own
+	// build is where they are read, so it is also what tells `customInstructions`.
+	#userInstructionsInPrompt = $state(false)
+	#customPromptParts = () => {
+		const parts = getCustomPromptParts(this.aiInfo?.customPrompts ?? {})
+		this.#userInstructionsInPrompt = !!parts.user
+		return parts
+	}
+	/** Which custom instructions the GLOBAL prompt carries: the workspace's, and the user's own
+	 * as the prompt last read them. */
+	get customInstructions(): { workspace: boolean; user: boolean } {
+		return {
+			workspace: !!this.aiInfo?.customPrompts?.global?.trim(),
+			user: this.#userInstructionsInPrompt
+		}
+	}
+
 	private expandGlobalSkillCommand = (instructions: string): string => {
-		if (!this.isSessionChat || this.mode !== AIMode.GLOBAL || !instructions.startsWith('/')) {
+		if (!this.isSessionChat || !instructions.startsWith('/')) {
 			return instructions
 		}
 		// Accepts a bare name or a whole resource path: names are what people type,
@@ -3465,73 +3262,12 @@ export class AIChatManager implements ChatViewHost {
 		return rest ? `${use} ${rest}` : use
 	}
 
-	canApplyCode = $derived(this.allowedModes.script && this.mode === AIMode.SCRIPT)
-
-	private changeModeTool = {
-		def: {
-			type: 'function' as const,
-			function: {
-				name: 'change_mode',
-				description:
-					'Change the AI mode to the one specified. Script mode is used to create scripts. Flow mode is used to create flows.' +
-					' Global mode is used to inspect workspace scripts and flows and create draft changes.' +
-					' Navigator mode is used to navigate the application and help the user find what they are looking for. API mode is used to make API calls to the Windmill backend.',
-				parameters: {
-					type: 'object',
-					properties: {
-						mode: {
-							type: 'string',
-							description: 'The mode to change to',
-							enum: ['script', 'flow', 'global', 'navigator', 'API']
-						},
-						pendingPrompt: {
-							type: 'string',
-							description: 'The prompt to send to the new mode to fulfill the user request',
-							default: ''
-						}
-					},
-					required: ['mode']
-				}
-			}
-		},
-		fn: async ({ args, toolId, toolCallbacks }) => {
-			if (!isAIMode(args.mode)) {
-				throw new Error(`AI mode "${args.mode}" is not enabled`)
-			}
-			toolCallbacks.setToolStatus(toolId, { content: 'Switching to ' + args.mode + ' mode...' })
-			this.changeMode(args.mode, args.pendingPrompt, {
-				closeScriptSettings: true
-			})
-			toolCallbacks.setToolStatus(toolId, { content: 'Switched to ' + args.mode + ' mode' })
-			return 'Mode changed to ' + args.mode
-		}
-	}
-
-	askAi = (
-		prompt: string,
-		options: { withCode?: boolean; withDiff?: boolean } = {
-			withCode: true,
-			withDiff: false
-		}
-	) => {
-		if (this.scriptEditorOptions) {
-			this.contextManager.setAskAiContext(options)
-		}
-		this.instructions = prompt
-		this.sendRequest({
-			removeDiff: options.withDiff,
-			addBackCode: options.withCode === false
-		})
-		if (options.withDiff) {
-			this.scriptEditorShowDiffMode?.()
-		}
-	}
-
 	retryRequest = (messageIndex: number) => {
 		const message = this.displayMessages[messageIndex]
 		if (message && message.role === 'user') {
 			this.restartGeneration(messageIndex)
 			message.error = false
+			message.errorDetail = undefined
 		} else {
 			throw new Error('No user message found at the specified index')
 		}
@@ -3546,11 +3282,15 @@ export class AIChatManager implements ChatViewHost {
 		}
 	}
 
-	private flagLastMessageAsError = () => {
+	/** Returns whether a message now shows the error, so the caller toasts only when none does. */
+	private flagLastMessageAsError = (err: unknown, context: ProviderErrorContext): boolean => {
 		const lastUserMessage = this.getLastUserMessage()
-		if (lastUserMessage) {
-			lastUserMessage.error = true
+		if (!lastUserMessage) {
+			return false
 		}
+		lastUserMessage.error = true
+		lastUserMessage.errorDetail = summarizeProviderError(err, context)
+		return true
 	}
 
 	// The transcript an interrupted turn leaves behind: the stored history, the
@@ -3622,13 +3362,12 @@ export class AIChatManager implements ChatViewHost {
 	#returnToComposer(
 		draft: Pick<DraftSnapshot, 'text' | 'pastes' | 'images' | 'files'>,
 		context: ContextElement[] | undefined,
-		originMode: AIMode,
 		{ replacePicks = false } = {}
 	) {
 		const { text, pastes, images, files } = draft
 		if (!this.aiChatInput?.restoreInstructions(text, pastes, images, files)) return
 		this.#restorePickContext(context, !replacePicks)
-		this.#restoreMentionContext(context, originMode)
+		this.#restoreMentionContext(context)
 	}
 
 	// Roll a turn that produced nothing usable back out of the transcript.
@@ -3807,8 +3546,8 @@ export class AIChatManager implements ChatViewHost {
 		const onReasoningSummaryUnavailable = () => this.notifyReasoningSummaryUnavailable()
 		try {
 			// Use JS getters so runChatLoop re-reads tools/helpers/systemMessage/modelProvider
-			// on each iteration. This is critical for changeModeTool (Navigator → Script/Flow)
-			// which reassigns #assembledTools, this.helpers, this.systemMessage mid-loop.
+			// on each iteration: a pipeline editor mounting mid-turn reassigns #assembledTools,
+			// this.helpers and this.systemMessage.
 			const self = this
 			// Pinned for the whole turn, like the `workspace` the loop routes through:
 			// the global chat's operating workspace follows workspaceStore, so a switch
@@ -3825,7 +3564,7 @@ export class AIChatManager implements ChatViewHost {
 					let base = systemMessageOverride ?? self.systemMessage
 					// Inject the attached-files roster at request time (re-read each iteration)
 					// so it always reflects the live file list without reactive bookkeeping.
-					if (self.mode === AIMode.GLOBAL && self.attachedFiles.count > 0) {
+					if (self.attachedFiles.count > 0) {
 						base = appendAttachedFilesRoster(
 							base,
 							self.attachedFiles,
@@ -3873,36 +3612,6 @@ export class AIChatManager implements ChatViewHost {
 				},
 				onWebSearchUnavailable,
 				onReasoningSummaryUnavailable,
-				getPendingUserMessage: () => {
-					const pendingPrompt = this.pendingPrompt
-					if (!pendingPrompt) return undefined
-					this.pendingPrompt = ''
-					if (this.mode === AIMode.SCRIPT) {
-						return prepareScriptUserMessage(pendingPrompt, this.contextManager.getSelectedContext())
-					} else if (this.mode === AIMode.FLOW) {
-						return prepareFlowUserMessage(
-							pendingPrompt,
-							this.flowAiChatHelpers!.getFlowAndSelectedId(),
-							[],
-							this.flowAiChatHelpers!.inlineScriptSession,
-							{ flowInputsLocked: !this.flowAiChatHelpers!.canEditFlowInputs() }
-						)
-					} else if (this.mode === AIMode.NAVIGATOR) {
-						return prepareNavigatorUserMessage(pendingPrompt)
-					} else if (this.mode === AIMode.GLOBAL) {
-						return prepareGlobalUserMessage(
-							pendingPrompt,
-							this.contextManager.getSelectedContext(),
-							{
-								workspace: this.operatingWorkspace,
-								activePreview: this.activePreviewResolver?.(),
-								activeEditor: this.activeEditorResolver?.(),
-								resourceTypeSync: this.resourceTypeSync
-							}
-						)
-					}
-					return undefined
-				},
 				onUsage: (usage, modelProvider) => {
 					// Accounting must never take a turn down with it.
 					try {
@@ -3977,52 +3686,32 @@ export class AIChatManager implements ChatViewHost {
 		return this.#sendsAwaitingReady > 0
 	}
 
-	/** The message the model gets for `text`, framed for the current mode. Message-attached
-	 * files travel as references: the prompt lists them by id and the model reads them with
-	 * the file tools, so they are registered before the request goes out. A failed
-	 * registration must not block the send — the reference reads as missing instead. */
+	/** The message the model gets for `text`, framed with the active editor, preview and
+	 * context. Message-attached files travel as references: the prompt lists them by id and
+	 * the model reads them with the file tools, so they are registered before the request
+	 * goes out. A failed registration must not block the send — the reference reads as
+	 * missing instead. */
 	#buildUserMessage(
 		text: string,
 		context: ContextElement[],
 		images: AttachedImage[],
 		files: AttachedTextFile[]
 	): ChatCompletionMessageParam {
-		if (this.mode === AIMode.GLOBAL && files.length > 0) {
+		if (files.length > 0) {
 			try {
 				this.attachedFiles.registerMessageFiles(files as (AttachedTextFile & { id: string })[])
 			} catch (e) {
 				console.error('Failed to register message-attached files', e)
 			}
 		}
-		switch (this.mode) {
-			case AIMode.FLOW:
-				return prepareFlowUserMessage(
-					text,
-					this.flowAiChatHelpers!.getFlowAndSelectedId(),
-					context,
-					this.flowAiChatHelpers!.inlineScriptSession,
-					{ flowInputsLocked: !this.flowAiChatHelpers!.canEditFlowInputs() }
-				)
-			case AIMode.NAVIGATOR:
-				return prepareNavigatorUserMessage(text)
-			case AIMode.ASK:
-				return prepareAskUserMessage(text)
-			case AIMode.SCRIPT:
-				return prepareScriptUserMessage(text, context)
-			case AIMode.API:
-				return prepareApiUserMessage(text)
-			case AIMode.GLOBAL:
-				return prepareGlobalUserMessage(text, context, {
-					workspace: this.operatingWorkspace,
-					activePreview: this.activePreviewResolver?.(),
-					activeEditor: this.activeEditorResolver?.(),
-					images,
-					files,
-					resourceTypeSync: this.resourceTypeSync
-				})
-			case AIMode.APP:
-				return prepareAppUserMessage(text, this.appAiChatHelpers?.getSelectedContext(), context)
-		}
+		return prepareGlobalUserMessage(text, context, {
+			workspace: this.operatingWorkspace,
+			activePreview: this.activePreviewResolver?.(),
+			activeEditor: this.activeEditorResolver?.(),
+			images,
+			files,
+			resourceTypeSync: this.resourceTypeSync
+		})
 	}
 
 	/** The user rejected a tool call of the latest step. A user message read after a rejection
@@ -4053,9 +3742,6 @@ export class AIChatManager implements ChatViewHost {
 		}
 
 		const { draft, context } = this.#takeQueue()
-		if (this.mode === AIMode.SCRIPT || this.mode === AIMode.FLOW) {
-			this.contextManager?.updateContextOnRequest({})
-		}
 		const files = withAttachedTextFileIds(draft.files)
 		const text =
 			draft.text.trim() || draft.images.length > 0 ? draft.text : '(the user sent an empty message)'
@@ -4073,17 +3759,14 @@ export class AIChatManager implements ChatViewHost {
 				content: draft.text,
 				images: draft.images.length > 0 ? draft.images : undefined,
 				files: files.length > 0 ? files : undefined,
-				contextElements:
-					this.mode === AIMode.SCRIPT || this.mode === AIMode.FLOW || this.mode === AIMode.GLOBAL
-						? context
-						: undefined,
+				contextElements: context,
 				// The loop appends the message to the turn, which the turn's end appends to
 				// the stored history.
 				index: this.messages.length + collectedMessages.length
 			}
 		]
 		logFeatureUsage('ai_chat', 'send_without_stopping', {
-			key: this.mode,
+			key: 'global',
 			entityId: this.historyManager.getCurrentChatId(),
 			workspace: this.operatingWorkspace
 		})
@@ -4112,6 +3795,17 @@ export class AIChatManager implements ChatViewHost {
 			sendUserToast('This action needs the AI chat. Start an AI session to continue.', true)
 			return
 		}
+		// Each workspace answers with its own AI provider: a conversation held in one is not sent
+		// on to another's. A session is pinned to its workspace; the side panel follows the
+		// workspace picker.
+		if (!this.isSessionChat && this.#transcriptHeldElsewhere()) {
+			if (options.resendReservationKey) {
+				sendUserToast('This conversation was held in another workspace: start a new chat.', true)
+				return false
+			}
+			await this.saveAndClear()
+			sendUserToast('Started a new chat: the previous one was held in another workspace.')
+		}
 		// The workspace hid the assistant: every entry point is gone from the UI, so a turn
 		// reaching here comes from a path that missed the gate and would stream unseen.
 		if (!this.isSessionChat && get(copilotInfo).workspaceDisabled) {
@@ -4136,9 +3830,8 @@ export class AIChatManager implements ChatViewHost {
 				this.#scheduleAutoResumeRetry()
 			} else {
 				if (!options.queued) {
-					// Programmatic prompts (askAi) stage their text in
-					// `this.instructions` and pass no option — fall back to it so
-					// they are handed back too.
+					// A send that passes no instructions sends the text staged in
+					// `this.instructions` — fall back to it so it is handed back too.
 					this.restoreToInput(
 						expanded(chatDraft(options.instructions ?? this.instructions, options.pastes ?? [])),
 						options.images,
@@ -4166,15 +3859,10 @@ export class AIChatManager implements ChatViewHost {
 
 	private sendRequestImpl = async (
 		options: {
-			removeDiff?: boolean
-			addBackCode?: boolean
 			instructions?: string
 			pastes?: PasteAttachment[]
 			images?: AttachedImage[]
 			files?: AttachedTextFile[]
-			mode?: AIMode
-			lang?: ScriptLang | 'bunnative'
-			isPreprocessor?: boolean
 			// Use this selected-context snapshot for the turn instead of the live
 			// contextManager. Set whenever a send settles its context ahead of the
 			// turn: a composer submit at the click, a queued message at enqueue.
@@ -4196,8 +3884,8 @@ export class AIChatManager implements ChatViewHost {
 	) => {
 		// Returns whether the input was consumed: true when it was sent as a chat
 		// turn OR handled as a local built-in command, false when it was dropped
-		// without being acted on (mode hidden, empty non-GLOBAL draft, beforeSend
-		// failed). The queue flush restores the queued message only on false, so a
+		// without being acted on (an empty draft with no context, images a text-only
+		// model cannot read, a session running in another tab, beforeSend failed). The queue flush restores the queued message only on false, so a
 		// consumed command isn't re-queued and re-fired into the next conversation.
 		//
 		// Reservation token for this send's outgoing files. A resend arrives with one
@@ -4207,34 +3895,24 @@ export class AIChatManager implements ChatViewHost {
 		// send exits before install. Kept in a mutable local so every exit path
 		// releases the right key.
 		let reservationKey = options.resendReservationKey
-		const requestedMode = options.mode ?? this.mode
-		this.changeMode(requestedMode, undefined, {
-			lang: options.lang,
-			isPreprocessor: options.isPreprocessor
-		})
+		this.#rebuildAndRefresh()
 		// Explicitly-passed instructions win even when empty: an image-only send
 		// carries '' and must not inherit stale text a failed or cancelled earlier
 		// turn left in this.instructions.
 		if (options.instructions !== undefined) {
 			this.instructions = options.instructions
 		}
-		// A text-free GLOBAL draft is a real turn — rendered as its context chips
-		// (no bubble), with the empty-message marker substituted further down —
-		// but only when it carries something for the model: images, files, or
-		// selected context elements. A bare accidental Enter is dropped in every
-		// mode (in editor copilots it would burn a turn for nothing). Gate on
-		// requestedMode, not this.mode: changeMode can decline a switch (e.g.
-		// SCRIPT with no model), and a declined non-GLOBAL request must not slip
-		// through as a GLOBAL empty turn. Attachment-bearing non-GLOBAL drafts
-		// still pass through to the switch-back refusal below so attachments
-		// aren't silently lost.
+		// A text-free draft is a real turn — rendered as its context chips (no
+		// bubble), with the empty-message marker substituted further down — but
+		// only when it carries something for the model: images, files, or
+		// selected context elements. A bare accidental Enter is dropped.
 		if (
 			!this.instructions.trim() &&
 			(options.images?.length ?? 0) === 0 &&
 			(options.files?.length ?? 0) === 0
 		) {
 			const contextEls = options.contextOverride ?? this.contextManager?.getSelectedContext() ?? []
-			if (requestedMode !== AIMode.GLOBAL || contextEls.length === 0) {
+			if (contextEls.length === 0) {
 				this.#releaseOutgoingReservation(reservationKey)
 				return false
 			}
@@ -4242,11 +3920,11 @@ export class AIChatManager implements ChatViewHost {
 		this.planMode.resetBlocks()
 		// Built-in session commands run locally instead of becoming a chat turn.
 		// Intercepted here — before the beforeSend workspace commit, file regrants,
-		// and skill expansion. Scoped to session chat GLOBAL mode, where the
+		// and skill expansion. Scoped to session chats, where the
 		// slash-command UI lives. Return true (consumed, not dropped) so that a
 		// command flushed from the queue isn't restored and re-fired into the next
 		// conversation.
-		if (this.isSessionChat && this.mode === AIMode.GLOBAL) {
+		if (this.isSessionChat) {
 			const trimmed = this.instructions.trim()
 			// A local command consumes the send without installing a bubble; an edit
 			// resolved to `/clear` or `/compact` must not strand its resend reservation.
@@ -4300,45 +3978,8 @@ export class AIChatManager implements ChatViewHost {
 		// Context elements and the snapshot are attached after beforeSend (see below).
 		const isFirstUserTurn = !this.displayMessages.some((message) => message.role === 'user')
 		const pastes = options.pastes ?? []
-		// Attachments (images, text files) ride only on GLOBAL turns, but the
-		// composer stays mounted across a mode switch, so chips attached in GLOBAL
-		// can arrive with a send in any mode. Refuse and restore rather than
-		// silently dropping attachments the user can see. This sits past the
-		// awaits above on purpose: the composer clears itself synchronously right
-		// after calling sendRequest, so an earlier restore would be wiped. Queued
-		// drafts are the caller's to restore (it re-queues on false).
-		if (
-			((options.images?.length ?? 0) > 0 || (options.files?.length ?? 0) > 0) &&
-			this.mode !== AIMode.GLOBAL
-		) {
-			sendUserToast(
-				'Switch back to the chat mode to send attachments. Your message was kept.',
-				true
-			)
-			// Abandoned before install; the files go back to the composer, which
-			// re-reserves them, so release this send's outgoing-files reservation.
-			this.#releaseOutgoingReservation(reservationKey)
-			if (!options.queued) {
-				// Reached only once the mode has already moved off GLOBAL, so the
-				// restore is keyed to requestedMode: a GLOBAL submit whose mode
-				// flipped during the upkeep awaits above still gets its mentions
-				// back, while a send that started outside GLOBAL consumed none.
-				this.#returnToComposer(
-					{
-						text: this.instructions,
-						pastes,
-						images: options.images ?? [],
-						files: options.files ?? []
-					},
-					options.contextOverride,
-					requestedMode
-				)
-			}
-			return false
-		}
-		// Non-GLOBAL sends with images were refused above. The vision check is
-		// repeated here, not just at attach time: the model can be switched to a
-		// text-only one after attaching, and sending the image then fails the turn.
+		// The vision check is repeated here, not just at attach time: the model can be
+		// switched to a text-only one after attaching, and sending the image then fails the turn.
 		const requestedImages = options.images ?? []
 		// Text files pass regardless of vision support — the prompt carries only
 		// references; content is read via the file tools. Hydrated so every copy of
@@ -4406,8 +4047,7 @@ export class AIChatManager implements ChatViewHost {
 		this.abortController = new AbortController()
 		// Taken once, with the message: the bubble records the scope it was sent in, and the
 		// prompt and gate keep it for the whole turn.
-		const sentScope =
-			this.mode === AIMode.GLOBAL && !this.useModeActive ? this.workingInResolver?.() : undefined
+		const sentScope = !this.useModeActive ? this.workingInResolver?.() : undefined
 		if (sentScope) this.#turnScope = { roots: sentScope.roots }
 		this.displayMessages = [
 			...this.displayMessages,
@@ -4421,6 +4061,7 @@ export class AIChatManager implements ChatViewHost {
 				files: files.length > 0 ? files : undefined,
 				synthetic: options.synthetic ? true : undefined,
 				workingIn: sentScope ? (sentScope.roots ? [...sentScope.roots] : null) : undefined,
+				workspace: this.operatingWorkspace,
 				index: this.messages.length // matching with actual messages index. not -1 because it's not yet added to the messages array
 			}
 		]
@@ -4450,8 +4091,7 @@ export class AIChatManager implements ChatViewHost {
 				if (!options.queued) {
 					this.#returnToComposer(
 						{ text: this.instructions, pastes, images, files },
-						options.contextOverride,
-						requestedMode
+						options.contextOverride
 					)
 				}
 				sendUserToast(
@@ -4468,29 +4108,27 @@ export class AIChatManager implements ChatViewHost {
 		// before the system prompt is sent. Settling them here rather than mid-turn also
 		// keeps the prompt — the cached prefix of every iteration — stable for the whole
 		// request.
-		if (this.mode === AIMode.GLOBAL) {
-			if (sentScope && !this.#loggedScopeSet) {
-				this.#loggedScopeSet = true
-				logWorkingScope(
-					`scope:${scopeKind(sentScope.roots)}:${sentScope.source}`,
-					this.operatingWorkspace
-				)
-			}
-			await Promise.all([
-				this.refreshGlobalIdentity(this.operatingWorkspace ?? ''),
-				this.refreshGlobalSkills(this.operatingWorkspace ?? ''),
-				this.refreshGlobalFolderInstructions(this.operatingWorkspace ?? ''),
-				this.refreshMcpServers(this.operatingWorkspace ?? ''),
-				this.refreshSessionAccess(this.operatingWorkspace ?? ''),
-				resolveResourceTypeSync(this.operatingWorkspace ?? '', this.messages).then((sync) => {
-					this.resourceTypeSync = sync
-				}),
-				// Its workspace prompt goes into the system prompt rebuilt below.
-				this.sessionAiTarget().catch(() => {})
-			])
-			if (this.isSessionChat) {
-				this.rebuildGlobalSystemMessage()
-			}
+		if (sentScope && !this.#loggedScopeSet) {
+			this.#loggedScopeSet = true
+			logWorkingScope(
+				`scope:${scopeKind(sentScope.roots)}:${sentScope.source}`,
+				this.operatingWorkspace
+			)
+		}
+		await Promise.all([
+			this.refreshGlobalIdentity(this.operatingWorkspace ?? ''),
+			this.refreshGlobalSkills(this.operatingWorkspace ?? ''),
+			this.refreshGlobalFolderInstructions(this.operatingWorkspace ?? ''),
+			this.refreshMcpServers(this.operatingWorkspace ?? ''),
+			this.refreshSessionAccess(this.operatingWorkspace ?? ''),
+			resolveResourceTypeSync(this.operatingWorkspace ?? '', this.messages).then((sync) => {
+				this.resourceTypeSync = sync
+			}),
+			// Its workspace prompt goes into the system prompt rebuilt below.
+			this.sessionAiTarget().catch(() => {})
+		])
+		if (this.isSessionChat) {
+			this.rebuildGlobalSystemMessage()
 		}
 		// Stop/Escape during the beforeSend pre-flight aborted this send before any
 		// request went out. Mirror the main "cancelled before usable output" recovery:
@@ -4512,8 +4150,7 @@ export class AIChatManager implements ChatViewHost {
 			} else {
 				this.#returnToComposer(
 					{ text: this.instructions, pastes, images, files },
-					options.contextOverride,
-					requestedMode
+					options.contextOverride
 				)
 			}
 			return true
@@ -4626,9 +4263,6 @@ export class AIChatManager implements ChatViewHost {
 			if (!options.contextOverride && !options.synthetic) {
 				this.contextManager?.consumePickContext()
 			}
-			if (this.mode === AIMode.SCRIPT || this.mode === AIMode.FLOW) {
-				this.contextManager?.updateContextOnRequest(options)
-			}
 			// loading + abortController were set optimistically before beforeSend, above.
 			this.#automaticScroll = true
 
@@ -4637,7 +4271,7 @@ export class AIChatManager implements ChatViewHost {
 			if (model) {
 				const chatId = this.historyManager.getCurrentChatId()
 				logFeatureUsage('ai_chat', 'message', {
-					key: this.mode,
+					key: 'global',
 					entityId: chatId,
 					workspace: this.operatingWorkspace
 				})
@@ -4649,7 +4283,7 @@ export class AIChatManager implements ChatViewHost {
 			}
 			if (this.isSessionChat && this.sessionId) {
 				logFeatureUsage('ai_session', 'message', {
-					key: this.mode,
+					key: 'global',
 					entityId: this.sessionId,
 					workspace: this.operatingWorkspace
 				})
@@ -4674,36 +4308,10 @@ export class AIChatManager implements ChatViewHost {
 				}
 			}
 
-			if (this.mode === AIMode.FLOW && !this.flowAiChatHelpers) {
-				throw new Error('No flow helpers found')
-			}
-
-			let snapshot:
-				| { type: 'flow'; value: ExtendedOpenFlow }
-				| { type: 'app'; value: number }
-				| undefined = undefined
-			if (this.mode === AIMode.FLOW) {
-				snapshot = { type: 'flow', value: this.flowAiChatHelpers!.getFlowAndSelectedId().flow }
-				this.flowAiChatHelpers!.setSnapshot(snapshot.value)
-			} else if (this.mode === AIMode.APP) {
-				snapshot = { type: 'app', value: this.appAiChatHelpers!.snapshot() }
-			}
-
-			// Attach the enrichments that are only known after beforeSend (selected
-			// context + snapshot) to the optimistic user message pushed before it.
+			// Attach the selected context, only known after beforeSend, to the optimistic user
+			// message pushed before it.
 			this.displayMessages = this.displayMessages.map((m, i) =>
-				i === optimisticIndex
-					? {
-							...m,
-							contextElements:
-								this.mode === AIMode.SCRIPT ||
-								this.mode === AIMode.FLOW ||
-								this.mode === AIMode.GLOBAL
-									? oldSelectedContext
-									: undefined,
-							snapshot
-						}
-					: m
+				i === optimisticIndex ? { ...m, contextElements: oldSelectedContext } : m
 			)
 			// For the restore after a rollback: the compact composer form (with paste tokens),
 			// not the expanded LLM text, plus the rollback anchor after the user turn.
@@ -4713,7 +4321,7 @@ export class AIChatManager implements ChatViewHost {
 			// The LLM gets the full pasted content; the display message above keeps
 			// the compact tokens + registry so the bubble can render/expand chips.
 			// A text-free send (and image-only sends carry their images as the
-			// content) gets an explicit model-facing marker: every mode's template
+			// content) gets an explicit model-facing marker: the template
 			// interpolates the text under an INSTRUCTIONS header, and a dangling
 			// header confuses models into echoing it back verbatim.
 			const expandedInstructions = expanded(chatDraft(this.instructions, pastes))
@@ -4726,10 +4334,9 @@ export class AIChatManager implements ChatViewHost {
 			// display bubble keeps this.instructions, and no extra message is added, so
 			// the display↔messages index pairing above stays intact. Ephemeral.
 			const notes = [...this.#modelNotes, ...this.pendingJobNotes]
-			const jobNotesPreamble =
-				this.mode === AIMode.GLOBAL && notes.length > 0 ? notes.join('\n\n') + '\n\n' : ''
+			const jobNotesPreamble = notes.length > 0 ? notes.join('\n\n') + '\n\n' : ''
 			if (jobNotesPreamble) {
-				this.pendingJobNotes = []
+				this.#clearPendingJobNotes()
 				if (this.#modelNotes.length > 0) {
 					this.#modelNotes = []
 					void this.historyManager
@@ -4737,15 +4344,8 @@ export class AIChatManager implements ChatViewHost {
 						.catch((e) => console.error('Failed to clear model notes', e))
 				}
 			}
-			const modelInstructions =
-				this.mode === AIMode.GLOBAL
-					? jobNotesPreamble + this.expandGlobalSkillCommand(oldInstructions)
-					: oldInstructions
+			const modelInstructions = jobNotesPreamble + this.expandGlobalSkillCommand(oldInstructions)
 			this.instructions = ''
-
-			if (this.mode === AIMode.SCRIPT && !this.scriptEditorOptions && !options.lang) {
-				throw new Error('No script options passed')
-			}
 
 			const userMessage = this.#buildUserMessage(
 				modelInstructions,
@@ -4854,11 +4454,7 @@ export class AIChatManager implements ChatViewHost {
 									createdAt: new Date().toISOString(),
 									...(this.currentReasoning
 										? { reasoning: this.currentReasoning, reasoningDurationMs }
-										: {}),
-									contextElements:
-										this.mode === AIMode.SCRIPT
-											? oldSelectedContext.filter((c) => c.type === 'code')
-											: undefined
+										: {})
 								}
 							]
 						}
@@ -4867,27 +4463,22 @@ export class AIChatManager implements ChatViewHost {
 						this.currentReasoningActive = false
 					},
 					setToolStatus: this.applyToolStatus,
-					// Job-tracking hooks enable detach-into-background; wire them only in
-					// GLOBAL mode (global chat + sessions). In-editor script/flow/pipeline
-					// chats leave these undefined, so their test runs keep blocking.
-					...(this.mode === AIMode.GLOBAL
-						? {
-								onJobStarted: (job) => this.registerJob(job),
-								onJobStatus: (jobId, update) => this.updateJob(jobId, update),
-								onJobDetached: (jobId) => this.markJobDetached(jobId),
-								folderInstructions: {
-									list: () => this.globalFolderInstructions,
-									deliveredBy: this.folderInstructionsDeliveredBy,
-									inPrompt: () => this.#currentScopeInstructions()?.paths ?? []
-								},
-								workingScope: {
-									scope: this.#workingScope,
-									requestDecision: this.requestScopeDecision,
-									add: this.#addToScope,
-									recordWrite: this.#recordWrite
-								}
-							}
-						: {}),
+					// Job-tracking hooks enable detach-into-background.
+					onJobStarted: (job) => this.registerJob(job),
+					startedJob: this.startedJob,
+					onJobStatus: (jobId, update) => this.updateJob(jobId, update),
+					onJobDetached: (jobId) => this.markJobDetached(jobId),
+					folderInstructions: {
+						list: () => this.globalFolderInstructions,
+						deliveredBy: this.folderInstructionsDeliveredBy,
+						inPrompt: () => this.#currentScopeInstructions()?.paths ?? []
+					},
+					workingScope: {
+						scope: this.#workingScope,
+						requestDecision: this.requestScopeDecision,
+						add: this.#addToScope,
+						recordWrite: this.#recordWrite
+					},
 					removeToolStatus: (id) => {
 						const existingIdx = this.displayMessages.findIndex(
 							(m) => m.role === 'tool' && m.tool_call_id === id
@@ -4899,11 +4490,13 @@ export class AIChatManager implements ChatViewHost {
 					},
 					requestConfirmation: this.requestConfirmation,
 					shouldAutoAcceptToolConfirmations: this.shouldAutoAcceptTool,
+					outboundTargetAllowed: this.outboundTargetAllowed,
 					isPlanModeActive: () => this.planModeActive,
 					onToolBlockedByPlanMode: this.planMode.noteBlockedTool,
 					isToolWithdrawn: this.isToolWithdrawn,
 					requestUserQuestion: this.requestUserQuestion,
 					requestSecret: this.requestSecret,
+					requestApproval: this.requestApproval,
 					requestRunArgs: this.requestRunArgs,
 					markRunFormStarted: this.markRunFormStarted,
 					markRunFormEnded: this.markRunFormEnded,
@@ -4920,10 +4513,6 @@ export class AIChatManager implements ChatViewHost {
 						return images
 					}
 				}
-			}
-
-			if (this.mode === AIMode.API && this.apiTools.length === 0) {
-				await this.loadApiTools()
 			}
 
 			const result = await this.chatRequest({
@@ -4986,9 +4575,6 @@ export class AIChatManager implements ChatViewHost {
 				// Interrupted after some output: keep it so a follow-up like
 				// "continue" picks up from there.
 				this.commitInterruptedTurn(collectedMessages, partialReply)
-				if (this.autoAcceptEditsActive) {
-					this.acceptPendingFlowEdits()
-				}
 				// The report from the last completed iteration still describes the
 				// stored history it was sent with (the kept partial tail is a small
 				// undercount the trigger headroom absorbs). Without one, clear the
@@ -5026,7 +4612,6 @@ export class AIChatManager implements ChatViewHost {
 					this.#returnToComposer(
 						{ text: sentInstructions, pastes: sentPastes, images: sentImages, files },
 						oldSelectedContext,
-						requestedMode,
 						{ replacePicks: true }
 					)
 				}
@@ -5058,9 +4643,6 @@ export class AIChatManager implements ChatViewHost {
 					result?.lastIterationUsage && result.lastIterationUsage !== usageBeforeCompaction
 						? result.lastIterationUsage.prompt + result.lastIterationUsage.completion
 						: undefined
-				if (this.autoAcceptEditsActive) {
-					this.acceptPendingFlowEdits()
-				}
 				await this.historyManager.saveChat(
 					this.displayMessages,
 					this.messages,
@@ -5078,6 +4660,7 @@ export class AIChatManager implements ChatViewHost {
 				}
 			}
 		} catch (err) {
+			let shownUnderMessage = false
 			stopCheckpoints()
 			console.error(err)
 			// Request failure: keep the usable output as context for a follow-up.
@@ -5128,12 +4711,25 @@ export class AIChatManager implements ChatViewHost {
 				} catch (saveErr) {
 					console.error('Failed to persist partial chat after error', saveErr)
 				}
-				this.flagLastMessageAsError()
+				const model = failingModel ?? sendModel ?? this.currentModel
+				shownUnderMessage = this.flagLastMessageAsError(
+					err instanceof OutputTokenLimitError && this.aiInfo?.freeTier
+						? new Error(FREE_TIER_OUTPUT_TOKEN_LIMIT_MESSAGE)
+						: err,
+					{
+						provider: model?.provider,
+						model: model?.model,
+						hint: webSearchUnavailable ? WEB_SEARCH_ERROR_HINT : undefined,
+						at: new Date()
+					}
+				)
 			}
-			sendUserToast(
-				getSendRequestErrorMessage(err, webSearchUnavailable, !!this.aiInfo?.freeTier),
-				true
-			)
+			if (!shownUnderMessage) {
+				sendUserToast(
+					getSendRequestErrorMessage(err, webSearchUnavailable, !!this.aiInfo?.freeTier),
+					true
+				)
+			}
 		} finally {
 			this.loading = false
 			this.#turnScope = undefined
@@ -5200,6 +4796,8 @@ export class AIChatManager implements ChatViewHost {
 			resolveQuestion(undefined)
 		}
 		this.userQuestionCallbacks.clear()
+		for (const resolve of this.#approvalCallbacks.values()) resolve(undefined)
+		this.#approvalCallbacks.clear()
 		for (const [toolId, entry] of this.#secretRequests) {
 			// The turn ends now, but the save cannot be withdrawn: settledToolDisplay shows the card
 			// as saving, and the save settles it when it lands.
@@ -5380,6 +4978,7 @@ export class AIChatManager implements ChatViewHost {
 		this.displayMessages = []
 		this.messages = []
 		this.contextUsage = undefined
+		this.pinnedMessages = []
 		// The mask belongs to the conversation just saved — the fresh chat starts
 		// its own (empty) tracking; carrying entries over would claim the previous
 		// conversation's edits for the new one. Untracked chats stay untracked.
@@ -5441,6 +5040,7 @@ export class AIChatManager implements ChatViewHost {
 			}
 			if (this.backgroundJobs.length > 0) this.backgroundJobs = [...this.backgroundJobs]
 			this.#modelNotes = chat.modelNotes ?? []
+			this.pinnedMessages = [...this.historyManager.getPinnedMessages(id)]
 			// Reloading resolves no card on its own. Settle every one the poller above
 			// will not reach, whoever wrote it — a record from a build that stored cards
 			// without their jobs would otherwise restore one that spins forever.
@@ -5478,191 +5078,37 @@ export class AIChatManager implements ChatViewHost {
 		this.#automaticScroll = true
 	}
 
-	listenForContextChange = (dbSchemas: DBSchemas, workspaceStore: string | undefined) => {
-		if (this.mode === AIMode.SCRIPT && this.scriptEditorOptions) {
-			this.contextManager.updateAvailableContext(
-				this.scriptEditorOptions,
-				dbSchemas,
-				workspaceStore ?? '',
-				true, // toolSupport: reasoning no longer disables DB/tool context
-				untrack(() => this.contextManager.getSelectedContext())
-			)
-		} else if (this.mode === AIMode.FLOW && this.flowOptions) {
-			this.contextManager.updateAvailableContextForFlow(
-				this.flowOptions,
-				dbSchemas,
-				workspaceStore ?? '',
-				true, // toolSupport: reasoning no longer disables DB/tool context
-				untrack(() => this.contextManager.getSelectedContext())
-			)
-		} else if (this.mode === AIMode.GLOBAL) {
-			this.contextManager.updateAvailableContextForGlobal(
-				workspaceStore ?? '',
-				untrack(() => this.contextManager.getSelectedContext())
-			)
-		}
-
-		if (this.scriptEditorOptions) {
-			this.contextManager.setScriptOptions(this.scriptEditorOptions)
-		}
-	}
-
-	listenForDbSchemasChanges = (dbSchemas: DBSchemas) => {
-		this.displayMessages = ContextManager.updateDisplayMessages(
-			untrack(() => this.displayMessages),
-			dbSchemas
+	listenForContextChange = (workspaceStore: string | undefined) => {
+		this.contextManager.syncWorkspace(
+			workspaceStore ?? '',
+			untrack(() => this.contextManager.getSelectedContext())
 		)
 	}
 
-	listenForCurrentEditorChanges = (currentEditor: CurrentEditor) => {
-		if (currentEditor && currentEditor.type === 'script') {
-			this.scriptEditorApplyCode = async (code, opts) => {
-				if (currentEditor && currentEditor.type === 'script') {
-					currentEditor.hideDiffMode()
-					await currentEditor.editor.reviewAndApplyCode(code, opts)
-				}
-			}
-			this.scriptEditorShowDiffMode = () => {
-				if (currentEditor && currentEditor.type === 'script') {
-					currentEditor.showDiffMode()
-				}
-			}
-			this.scriptEditorGetLintErrors = () => {
-				if (currentEditor && currentEditor.type === 'script') {
-					return currentEditor.editor.getLintErrors()
-				}
-				return { errorCount: 0, warningCount: 0, errors: [], warnings: [] }
-			}
-		} else {
-			this.scriptEditorApplyCode = undefined
-			this.scriptEditorShowDiffMode = undefined
-			this.scriptEditorGetLintErrors = undefined
-		}
-
+	registerFlowEditor = (editor: FlowEditorHandle) => {
+		this.#flowEditors.add(editor)
 		return () => {
-			this.scriptEditorApplyCode = undefined
-			this.scriptEditorShowDiffMode = undefined
-			this.scriptEditorGetLintErrors = undefined
+			this.#flowEditors.delete(editor)
 		}
 	}
 
-	listenForSelectedIdChanges = (
-		selectedId: string | undefined,
-		flowStore: ExtendedOpenFlow,
-		flowStateStore: FlowState,
-		currentEditor: CurrentEditor
-	) => {
-		function getModule(id: string) {
-			if (id === 'preprocessor') {
-				return flowStore.value.preprocessor_module
-			} else if (id === 'failure') {
-				return flowStore.value.failure_module
-			} else {
-				return dfs(id, flowStore, false)[0]
-			}
-		}
-
-		function getScriptOptions(id: string): ScriptOptions | undefined {
-			const module = getModule(id)
-
-			if (module && module.value.type === 'rawscript') {
-				const moduleState: FlowModuleState | undefined = flowStateStore[module.id]
-
-				const editorRelated =
-					currentEditor && currentEditor.type === 'script' && currentEditor.stepId === module.id
-						? {
-								diffMode: currentEditor.diffMode,
-								lastDeployedCode: currentEditor.lastDeployedCode,
-								lastSavedCode: undefined
-							}
-						: {
-								diffMode: false,
-								lastDeployedCode: undefined,
-								lastSavedCode: undefined
-							}
-				return {
-					args: moduleState?.previewArgs ?? {},
-					error:
-						moduleState && !moduleState.previewSuccess
-							? getStringError(moduleState.previewResult)
-							: undefined,
-					getCode: () => (module.value.type === 'rawscript' ? module.value.content : ''),
-					lang: module.value.language,
-					path: module.id,
-					...editorRelated
-				}
-			}
-
-			return undefined
-		}
-
-		if (selectedId) {
-			const options = getScriptOptions(selectedId)
-			if (options) {
-				this.scriptEditorOptions = options
-			}
-		} else {
-			this.scriptEditorOptions = undefined
-		}
-
-		untrack(() =>
-			this.contextManager?.setSelectedModuleContext(
-				selectedId,
-				untrack(() => this.contextManager.getAvailableContext())
-			)
-		)
-
-		return () => {
-			this.scriptEditorOptions = undefined
-		}
-	}
-
-	setFlowHelpers = (flowHelpers: FlowAIChatHelpers) => {
-		this.#flowEditors.add(flowHelpers)
-		// Only a chat that can reach FLOW mode names an editor (see `flowAiChatHelpers`).
-		if (!this.isSessionChat) {
-			this.flowAiChatHelpers = flowHelpers
-		}
-		untrack(() => {
-			if (this.autoAcceptEditsActive) {
-				this.acceptPendingFlowEdits(flowHelpers)
-			}
-		})
-
-		return () => {
-			this.#flowEditors.delete(flowHelpers)
-			if (!this.isSessionChat) {
-				this.flowAiChatHelpers = undefined
-			}
-		}
-	}
-
-	private flowEditorFor(storagePath: string): FlowAIChatHelpers | undefined {
-		return [...this.#flowEditors].find((helpers) => helpers.getStoragePath() === storagePath)
+	private flowEditorFor(storagePath: string): FlowEditorHandle | undefined {
+		return [...this.#flowEditors].find((editor) => editor.getStoragePath() === storagePath)
 	}
 
 	// Registered by the /pipeline editor while it is mounted. Rebuilds the global
-	// tool set so the pipeline tools appear (and disappear on unregister). Pipeline
-	// AI edits apply directly as drafts, so there is nothing to auto-accept.
+	// tool set so the pipeline tools appear (and disappear on unregister).
 	// Returns a cleanup that tears the registration back down.
 	setPipelineHelpers = (pipelineHelpers: PipelineAIChatHelpers) => {
 		this.#pipelineEditors.add(pipelineHelpers)
 		this.#openedPipelineFolders.add(pipelineHelpers.getFolder())
-		untrack(() => {
-			if (this.mode === AIMode.GLOBAL) {
-				this.configureGlobalMode()
-			}
-		})
+		untrack(() => this.rebuildToolset())
 		// The pipeline tools are now registered — release anything awaiting them.
 		;[...this.#pipelineHelpersWaiters].forEach((notify) => notify(pipelineHelpers))
 
 		return () => {
 			this.#pipelineEditors.delete(pipelineHelpers)
-			untrack(() => {
-				if (this.mode === AIMode.GLOBAL) {
-					this.configureGlobalMode()
-				}
-			})
+			untrack(() => this.rebuildToolset())
 		}
 	}
 
@@ -5691,85 +5137,6 @@ export class AIChatManager implements ChatViewHost {
 			this.#pipelineHelpersWaiters.add(onRegister)
 			setTimeout(() => finish(false), timeoutMs)
 		})
-	}
-
-	/**
-	 * Refresh cached datatables from the app helpers (async)
-	 * Creates one context element per table (not per datatable)
-	 */
-	refreshDatatables = async (): Promise<void> => {
-		if (!this.appAiChatHelpers) {
-			this.cachedDatatables = []
-			return
-		}
-
-		try {
-			const datatables = await this.appAiChatHelpers.listDatatableTables()
-			this.cachedDatatables = flattenDatatablesToAppContextElements(datatables)
-		} catch (err) {
-			console.error('Failed to refresh datatables:', err)
-			this.cachedDatatables = []
-		}
-	}
-
-	/**
-	 * Get available context elements for app mode (frontend files + backend runnables + datatables)
-	 */
-	getAppAvailableContext = (): ContextElement[] => {
-		if (!this.appAiChatHelpers) {
-			return []
-		}
-
-		const context: ContextElement[] = []
-
-		// Add frontend files
-		const frontendFiles = this.appAiChatHelpers.listFrontendFiles()
-		for (const path of frontendFiles) {
-			const content = this.appAiChatHelpers.getFrontendFile(path)
-			if (content !== undefined) {
-				context.push(createAppFrontendFileContextElement(path, content))
-			}
-		}
-
-		// Add backend runnables
-		const runnables = this.appAiChatHelpers.listBackendRunnables()
-		for (const { key } of runnables) {
-			const runnable = this.appAiChatHelpers.getBackendRunnable(key)
-			if (runnable) {
-				context.push(createAppBackendRunnableContextElement(key, runnable))
-			}
-		}
-
-		// Add cached datatables
-		context.push(...this.cachedDatatables)
-
-		return context
-	}
-
-	setAppHelpers = (appHelpers: AppAIChatHelpers) => {
-		this.appAiChatHelpers = appHelpers
-		// Refresh datatables when app helpers are set (deferred to avoid loop)
-		// Use setTimeout to ensure this runs after the effect completes
-		if (this.appDatatablesRefreshTimeout) {
-			clearTimeout(this.appDatatablesRefreshTimeout)
-		}
-		this.appDatatablesRefreshTimeout = setTimeout(() => {
-			this.appDatatablesRefreshTimeout = undefined
-			if (this.appAiChatHelpers === appHelpers) {
-				void this.refreshDatatables()
-			}
-		}, 50)
-
-		return () => {
-			if (this.appDatatablesRefreshTimeout) {
-				clearTimeout(this.appDatatablesRefreshTimeout)
-				this.appDatatablesRefreshTimeout = undefined
-			}
-			if (this.appAiChatHelpers === appHelpers) {
-				this.appAiChatHelpers = undefined
-				this.cachedDatatables = []
-			}
-		}
 	}
 
 	// In-flight and queued tool cards settled into a terminal state. Persisting
@@ -5824,6 +5191,10 @@ export class AIChatManager implements ChatViewHost {
 					userQuestion: message.userQuestion
 						? { ...message.userQuestion, canceled: true }
 						: undefined,
+					approvalRequest:
+						message.approvalRequest && !message.approvalRequest.answered
+							? { ...message.approvalRequest, schema: undefined, canceled: true }
+							: message.approvalRequest,
 					secretRequest:
 						message.secretRequest && !message.secretRequest.saved
 							? this.#secretRequests.get(message.tool_call_id)?.save

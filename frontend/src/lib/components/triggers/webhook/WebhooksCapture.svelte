@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import Label from '../../Label.svelte'
 	import bash from 'svelte-highlight/languages/bash'
 	import { isObject } from '$lib/utils'
@@ -29,13 +30,17 @@
 	}: Props = $props()
 
 	let cleanedRunnableArgs = $derived(
-		isObject(runnableArgs) && 'wm_trigger' in runnableArgs
-			? Object.fromEntries(Object.entries(runnableArgs).filter(([key]) => key !== 'wm_trigger'))
+		isObject(runnableArgs)
+			? Object.fromEntries(
+					Object.entries(runnableArgs).filter(
+						([key]) => key !== 'wm_trigger' && key !== 'wm_event_meta'
+					)
+				)
 			: runnableArgs
 	)
 
 	let captureUrl = $derived(
-		`${location.origin}/api/w/${$operatingWorkspace}/capture_u/webhook/${
+		`${location.origin}/api/w/${encodePathParam('workspace', $operatingWorkspace ?? '')}/capture_u/webhook/${
 			isFlow ? 'flow' : 'script'
 		}/${path}`
 	)

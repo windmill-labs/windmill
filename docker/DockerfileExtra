@@ -86,6 +86,7 @@ WORKDIR /pyls
 COPY lsp/Pipfile .
 RUN pipenv install
 COPY lsp/pyls_launcher.py .
+COPY lsp/nsjail.lsp.config.proto .
 
 # Setup Monaco temp directory for LSP
 RUN mkdir -p /tmp/monaco && chmod -R 777 /tmp/monaco
@@ -164,9 +165,11 @@ EXPOSE 3000 3001 3002 3003
 ENV ENABLE_LSP=true
 ENV ENABLE_MULTIPLAYER=true
 ENV ENABLE_DEBUGGER=true
-# nsjail sandboxing for debugger (requires --privileged, off by default)
 ENV ENABLE_GATEWAY=true
 ENV GATEWAY_PORT=3000
+# nsjail sandboxing for the debugger and the language servers, off by default. The container needs
+# an unmasked /proc, the SYS_ADMIN, SETUID, SETGID and SETFCAP capabilities and a seccomp profile
+# that allows pivot_root (or --privileged); without them language server sessions are refused.
 ENV ENABLE_NSJAIL=false
 
 # LSP port

@@ -21,7 +21,10 @@ import {
 	previewLocationLabel,
 	resolvePreviewTab,
 	runFormUrl,
+	s3FileUrl,
+	parseS3FileRoute,
 	barePath,
+	isOwnTabUrl,
 	type ArtifactVersionTarget,
 	type PreviewItemMode,
 	type PreviewTarget
@@ -111,6 +114,7 @@ function targetUrl(target: PreviewTarget, onto?: SessionPreviewTab): string {
 		return artifactUrl(target.id, target.name, keptVersion(target, onto))
 	}
 	if (target.type === 'runform') return runFormUrl(target.toolCallId, target.label)
+	if (target.type === 's3file') return s3FileUrl(target.file)
 	if (target.type === 'image') return imageUrl(target.source, target.label)
 	// A re-point with no mode keeps the side the tab is already on, so an AI write to
 	// an item the user left on View does not yank them back to the editor.
@@ -248,7 +252,8 @@ export function hydratePreviewTabs(session: {
 	const seen = new Set<string>()
 	const tabs: SessionPreviewTab[] = []
 	for (const t of session.previewTabs ?? []) {
-		if (!t?.id || !t?.url || seen.has(t.id)) continue
+		if (!t?.id || typeof t.id !== 'string' || seen.has(t.id)) continue
+		if (!isOwnTabUrl(t.url) || (t.loc && !isOwnTabUrl(t.loc))) continue
 		seen.add(t.id)
 		// Rebuilt field-by-field so stray properties on old saved records (e.g. the
 		// retired `pinned` flag) don't survive hydration and get persisted back.
@@ -856,6 +861,7 @@ export function describePreview(
 		const page = matchPreviewPage(where)
 		const pipelineFolder = parsePipelineRoute(where)
 		const route = parsePreviewItemRoute(where)
+		const s3File = parseS3FileRoute(where)
 		const label = artifact
 			? // A pinned tab is not showing what the assistant last wrote, and nothing else in this
 				// summary would tell it so.
@@ -876,9 +882,11 @@ export function describePreview(
 							? `pipeline "${pipelineFolder}"`
 							: route
 								? `${route.raw_app ? 'raw_app' : route.kind} "${route.itemPath}"`
-								: // Trigger list pages land here (they're outside PREVIEW_PAGES), and
-									// their `#<path>` is the trigger the drawer has open.
-									`${barePath(where)}${previewLocationDetail(where)}`
+								: s3File
+									? `object storage file "${s3File.s3}"${s3File.storage ? ` in storage "${s3File.storage}"` : ''}`
+									: // Trigger list pages land here (they're outside PREVIEW_PAGES), and
+										// their `#<path>` is the trigger the drawer has open.
+										`${barePath(where)}${previewLocationDetail(where)}`
 		const slotKind = resolvePreviewTab(t.url).kind
 		const live =
 			slotKind === 'editor' || slotKind === 'pageitem'

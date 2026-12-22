@@ -318,7 +318,7 @@
 		<InWorkspaceAppViewer
 			workspace={workspaceId}
 			{path}
-			onEdit={() => onNavigate(`/apps_raw/edit/${path}`)}
+			onEdit={onNavigate}
 			onLoadState={setLoadState}
 			ownsPageUrl={false}
 		/>

@@ -6,7 +6,7 @@ on:
 
 jobs:
   parse:
-    if: github.event.issue.pull_request != null
+    if: github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/')
     runs-on: ubuntu-latest
     outputs:
       command: ${{ steps.parse.outputs.command }}

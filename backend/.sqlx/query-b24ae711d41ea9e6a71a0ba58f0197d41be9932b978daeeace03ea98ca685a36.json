@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings\n         SET slack_oauth_client_id = NULL, slack_oauth_client_secret = NULL,\n             slack_signing_secret = NULL, slack_app_token = NULL\n         WHERE workspace_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b24ae711d41ea9e6a71a0ba58f0197d41be9932b978daeeace03ea98ca685a36"
+}

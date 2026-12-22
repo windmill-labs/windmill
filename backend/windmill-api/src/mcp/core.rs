@@ -92,6 +92,7 @@ impl WindmillBackend {
         let access = self.session_access(auth, w_id, access).await?;
         Ok(session::Ctx::new(
             auth,
+            &self.db,
             w_id,
             &self.base_internal_url,
             session::access(access),
@@ -474,7 +475,10 @@ impl McpBackend for WindmillBackend {
         // membership row (matching resolve_workspace_auth, which authorizes any
         // workspace for a superadmin), so list them all. Everyone else is limited
         // to the workspaces they are a member of.
-        let workspaces = if auth.is_admin {
+        let is_super_admin = windmill_api_auth::is_super_admin_authed(&self.db, auth)
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+        let workspaces = if is_super_admin {
             sqlx::query_as!(
                 WorkspaceInfo,
                 "SELECT id, name FROM workspace WHERE deleted = false ORDER BY name",
@@ -596,8 +600,8 @@ impl McpBackend for WindmillBackend {
         session::generic_session_instructions(session::access(access))
     }
 
-    fn session_tools(&self, access: SessionAccess) -> Vec<Tool> {
-        session::session_tools(access)
+    fn session_tools(&self, access: SessionAccess, granted: SessionAccess) -> Vec<Tool> {
+        session::session_tools(access, granted)
     }
 
     fn session_views(&self) -> &'static [(&'static str, &'static str)] {
@@ -615,6 +619,14 @@ impl McpBackend for WindmillBackend {
     ) -> BackendResult<CallToolResult> {
         let mut ctx = self.session_ctx_with(auth, workspace_id, access).await?;
         ctx.origin = origin;
+        if crate::ai_session_tools::FORK_TOOLS.contains(&name) {
+            // A fork is how a change reaches a workspace that disables direct deployment, so
+            // that rule does not lower these tools' access; the role's limits still do.
+            let limit = self.mcp_limit(auth, workspace_id).await?;
+            let can_run = self.can_run(auth, workspace_id).await.unwrap_or(true);
+            let unlocked = session_in(workspace_id, access, limit.as_ref(), false, can_run)?;
+            ctx.access = session::access(unlocked);
+        }
         session::call_session_tool(&ctx, name, args).await
     }
 }
@@ -695,12 +707,24 @@ pub async fn count_mcp_url(
 
 /// Extract workspace ID from path and store it in request extensions
 pub async fn extract_and_store_workspace_id(
-    Path(params): Path<String>,
+    Path(params): Path<std::collections::HashMap<String, String>>,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let workspace_id = params;
-    request.extensions_mut().insert(WorkspaceId(workspace_id));
+    if let Some(workspace_id) = params.get("workspace_id") {
+        request
+            .extensions_mut()
+            .insert(WorkspaceId(workspace_id.clone()));
+    }
+    let raw_uri_path = request.uri().path().trim_matches('/');
+    if !raw_uri_path.is_empty() {
+        let decoded = urlencoding::decode(raw_uri_path)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| raw_uri_path.to_string());
+        request
+            .extensions_mut()
+            .insert(windmill_mcp::common::ToolsetPath(decoded));
+    }
     next.run(request).await
 }
 
@@ -708,10 +732,18 @@ pub async fn extract_and_store_workspace_id(
 /// a client requests: without it, Claude requests every scope the metadata lists, read-only
 /// included, and the consent page would then default to read-only access.
 fn www_authenticate_value(base_url: &str, endpoint: &str) -> String {
+    www_authenticate_value_with_scope(base_url, endpoint, "mcp:all")
+}
+
+fn www_authenticate_value_with_scope(
+    base_url: &str,
+    endpoint: &str,
+    windmill_scope: &str,
+) -> String {
     let scope = if super::external_idp::configured().is_some() {
         super::external_idp::REQUESTED_SCOPES
     } else {
-        "mcp:all"
+        windmill_scope
     };
     format!(
         "Bearer resource_metadata=\"{base_url}/.well-known/oauth-protected-resource{endpoint}\", \
@@ -728,7 +760,7 @@ pub async fn add_www_authenticate_header(
     use axum::http::StatusCode;
     use windmill_common::BASE_URL;
 
-    // Extract workspace_id before consuming the request
+    // Extract workspace_id and optional toolset path before consuming the request
     let Some(workspace_id) = request
         .extensions()
         .get::<WorkspaceId>()
@@ -739,14 +771,29 @@ pub async fn add_www_authenticate_header(
             .body(axum::body::Body::from("Missing workspace_id in request"))
             .unwrap();
     };
+    let toolset_path = request
+        .extensions()
+        .get::<windmill_mcp::common::ToolsetPath>()
+        .map(|t| t.0.clone());
     let response = next.run(request).await;
 
     // Only add header to 401 Unauthorized responses
     if response.status() == StatusCode::UNAUTHORIZED {
         let base_url = BASE_URL.load();
 
-        let www_authenticate =
-            www_authenticate_value(&base_url, &format!("/api/mcp/w/{}/mcp", workspace_id));
+        let www_authenticate = match toolset_path {
+            Some(ref path) => {
+                let encoded_path = path
+                    .split('/')
+                    .map(|seg| urlencoding::encode(seg))
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let endpoint = format!("/api/mcp/w/{}/mcp/{}", workspace_id, encoded_path);
+                let toolset_scope = format!("mcp:toolset:{encoded_path}");
+                www_authenticate_value_with_scope(&base_url, &endpoint, &toolset_scope)
+            }
+            None => www_authenticate_value(&base_url, &format!("/api/mcp/w/{}/mcp", workspace_id)),
+        };
 
         // Reconstruct response with the new header
         let (mut parts, body) = response.into_parts();
@@ -916,11 +963,11 @@ pub async fn setup_mcp_server(
     user_db: UserDB,
     base_internal_url: String,
     auth_cache: Arc<AuthCache>,
-) -> anyhow::Result<(Router, Router, CancellationToken)> {
+) -> anyhow::Result<(Router, Router, Router, CancellationToken)> {
     let cancellation_token = CancellationToken::new();
     let session_manager = Arc::new(LocalSessionManager::default());
 
-    let backend = WindmillBackend::new(db.clone(), user_db, base_internal_url, auth_cache);
+    let backend = WindmillBackend::new(db.clone(), user_db.clone(), base_internal_url, auth_cache);
     let session_runner = SessionRunner::new(backend.clone());
     let runner = Runner::new(backend);
 
@@ -950,6 +997,113 @@ pub async fn setup_mcp_server(
     );
     let service =
         StreamableHttpService::new(move || Ok(runner.clone()), session_manager, service_config);
+
+    let toolset_router = Router::new().route(
+        "/{*path}",
+        axum::routing::any({
+            let service = service.clone();
+            let db = db.clone();
+            let user_db = user_db.clone();
+            move |mut request: Request<axum::body::Body>| {
+                let service = service.clone();
+                let db = db.clone();
+                let user_db = user_db.clone();
+                async move {
+                    use axum::http::StatusCode;
+                    use tower::ServiceExt;
+
+                    let Some(workspace_id) = request
+                        .extensions()
+                        .get::<WorkspaceId>()
+                        .map(|w| w.0.clone())
+                    else {
+                        return (StatusCode::BAD_REQUEST, "Missing workspace_id").into_response();
+                    };
+                    let Some(toolset_path) = request
+                        .extensions()
+                        .get::<windmill_mcp::common::ToolsetPath>()
+                        .map(|t| t.0.clone())
+                    else {
+                        return (StatusCode::NOT_FOUND, "Missing MCP toolset path").into_response();
+                    };
+                    let Some(authed) = request.extensions().get::<ApiAuthed>().cloned() else {
+                        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+                    };
+
+                    let scopes = authed.scopes.as_deref().unwrap_or_default();
+                    let scope_config = match windmill_mcp::parse_mcp_scopes(scopes) {
+                        Ok(c) => c,
+                        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+                    };
+                    if !scope_config.allows_workspace(&workspace_id)
+                        || !scope_config.allows_toolset(&toolset_path)
+                    {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "Token does not grant access to this MCP toolset",
+                        )
+                            .into_response();
+                    }
+
+                    match super::role_access::mcp_limit(&db, &authed, &workspace_id).await {
+                        Ok(Some(windmill_mcp::common::scope::McpLimit::Off)) => {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                format!("MCP access is disabled for your role in workspace `{workspace_id}`"),
+                            )
+                                .into_response();
+                        }
+                        Err(e) => {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                                .into_response();
+                        }
+                        _ => {}
+                    }
+
+                    let toolset = match super::toolsets::fetch_mcp_toolset_for_authed(
+                        &user_db,
+                        &authed,
+                        &workspace_id,
+                        &toolset_path,
+                    )
+                    .await
+                    {
+                        Ok(t) => t,
+                        Err(windmill_common::error::Error::NotFound(msg)) => {
+                            return (StatusCode::NOT_FOUND, msg).into_response();
+                        }
+                        Err(e) => {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                                .into_response();
+                        }
+                    };
+
+                    if !toolset.enabled {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            format!("MCP toolset `{toolset_path}` is disabled"),
+                        )
+                            .into_response();
+                    }
+
+                    request.extensions_mut().insert(NoEndpointTools);
+                    request
+                        .extensions_mut()
+                        .insert(windmill_mcp::common::ToolsetOverride {
+                            path: toolset.path,
+                            scripts: toolset.scripts,
+                            flows: toolset.flows,
+                            instructions: toolset.instructions,
+                        });
+
+                    match service.oneshot(request).await {
+                        Ok(response) => response.into_response(),
+                        Err(never) => match never {},
+                    }
+                }
+            }
+        }),
+    );
 
     let router = Router::new().route(
         "/",
@@ -1010,7 +1164,7 @@ pub async fn setup_mcp_server(
             }
         }),
     );
-    Ok((router, session_router, cancellation_token))
+    Ok((router, toolset_router, session_router, cancellation_token))
 }
 
 /// HTTP handler to list MCP tools as JSON
@@ -1048,7 +1202,7 @@ async fn list_toolset_handler(
         _ => SessionAccess::Full,
     };
     Ok(Json(
-        session::session_tools(access)
+        session::session_tools(access, access)
             .into_iter()
             .map(ToolsetEntry::from)
             .collect(),

@@ -78,6 +78,7 @@
 
 	import ResourcePicker from '../ResourcePicker.svelte'
 	import SettingsPageHeader from '../settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 	import Select from '../select/Select.svelte'
 	import TextInput from '../text_input/TextInput.svelte'
 	import Tooltip from '../Tooltip.svelte'
@@ -388,11 +389,7 @@
 	})
 </script>
 
-<SettingsPageHeader
-	title="Data tables"
-	description="Relational storage the whole workspace shares under one name. Scripts, flows and apps address it as <span class='font-mono'>datatable://main</span> instead of picking a PostgreSQL resource, so nobody needs access to the credentials to query it, and you can point that name at another database without touching a line of code. Browse and edit tables, and version schema changes as migrations, from here."
-	link="https://www.windmill.dev/docs/core_concepts/persistent_storage/data_tables"
->
+<SettingsPageHeader {...sectionHeaderProps('windmill_data_tables')}>
 	{#snippet actions()}
 		<InstanceRolesButton
 			unavailable={!$enterpriseLicense

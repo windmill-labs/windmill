@@ -37,7 +37,7 @@ fn tool_title(name: &str) -> String {
     let words: Vec<String> = name
         .split('_')
         .map(|word| match word {
-            "db" | "sql" | "json" => word.to_uppercase(),
+            "db" | "sql" | "json" | "s3" => word.to_uppercase(),
             _ => word.to_string(),
         })
         .collect();
@@ -53,7 +53,7 @@ fn tool_title(name: &str) -> String {
 /// what the tool put in its result's `_meta` (`Ctx::view`), or loads it with `load_card`
 /// from the call named in `structuredContent`, and acts by calling tools. Hosts cache a
 /// view by its URI: bump the version when a change breaks what the deployed card reads.
-pub(super) const CARD_URI: &str = "ui://windmill/card-v5";
+pub(super) const CARD_URI: &str = "ui://windmill/card-v6";
 const CARD_HTML: &str = include_str!("card.html");
 
 /// The `ui://` views the session's tools render in, as `(uri, html)`.
@@ -61,8 +61,33 @@ pub(super) fn session_views() -> &'static [(&'static str, &'static str)] {
     &[(CARD_URI, CARD_HTML)]
 }
 
-pub(super) fn session_tools(session_access: SessionAccess) -> Vec<Tool> {
+/// `granted` is the token's own access, before a workspace lowers it: the fork tools are listed
+/// for a full token, and each call checks the workspace's.
+pub(super) fn session_tools(session_access: SessionAccess, granted: SessionAccess) -> Vec<Tool> {
     let access = access(session_access);
+    let forks = (granted == SessionAccess::Full)
+        .then(tools::fork_definitions)
+        .into_iter()
+        .flatten()
+        .map(|(name, description, schema)| {
+            let Value::Object(schema) = schema else {
+                unreachable!("a fork tool's schema is an object")
+            };
+            let mut meta = result_size_meta();
+            meta.0
+                .insert("ui".into(), json!({ "visibility": ["model"] }));
+            let title = tool_title(name);
+            Tool::new(name, description, schema)
+                .with_title(title.clone())
+                .with_annotations(
+                    ToolAnnotations::with_title(title)
+                        .read_only(false)
+                        .destructive(name == "delete_fork")
+                        // Git sync creates the fork's branch in the workspace's repository.
+                        .open_world(name == "create_fork"),
+                )
+                .with_meta(meta)
+        });
     tools::session_tools(access)
         .map(|tool| {
             let mut meta = result_size_meta();
@@ -114,6 +139,7 @@ pub(super) fn session_tools(session_access: SessionAccess) -> Vec<Tool> {
                         .with_meta(meta)
                 }),
         )
+        .chain(forks)
         .collect()
 }
 
@@ -173,7 +199,7 @@ mod tests {
 
     #[test]
     fn no_card_can_call_a_destructive_tool_but_deploy_and_cancel() {
-        for tool in session_tools(SessionAccess::Full) {
+        for tool in session_tools(SessionAccess::Full, SessionAccess::Full) {
             let name = tool.name.as_ref();
             let destructive = tool.annotations.as_ref().and_then(|a| a.destructive_hint);
             if destructive == Some(true) {
@@ -193,7 +219,7 @@ mod tests {
     /// tools keep out of its context.
     #[test]
     fn only_the_card_loaders_are_hidden_from_the_model() {
-        let app_only: Vec<String> = session_tools(SessionAccess::Full)
+        let app_only: Vec<String> = session_tools(SessionAccess::Full, SessionAccess::Full)
             .into_iter()
             .filter(|tool| {
                 let ui = tool.meta.as_ref().and_then(|m| m.0.get("ui"));
@@ -221,7 +247,7 @@ mod tests {
     /// The ChatGPT directory wants every hint explicit, and Claude's a title on every tool.
     #[test]
     fn every_session_tool_has_a_title_and_explicit_hints() {
-        for tool in session_tools(SessionAccess::Full) {
+        for tool in session_tools(SessionAccess::Full, SessionAccess::Full) {
             let a = tool.annotations.as_ref().expect("annotations");
             assert!(tool.title.is_some() && a.title.is_some(), "{}", tool.name);
             assert!(

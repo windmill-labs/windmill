@@ -41,6 +41,7 @@
 		| 'amqp_trigger'
 		| 'email_trigger'
 		| 'volume'
+		| 'mcp_toolset'
 	// $state so the access list tracks whichever object the drawer was last opened on. The cast
 	// keeps TS from narrowing it to the initial value, which openDrawer always replaces.
 	let kind: Kind = $state('script' as Kind)

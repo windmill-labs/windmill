@@ -77,10 +77,12 @@ export function nonStaticBrainKeys(
  * never used, since the linked branch takes the brain from the resource.
  */
 export function flowLocalInputs(
-	inputTransforms: Record<string, InputTransform> | undefined
+	inputTransforms: Record<string, InputTransform> | undefined,
+	/** The inputs the agent's MCP tools take their server from, which the run passes. */
+	mcpInputs: string[] = []
 ): Record<string, InputTransform> {
 	const out: Record<string, InputTransform> = {}
-	for (const key of AGENT_LINKED_STEP_KEYS) {
+	for (const key of [...AGENT_LINKED_STEP_KEYS, ...mcpInputs]) {
 		if (inputTransforms?.[key]) {
 			out[key] = inputTransforms[key]
 		}
@@ -157,6 +159,10 @@ export function flowLocalAgentSchema(schema: any): any {
 		if (schema.properties[key]) {
 			properties[key] = schema.properties[key]
 		}
+	}
+	// The MCP servers runs pass are flow-local too.
+	for (const [key, prop] of Object.entries(schema.properties)) {
+		if ((prop as { format?: string })?.format === 'resource-mcp') properties[key] = prop
 	}
 	return {
 		...schema,

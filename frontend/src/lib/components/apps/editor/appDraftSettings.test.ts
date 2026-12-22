@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { Policy } from '$lib/gen'
-import { withDraftPolicySettings, withoutSharedPolicySettings } from './appDraftSettings'
+import {
+	draftOrDeployedSettings,
+	withDraftPolicySettings,
+	withoutSharedPolicySettings
+} from './appDraftSettings'
 
 describe('withoutSharedPolicySettings', () => {
 	it('drops who can open the app and keeps the rest of the policy', () => {
@@ -24,5 +28,14 @@ describe('withDraftPolicySettings', () => {
 			execution_mode: 'anonymous',
 			triggerables_v2: { 'a:rawscript/x': {} }
 		})
+	})
+})
+
+describe('draftOrDeployedSettings', () => {
+	it('keeps the deployed icon for a draft without the key, and removes it on null', () => {
+		const icon = { kind: 'lucide' as const, name: 'rocket', color: '#e11d48' }
+		const row = { icon }
+		expect(draftOrDeployedSettings({}, row).icon).toEqual(icon)
+		expect(draftOrDeployedSettings({ icon: null }, row).icon).toBeNull()
 	})
 })

@@ -5,7 +5,8 @@
 	import AssistantMessage from './AssistantMessage.svelte'
 	import { getChatViewHost } from './chatViewHost'
 	import { Button } from '$lib/components/common'
-	import { RefreshCwIcon, Undo2Icon } from 'lucide-svelte'
+	import { Pin } from 'lucide-svelte'
+	import { isPinnable } from './pinnedMessages'
 	import AIChatInput from './AIChatInput.svelte'
 	import { createAttachedFileContextElement, type ContextElement } from './context'
 	import ToolExecutionDisplay from './ToolExecutionDisplay.svelte'
@@ -15,6 +16,7 @@
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
 	import { imageContentKey } from './files/imageFiles'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import FailedMessageNotice from './FailedMessageNotice.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -42,7 +44,6 @@
 	}
 
 	interface Props {
-		availableContext: ContextElement[]
 		message: DisplayMessage
 		messageIndex: number
 		editingMessageIndex: number | null
@@ -55,12 +56,14 @@
 	let {
 		message,
 		messageIndex,
-		availableContext,
 		editingMessageIndex = $bindable(null),
 		isLast = false,
 		showAnswerActions = true,
 		inGroup = false
 	}: Props = $props()
+
+	const pinnable = $derived(!!chatHost.supportsPinning && isPinnable(message))
+	const pinned = $derived(pinnable && (chatHost.isPinned?.(message) ?? false))
 
 	// The edit box edits a copy of THIS message's original context, not the live
 	// selection: chips are one-shot and gone from the selection by edit time, so
@@ -100,6 +103,7 @@
 		)}
 		role="button"
 		tabindex="0"
+		data-chat-message={messageIndex}
 		onclick={() => editMessage()}
 		onkeydown={() => {}}
 	>
@@ -129,7 +133,6 @@
 		{#if message.role === 'user' && editingMessageIndex === messageIndex}
 			<div class="px-2 max-w-lg">
 				<AIChatInput
-					{availableContext}
 					bind:selectedContext={editContext}
 					initialInstructions={message.content}
 					initialPastes={message.pastes}
@@ -162,6 +165,8 @@
 							{message}
 							workspace={messageWorkspace}
 							showActions={showAnswerActions}
+							{pinned}
+							onTogglePin={pinnable ? () => chatHost.togglePin?.(message) : undefined}
 						/></div
 					>
 				{:else if message.role === 'tool'}
@@ -194,65 +199,67 @@
 					     chips — no empty bubble (empty sends require chips, images, or
 					     files to go out). -->
 					{#if message.content.trim() !== ''}
-						<div
-							data-user-bubble={messageIndex}
-							class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
-						>
-							{#each segments(messageDraft(message)) as seg}{#if seg.type === 'text'}<span
-										class="whitespace-pre-wrap">{seg.value}</span
-									>{:else if expandedPastes.has(seg.att.id)}<button
-										type="button"
-										class="my-0.5 px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
-										onclick={(e) => togglePaste(e, seg.att.id)}
-										>{lineCountLabel(seg.att.lines)} · click to collapse</button
-									><span class="block whitespace-pre-wrap mt-1">{seg.att.content}</span
-									>{:else}<button
-										type="button"
-										class="px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
-										onclick={(e) => togglePaste(e, seg.att.id)}
-										>Pasted {lineCountLabel(seg.att.lines)} · click to expand</button
-									>{/if}{/each}
+						<!-- The pin sits under the bubble, outside it: the bubble's own click edits the
+						     message. Shown on hover, and kept on show once pinned. Its row takes no
+						     height, as under an answer. -->
+						<div class="group/user">
+							<div
+								data-user-bubble={messageIndex}
+								class="text-xs px-3 py-2 w-fit max-w-[min(32rem,100%)] bg-surface-accent-selected text-accent rounded-lg relative group break-words"
+							>
+								{#each segments(messageDraft(message)) as seg}{#if seg.type === 'text'}<span
+											class="whitespace-pre-wrap">{seg.value}</span
+										>{:else if expandedPastes.has(seg.att.id)}<button
+											type="button"
+											class="my-0.5 px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
+											onclick={(e) => togglePaste(e, seg.att.id)}
+											>{lineCountLabel(seg.att.lines)} · click to collapse</button
+										><span class="block whitespace-pre-wrap mt-1">{seg.att.content}</span
+										>{:else}<button
+											type="button"
+											class="px-1.5 py-0.5 rounded bg-surface-secondary text-secondary text-2xs"
+											onclick={(e) => togglePaste(e, seg.att.id)}
+											>Pasted {lineCountLabel(seg.att.lines)} · click to expand</button
+										>{/if}{/each}
+							</div>
+							{#if pinnable}
+								<!-- svelte-ignore a11y_no_static_element_interactions -->
+								<div
+									class={twMerge(
+										'flex items-center h-4 mt-1 -mb-5 transition-opacity duration-150',
+										pinned
+											? 'opacity-100'
+											: 'opacity-0 group-hover/user:opacity-100 focus-within:opacity-100'
+									)}
+									onclick={(e) => e.stopPropagation()}
+									onkeydown={(e) => e.stopPropagation()}
+								>
+									<Button
+										variant="subtle"
+										unifiedSize="xs"
+										iconOnly
+										title={pinned ? 'Unpin' : 'Pin to this session'}
+										startIcon={{
+											icon: Pin,
+											classes: pinned ? 'text-blue-600 dark:text-blue-400' : ''
+										}}
+										onClick={() => chatHost.togglePin?.(message)}
+										wrapperClasses="-ml-1"
+										btnClasses="h-4"
+									/>
+								</div>
+							{/if}
 						</div>
 					{/if}
 				{/if}
 			</div>
 		{/if}
-		{#if message.role === 'user' && message.snapshot}
-			<div
-				class="mx-2 text-2xs text-tertiary flex flex-row items-center justify-between gap-2 mt-2"
-			>
-				Saved {message.snapshot.type === 'flow' ? 'a flow' : 'an app'} snapshot
-				<Button
-					unifiedSize="xs"
-					variant="subtle"
-					on:click={() => {
-						if (message.snapshot) {
-							if (message.snapshot.type === 'flow') {
-								chatHost.flowAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							} else if (message.snapshot.type === 'app') {
-								chatHost.appAiChatHelpers?.revertToSnapshot(message.snapshot.value)
-							}
-						}
-					}}
-					title="Revert to snapshot"
-					startIcon={{ icon: Undo2Icon }}
-				>
-					Revert
-				</Button>
-			</div>
-		{/if}
 	</div>
 	{#if message.role === 'user' && message.error}
-		<div class="flex justify-end px-2 -mt-1">
-			<Button
-				size="xs2"
-				variant="default"
-				title="Retry generation"
-				startIcon={{ icon: RefreshCwIcon }}
-				onclick={() => chatHost.retryRequest(messageIndex)}
-			>
-				Retry
-			</Button>
-		</div>
+		<FailedMessageNotice
+			errorDetail={message.errorDetail}
+			workspace={messageWorkspace}
+			onRetry={() => chatHost.retryRequest(messageIndex)}
+		/>
 	{/if}
 {/if}

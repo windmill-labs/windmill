@@ -22,7 +22,7 @@ is offered as is, so a pattern needs no second input.
 	import { FolderService } from '$lib/gen'
 	import { clickOutside } from '$lib/utils'
 	import GenericDropdown from '../select/GenericDropdown.svelte'
-	import RowIcon from '../common/table/RowIcon.svelte'
+	import ItemIcon from '../common/table/ItemIcon.svelte'
 	import { inputBaseClass, inputBorderClass } from '../text_input/TextInput.svelte'
 	import { useWorkspaceItemsLoader } from '../workspaceItemsLoader.svelte'
 	import {
@@ -287,7 +287,7 @@ is offered as is, so a pattern needs no second input.
 
 {#snippet chip(path: string)}
 	<span
-		class="inline-flex items-center gap-0.5 h-5 max-w-full pl-1.5 pr-0.5 rounded bg-surface-secondary border border-border-light font-mono text-2xs text-emphasis"
+		class="inline-flex items-center gap-0.5 h-5 max-w-full pl-1.5 pr-0.5 rounded bg-surface-secondary border border-border-light text-2xs text-emphasis"
 	>
 		<span class="truncate">{path}</span>
 		<button
@@ -322,7 +322,7 @@ is offered as is, so a pattern needs no second input.
 			inputBaseClass,
 			inputBorderClass({ forceFocus: open }),
 			heightClass,
-			'flex flex-wrap items-center gap-1 pl-1.5 pr-7 py-0.5',
+			'flex flex-wrap items-center gap-1 pl-1.5 pr-7 py-0.5 font-main',
 			disabled ? '!bg-surface-disabled cursor-not-allowed' : 'cursor-pointer'
 		)}
 		onclick={() => {
@@ -351,13 +351,11 @@ is offered as is, so a pattern needs no second input.
 				placeholder={multiple ? (value.length > 0 ? '' : placeholder) : (value[0] ?? placeholder)}
 				class={twMerge(
 					'no-default-style flex-1 min-w-16 h-5 !p-0 !pl-0.5 !border-0 !bg-transparent !shadow-none !ring-0 outline-none text-xs',
-					!multiple && value[0] && !open
-						? 'placeholder:text-primary font-mono'
-						: 'placeholder:text-hint'
+					!multiple && value[0] && !open ? 'placeholder:text-primary' : 'placeholder:text-hint'
 				)}
 			/>
 		{:else if !multiple && value[0]}
-			<span class="pl-0.5 font-mono text-xs text-primary truncate">{value[0]}</span>
+			<span class="pl-0.5 text-xs text-primary truncate">{value[0]}</span>
 		{:else if value.length === 0}
 			<span class="pl-0.5 text-xs text-hint">{placeholder}</span>
 		{/if}
@@ -377,7 +375,7 @@ is offered as is, so a pattern needs no second input.
 		getInputRect={triggerEl && (() => triggerEl!.getBoundingClientRect())}
 	>
 		{#if searchIn === 'dropdown'}
-			<div class="flex items-center gap-2 px-3 h-8 border-b border-border-light shrink-0">
+			<div class="flex items-center gap-2 px-3 h-8 border-b border-border-light shrink-0 font-main">
 				<Search size={12} class="shrink-0 text-hint" />
 				<input
 					use:focusOnMount
@@ -391,7 +389,7 @@ is offered as is, so a pattern needs no second input.
 				/>
 			</div>
 		{/if}
-		<ul class="flex-1 min-h-0 overflow-y-auto py-1" role="listbox">
+		<ul class="flex-1 min-h-0 overflow-y-auto py-1 font-main" role="listbox">
 			{#if loading}
 				<li class="flex items-center gap-2 px-3 py-2 text-xs text-secondary">
 					<Loader2 size={12} class="animate-spin" /> Loading
@@ -420,13 +418,11 @@ is offered as is, so a pattern needs no second input.
 					>
 						{#if row.type === 'up'}
 							<ChevronLeft size={12} class="shrink-0" />
-							<span class="font-mono truncate">{row.dir}</span>
+							<span class="truncate">{row.dir}</span>
 						{:else if row.type === 'folder-all'}
 							<Folder size={12} class="shrink-0 text-secondary" />
-							<span class="flex-1 truncate">
-								Everything in <span class="font-mono">{lastSegment(row.dir)}</span>
-							</span>
-							<span class="font-mono text-2xs text-hint">{row.path}</span>
+							<span class="flex-1 truncate">Everything in {lastSegment(row.dir)}</span>
+							<span class="text-2xs text-hint">{row.path}</span>
 							{@render selectedMark(row.path)}
 						{:else if row.type === 'folder'}
 							{#if row.dir.startsWith('u/') && !row.dir.slice(2).includes('/')}
@@ -434,7 +430,7 @@ is offered as is, so a pattern needs no second input.
 							{:else}
 								<Folder size={12} class="shrink-0 text-secondary" />
 							{/if}
-							<span class="flex-1 font-mono truncate">
+							<span class="flex-1 truncate">
 								{row.drill ? (cwd === '' ? row.dir : lastSegment(row.dir)) : row.path}
 							</span>
 							{#if row.drill}
@@ -443,8 +439,14 @@ is offered as is, so a pattern needs no second input.
 								{@render selectedMark(row.path)}
 							{/if}
 						{:else if row.type === 'item'}
-							<RowIcon kind={row.item.kind} size={12} />
-							<span class="font-mono truncate shrink-0 max-w-[60%]">
+							<ItemIcon
+								kind={row.item.kind}
+								path={row.item.path}
+								icon={row.item.icon}
+								{workspace}
+								size={12}
+							/>
+							<span class="truncate shrink-0 max-w-[60%]">
 								{query || navigation === 'flat' ? row.path : lastSegment(row.path)}
 							</span>
 							<span class="flex-1 min-w-0 truncate text-hint">{row.item.summary}</span>
@@ -452,9 +454,7 @@ is offered as is, so a pattern needs no second input.
 						{:else}
 							<Plus size={12} class="shrink-0 text-secondary" />
 							<span class="flex-1 min-w-0 flex flex-col">
-								<span class="truncate">
-									Use <span class="font-mono">{row.path}</span>
-								</span>
+								<span class="truncate">Use {row.path}</span>
 								{#if row.error}
 									<span class="text-2xs text-red-500">{row.error}</span>
 								{/if}

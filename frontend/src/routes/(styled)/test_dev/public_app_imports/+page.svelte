@@ -3,13 +3,6 @@
 	// aiChatManager
 
 	// import type { AIProviderModel, ScriptLang } from '$lib/gen/types.gen'
-	// import type { ScriptOptions } from './ContextManager.svelte'
-	// import {
-	// 	flowTools,
-	// 	prepareFlowSystemMessage,
-	// 	prepareFlowUserMessage,
-	// 	type FlowAIChatHelpers
-	// } from './flow/core'
 	// import ContextManager from './ContextManager.svelte'
 	// import HistoryManager from './HistoryManager.svelte'
 	// import { processToolCall, type DisplayMessage, type Tool, type ToolCallbacks } from './shared'
@@ -27,22 +20,16 @@
 	// import { sendUserToast } from '$lib/toast'
 	// import { dfs } from '$lib/components/flows/previousResults'
 	// import type { FlowModuleState, FlowState } from '$lib/components/flows/flowState'
-	// import type { CurrentEditor, ExtendedOpenFlow } from '$lib/components/flows/types'
+	// import type { ExtendedOpenFlow } from '$lib/components/flows/types'
 	// import { untrack } from 'svelte'
 	// import type { DBSchemas } from '$lib/stores'
 	// import { getCompletion } from '$lib/components/copilot/lib'
 	// import { getStringError } from '$lib/components/copilot/chat/utils'
 	// import {
-	// 	navigatorTools,
-	// 	prepareNavigatorSystemMessage,
-	// 	prepareNavigatorUserMessage
-	// } from '$lib/components/copilot/chat/navigator/core'
-	// import {
 	// 	prepareScriptSystemMessage,
 	// 	prepareScriptTools,
 	// 	prepareScriptUserMessage
 	// } from '$lib/components/copilot/chat/script/core'
-	// import { loadApiTools } from '$lib/components/copilot/chat/navigator/apiTools'
 	// import { langToExt } from '$lib/editorUtils'
 	// import { langToExt } from '$lib/editorLangUtils'
 
@@ -51,9 +38,6 @@
 
 	// import HistoryManager from '$lib/components/copilot/chat/HistoryManager.svelte'
 	// import ContextManager from '$lib/components/copilot/chat/ContextManager.svelte'
-	// loadApiTools
-	// import { askTools, prepareAskSystemMessage } from './ask/core'
-	// import { chatState, DEFAULT_SIZE, triggerablesByAi } from './sharedChatState.svelte'
 
 	// import FlowStatusViewerInner from '$lib/components/FlowStatusViewerInner.svelte'
 

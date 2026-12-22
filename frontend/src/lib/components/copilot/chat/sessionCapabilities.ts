@@ -51,6 +51,9 @@ export type SessionCapability =
 	/** Passes `check_role_can_run` and the jobs router's run gate: the role's `run`. A role without
 	 * it reads only, as the MCP server holds it. */
 	| 'run'
+	/** Passes `check_can_name_runnables` for some Hub scripts without the role's `code`: its Hub
+	 * setting allows some integration. A role with `code` may name any, and lacks it. */
+	| 'add_allowed_hub_scripts'
 	/** Passes `require_admin`. */
 	| 'admin'
 	/** Held by every role. A read-only session, in a protected workspace or in Use mode, lacks it

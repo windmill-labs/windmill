@@ -56,6 +56,14 @@ pub struct RunJobQuery {
     pub suspended_mode: Option<bool>,
     /// A JSON-encoded `Retry` policy for a script run; see `with_run_retry`.
     pub retry: Option<String>,
+    /// Set by the dynamic-select route only: the run lists an input's options, so an
+    /// `_ENTRYPOINT_OVERRIDE` that cannot be kept refuses it rather than calling `main`.
+    #[serde(skip)]
+    pub dynamic_select: bool,
+    /// Set by the dynamic-select route only: the script hash the caller approved, which the run
+    /// must be, not whatever is deployed by the time it is pushed.
+    #[serde(skip)]
+    pub approved_script_hash: Option<i64>,
 }
 
 impl RunJobQuery {
