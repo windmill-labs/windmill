@@ -10,6 +10,8 @@
 		data: {
 			stepTitle?: string
 			stepPath?: string
+			/** What to show for a draft stored under another path than the one it is given. */
+			stepDisplayPath?: string
 			stepKind?: string
 			stepDescription?: string
 		}
@@ -79,6 +81,7 @@
 	type Details = Awaited<ReturnType<typeof loadStepDetails>>
 	const cache = new Map<string, Details>()
 	const path = $derived(data.stepPath)
+	const displayPath = $derived(data.stepDisplayPath ?? path)
 	const kind = $derived(data.stepKind)
 	let details = $state<Details>()
 	let loading = $state(false)
@@ -126,7 +129,7 @@
 	})
 
 	const description = $derived(data.stepDescription?.trim() || details?.description)
-	const showPath = $derived(!!path && path !== data.stepTitle)
+	const showPath = $derived(!!displayPath && displayPath !== data.stepTitle)
 </script>
 
 <div
@@ -165,7 +168,7 @@
 			{#if showPath || details?.inputs}
 				<div class="flex flex-col gap-1 text-2xs leading-4 text-tertiary">
 					{#if showPath}
-						<div class="break-all">{path}</div>
+						<div class="break-all">{displayPath}</div>
 					{/if}
 					{#if details?.inputs}
 						{#if details.inputs.length}

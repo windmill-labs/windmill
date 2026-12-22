@@ -23,6 +23,6 @@ export async function loadStepDetails(
 	const { description, schema } =
 		kind === 'flow'
 			? await FlowService.getFlowByPath({ workspace, path })
-			: await ScriptService.getScriptByPath({ workspace, path })
+			: await ScriptService.getScriptByPath({ workspace, path, getDraft: true })
 	return { description: description?.trim() || undefined, ...inputNames(schema) }
 }

@@ -758,7 +758,11 @@ it covers the current branch and its descendants.
 			{:else if leafBadge || leafAction}
 				<!-- Both sit in one grid cell so they cross-fade in place rather than sitting
 				     side by side or shifting the row as one replaces the other. -->
-				<div class="shrink-0 w-[4.5rem] grid justify-items-end items-center pl-2">
+				<div
+					class="shrink-0 grid justify-items-end items-center pl-2 {uniformRows
+						? 'pr-3'
+						: 'w-[4.5rem]'}"
+				>
 					{#if action}
 						<!-- `invisible`, not `hidden`: display cannot be transitioned, while
 						     visibility both fades with opacity and keeps the button out of the tab
