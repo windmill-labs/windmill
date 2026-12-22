@@ -85,8 +85,12 @@
 	/** Open the workspace script at `path` on the user's draft of it, if any. `cb` runs once a new
 	 *  version is deployed from here. */
 	export async function openDrawer(path: string, cb?: () => void): Promise<void> {
+		await open({ path, workspace: opWs! }, cb)
+	}
+
+	async function open(at: { path: string; workspace: string }, cb?: () => void): Promise<void> {
 		const seq = ++openSeq
-		const workspace = opWs!
+		const { path, workspace } = at
 		loading = true
 		script = undefined
 		deployed = undefined
@@ -207,7 +211,7 @@
 		await UserDraftDbSyncer.quiesce(query)
 		UserDraftDbSyncer.dropPending(query)
 		UserDraft.forgetLocal('script', path, { workspace })
-		await openDrawer(path, onDeployed)
+		await open({ path, workspace }, onDeployed)
 	}
 
 	/** Deploy the draft as the flow's deploy dialog does, so what the drawer does not show (draft
@@ -259,6 +263,10 @@
 			dispatch('save', { path })
 			if (seq !== openSeq) {
 				sendUserToast(`Deployed ${path}`)
+				// Reopened on this same script meanwhile, it holds the draft that has just gone.
+				if (target?.path === path && target.workspace === workspace) {
+					await open({ path, workspace }, onDeployed)
+				}
 				return
 			}
 			target = undefined
