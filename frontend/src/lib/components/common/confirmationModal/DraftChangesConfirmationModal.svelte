@@ -201,8 +201,10 @@
 											>
 												{draft.path}
 											</span>
-											{#if draft.noDeployed && !(allowed.state === 'deploy' && isRequired(draft))}
-												<Badge small color="indigo">Never deployed</Badge>
+											{#if draft.noDeployed}
+												<Badge small color="indigo" title="Never deployed and is only a draft"
+													>Draft only</Badge
+												>
 											{/if}
 											{#if draft.stale}
 												<span
