@@ -1263,6 +1263,8 @@ fn raw_app_wrapper_html(secret: &str) -> String {
       window.parent.postMessage({ type: 'windmill:pageApi', nonce: hs }, '*', [ch.port2]);
       return ch.port1;
     }
+    // Every method reads its id off the handle, so a handle in use is never released.
+    var released = new FinalizationRegistry(function (id) { port.postMessage({ release: id }); });
     function call(target, method, args) {
       return new Promise(function (resolve, reject) {
         port = port || connect();
@@ -1284,17 +1286,18 @@ fn raw_app_wrapper_html(secret: &str) -> String {
       var h = Object.create((dir ? FileSystemDirectoryHandle : FileSystemFileHandle).prototype);
       function def(k, v) { Object.defineProperty(h, k, { value: v, configurable: true }); }
       ids.set(h, d.wmHandle);
+      released.register(h, d.wmHandle);
       def('kind', d.kind);
       def('name', d.name);
       ['queryPermission', 'requestPermission', 'isSameEntry', 'remove'].concat(
         dir ? ['getFileHandle', 'getDirectoryHandle', 'removeEntry', 'resolve'] : ['getFile', 'createWritable']
       ).forEach(function (m) {
-        def(m, function () { return call(d.wmHandle, m, Array.from(arguments)); });
+        def(m, function () { return call(ids.get(h), m, Array.from(arguments)); });
       });
       if (dir) {
         var lister = function (pick) {
           return async function* () {
-            for (var c of await call(d.wmHandle, 'values', [])) yield pick(c);
+            for (var c of await call(ids.get(h), 'values', [])) yield pick(c);
           };
         };
         var entries = lister(function (c) { return [c.name, c]; });

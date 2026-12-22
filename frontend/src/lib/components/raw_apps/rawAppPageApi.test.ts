@@ -20,12 +20,12 @@ it('gives an app only listed methods, on handles picked over its own port', asyn
 
 	const app = connect()
 	const picked = await app({ method: 'showOpenFilePicker', args: [{}] })
-	expect(picked.result).toEqual([{ wmHandle: 0, kind: 'file', name: 'a.txt' }])
-	expect((await app({ target: 0, method: 'getFile', args: [] })).result).toBe('contents')
+	expect(picked.result).toEqual([{ wmHandle: 1, kind: 'file', name: 'a.txt' }])
+	expect((await app({ target: 1, method: 'getFile', args: [] })).result).toBe('contents')
 
-	expect((await app({ target: 0, method: 'move', args: ['b'] })).error.name).toBe('TypeError')
+	expect((await app({ target: 1, method: 'move', args: ['b'] })).error.name).toBe('TypeError')
 	expect((await app({ method: 'open', args: ['/'] })).error.name).toBe('TypeError')
-	expect((await connect()({ target: 0, method: 'getFile', args: [] })).error.name).toBe('TypeError')
+	expect((await connect()({ target: 1, method: 'getFile', args: [] })).error.name).toBe('TypeError')
 	expect(move).not.toHaveBeenCalled()
 	expect(getFile).toHaveBeenCalledTimes(1)
 })

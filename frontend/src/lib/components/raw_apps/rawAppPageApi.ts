@@ -3,7 +3,8 @@
  * a sandboxed, cross-origin app: the File System Access pickers and notifications. This page
  * calls the real API. Its objects cannot be posted to another origin, so they stay here and the
  * app addresses them by id. The ids are per port, so an app reaches only what its own viewer
- * picked for it, and the browser's own permission prompts still apply.
+ * picked for it. The browser's prompts still apply, but it records their answers for this page's
+ * origin: notifications allowed in one app are allowed in every app.
  */
 const PICKERS = ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker']
 
@@ -22,31 +23,36 @@ const METHODS = {
 	notification: ['close']
 }
 
-type Request = { id: number; target?: number; method: string; args: any[] }
+type Request = { id: number; release?: number; target?: number; method: string; args: any[] }
 
 export function serveRawAppPageApi(port: MessagePort, appPath: string) {
-	const targets: { kind: keyof typeof METHODS; object: any }[] = []
+	const targets = new Map<number, { kind: keyof typeof METHODS; object: any }>()
+	let lastTarget = 0
+	function register(kind: keyof typeof METHODS, object: any): number {
+		targets.set(++lastTarget, { kind, object })
+		return lastTarget
+	}
 
 	function encode(value: any): any {
 		if (Array.isArray(value)) return value.map(encode)
 		if (value?.kind === 'file' || value?.kind === 'directory') {
-			const wmHandle = targets.push({ kind: value.kind, object: value }) - 1
-			return { wmHandle, kind: value.kind, name: value.name }
+			return { wmHandle: register(value.kind, value), kind: value.kind, name: value.name }
 		}
 		if (typeof value?.getWriter === 'function') {
-			return { wmStream: targets.push({ kind: 'stream', object: value }) - 1 }
+			return { wmStream: register('stream', value) }
 		}
 		return value
 	}
 	const decode = (value: any) =>
-		typeof value?.wmHandle === 'number' ? targets[value.wmHandle]?.object : value
+		typeof value?.wmHandle === 'number' ? targets.get(value.wmHandle)?.object : value
 
-	/** The browser shows this page's origin as the sender, so the app's path is added. No icon or
+	/** The browser shows this page's origin as the sender, so the app's path comes first,
+	 * where a long body cannot push it out of view. No icon or
 	 * image: this page would fetch the URL with the viewer's cookies, which the app cannot. */
 	function notify(key: number, title: string, options: NotificationOptions = {}) {
 		const { body, tag, lang, dir, silent, requireInteraction } = options
 		const notification = new Notification(title, {
-			body: body ? `${body}\n${appPath}` : appPath,
+			body: body ? `${appPath}\n${body}` : appPath,
 			tag: tag ? `${appPath}:${tag}` : undefined,
 			lang,
 			dir,
@@ -59,7 +65,7 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string) {
 				port.postMessage({ notification: key, event })
 			})
 		}
-		return targets.push({ kind: 'notification', object: notification }) - 1
+		return register('notification', notification)
 	}
 
 	async function run({ target, method, args }: Request): Promise<any> {
@@ -71,7 +77,7 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string) {
 			if (options.startIn !== undefined) options.startIn = decode(options.startIn)
 			return (window as any)[method](options)
 		}
-		const { kind, object } = targets[target] ?? {}
+		const { kind, object } = targets.get(target) ?? {}
 		if (!kind || !METHODS[kind].includes(method)) throw new TypeError(`Unknown method ${method}`)
 		if (method === 'values') {
 			const children: any[] = []
@@ -82,7 +88,11 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string) {
 	}
 
 	port.onmessage = async (event: MessageEvent<Request>) => {
-		const { id } = event.data
+		const { id, release } = event.data
+		if (release !== undefined) {
+			targets.delete(release)
+			return
+		}
 		try {
 			port.postMessage({ id, result: encode(await run(event.data)) })
 		} catch (e: any) {
