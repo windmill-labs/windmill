@@ -561,6 +561,30 @@ describe('global AI tools', () => {
 		expect(ScriptService.getScriptByPath).not.toHaveBeenCalled()
 	})
 
+	it('keeps diagnostics in the expandable check row and names the step in its label', async () => {
+		const path = 'f/test/flow'
+		const value = { type: 'rawscript', language: 'bun', content: 'const x: string = 1' }
+		seedBackendDraft('flow', path, { value: { modules: [{ id: 'total', value }] } })
+		vi.mocked(lintTypescriptCode).mockResolvedValueOnce({
+			status: 'done',
+			result: {
+				errorCount: 1,
+				warningCount: 0,
+				errors: [{ startLineNumber: 1, startColumn: 7, message: 'Expected a string' }],
+				warnings: []
+			},
+			uncheckedImports: [],
+			untypedPackages: [],
+			incompletePackages: []
+		})
+		await callGlobalTool('get_lint_errors', { type: 'flow', path, module_id: 'total' })
+		expect(toolCallbacks.setToolStatus).toHaveBeenLastCalledWith('test-get_lint_errors', {
+			content: 'Checked step total in f/test/flow',
+			showDetails: true,
+			result: 'Error on line 1, column 7\nExpected a string'
+		})
+	})
+
 	it('discards clean diagnostics when the draft changes during lint', async () => {
 		const path = 'f/test/script'
 		seedBackendDraft('script', path, { language: 'bun', content: 'const x = 1' })
@@ -576,6 +600,10 @@ describe('global AI tools', () => {
 		})
 		const result = await callGlobalTool('get_lint_errors', { type: 'script', path })
 		expect(result).toContain('code changed')
+		expect(toolCallbacks.setToolStatus).toHaveBeenLastCalledWith(
+			'test-get_lint_errors',
+			expect.objectContaining({ content: `Couldn’t finish checking code in ${path}` })
+		)
 	})
 
 	it('defaults the datatable instruction subject to the TypeScript SQL SDK', async () => {

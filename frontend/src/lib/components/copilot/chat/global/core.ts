@@ -4554,12 +4554,20 @@ export const globalTools: SessionTool<{}>[] = [
 		),
 		planModeSafe: true,
 		lookup: true,
+		queuedLabel: 'Check code',
+		streamingLabel: 'Preparing to check code…',
 		fn: async (ctx) => {
 			const parsed = getLintErrorsSchema.parse(ctx.args)
 			const { toolId, toolCallbacks } = ctx
-			toolCallbacks.setToolStatus(toolId, { content: `Checking "${parsed.path}"...` })
+			const subject =
+				parsed.type === 'flow' && parsed.module_id
+					? `step ${parsed.module_id} in ${parsed.path}`
+					: `code in ${parsed.path}`
+			toolCallbacks.setToolStatus(toolId, { content: `Checking ${subject}…` })
+			const showCheck = (content: string, result: string) =>
+				toolCallbacks.setToolStatus(toolId, { content, result, showDetails: true })
 			const incomplete = (reason: string) => {
-				toolCallbacks.setToolStatus(toolId, { content: 'Lint incomplete', error: reason })
+				showCheck(`Couldn’t finish checking ${subject}`, reason)
 				return `The check did not complete: ${reason}. This is not a clean result.`
 			}
 			const read = () =>
@@ -4569,7 +4577,10 @@ export const globalTools: SessionTool<{}>[] = [
 				})
 			const target = await read()
 			if (!isTsLintLanguage(target.language)) {
-				toolCallbacks.setToolStatus(toolId, { content: `No lint for ${target.language}` })
+				showCheck(
+					`Couldn’t check ${subject}`,
+					`Code checks aren’t available for ${target.language}. Try a test run instead.`
+				)
 				return `Linting is not available for ${target.language}: only bun, bunnative and nativets code can be checked. Test-run it instead.`
 			}
 			const { lintTypescriptCode } = await import('./headlessTsLint')
@@ -4592,16 +4603,19 @@ export const globalTools: SessionTool<{}>[] = [
 				(incompletePackages.length
 					? `\n\nSome type declarations of ${incompletePackages.join(', ')} did not download, so what it exports may not be type-checked. Lint again to retry the download.`
 					: '')
-			toolCallbacks.setToolStatus(toolId, {
-				content:
-					result.errorCount > 0
-						? `Found ${result.errorCount} error(s)`
-						: result.warningCount > 0
-							? `Found ${result.warningCount} warning(s)`
-							: untypedPackages.length || incompletePackages.length
-								? `No issues found, types missing for ${[...untypedPackages, ...incompletePackages].join(', ')}`
-								: 'No issues found'
-			})
+			const details = [
+				...result.errors.map(
+					(e) => `Error on line ${e.startLineNumber}, column ${e.startColumn}\n${e.message}`
+				),
+				...result.warnings.map(
+					(w) => `Warning on line ${w.startLineNumber}, column ${w.startColumn}\n${w.message}`
+				)
+			]
+			if (note) details.push(note.trim())
+			showCheck(
+				note ? `Partially checked ${subject}` : `Checked ${subject}`,
+				details.join('\n\n') || 'No errors or warnings.'
+			)
 			return formatScriptLintResult(result) + note
 		}
 	},
