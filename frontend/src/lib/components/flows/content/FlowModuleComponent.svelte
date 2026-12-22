@@ -281,7 +281,8 @@
 	const referencedScriptSettings = useWorkspaceScriptSettings(
 		() => (flowModule.value.type === 'script' ? flowModule.value.path : undefined),
 		() => (flowModule.value.type === 'script' ? flowModule.value.hash : undefined),
-		() => opWs
+		() => opWs,
+		() => usesDraft
 	)
 	// Not for hub scripts, hash-pinned steps, embeddings that disable script editing, or roles
 	// without code (why: FlowCardHeader's edit item). The drawer must also be mounted: local-dev
@@ -290,6 +291,7 @@
 		flowModule.value.type === 'script' &&
 			!flowModule.value.path?.startsWith('hub/') &&
 			flowModule.value.hash == undefined &&
+			!referencedScriptSettings.draftOnly &&
 			customUi?.scriptEdit != false &&
 			$roleCaps.code &&
 			$workspaceScriptSettingsDrawer != undefined
@@ -318,9 +320,11 @@
 				? 'Hub scripts cannot be edited from here.'
 				: flowModule.value.hash != undefined
 					? 'Steps pinned to a specific version cannot be edited from here.'
-					: !$roleCaps.code
-						? 'Your role cannot edit scripts.'
-						: 'Editing script settings is not available in this editor.'
+					: referencedScriptSettings.draftOnly
+						? 'This script is not deployed yet. Set them in its draft.'
+						: !$roleCaps.code
+							? 'Your role cannot edit scripts.'
+							: 'Editing script settings is not available in this editor.'
 	)
 	// Non-positive concurrent_limit / cache_ttl are treated as unset by the runtime (legacy rows).
 	let referencedConcurrentLimit = $derived(

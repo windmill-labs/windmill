@@ -1,5 +1,5 @@
 import { DEFAULT_AGENT_MEMORY } from './agentFormFields'
-import { draftableScriptPath } from './linkedDrafts.svelte'
+import { draftableScriptPath, ownScriptDraft } from './linkedDrafts.svelte'
 import type { Schema } from '$lib/common'
 import {
 	ScriptService,
@@ -299,10 +299,15 @@ export async function fork(
 		throw new Error('Can only fork a script module')
 	}
 	const { path, hash, input_transforms, is_trigger, tag_override } = flowModule.value
+	const ws = workspace ?? get(workspaceStore)!
+	// The code the step shows and its test runs use: the user's draft, when there is one.
+	const draftPath = draftableScriptPath(flowModule)
+	const draft = draftPath ? await ownScriptDraft(draftPath, ws) : undefined
 	const { content, language } =
-		hash && !path.startsWith('hub/')
-			? await ScriptService.getScriptByHash({ workspace: workspace ?? get(workspaceStore)!, hash })
-			: await getScriptByPath(path, workspace)
+		draft ??
+		(hash && !path.startsWith('hub/')
+			? await ScriptService.getScriptByHash({ workspace: ws, hash })
+			: await getScriptByPath(path, workspace))
 	const forked: FlowModule & { value: RawScript } = {
 		...flowModule,
 		value: {

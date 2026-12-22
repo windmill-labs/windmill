@@ -79,11 +79,19 @@
 	const hubVersionId = $derived(isHub ? scriptPath?.split('/')[1] : undefined)
 
 	let latestHash: string | undefined = $state(undefined)
+	/** The script is only the user's draft: there is no version to edit in place, or to lock to. */
+	let draftOnly = $state(false)
 	$effect(() => {
 		const path = scriptPath
-		if (!opWs || !path || isHub) return
+		const workspace = opWs
+		// Deploying or discarding the draft changes the answer.
+		usesDraft
+		if (!workspace || !path || isHub) return
 		untrack(async () => {
-			latestHash = (await ScriptService.getScriptByPath({ workspace: opWs, path })).hash
+			const script = await ScriptService.getScriptByPath({ workspace, path, getDraft: true })
+			if (path !== scriptPath || workspace !== opWs) return
+			draftOnly = script.no_deployed === true
+			latestHash = draftOnly ? undefined : script.hash
 		})
 	})
 
@@ -104,8 +112,13 @@
 			items.push({
 				displayName: "Edit the script's code",
 				icon: Pen,
-				disabled: pinnedHash != undefined,
-				tooltip: pinnedHash != undefined ? 'Unlock the hash to edit' : undefined,
+				disabled: pinnedHash != undefined || draftOnly,
+				tooltip:
+					pinnedHash != undefined
+						? 'Unlock the hash to edit'
+						: draftOnly
+							? 'Not deployed yet: open the draft from its badge'
+							: undefined,
 				action: async () => {
 					if (flowModuleValue?.type !== 'script') return
 					const hash =
@@ -131,8 +144,10 @@
 				items.push({
 					displayName: 'Runtime settings',
 					icon: Settings,
-					disabled: pinnedHash != undefined,
-					tooltip: 'Concurrency, cache, timeout, …',
+					disabled: pinnedHash != undefined || draftOnly,
+					tooltip: draftOnly
+						? 'Not deployed yet: set them in the draft'
+						: 'Concurrency, cache, timeout, …',
 					action: () => {
 						if (flowModuleValue?.type !== 'script') return
 						$workspaceScriptSettingsDrawer?.openDrawer(
