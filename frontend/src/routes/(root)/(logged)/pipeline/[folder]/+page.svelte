@@ -2697,7 +2697,8 @@
 						info.set(path, {
 							schedule: s.schedule,
 							timezone: s.timezone,
-							cron_version: s.cron_version ?? undefined,
+							// The backend runs a schedule without a version as v1.
+							cron_version: s.cron_version ?? 'v1',
 							summary: s.summary || undefined
 						})
 					} catch {

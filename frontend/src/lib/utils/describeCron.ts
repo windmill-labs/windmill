@@ -70,8 +70,9 @@ function listDays(ds: number[]): string {
  * Windmill crons have six fields, seconds first; a five-field entry is padded
  * at the end the way the schedule editor saves it (`formatCron`).
  *
- * `cronVersion` decides which day a weekday number is. Undefined is v1, as the
- * backend parses a schedule without one.
+ * `cronVersion` decides which day a weekday number is. Undefined reads as v2: a
+ * pipeline recording can lack the version, while a stored schedule without one is
+ * v1 and its caller must say so.
  */
 export function describeCron(cron: string, cronVersion: string | undefined): string | undefined {
 	const fields = formatCron(cron.trim()).split(/\s+/)
@@ -104,7 +105,7 @@ export function describeCron(cron: string, cronVersion: string | undefined): str
 
 	if (!isNum(hour) || !isNum(min)) return undefined
 	if (dom === '*') {
-		const ds = days(dow, (cronVersion ?? 'v1') === 'v1')
+		const ds = days(dow, cronVersion === 'v1')
 		return ds ? `Every ${listDays(ds)} at ${time(hour, min)}` : undefined
 	}
 	if (isNum(dom) && (dow === '*' || dow === '?')) {

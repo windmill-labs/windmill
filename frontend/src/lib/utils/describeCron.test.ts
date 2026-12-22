@@ -39,8 +39,8 @@ describe('describeCron', () => {
 	])('reads weekday %s by cron version', (dow, v1, v2) => {
 		const cron = `0 0 9 * * ${dow}`
 		expect(describeCron(cron, 'v1')).toBe(v1 && `${v1} at 9:00`)
-		expect(describeCron(cron, undefined)).toBe(v1 && `${v1} at 9:00`)
 		expect(describeCron(cron, 'v2')).toBe(`${v2} at 9:00`)
+		expect(describeCron(cron, undefined)).toBe(`${v2} at 9:00`)
 	})
 })
 
