@@ -909,5 +909,9 @@
 			tokens will be revoked immediately. They will be unable to log in until re-enabled. Their
 			workspace memberships and content will be preserved.</span
 		>
+		<span
+			>Schedules, triggers and other background runs that run as this user will stop. Each schedule
+			is turned off at its next run and must be turned back on after the user is re-enabled.</span
+		>
 	</div>
 </ConfirmationModal>
