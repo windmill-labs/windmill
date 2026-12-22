@@ -7,7 +7,6 @@
 	import { Bot, ExternalLink, Terminal } from 'lucide-svelte'
 	import { shell } from 'svelte-highlight/languages'
 	import { apiBaseUrl } from '$lib/apiBaseUrl.svelte'
-	import { base } from '$app/paths'
 
 	type ConnectTab = 'cli' | 'mcp'
 
@@ -131,10 +130,6 @@ wmill sync pull`)
 												onTokenCreated={noop}
 											/>
 										{/key}
-										<p class="text-2xs font-normal text-hint">
-											To give an AI client only a chosen set of scripts and flows, create an
-											<a href="{base}/mcp" class="text-accent hover:underline">MCP server</a> instead.
-										</p>
 									</div>
 								</TabContent>
 							</div>

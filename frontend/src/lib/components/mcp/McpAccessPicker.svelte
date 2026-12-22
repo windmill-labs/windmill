@@ -52,6 +52,8 @@
 		served?: McpWorkspaceAccess[]
 		/** The highest level offered; scripts and flows as tools stay offered under it. */
 		max?: ToolsetLevel
+		/** Leaves out scripts and flows as tools, which MCP servers cover. */
+		levelsOnly?: boolean
 	}
 
 	let {
@@ -63,16 +65,19 @@
 		afterAccess,
 		showTools = false,
 		max,
+		levelsOnly = false,
 		served
 	}: Props = $props()
 
 	const LEVELS = $derived(
 		[
-			{ value: 'full', label: 'Everything your role allows' },
+			{ value: 'full', label: 'Build and run' },
 			{ value: 'read_run', label: 'Read and run' },
 			{ value: 'read', label: 'Read only' },
 			{ value: 'selected', label: 'Scripts and flows as tools' }
-		].filter((l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max])
+		].filter((l) =>
+			l.value === 'selected' ? !levelsOnly : !max || RANK[l.value as ToolsetLevel] <= RANK[max]
+		)
 	)
 
 	const initialAccess = mcpAccessOf(initialScopes)

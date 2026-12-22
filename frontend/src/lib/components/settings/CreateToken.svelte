@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { onMount, untrack } from 'svelte'
 	import { resource } from 'runed'
 	import {
@@ -245,15 +246,6 @@
 		mcpLabelAutofilled = false
 	}
 
-	// Selected scripts and flows are listed per workspace, so a selection keeps one of them.
-	function setMcpAccess(access: McpAccess) {
-		mcpAccess = access
-		if (access === 'selected') {
-			mcpAllWorkspaces = false
-			mcpWorkspaces = mcpWorkspaces.slice(0, 1)
-		}
-	}
-
 	async function setMcpSuperAdmin(on: boolean) {
 		mcpSuperAdmin = on
 		if (on) {
@@ -408,9 +400,7 @@
 	const mcpServed = $derived(servedOn(mcpCovered, mcpAllWorkspaces, mcpAccess))
 	// Left out of a token reaching several workspaces, as on the consent page.
 	const mcpLeftOut = $derived(
-		mcpAccess === 'selected'
-			? []
-			: mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
+		mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
 	)
 	// The home page's tab also offers the workspace's own URL where `/api/mcp` is the main one.
 	const workspaceUrlOffered = $derived(!!homeWorkspace && !mcpAsTools)
@@ -456,7 +446,8 @@
 		<McpAccessPicker
 			workspaceId={scopeWorkspaceId}
 			bind:scopes={mcpScopes}
-			bind:access={() => mcpAccess, setMcpAccess}
+			bind:access={mcpAccess}
+			levelsOnly
 			showTools
 			served={mcpServed}
 		>
@@ -567,39 +558,30 @@
 
 {#snippet mcpWorkspacePicker()}
 	<div class="flex flex-col gap-1">
-		{#if mcpAccess === 'selected'}
-			<span class="block text-emphasis text-xs font-semibold">Workspace</span>
-			<Select
-				bind:value={() => mcpWorkspaces[0], (v) => (mcpWorkspaces = v ? [v] : [])}
+		<span class="block text-emphasis text-xs font-semibold">Workspaces</span>
+		<Toggle
+			bind:checked={mcpAllWorkspaces}
+			options={{
+				right: mcpSuperAdmin
+					? 'All workspaces, including ones created later'
+					: 'All my workspaces, including ones I join later'
+			}}
+			size="xs"
+		/>
+		{#if !mcpAllWorkspaces}
+			<MultiSelect
+				bind:value={mcpWorkspaces}
 				items={mcpWorkspaceItems}
-				placeholder="Pick a workspace"
+				placeholder="Pick workspaces"
+				reorderable={false}
 			/>
-		{:else}
-			<span class="block text-emphasis text-xs font-semibold">Workspaces</span>
-			<Toggle
-				bind:checked={mcpAllWorkspaces}
-				options={{
-					right: mcpSuperAdmin
-						? 'All workspaces, including ones created later'
-						: 'All my workspaces, including ones I join later'
-				}}
-				size="xs"
-			/>
-			{#if !mcpAllWorkspaces}
-				<MultiSelect
-					bind:value={mcpWorkspaces}
-					items={mcpWorkspaceItems}
-					placeholder="Pick workspaces"
-					reorderable={false}
-				/>
-			{/if}
-			{#if mcpAllWorkspaces || mcpWorkspaces.length > 1}
-				<p class="text-xs text-tertiary">
-					Tools take a <code>workspace_id</code> argument naming the workspace they act in.
-				</p>
-			{/if}
 		{/if}
-		{#if $superadmin && !mcpSuperAdmin && (mcpAccess === 'selected' || !mcpAllWorkspaces)}
+		{#if mcpAllWorkspaces || mcpWorkspaces.length > 1}
+			<p class="text-xs text-tertiary">
+				Tools take a <code>workspace_id</code> argument naming the workspace they act in.
+			</p>
+		{/if}
+		{#if $superadmin && !mcpSuperAdmin && !mcpAllWorkspaces}
 			<p class="text-xs text-tertiary">
 				Showing workspaces you are a member of. Superadmin rights, under Access, opens the rest.
 			</p>
@@ -672,6 +654,11 @@
 						{@render mcpTokenForm()}
 					</Section>
 				{/if}
+
+				<p class="text-2xs text-secondary">
+					To give an AI client only a chosen set of scripts and flows, use an
+					<a href="{base}/mcp" class="text-accent hover:underline">MCP server</a> instead.
+				</p>
 
 				{#if !mcpOnly}
 					<div class="flex justify-end">
