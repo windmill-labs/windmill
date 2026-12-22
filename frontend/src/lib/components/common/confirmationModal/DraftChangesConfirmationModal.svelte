@@ -211,9 +211,7 @@
 											{/if}
 										</div>
 										{#if draft.noDeployed && !selected}
-											<!-- The section's promise — the flow falls back to the deployed one — does not
-												     hold for one that has never been deployed. There is nothing to fall back to,
-												     so the flow would land naming a path that does not resolve. -->
+											<!-- Reached only when the user cannot deploy it from here. -->
 											<span class="text-2xs text-red-500 whitespace-normal">
 												Never deployed, so the flow will not run until this {kind} is deployed.
 											</span>
@@ -226,7 +224,12 @@
 								     draft", so left-aligned content would float in the slack instead of lining up
 								     with the trigger rows above it. -->
 							<td class="text-right py-1 pr-2">
-								{#if allowed.state === 'deploy'}
+								{#if allowed.state === 'deploy' && draft.noDeployed}
+									<!-- No choice: the flow would name a path that does not resolve. -->
+									<Badge color="blue" title="The flow cannot run until this {kind} is deployed">
+										Required
+									</Badge>
+								{:else if allowed.state === 'deploy'}
 									<div class="flex justify-end">
 										<ToggleButtonGroup
 											class="w-fit h-fit"
@@ -242,7 +245,7 @@
 													class="justify-center"
 												/>
 												<ToggleButton
-													label={draft.noDeployed ? 'Deploy' : 'Update'}
+													label="Update"
 													value={'deploy'}
 													{item}
 													small
