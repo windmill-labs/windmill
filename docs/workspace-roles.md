@@ -148,7 +148,8 @@ workspace-only roles too. A lapsed license freezes it where it freezes capabilit
 instance's role definitions and on workspace-only roles, while a workspace's override of an
 instance role stays editable. The setting is one of `follow_role`, `read_run`, `read_only`, `runnables` (listed
 scripts and flows as tools, nothing else) or `off`.
-`runnables` is refused on an instance role, since the paths are a workspace's. The setting
+`runnables` is refused on an instance role, since the paths are a workspace's. The role editor lists it
+only where it is stored: a defined MCP server shared with the members, over `off`, gives the same. The setting
 is a maximum for every MCP connection of the role's members but those to a defined MCP server, whatever the token and whenever it was
 made, and never widens one; the in-app chat does not read it. Layers fall through as capabilities
 do, so `follow_role` is stored by a workspace lifting the instance's limit. It is not a capability:
