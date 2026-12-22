@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH copied AS (\n             INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)\n             SELECT $2, path, value, description, resource_type, extra_perms, edited_at, created_by, labels\n             FROM resource\n             WHERE workspace_id = $1\n         )\n         SELECT r.path, v.version, v.created_by, v.created_at\n         FROM resource r\n         CROSS JOIN LATERAL (\n             SELECT version, value, created_by, created_at\n             FROM resource_version\n             WHERE workspace_id = $1 AND path = r.path\n             ORDER BY version DESC\n             LIMIT 1\n         ) v\n         WHERE r.workspace_id = $1 AND v.value IS NOT DISTINCT FROM r.value",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "created_by",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 3,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "c0f259946147e10e29f735849253af67c50fc6e7f7351b07862b2384c9e7a1e2"
+}

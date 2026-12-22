@@ -8996,8 +8996,9 @@ async fn clone_resources(
     source_workspace_id: &str,
     target_workspace_id: &str,
 ) -> Result<()> {
-    // One statement, so that the versions read are those of the values copied: a parent edit
-    // committed between two would name its author on a value someone else wrote, and that author
+    // Returns each path's newest version when it describes the value copied. Read by the same
+    // statement, since the parent can be edited meanwhile, and compared, since a write under the
+    // `state` or `cache` type records no version. A wrong author here is a security matter: it
     // decides whether an MCP server may be sent a secret.
     let newest_versions = sqlx::query!(
         "WITH copied AS (
@@ -9009,13 +9010,13 @@ async fn clone_resources(
          SELECT r.path, v.version, v.created_by, v.created_at
          FROM resource r
          CROSS JOIN LATERAL (
-             SELECT version, created_by, created_at
+             SELECT version, value, created_by, created_at
              FROM resource_version
              WHERE workspace_id = $1 AND path = r.path
              ORDER BY version DESC
              LIMIT 1
          ) v
-         WHERE r.workspace_id = $1",
+         WHERE r.workspace_id = $1 AND v.value IS NOT DISTINCT FROM r.value",
         source_workspace_id,
         target_workspace_id,
     )
