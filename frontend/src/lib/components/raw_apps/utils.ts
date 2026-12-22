@@ -329,8 +329,8 @@ export const RAW_APP_SANDBOX_FLAGS =
 
 /** `allow` attribute of a full-code app's frame: features the browser denies a cross-origin
  * frame unless named here. The browser records a viewer's grant for this page's origin, so
- * a location or device allowed in one app is allowed in every app framed with this. No camera
- * or microphone: `getUserMedia` refuses an opaque origin whatever this says. */
+ * a location or device allowed in one app is allowed in every app framed with this. The
+ * camera and microphone are not here because this cannot give them: see `rawAppMedia.ts`. */
 export const RAW_APP_ALLOW =
 	'clipboard-read; clipboard-write; fullscreen; serial; usb; hid; screen-wake-lock; geolocation'
 

@@ -1240,15 +1240,20 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     window.Worker = Shim;
   })();
 
-  // The File System Access pickers and notifications are refused in a cross-origin frame, so
-  // the parent calls them and keeps the resulting objects, which cannot be posted to another
+  // The File System Access pickers, notifications, camera and microphone are refused in this
+  // frame, so the parent calls them and keeps the resulting objects, which cannot be posted to another
   // origin; the ones the app gets relay each call (rawAppPageApi.ts). A browser without an
   // API stays without, so that apps feature-detecting it use their fallback.
   if (window.origin === 'null') (function () {
-    var port, seq = 0, calls = new Map(), ids = new WeakMap(), notifications = new Map();
+    var port, seq = 0, calls = new Map(), ids = new WeakMap(), notifications = new Map(), media = new Map();
     function connect() {
       var ch = new MessageChannel();
       ch.port1.onmessage = function (e) {
+        if (e.data.media) {
+          var end = media.get(e.data.media);
+          if (end) end(e.data.mid);
+          return;
+        }
         if (e.data.event) {
           var n = notifications.get(e.data.notification);
           if (e.data.event === 'close') notifications.delete(e.data.notification);
@@ -1334,6 +1339,78 @@ fn raw_app_wrapper_html(secret: &str) -> String {
         return call(undefined, m, [o]);
       };
     });
+
+    // Camera and microphone. The parent captures and sends the tracks over a peer connection
+    // (rawAppMedia.ts); each one the app gets answers for the captured track, which stops
+    // once every clone of it has.
+    var devices = navigator.mediaDevices;
+    if (devices && typeof window.RTCPeerConnection === 'function') {
+      devices.enumerateDevices = function () { return call(undefined, 'enumerateDevices', []); };
+      devices.getUserMedia = function (constraints) {
+        return call(undefined, 'getUserMedia', [constraints]).then(receive);
+      };
+    }
+    function receive(d) {
+      var pc = new RTCPeerConnection(), sources = {}, live = 0;
+      function until(event, done) {
+        return new Promise(function (resolve, reject) {
+          function check() { var r = done(); if (r === true) resolve(); else if (r === false) reject(new Error('refused')); }
+          pc.addEventListener(event, check);
+          check();
+          setTimeout(function () { if (event === 'icegatheringstatechange') resolve(); else reject(new Error('timed out')); }, event === 'icegatheringstatechange' ? 3000 : 10000);
+        });
+      }
+      function wrapTrack(track, info) {
+        var source = sources[info.mid] = sources[info.mid] || { mid: info.mid, info: info, tracks: new Set() };
+        source.tracks.add(track);
+        live++;
+        var stopNative = MediaStreamTrack.prototype.stop, cloneNative = MediaStreamTrack.prototype.clone;
+        function def(k, v) { Object.defineProperty(track, k, { value: v, configurable: true }); }
+        def('label', info.label);
+        def('getSettings', function () { return Object.assign({}, source.info.settings); });
+        def('getCapabilities', function () { return Object.assign({}, source.info.capabilities); });
+        def('getConstraints', function () { return Object.assign({}, source.info.constraints); });
+        def('applyConstraints', function (c) {
+          return call(d.wmMedia, 'applyConstraints', [info.mid, c || {}]).then(function (r) { Object.assign(source.info, r); });
+        });
+        def('clone', function () {
+          var c = cloneNative.call(track);
+          if (source.tracks.has(track)) wrapTrack(c, info);
+          return c;
+        });
+        def('stop', function () {
+          stopNative.call(track);
+          if (!source.tracks.delete(track)) return;
+          if (!source.tracks.size) call(d.wmMedia, 'stopTrack', [info.mid]).catch(function () {});
+          if (!--live) { pc.close(); media.delete(d.wmMedia); call(d.wmMedia, 'close', []).catch(function () {}); }
+        });
+        return track;
+      }
+      // The capture itself ended: unplugged, or the viewer withdrew the permission.
+      media.set(d.wmMedia, function (mid) {
+        Array.from(sources[mid] ? sources[mid].tracks : []).forEach(function (t) { t.stop(); t.dispatchEvent(new Event('ended')); });
+      });
+      return pc.setRemoteDescription(d.offer).then(function () { return pc.setLocalDescription(); }).then(function () {
+        return until('icegatheringstatechange', function () { return pc.iceGatheringState === 'complete' || undefined; });
+      }).then(function () {
+        return call(d.wmMedia, 'connect', [pc.localDescription.toJSON()]);
+      }).then(function () {
+        return until('connectionstatechange', function () {
+          return pc.connectionState === 'connected' ? true : pc.connectionState === 'failed' ? false : undefined;
+        });
+      }).then(function () {
+        var stream = new MediaStream(pc.getTransceivers().map(function (t) {
+          return wrapTrack(t.receiver.track, d.tracks.find(function (i) { return i.mid === t.mid; }));
+        }));
+        stream.clone = function () { return new MediaStream(stream.getTracks().map(function (t) { return t.clone(); })); };
+        return stream;
+      }).catch(function (e) {
+        pc.close();
+        media.delete(d.wmMedia);
+        call(d.wmMedia, 'close', []).catch(function () {});
+        throw new DOMException('Windmill could not pass the camera or microphone to this sandboxed app: the local WebRTC connection ' + e.message, 'NotReadableError');
+      });
+    }
 
     if (typeof window.Notification !== 'function') return;
     // `permission` is read synchronously, so the handshake below brings its first value.
