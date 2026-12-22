@@ -2,7 +2,8 @@
 	import { Button } from '$lib/components/common'
 	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
 	import { ChevronLeft, ChevronRight, X } from 'lucide-svelte'
-	import { onMount, untrack } from 'svelte'
+	import type { OpenFlow } from '$lib/gen'
+	import { onMount, untrack, type Snippet } from 'svelte'
 	import { autoUpdate } from 'svelte-floating-ui/dom'
 	import { loadStepDetails } from './stepDetails'
 
@@ -18,9 +19,10 @@
 		onToggle: () => void
 		workspace: string
 		hubCode?: boolean
+		flowGraph?: Snippet<[flow: OpenFlow]>
 	}
 
-	let { data, row, picker, onToggle, workspace, hubCode }: Props = $props()
+	let { data, row, picker, onToggle, workspace, hubCode, flowGraph }: Props = $props()
 	const preference = useLocalStorageValue('flowStep:showDetails', true, 'boolean')
 	let panel: HTMLDivElement
 	let content = $state<HTMLDivElement>()
@@ -126,6 +128,7 @@
 	})
 
 	const description = $derived(data.stepDescription?.trim() || details?.description)
+	const graph = $derived(flowGraph && details?.flow)
 	const showPath = $derived(!!path && path !== data.stepTitle)
 </script>
 
@@ -153,7 +156,9 @@
 		<div
 			bind:this={content}
 			data-step-details
-			class="flex max-h-[min(22rem,calc(100dvh-1rem))] flex-col gap-2 overflow-auto overscroll-contain p-3 text-xs leading-5 text-secondary break-words"
+			class="flex {graph
+				? 'max-h-[min(12rem,calc(50dvh-1rem))]'
+				: 'max-h-[min(22rem,calc(100dvh-1rem))]'} flex-col gap-2 overflow-auto overscroll-contain p-3 text-xs leading-5 text-secondary break-words"
 			role="status"
 			aria-atomic="true"
 			aria-keyshortcuts="PageDown PageUp"
@@ -187,5 +192,12 @@
 				>
 			{/if}
 		</div>
+		{#if graph}
+			{#key graph}
+				<div class="h-[min(20rem,50dvh)] border-t border-border-light" data-step-graph>
+					{@render flowGraph?.(graph)}
+				</div>
+			{/key}
+		{/if}
 	{/if}
 </div>

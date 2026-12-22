@@ -10,6 +10,7 @@
 		onMount,
 		tick,
 		untrack,
+		type ComponentProps,
 		type Snippet
 	} from 'svelte'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
@@ -61,7 +62,8 @@
 		kind?: 'script' | 'trigger' | 'preprocessor' | 'failure'
 		toolMode?: boolean
 		appMode?: boolean
-		hubFlowPreview?: Snippet<[id: number, summary: string, back: () => void]>
+		/** Draws a flow in the details panel. Passed in because the graph itself imports this picker. */
+		flowGraph?: ComponentProps<typeof StepPreview>['flowGraph']
 		/** Picking a tool for an agent that is itself a tool, which cannot run agent or decision
 		 *  tools: the server drops them from its roster. */
 		nestedAgent?: boolean
@@ -76,7 +78,7 @@
 		kind = 'script',
 		toolMode = false,
 		appMode = false,
-		hubFlowPreview,
+		flowGraph,
 		nestedAgent = false,
 		small: smallProp = undefined
 	}: Props = $props()
@@ -101,7 +103,6 @@
 		name: PageName
 		tab?: StepSource
 		app?: string
-		hubFlow?: { id: number; summary: string }
 		workspaceFilter?: 'all' | 'script' | 'flow' | 'agent' | 'trigger'
 	}
 	type Previous = {
@@ -137,9 +138,7 @@
 		browseSteps && !!flowEditorContext && !flowEditorContext.flowStore.val.value.failure_module
 	)
 	const showFlows = $derived(!toolMode && customUi?.flowNode !== false)
-	const showHubFlows = $derived(
-		appMode && hubEnabled && $roleCaps.code && showFlows && !!hubFlowPreview
-	)
+	const showHubFlows = $derived(appMode && hubEnabled && $roleCaps.code && showFlows)
 	const showAgents = $derived(!toolMode && customUi?.aiAgent !== false && selectedKind === 'script')
 	const workspaceFilter = $derived.by(() => {
 		if (selectedKind !== 'script') return selectedKind
@@ -221,6 +220,7 @@
 	$effect(() => {
 		if (includeHubFlows && hubFlows.status === 'idle') hubFlows.refresh()
 	})
+	const hubFlowLimit = 2
 	const matchingFlows = $derived(
 		(hubFlows.value ?? []).filter(
 			({ summary, apps }) =>
@@ -360,7 +360,6 @@
 		if (!last) return
 		open(last.page, last.query, false)
 		restore = last
-		if (!input) tick().then(() => input?.focus())
 	}
 
 	function openIntegration(app: string) {
@@ -734,35 +733,39 @@
 		<div class="p-2 text-xs text-secondary" role="status"
 			>Couldn’t load Hub flows. Refresh to try again.</div
 		>
-	{:else if !browsingHubFlows && matchingFlows.length > 1}
-		{#if !atRoot || !entries.some((entry) => 'page' in entry && entry.page === 'hubflows')}
-			<StepPickerRow
-				label="Hub flows"
-				value="hub/flows"
-				hint="{matchingFlows.length} matches"
-				page
-				secondary
-				selected={selected === 'hub/flows'}
-				onSelect={() => open({ name: 'hubflows', app: page.app }, funcDesc)}
-			>
-				{#snippet leading()}<RunnableIcon kind="flow" />{/snippet}
-			</StepPickerRow>
-		{/if}
 	{:else if matchingFlows.length}
-		{#each matchingFlows as { flow_id, summary } (flow_id)}
+		{#if !browsingHubFlows}
+			<div class="h-6 shrink-0 px-3 flex items-center justify-between">
+				<h3 class="text-xs font-normal text-secondary">Hub flows</h3>
+				{#if matchingFlows.length > hubFlowLimit}
+					<Button
+						unifiedSize="xs"
+						variant="subtle"
+						onClick={() => open({ name: 'hubflows', app: page.app }, funcDesc)}
+						>View all {matchingFlows.length}</Button
+					>
+				{/if}
+			</div>
+		{/if}
+		{#each browsingHubFlows ? matchingFlows : matchingFlows.slice(0, hubFlowLimit) as { flow_id, summary } (flow_id)}
 			{@const path = `hub/flows/${flow_id}`}
 			<StepPickerRow
 				label={summary}
+				title={`${summary} · Hub flow`}
 				value={path}
-				hint={browsingHubFlows ? undefined : 'Hub flow'}
 				secondary={!browsingHubFlows}
-				page
+				kind="flow"
+				{path}
 				selected={selected === path}
-				onSelect={() => open({ name: 'hubflows', hubFlow: { id: flow_id, summary } })}
+				onSelect={() => dispatch('pickFlow', { path, summary })}
 			>
 				{#snippet leading()}<RunnableIcon kind="flow" />{/snippet}
 			</StepPickerRow>
 		{/each}
+		{#if !browsingHubFlows && page.app}
+			<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-secondary">Scripts</h3
+			>
+		{/if}
 	{:else if browsingHubFlows}
 		<div class="p-2 text-xs text-secondary" role="status">
 			{query ? 'No matching Hub flows.' : 'No flows available on the Hub.'}
@@ -787,14 +790,6 @@
 	onkeydown={dismissOnEscape}
 	role="none"
 >
-	{#if page.hubFlow && showHubFlows && hubFlowPreview}
-		{@render hubFlowPreview(page.hubFlow.id, page.hubFlow.summary, back)}
-	{:else}
-		{@render browse()}
-	{/if}
-</div>
-
-{#snippet browse()}
 	<div class="relative flex items-center shrink-0">
 		<Search size={16} class="absolute left-2 text-secondary pointer-events-none" />
 		<TextInput
@@ -937,6 +932,7 @@
 				data={preview.data}
 				workspace={ws ?? ''}
 				hubCode={customUi?.hubCode !== false && $roleCaps.code}
+				{flowGraph}
 				onToggle={() => input?.focus()}
 			/>
 		{/key}
@@ -1071,4 +1067,4 @@
 			</div>
 		{/if}
 	</div>
-{/snippet}
+</div>

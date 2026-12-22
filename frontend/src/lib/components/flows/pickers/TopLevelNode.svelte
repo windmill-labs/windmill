@@ -42,7 +42,7 @@
 		},
 		'Hub flows': {
 			icon: BarsStaggered as unknown as ComponentType,
-			description: 'Preview a flow from the Hub and add it to this app.'
+			description: 'Add a ready-made flow from the Hub.'
 		},
 		'New script': {
 			icon: Code,
