@@ -80,6 +80,8 @@
 		}
 		return decodedPath
 	})()
+	// A scope holds printable ASCII only, and the server decodes nothing but non-ASCII bytes in it.
+	const toolsetScopePath = toolsetPath.replace(/[^\x20-\x7e]+/g, encodeURIComponent)
 	let clientId = page.url.searchParams.get('client_id') || ''
 	let redirectUri = page.url.searchParams.get('redirect_uri') || ''
 	// The name and redirect URIs come from the client's registration, not from the URL: anyone
@@ -110,7 +112,7 @@
 	let access = $state<McpAccess>(requestedAccess)
 	let scopes = $state<string[]>(
 		toolsetPath
-			? [`mcp:toolset:${toolsetPath}`]
+			? [`mcp:toolset:${toolsetScopePath}`]
 			: requestedAccess === 'selected'
 				? [
 						...requestedScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION),
@@ -381,12 +383,6 @@
 			return {
 				title: 'This MCP server is disabled',
 				text: `Ask ${server.edited_by} or a workspace admin to enable it, then check again.`
-			}
-		}
-		if (server && unavailable) {
-			return {
-				title: 'MCP is turned off for your role',
-				text: `Ask an admin of ${workspaceId} to turn it on, then check again.`
 			}
 		}
 		return undefined
@@ -925,7 +921,7 @@
 							accessLoadFailed ||
 							(!!toolsetPath && !server) ||
 							!grantsWorkspace ||
-							unavailable ||
+							(!toolsetPath && unavailable) ||
 							(isGateway && !coversAll && served.length === 0) ||
 							selectionMissing ||
 							scopes.length === 0}
