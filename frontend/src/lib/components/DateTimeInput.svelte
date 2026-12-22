@@ -8,7 +8,7 @@
 	import { twMerge } from 'tailwind-merge'
 	import { createDispatcherIfMounted } from '$lib/createDispatcherIfMounted'
 	import TextInput from './text_input/TextInput.svelte'
-	import { parseDateTime } from './dateTimeInput'
+	import { formatDateTime, fromDateAndTime, isZoneless, toDateAndTime } from './dateTimeInput'
 	// import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 
 	interface Props {
@@ -22,8 +22,9 @@
 		disabled?: boolean | undefined
 		inputClass?: string | undefined
 		/**
-		 * 'naive' will ignore timezone and return a date without timezone
+		 * 'naive' will ignore timezone and return the entered digits as if they were UTC
 		 * 'local' will use the local timezone of the user
+		 * Either way, a value that has no timezone is shown as is and stays without one when edited
 		 */
 		timezone?: 'naive' | 'local'
 	}
@@ -45,25 +46,14 @@
 
 	// let format: 'local' | 'utc' = 'local'
 
+	// Outlives an emptied value: typing over a date empties the input before it is complete
+	let zoneless = false
+
 	function parseValue(value: string | null | undefined = undefined) {
-		let dateFromValue: Date | undefined = value ? parseDateTime(value, timezone) : undefined
-		if (!isValidDate(dateFromValue)) {
-			date = undefined
-			time = '12:00'
-			return
-		}
-
-		let year = timezone === 'local' ? dateFromValue?.getFullYear() : dateFromValue?.getUTCFullYear()
-		let month = timezone === 'local' ? dateFromValue?.getMonth() : dateFromValue?.getUTCMonth()
-		let day = timezone === 'local' ? dateFromValue?.getDate() : dateFromValue?.getUTCDate()
-		let hours = timezone === 'local' ? dateFromValue.getHours() : dateFromValue.getUTCHours()
-		let minutes = timezone === 'local' ? dateFromValue.getMinutes() : dateFromValue.getUTCMinutes()
-
-		date = `${year.toString()}-${(month + 1)
-			.toString()
-			.padStart(2, '0')}-${day.toString().padStart(2, '0')}`
-
-		time = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`
+		if (value) zoneless = isZoneless(value)
+		const shown = value ? toDateAndTime(value, timezone) : undefined
+		date = shown?.date
+		time = shown?.time ?? '12:00'
 	}
 
 	$effect(() => {
@@ -73,9 +63,6 @@
 		})
 	})
 
-	let initialDate = untrack(() => date)
-	let initialTime = untrack(() => time)
-
 	function parseDateAndTime(date: string | undefined, time: string | undefined) {
 		// Handle cleared date - if date is empty string (user cleared) but value still has a value
 		if (date === '' && value) {
@@ -84,13 +71,15 @@
 			return
 		}
 
-		if (date && time && (initialDate != date || initialTime != time)) {
-			let newDate = new Date(timezone === 'local' ? `${date}T${time}` : `${date}T${time}Z`)
-			if (newDate.toString() === 'Invalid Date') return
-			if (newDate.getFullYear() < 1900) return
-			value = newDate.toISOString()
-			dispatchIfMounted('change', value)
-		}
+		if (!date || !time) return
+		// Only an edit may write: the inputs hold less than the value does (seconds, its offset)
+		const shown = value ? toDateAndTime(value, timezone) : undefined
+		if (shown?.date === date && shown?.time === time) return
+
+		const newValue = fromDateAndTime(date, time, timezone, zoneless)
+		if (newValue === undefined) return
+		value = newValue
+		dispatchIfMounted('change', value)
 	}
 
 	$effect(() => {
@@ -100,20 +89,16 @@
 		})
 	})
 
-	function isValidDate(d: Date | undefined): d is Date {
-		return d instanceof Date && !isNaN(d as any)
-	}
-
 	const dispatch = createEventDispatcher()
 	const dispatchIfMounted = createDispatcherIfMounted(dispatch)
 
 	function setTimeLater(mins: number) {
 		let newDate = new Date()
-		if (timezone === 'naive') {
+		if (timezone === 'naive' || zoneless) {
 			newDate.setMinutes(newDate.getMinutes() - newDate.getTimezoneOffset())
 		}
 		newDate.setMinutes(newDate.getMinutes() + mins)
-		value = newDate.toISOString()
+		value = formatDateTime(newDate, zoneless)
 		dispatch('change', value)
 	}
 
