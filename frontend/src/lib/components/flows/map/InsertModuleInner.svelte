@@ -460,7 +460,7 @@
 
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
-		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
+		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'trycatch' | 'aidecision' }
 		| {
 				tool:
 					| 'pickMcpTool'
@@ -523,6 +523,7 @@
 					page: 'branches'
 				},
 				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
+				{ label: 'Try/catch', hint: 'Handle errors of a group of steps', insert: 'trycatch' },
 				{
 					label: 'Suspend & approval',
 					hint: 'Resumed by a person or an API call',
@@ -565,6 +566,9 @@
 			}
 			return (
 				item.label.toLowerCase().includes(query) ||
+				('insert' in item &&
+					item.insert === 'trycatch' &&
+					['error', 'except', 'on error', 'handle error'].some((word) => word.startsWith(query))) ||
 				('page' in item && item.page === 'inline' && 'inline script'.startsWith(query)) ||
 				('page' in item &&
 					item.page === 'workspace' &&

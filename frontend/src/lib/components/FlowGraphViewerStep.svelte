@@ -311,6 +311,17 @@
 					</div>
 				{/each}
 			</div>
+		{:else if stepDetail.value.type == 'trycatch'}
+			<p class="font-medium text-secondary text-center pt-4 pb-8">
+				{stepDetail.value.catch_if
+					? 'If a step in Try fails and the condition below is true, the steps in Catch run'
+					: 'If a step in Try fails, the steps in Catch run'}
+			</p>
+			{#if stepDetail.value.catch_if}
+				<div class="w-full border p-2">
+					<HighlightCode language="frontend" code={stepDetail.value.catch_if} />
+				</div>
+			{/if}
 		{:else if stepDetail.value.type == 'flow'}
 			<div class="pb-2">
 				{@render pathLink(flowHref(stepDetail.value.path), stepDetail, stepDetail.value.path)}

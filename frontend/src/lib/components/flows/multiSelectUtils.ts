@@ -37,6 +37,9 @@ function buildAncestorMap(modules: FlowModule[]): Map<string, Set<string>> {
 			} else if (val.type === 'branchone') {
 				for (const branch of val.branches) walk(branch.modules, childAncestors)
 				walk(val.default, childAncestors)
+			} else if (val.type === 'trycatch') {
+				walk(val.try, childAncestors)
+				walk(val.catch, childAncestors)
 			}
 		}
 	}

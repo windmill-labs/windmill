@@ -1351,6 +1351,9 @@ fn child_modules(module: &Value, with_tools: bool) -> Vec<&Value> {
     match value["type"].as_str() {
         Some("forloopflow" | "whileloopflow") => modules_of(value, "modules").collect(),
         Some("branchall") => branches().collect(),
+        Some("trycatch") => modules_of(value, "try")
+            .chain(modules_of(value, "catch"))
+            .collect(),
         Some("branchone") => branches().chain(modules_of(value, "default")).collect(),
         Some("aiagent") if with_tools => modules_of(value, "tools")
             .filter(|tool| {
@@ -2138,11 +2141,12 @@ const SHRINK_LADDER: [(usize, usize); 4] = [
 ];
 /// Module types whose sibling jobs are iterations or branches; sibling jobs of any
 /// other step are retry attempts of it.
-const FAN_OUT_MODULE_TYPES: [&str; 5] = [
+const FAN_OUT_MODULE_TYPES: [&str; 6] = [
     "forloopflow",
     "whileloopflow",
     "branchall",
     "branchone",
+    "trycatch",
     "aiagent",
 ];
 const LOGS_UNREADABLE: &str = "Logs could not be read for this run.";

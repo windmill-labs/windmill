@@ -44,6 +44,8 @@ export type GraphModuleState = {
 	logs?: string
 	flow_jobs_results?: any
 	branchChosen?: number
+	/** On a try/catch step whose `catch` ran, the run of its failed `try`. */
+	caught_job?: string
 	result?: any
 	tag?: string
 	scheduled_for?: Date

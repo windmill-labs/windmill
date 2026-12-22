@@ -99,6 +99,13 @@ function findAgentToolOwnerInNode(
 		return undefined
 	}
 
+	if (node.value.type === 'trycatch') {
+		return (
+			findAgentToolOwnerInModules(node.value.try, toolId, depth) ??
+			findAgentToolOwnerInModules(node.value.catch, toolId, depth)
+		)
+	}
+
 	if (node.value.type !== 'aiagent') {
 		return undefined
 	}
@@ -157,6 +164,13 @@ function collectFlowNodeIdsFromNode(node: FlowNodeLike): string[] {
 			for (const module of branch.modules) {
 				ids.push(...collectFlowNodeIds(module))
 			}
+		}
+		return ids
+	}
+
+	if (node.value.type === 'trycatch') {
+		for (const module of [...node.value.try, ...node.value.catch]) {
+			ids.push(...collectFlowNodeIds(module))
 		}
 		return ids
 	}

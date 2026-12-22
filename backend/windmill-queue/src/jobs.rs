@@ -9297,6 +9297,8 @@ fn create_restarted_module(
                 flow_jobs_duration: new_flow_jobs_timeline,
                 flow_jobs_labels: None,
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: false,
                 branchall: Some(BranchAllStatus {
                     branch: branch_or_iteration_n - 1,
                     len: branches.len(),
@@ -9352,6 +9354,8 @@ fn create_restarted_module(
                 flow_jobs_duration: new_flow_jobs_timeline,
                 flow_jobs_labels: new_flow_jobs_labels,
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: false,
                 branchall: None,
                 parallel,
                 while_loop: false,
@@ -9417,6 +9421,7 @@ fn reuse_completed_zombie_module(module: FlowStatusModule) -> FlowStatusModule {
             flow_jobs_duration,
             flow_jobs_labels,
             branch_chosen,
+            caught_job,
             agent_actions,
             agent_actions_success,
             ..
@@ -9431,6 +9436,7 @@ fn reuse_completed_zombie_module(module: FlowStatusModule) -> FlowStatusModule {
             flow_jobs_duration,
             flow_jobs_labels,
             branch_chosen,
+            caught_job,
             approvers: vec![],
             failed_retries: vec![],
             skipped: false,

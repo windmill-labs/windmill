@@ -5097,6 +5097,9 @@ pub enum StepFailureKind {
     /// leaves state worth pinning to: in the first case that worker is gone, in the second the
     /// flow's own bookkeeping is what just broke.
     Unrecoverable,
+    /// The step's worker stopped pinging, but the step was not pinned to it: the step's error
+    /// policy applies, only an enclosing `trycatch` must not handle it.
+    WorkerLost,
     /// The flow was cancelled by its wall-clock `timeout`: nothing may run but its failure module.
     FlowTimeout,
 }
@@ -5105,7 +5108,7 @@ impl StepFailureKind {
     /// Whether the failed module's own `retry` / `continue_on_error` still describe the
     /// failure at hand. When they don't, the failure module is the only way forward.
     pub fn honors_step_error_policy(self) -> bool {
-        matches!(self, Self::Normal)
+        matches!(self, Self::Normal | Self::WorkerLost)
     }
 
     /// Whether follow-up work may still be pinned to the worker that ran the previous step,

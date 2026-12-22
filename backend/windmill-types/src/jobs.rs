@@ -744,6 +744,11 @@ pub struct OnBehalfOf {
 
 pub const ENTRYPOINT_OVERRIDE: &str = "_ENTRYPOINT_OVERRIDE";
 
+/// Flow-arg key carrying the error a `trycatch` step caught to its `catch` steps, which read it
+/// as `error`. It holds run data, so it is never a source of trusted `$var:`/`$res:` references
+/// and is not passed on to a script that takes the flow's inputs as they are.
+pub const CAUGHT_ERROR_ARG: &str = "_CAUGHT_ERROR";
+
 /// Job-arg key carrying a preview's module code. Only `push` writes it, from
 /// `RawCode::modules`: a caller-supplied one is dropped there.
 pub const MODULES_ARG: &str = "_MODULES";

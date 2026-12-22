@@ -81,6 +81,10 @@ function stepValue(id: unknown, v: any, steps: Record<string, string>) {
     case "branchall":
       for (const b of v.branches ?? []) inlineSteps(b?.modules, steps);
       break;
+    case "trycatch":
+      inlineSteps(v.try, steps);
+      inlineSteps(v.catch, steps);
+      break;
     case "aiagent":
       for (const t of v.tools ?? []) {
         if (t?.value?.tool_type === "flowmodule") stepValue(t.id, t.value, steps);

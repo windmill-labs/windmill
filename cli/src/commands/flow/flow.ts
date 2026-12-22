@@ -499,6 +499,11 @@ async function get(opts: GlobalOptions & { json?: boolean }, path: string) {
               console.log(`${indent}  Default:`);
               printModules(mod.value.default, indent + "    ");
             }
+          } else if (type === "trycatch") {
+            for (const [label, side] of [["Try", mod.value.try], ["Catch", mod.value.catch]]) {
+              console.log(`${indent}  ${label}:`);
+              printModules(side ?? [], indent + "    ");
+            }
           } else if (type === "forloopflow" || type === "whileloopflow") {
             if (mod.value?.modules) printModules(mod.value.modules, indent + "  ");
           }
@@ -1069,6 +1074,10 @@ function findStepInModules(modules: any[], stepId: string): any | undefined {
       }
       const found = findStepInModules(v.default ?? [], stepId);
       if (found) return found;
+    } else if (v.type === "trycatch") {
+      const found =
+        findStepInModules(v.try ?? [], stepId) ?? findStepInModules(v.catch ?? [], stepId);
+      if (found) return found;
     } else if (v.type === "branchall") {
       for (const b of v.branches ?? []) {
         const found = findStepInModules(b.modules ?? [], stepId);
@@ -1091,6 +1100,9 @@ function collectStepIds(flowValue: any): string[] {
       } else if (v.type === "branchone") {
         for (const b of v.branches ?? []) walkModules(b.modules ?? []);
         walkModules(v.default ?? []);
+      } else if (v.type === "trycatch") {
+        walkModules(v.try ?? []);
+        walkModules(v.catch ?? []);
       } else if (v.type === "branchall") {
         for (const b of v.branches ?? []) walkModules(b.modules ?? []);
       }

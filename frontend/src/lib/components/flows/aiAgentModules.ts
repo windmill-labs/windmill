@@ -20,6 +20,9 @@ export function forEachAiAgentModule(
 				visit(v.tools)
 			} else if (v.type === 'forloopflow' || v.type === 'whileloopflow') {
 				visit(v.modules)
+			} else if (v.type === 'trycatch') {
+				visit(v.try)
+				visit(v.catch)
 			} else if (v.type === 'aidecision') {
 				cb(mod as FlowModule, v)
 			} else if (v.type === 'branchone' || v.type === 'branchall') {

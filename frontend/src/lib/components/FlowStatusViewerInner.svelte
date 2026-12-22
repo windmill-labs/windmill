@@ -703,7 +703,9 @@
 		const errorName = job?.['result']?.error?.name
 		const nextType = raw[i]?.value.type
 		return ['SuspendedDisapproved', 'SuspendedTimedOut'].includes(errorName) ||
-			!['branchone', 'branchall', 'forloopflow', 'whileloopflow'].includes(nextType ?? '')
+			!['branchone', 'branchall', 'trycatch', 'forloopflow', 'whileloopflow'].includes(
+				nextType ?? ''
+			)
 			? { approval: status.modules[i - 1].id, step: status.modules[i].id }
 			: undefined
 	}
@@ -880,6 +882,14 @@
 					)
 				} else if (isForloopSelected) {
 					setModuleState(mod.id ?? '', {}, true)
+				}
+
+				// Once `catch` starts, `job` is its run; a retry of the step then starts over from `try`.
+				if (mod.caught_job !== localModuleStates[mod.id ?? '']?.caught_job) {
+					setModuleState(mod.id ?? '', {
+						caught_job: mod.caught_job,
+						branchChosen: mod.caught_job ? 1 : 0
+					})
 				}
 
 				if (mod.flow_jobs_success || mod.flow_jobs_duration || mod.flow_jobs) {
@@ -1750,8 +1760,31 @@
 		)
 	)
 
-	let continuedOnError = $derived(job?.flow_status?.continued_on_error ?? [])
+	let failedAndPassed = $derived(job?.flow_status?.continued_on_error ?? [])
+	let continuedOnError = $derived(failedAndPassed.filter((f) => !f.caught))
+	let caughtErrors = $derived(failedAndPassed.filter((f) => f.caught))
 </script>
+
+{#snippet failureLinks(failures: { id: string; job: string }[])}
+	<div class="flex flex-wrap gap-x-3 gap-y-1">
+		<!-- A failure raised before its step's job was created (e.g. a branch predicate
+		     error) carries the nil uuid, so entries are keyed by position. -->
+		{#each failures as failure, i (i)}
+			{#if isReplay || failure.job == NIL_JOB}
+				<span>{failure.id}</span>
+			{:else}
+				<a
+					rel="noreferrer"
+					target="_blank"
+					href={appendViewToken(`/run/${failure.job}?workspace=${job?.workspace_id}`)}
+				>
+					{failure.id}
+					<ExternalLink size={12} class="inline-block" />
+				</a>
+			{/if}
+		{/each}
+	</div>
+{/snippet}
 
 <JobLoader workspaceOverride={workspaceId} {noLogs} noCode bind:this={jobLoader} />
 {#if notAnonynmous}
@@ -1769,30 +1802,24 @@
 			<Alert
 				type="warning"
 				size="xs"
-				title="{continuedOnError.length}{continuedOnError.length >= 100
+				title="{continuedOnError.length}{failedAndPassed.length >= 100
 					? '+'
 					: ''} step{continuedOnError.length > 1
 					? 's'
 					: ''} failed, the flow continued because of continue on error"
 			>
-				<div class="flex flex-wrap gap-x-3 gap-y-1">
-					<!-- A failure raised before its step's job was created (e.g. a branch predicate
-					     error) carries the nil uuid, so entries are keyed by position. -->
-					{#each continuedOnError as failure, i (i)}
-						{#if isReplay || failure.job == '00000000-0000-0000-0000-000000000000'}
-							<span>{failure.id}</span>
-						{:else}
-							<a
-								rel="noreferrer"
-								target="_blank"
-								href={appendViewToken(`/run/${failure.job}?workspace=${job?.workspace_id}`)}
-							>
-								{failure.id}
-								<ExternalLink size={12} class="inline-block" />
-							</a>
-						{/if}
-					{/each}
-				</div>
+				{@render failureLinks(continuedOnError)}
+			</Alert>
+		{/if}
+		{#if !isListJob && caughtErrors.length > 0}
+			<Alert
+				type="info"
+				size="xs"
+				title="{caughtErrors.length}{failedAndPassed.length >= 100
+					? '+'
+					: ''} error{caughtErrors.length > 1 ? 's' : ''} caught by a try/catch step"
+			>
+				{@render failureLinks(caughtErrors)}
 			</Alert>
 		{/if}
 		{#if isListJob}
@@ -2104,6 +2131,34 @@
 										>Not run: the approval before this step was denied or timed out</div
 									>
 								{:else}
+									{#if mod.caught_job && !pickedAttempt(mod)}
+										{#if render && selected == 'sequence'}
+											<h4 class="text-xs font-semibold text-emphasis">Try (failed)</h4>
+										{/if}
+										<FlowStatusViewerInner
+											topModuleStates={getTopModuleStates}
+											{refreshGlobal}
+											updateRecursiveRefreshFn={updateRecursiveRefreshInner}
+											globalModuleStates={[localModuleStates, ...globalModuleStates]}
+											globalDurationStatuses={[localDurationStatuses, ...globalDurationStatuses]}
+											render={selected == 'sequence' && render}
+											{workspaceId}
+											{prefix}
+											{updateGlobalRefresh}
+											{subflowParentsGlobalModuleStates}
+											{subflowParentsDurationStatuses}
+											{isSelectedBranch}
+											jobId={mod.caught_job}
+											{reducedPolling}
+											graphTabOpen={selected == 'graph' && graphTabOpen}
+											selectedJobId={effectiveSelectedJobId}
+											isNodeSelected={false}
+											{toolCallStore}
+										/>
+										{#if render && selected == 'sequence'}
+											<h4 class="text-xs font-semibold text-emphasis">Catch</h4>
+										{/if}
+									{/if}
 									<FlowStatusViewerInner
 										topModuleStates={getTopModuleStates}
 										{refreshGlobal}

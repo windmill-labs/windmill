@@ -331,9 +331,12 @@ impl<'a> ReferenceSources<'a> {
                         .known
                         .get_or_init(|| {
                             self.inputs
-                                .values()
-                                .filter(|v| may_hold_reference(v.get()))
-                                .filter_map(|v| references(v.get()))
+                                .iter()
+                                .filter(|(k, v)| {
+                                    k.as_str() != crate::jobs::CAUGHT_ERROR_ARG
+                                        && may_hold_reference(v.get())
+                                })
+                                .filter_map(|(_, v)| references(v.get()))
                                 .flatten()
                                 .collect()
                         })

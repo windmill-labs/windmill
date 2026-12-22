@@ -26,7 +26,7 @@ pub use windmill_jseval::IdContext;
 
 pub async fn eval_timeout(
     expr: String,
-    transform_context: HashMap<String, Arc<Box<RawValue>>>,
+    mut transform_context: HashMap<String, Arc<Box<RawValue>>>,
     flow_input: Option<mappable_rc::Marc<HashMap<String, Box<RawValue>>>>,
     flow_env: Option<&HashMap<String, Box<RawValue>>>,
     authed_client: Option<&AuthedClient>,
@@ -34,6 +34,16 @@ pub async fn eval_timeout(
     ctx: Option<Vec<(String, String)>>,
 ) -> anyhow::Result<Box<RawValue>> {
     let expr = expr.trim().to_string();
+
+    // In the steps of a `catch`, `error` is the caught error rather than the previous step's.
+    if expr.contains("error") {
+        if let Some(error) = flow_input
+            .as_ref()
+            .and_then(|args| args.get(windmill_common::jobs::CAUGHT_ERROR_ARG))
+        {
+            transform_context.insert("error".to_string(), Arc::new(error.clone()));
+        }
+    }
 
     tracing::debug!(
         "evaluating js eval: {} with context {:?}",

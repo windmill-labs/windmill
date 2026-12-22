@@ -108,6 +108,10 @@ export function getModuleExprSlots(mod: FlowModule): ModuleExpr[] {
 		for (const branch of value.branches) {
 			slots.push(...conditionExpr(branch))
 		}
+	} else if (value.type === 'trycatch') {
+		if (value.catch_if) {
+			slots.push({ expr: value.catch_if, set: (expr) => (value.catch_if = expr) })
+		}
 	} else if (value.type === 'branchall') {
 		slots.push(...jsTransformExpr(value.parallelism))
 	} else if (value.type === 'aiagent') {

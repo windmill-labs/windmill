@@ -245,7 +245,7 @@
 						<FlowModuleIcon module={mod} />
 					{/snippet}
 				</FlowModuleSchemaItem>
-			{:else if mod.value.type === 'branchone'}
+			{:else if mod.value.type === 'branchone' || mod.value.type === 'trycatch'}
 				<FlowModuleSchemaItem
 					deletable={insertable}
 					{editMode}
@@ -259,7 +259,7 @@
 					alwaysShowOutputPicker
 					{...itemProps}
 					id={mod.id}
-					label={mod.summary || 'Run one branch'}
+					label={mod.summary || (mod.value.type === 'trycatch' ? 'Try/catch' : 'Run one branch')}
 					{nodeState}
 					{onTestUpTo}
 				>

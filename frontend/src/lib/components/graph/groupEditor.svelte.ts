@@ -312,6 +312,11 @@ export function getContainerInnerArrays(mod: FlowModule): ContainerInnerArray[] 
 				label: b.summary || `Branch ${i + 1}`
 			}))
 		]
+	} else if (val.type === 'trycatch') {
+		return [
+			{ get: () => val.try, set: (v) => (val.try = v), label: 'Try' },
+			{ get: () => val.catch, set: (v) => (val.catch = v), label: 'Catch' }
+		]
 	} else if (val.type === 'branchall') {
 		return val.branches.map((b: any, i: number) => ({
 			get: () => b.modules,
