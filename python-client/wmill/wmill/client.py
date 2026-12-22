@@ -35,6 +35,9 @@ _TRANSIENT_GET_STATUSES = (429, 502, 503, 504)
 _GET_RETRIES = 3
 # Total sleep one GET may spend retrying; a Retry-After beyond it ends the retries.
 _GET_RETRY_BUDGET_SECONDS = 15.0
+_REQUEST_TIMEOUT_SECONDS = 900.0
+# A wait that timed out may have done so because the server hangs: its cancel must not hang too.
+_TIMEOUT_CANCEL_SECONDS = 10.0
 
 
 def _retry_after_seconds(retry_after: str, default: float) -> float:
@@ -264,7 +267,7 @@ class Windmill:
             base_url=self.base_url,
             headers=self.headers,
             verify=self.verify,
-            timeout=httpx.Timeout(900.0),
+            timeout=httpx.Timeout(_REQUEST_TIMEOUT_SECONDS),
         )
 
     def get(
@@ -274,6 +277,7 @@ class Windmill:
         *,
         retry_transient: bool = True,
         retry_budget: float | None = None,
+        deadline: float | None = None,
         **kwargs,
     ) -> httpx.Response:
         """Make an HTTP GET request to the Windmill API.
@@ -284,6 +288,8 @@ class Windmill:
             retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
                 Retry-After. Pass False for an endpoint with a side effect.
             retry_budget: Most seconds to spend sleeping between retries (at most 15)
+            deadline: time.monotonic() value that bounds every attempt and the sleeps between
+                them; httpx.TimeoutException is raised when an attempt reaches it
             **kwargs: Additional arguments passed to httpx.get
 
         Returns:
@@ -297,6 +303,9 @@ class Windmill:
             budget = min(budget, max(retry_budget, 0.0))
         attempt = 0
         while True:
+            if deadline is not None:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                kwargs["timeout"] = min(remaining, _REQUEST_TIMEOUT_SECONDS)
             resp = self.client.get(f"/{endpoint}", **kwargs)
             if (
                 not retry_transient
@@ -305,7 +314,7 @@ class Windmill:
             ):
                 break
             delay = _retry_after_seconds(resp.headers.get("Retry-After", ""), 2**attempt)
-            if delay > budget:
+            if delay > budget or (deadline is not None and delay > deadline - time.monotonic()):
                 break
             time.sleep(delay)
             budget -= delay
@@ -660,20 +669,37 @@ class Windmill:
         if cleanup:
             atexit.register(cancel_job)
 
-        start_time = time.time()
-
         if isinstance(timeout, dt.timedelta):
             timeout = timeout.total_seconds()
+        deadline = time.monotonic() + timeout if timeout else None
 
         while True:
-            result_res = self.get(
-                f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
-                True,
-                # this job is blocked on `job_id`: a child that can never start (every worker of
-                # its tag held by such a waiting job) fails the wait instead of hanging
-                params={"wait_for_child": "true"},
-                retry_budget=(timeout - (time.time() - start_time)) if timeout else None,
-            ).json()
+            if deadline is not None and time.monotonic() >= deadline:
+                msg = "reached timeout"
+                logger.warning(msg)
+                try:
+                    self.post(
+                        f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
+                        json={"reason": msg},
+                        timeout=_TIMEOUT_CANCEL_SECONDS,
+                    )
+                except Exception as e:
+                    logger.warning(f"could not cancel job {job_id}: {e!r}")
+                raise TimeoutError(msg)
+
+            try:
+                result_res = self.get(
+                    f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
+                    True,
+                    # this job is blocked on `job_id`: a child that can never start (every worker of
+                    # its tag held by such a waiting job) fails the wait instead of hanging
+                    params={"wait_for_child": "true"},
+                    deadline=deadline,
+                ).json()
+            except httpx.TimeoutException:
+                if deadline is None:
+                    raise
+                continue
 
             started = result_res["started"]
             completed = result_res["completed"]
@@ -695,18 +721,13 @@ class Windmill:
                     error = result["error"]
                     raise Exception(f"Job {job_id} was not successful: {str(error)}")
 
-            if timeout and ((time.time() - start_time) > timeout):
-                msg = "reached timeout"
-                logger.warning(msg)
-                self.post(
-                    f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
-                    json={"reason": msg},
-                )
-                raise TimeoutError(msg)
             if verbose:
                 logger.info(f"sleeping 0.5 seconds for {job_id = }")
 
-            time.sleep(0.5)
+            if deadline is None:
+                time.sleep(0.5)
+            else:
+                time.sleep(min(0.5, max(deadline - time.monotonic(), 0.0)))
 
     def cancel_job(self, job_id: str, reason: str = None) -> str:
         """Cancel a specific job by ID.
