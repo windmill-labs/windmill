@@ -8351,7 +8351,7 @@ async fn clone_workspace_data(
     clone_resource_types(tx, source_workspace_id, target_workspace_id).await?;
 
     // Clone resources
-    clone_resources(tx, source_workspace_id, target_workspace_id, authed).await?;
+    clone_resources(tx, source_workspace_id, target_workspace_id).await?;
 
     // Clone variables (including external secret backend replication)
     clone_variables(tx, db, source_workspace_id, target_workspace_id).await?;
@@ -8991,47 +8991,38 @@ async fn clone_resource_types(
     Ok(())
 }
 
-/// An agent's value carries the identity it runs as, re-pointed at the fork's creator when they
-/// may not preserve someone else's, as `clone_apps` does an app's policy. The rest is swept by
-/// `repoint_unresolvable_cloned_identities` once the fork's membership is final.
 async fn clone_resources(
     tx: &mut Transaction<'_, Postgres>,
     source_workspace_id: &str,
     target_workspace_id: &str,
-    authed: &ApiAuthed,
 ) -> Result<()> {
-    let repoint = (!windmill_common::can_preserve_on_behalf_of(authed))
-        .then(|| username_to_permissioned_as(&authed.username));
     sqlx::query!(
         "INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)
-         SELECT $2, path,
-                CASE WHEN $3::text IS NOT NULL AND resource_type = 'ai_agent'
-                          AND jsonb_typeof(value) = 'object' AND value ? 'on_behalf_of'
-                     THEN jsonb_set(value, '{on_behalf_of}', to_jsonb($3::text))
-                     ELSE value END,
-                description, resource_type, extra_perms, edited_at, created_by, labels
+         SELECT $2, path, value, description, resource_type, extra_perms, edited_at, created_by, labels
          FROM resource
          WHERE workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
-        repoint,
     )
     .execute(&mut **tx)
     .await?;
 
     // The insert above recorded a v1 per path (`record_resource_version`), which becomes the
-    // parent's newest version. Older values stay out: clearing a history to remove a secret from
-    // it reaches one workspace, so every fork would keep that secret readable.
+    // parent's version of that value: matched on the value, since the parent can be edited between
+    // the two statements. Older values stay out: clearing a history to remove a secret from it
+    // reaches one workspace, so every fork would keep that secret readable.
     sqlx::query!(
         "UPDATE resource_version f
-         SET version = s.version, created_by = s.created_by, created_at = s.created_at
-         FROM (
-             SELECT DISTINCT ON (path) path, version, created_by, created_at
+         SET version = p.version, created_by = p.created_by, created_at = p.created_at
+         FROM resource r
+         CROSS JOIN LATERAL (
+             SELECT version, created_by, created_at
              FROM resource_version
-             WHERE workspace_id = $1
-             ORDER BY path, version DESC
-         ) s
-         WHERE f.workspace_id = $2 AND f.path = s.path",
+             WHERE workspace_id = $1 AND path = r.path AND value IS NOT DISTINCT FROM r.value
+             ORDER BY version DESC
+             LIMIT 1
+         ) p
+         WHERE r.workspace_id = $2 AND f.workspace_id = $2 AND f.path = r.path",
         source_workspace_id,
         target_workspace_id,
     )
@@ -9517,7 +9508,8 @@ pub async fn repoint_unresolvable_draft_identities(
 /// Re-point the identities a fork clones verbatim at its creator when they name nobody in the fork,
 /// once its membership is final so copied members keep theirs. Unlike scripts and flows these
 /// cannot drop the identity: an app deploy rejects a preserved one that does not resolve, and
-/// publisher apps, schedules and triggers need one to run.
+/// publisher apps, schedules and triggers need one to run. An agent's goes to the creator as well
+/// when they may not preserve someone else's, as `clone_apps` does an app's policy.
 async fn repoint_unresolvable_cloned_identities(
     tx: &mut Transaction<'_, Postgres>,
     target_workspace_id: &str,
@@ -9570,11 +9562,12 @@ async fn repoint_unresolvable_cloned_identities(
         "UPDATE resource SET value = jsonb_set(value, '{{on_behalf_of}}', to_jsonb($2::text))
          WHERE workspace_id = $1 AND resource_type = 'ai_agent'
            AND jsonb_typeof(value) = 'object' AND value ? 'on_behalf_of'
-           AND NOT ({})",
+           AND ($3 OR NOT ({}))",
         principal_resolves_sql("(value->>'on_behalf_of')")
     ))
     .bind(target_workspace_id)
     .bind(&principal)
+    .bind(!windmill_common::can_preserve_on_behalf_of(authed))
     .execute(&mut **tx)
     .await?;
 
@@ -11857,6 +11850,13 @@ async fn write_workspace_fork(
     progress.step("Copying triggers and schedules");
     clone_triggers_and_schedules(&mut tx, &parent_workspace_id, &forked_id).await?;
 
+    // `record_resource_version` names this user as the author of a resource rewritten from here on.
+    // Set only once the resources are copied: an MCP server is checked against the access of its
+    // last author, which copying one without history must not turn into the fork's creator.
+    sqlx::query("SELECT set_config('session.user', $1, true)")
+        .bind(&authed.username)
+        .execute(&mut *tx)
+        .await?;
     repoint_unresolvable_cloned_identities(&mut tx, &forked_id, &authed).await?;
 
     // Held until the fork commits, as settings saves naming these databases hold it: an entry
