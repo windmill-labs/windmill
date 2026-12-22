@@ -88,8 +88,11 @@ export async function draftedScriptPaths(
 /** A workspace script a test of the flow takes from the user's draft, as the deploy dialog lists it. */
 export interface LinkedScriptDraft {
 	path: string
-	/** Nothing is deployed at this path, so the flow cannot run until the draft is. */
+	/** Nothing is deployed at this path. */
 	noDeployed: boolean
+	/** Never deployed and named by the flow itself. One only an agent's tool names is not: that
+	 *  agent's draft may be kept, and the flow then does not use the script. */
+	required: boolean
 	/** A newer version was deployed after the draft began, which deploying it would revert. */
 	stale: boolean
 	/** Of the deployed script, to tell whether the user may write it. */
@@ -110,6 +113,7 @@ export async function loadLinkedScriptDrafts(
 ): Promise<LinkedScriptDraft[]> {
 	const candidates = linkedDraftCandidates([value, agents.map((a) => a.args)]).split('\n')
 	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
+	const inFlow = new Set(linkedDraftCandidates(value).split('\n'))
 	const named = candidates.filter((c) => /^script:./.test(c)).map((c) => c.slice('script:'.length))
 	// Before the listing, which only sees stored drafts.
 	await Promise.all([...new Set(named)].map((path) => settleDraft('script', path, workspace)))
@@ -134,6 +138,7 @@ export async function loadLinkedScriptDrafts(
 				return {
 					path,
 					noDeployed: r.no_deployed === true,
+					required: r.no_deployed === true && inFlow.has(`script:${path}`),
 					stale: draftBaseIsStale('script', r),
 					extraPerms: r.extra_perms ?? {},
 					// It would move the script out from under the flow's step.

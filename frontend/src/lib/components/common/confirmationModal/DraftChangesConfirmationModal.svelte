@@ -141,6 +141,7 @@
 	intro,
 	drafts,
 	permission,
+	isRequired,
 	isSelected,
 	toggle
 }: {
@@ -148,6 +149,7 @@
 	intro: string
 	drafts: T[]
 	permission: (draft: T) => Permission
+	isRequired: (draft: T) => boolean
 	isSelected: (draft: T) => boolean
 	toggle: (draft: T, deploy: boolean) => void
 })}
@@ -211,9 +213,8 @@
 											{/if}
 										</div>
 										{#if draft.noDeployed && !selected}
-											<!-- Reached only when the user cannot deploy it from here. -->
 											<span class="text-2xs text-red-500 whitespace-normal">
-												Never deployed, so the flow will not run until this {kind} is deployed.
+												Never deployed, so any step or agent that uses it will fail.
 											</span>
 										{/if}
 									</div>
@@ -224,7 +225,7 @@
 								     draft", so left-aligned content would float in the slack instead of lining up
 								     with the trigger rows above it. -->
 							<td class="text-right py-1 pr-2">
-								{#if allowed.state === 'deploy' && draft.noDeployed}
+								{#if allowed.state === 'deploy' && isRequired(draft)}
 									<!-- No choice: the flow would name a path that does not resolve. -->
 									<Badge color="blue" title="The flow cannot run until this {kind} is deployed">
 										Required
@@ -245,7 +246,7 @@
 													class="justify-center"
 												/>
 												<ToggleButton
-													label="Update"
+													label={draft.noDeployed ? 'Deploy' : 'Update'}
 													value={'deploy'}
 													{item}
 													small
@@ -373,6 +374,7 @@
 					'Deploying a script updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
 				drafts: draftScripts,
 				permission: scriptPermission,
+				isRequired: (s) => s.required,
 				isSelected: (s) => selectedScripts.some((d) => d.path === s.path),
 				toggle: (s, deploy) => (selectedScripts = toggled(selectedScripts, s, deploy))
 			})}
@@ -385,6 +387,7 @@
 					'Deploying an agent updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
 				drafts: draftAgents,
 				permission: agentPermission,
+				isRequired: (a) => a.noDeployed,
 				isSelected: (a) => selectedAgents.some((d) => d.path === a.path),
 				toggle: (a, deploy) => (selectedAgents = toggled(selectedAgents, a, deploy))
 			})}
