@@ -2,7 +2,7 @@
 	import { workspaceStore } from '$lib/stores'
 	import { Button, Drawer, DrawerContent, Tab, TabContent, Tabs } from '$lib/components/common'
 	import McpUpgradeNotice from '$lib/components/mcp/McpUpgradeNotice.svelte'
-	import McpConnectWizard from '$lib/components/mcp/McpConnectWizard.svelte'
+	import CreateToken from '$lib/components/settings/CreateToken.svelte'
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import { Bot, ExternalLink, Terminal } from 'lucide-svelte'
 	import { shell } from 'svelte-highlight/languages'
@@ -21,6 +21,8 @@
 wmill workspace add ${workspaceId} ${workspaceId} ${origin}
 wmill init
 wmill sync pull`)
+
+	function noop() {}
 
 	export function openDrawer(tab: ConnectTab = 'mcp') {
 		selectedTab = tab
@@ -121,7 +123,13 @@ wmill sync pull`)
 
 										{#key openVersion}
 											<McpUpgradeNotice />
-											<McpConnectWizard lockWorkspace onClose={closeDrawer} />
+											<CreateToken
+												mcpOnly
+												lockWorkspace
+												title="Generate MCP URL"
+												defaultNewTokenWorkspace={$workspaceStore}
+												onTokenCreated={noop}
+											/>
 										{/key}
 										<p class="text-2xs font-normal text-hint">
 											To give an AI client only a chosen set of scripts and flows, create an

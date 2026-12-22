@@ -29,7 +29,6 @@
 <script lang="ts">
 	import McpScopeSelector from './McpScopeSelector.svelte'
 	import Select from '$lib/components/select/Select.svelte'
-	import { base } from '$app/paths'
 	import McpAccessSection from './McpAccessSection.svelte'
 	import type { Snippet } from 'svelte'
 	import { ACCESS_HINTS, RANK, connectionLevel } from './workspaceAccess'
@@ -53,8 +52,6 @@
 		served?: McpWorkspaceAccess[]
 		/** The highest level offered; scripts and flows as tools stay offered under it. */
 		max?: ToolsetLevel
-		/** Hide "Scripts and flows as tools" (global session MCP only). */
-		sessionOnly?: boolean
 	}
 
 	let {
@@ -66,8 +63,7 @@
 		afterAccess,
 		showTools = false,
 		max,
-		served,
-		sessionOnly = false
+		served
 	}: Props = $props()
 
 	const LEVELS = $derived(
@@ -75,12 +71,12 @@
 			{ value: 'full', label: 'Everything your role allows' },
 			{ value: 'read_run', label: 'Read and run' },
 			{ value: 'read', label: 'Read only' },
-			...(sessionOnly ? [] : [{ value: 'selected', label: 'Scripts and flows as tools' }])
+			{ value: 'selected', label: 'Scripts and flows as tools' }
 		].filter((l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max])
 	)
 
 	const initialAccess = mcpAccessOf(initialScopes)
-	access = sessionOnly && initialAccess === 'selected' ? 'full' : initialAccess
+	access = initialAccess
 	const initialSelection =
 		initialAccess === 'selected'
 			? initialScopes.filter((s) => s !== RUNNABLES_AS_TOOLS && s !== MCP_SESSION).join(' ')
@@ -115,13 +111,6 @@
 		{@render belowAccess?.()}
 	</McpAccessSection>
 	{@render afterAccess?.()}
-	{#if sessionOnly}
-		<p class="text-2xs text-secondary">
-			Want to expose specific scripts or flows as dedicated MCP tools? Create an
-			<a href="{base}/mcp" class="text-accent hover:underline font-medium">MCP server</a>
-			with its own endpoint URL.
-		</p>
-	{/if}
 	{#if access === 'selected'}
 		<!-- A selection names paths of one workspace, so switching workspace starts it over. -->
 		{#key workspaceId}

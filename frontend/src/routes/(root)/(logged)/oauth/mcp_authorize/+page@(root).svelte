@@ -5,7 +5,9 @@
 <script lang="ts">
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-	import { Badge, Button } from '$lib/components/common'
+	import { Alert, Badge, Button, RadioCard } from '$lib/components/common'
+	import CollapseLink from '$lib/components/CollapseLink.svelte'
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
 	import Select from '$lib/components/select/Select.svelte'
@@ -21,7 +23,15 @@
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
 	import AdminRelianceNotice from '$lib/components/settings/AdminRelianceNotice.svelte'
 	import McpAccessLine from '$lib/components/mcp/McpAccessLine.svelte'
+	import McpToolsModal from '$lib/components/mcp/McpToolsModal.svelte'
 	import {
+		getMcpToolset,
+		previewMcpToolsetTools,
+		type McpToolset
+	} from '$lib/components/mcp/mcpToolsetApi'
+	import type { ToolsetEntry, ToolsetLevel } from '$lib/components/mcp/toolsets.svelte'
+	import {
+		ACCESS_HINTS,
 		defaultConnection,
 		connectionLevel,
 		givesAnything,
@@ -40,12 +50,14 @@
 	import { copyToClipboard } from '$lib/utils'
 	import Pencil from 'lucide-svelte/icons/pencil'
 	import Copy from 'lucide-svelte/icons/copy'
+	import Wrench from 'lucide-svelte/icons/wrench'
 	import Check from 'lucide-svelte/icons/check'
 
 	// Get OAuth params from URL
 	let isGateway = page.url.searchParams.get('gateway') === 'true'
 	let workspaceId = $state(page.url.searchParams.get('workspace_id') || '')
 	let resourceParam = page.url.searchParams.get('resource') || ''
+	// The one MCP server this sign-in is for, named by the URL the client connects to.
 	const toolsetPath = (() => {
 		if (isGateway || !workspaceId || !resourceParam) return ''
 		const match = resourceParam.match(/\/api\/mcp\/w\/([^/]+)\/mcp\/(.+)$/)
@@ -59,8 +71,7 @@
 			return ''
 		}
 		if (decodedWs !== workspaceId) return ''
-		// Canonical Windmill path only — reject spaces, colons, commas, wildcards, and traversal
-		// so a crafted `resource` cannot inject extra space-separated OAuth scopes.
+		// The path goes into a space-separated scope, so a crafted `resource` must not add any to it.
 		if (
 			!/^(?:u|g|f)\/[^\s,:?*]+$/.test(decodedPath) ||
 			decodedPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')
@@ -94,12 +105,8 @@
 		askedScopes.includes('mcp:read_run')
 			? askedScopes.filter((s) => s !== 'mcp:read_only' && s !== 'mcp:read_run')
 			: askedScopes
-	const requestedAccess = toolsetPath
-		? 'full'
-		: isGateway && mcpAccessOf(requestedScopes) === 'selected'
-			? 'full'
-			: mcpAccessOf(requestedScopes)
-	// What the client asked for, until the user edits the access in the dialog.
+	const requestedAccess = toolsetPath ? 'full' : mcpAccessOf(requestedScopes)
+	// What the client asked for, until the user picks another access.
 	let access = $state<McpAccess>(requestedAccess)
 	let scopes = $state<string[]>(
 		toolsetPath
@@ -225,26 +232,28 @@
 			: []
 	)
 	const shown = $derived(connectionLevel(served, access))
-	// Limiting offers the highest level the client asked for and the workspaces give, and those
-	// below it; nothing is left to lower under read only.
+	// The levels offered: the highest the client asked for and the workspaces give, and those below.
 	const ceiling = $derived(connectionLevel(served, requestedAccess).level)
-	// A tools workspace connected alone gives what its role offers; there is nothing to lower.
-	// A selection, asked for or made here, can always be changed.
-	const editable = $derived(
-		served.length === 0 ||
-			requestedAccess === 'selected' ||
-			access === 'selected' ||
-			(ceiling !== 'read' && !(bound && isTools(bound)))
-	)
-	// One tool list per connection: the level shown, a workspace's role refusing per call what it
-	// does not allow.
+	const LEVELS: { value: ToolsetLevel; label: string }[] = [
+		{ value: 'full', label: 'Build and run' },
+		{ value: 'read_run', label: 'Read and run' },
+		{ value: 'read', label: 'Read only' }
+	]
+	const levels = $derived.by(() => {
+		// Nothing served yet: the choice stays up while the user picks workspaces.
+		const top = served.length === 0 && requestedAccess !== 'selected' ? requestedAccess : ceiling
+		return top ? LEVELS.filter((l) => RANK[l.value] <= RANK[top]) : []
+	})
+	function pickLevel(level: ToolsetLevel) {
+		access = level
+		scopes = ACCESS_SCOPES[level]
+	}
 	// A connection bound to a workspace whose role offers scripts and flows as tools lists those.
 	const runnablesHere = $derived(
 		bound && isTools(bound) && access !== 'selected' && givesAnything(bound, access)
 			? bound.id
 			: undefined
 	)
-	const connectionTools = $derived(shown.level)
 	function coverDefault() {
 		const initial = defaultConnection(workspaceAccess)
 		allWorkspaces = initial.all
@@ -255,19 +264,14 @@
 		pickedWorkspaces = [id]
 	}
 
-	// The access dialog edits the page's own state; closing it any way but Done puts it back.
+	// Only a client asking for a selection of scripts and flows gets the access dialog, to change it.
+	// It edits the page's own state; closing it any way but Done puts it back.
 	let editing = $state(false)
 	let beforeEdit:
 		| { access: McpAccess; scopes: string[]; all: boolean; picked: string[] }
 		| undefined
 	function openEdit() {
 		beforeEdit = { access, scopes, all: allWorkspaces, picked: pickedWorkspaces }
-		// The dialog offers the level shown and those below it, so it opens on the level shown.
-		// The picker starts from `scopes`, so they move down with it.
-		if (ceiling && access !== 'selected' && RANK[access] > RANK[ceiling]) {
-			setAccess(ceiling)
-			scopes = ACCESS_SCOPES[ceiling]
-		}
 		editing = true
 	}
 	function closeEdit(keep: boolean) {
@@ -335,9 +339,77 @@
 			coverDefault()
 		}
 	})
+	let email = $state('')
 	UserService.globalWhoami()
-		.then((me) => (isSuperAdmin = me.super_admin))
+		.then((me) => {
+			isSuperAdmin = me.super_admin
+			email = me.email
+		})
 		.catch(() => {})
+
+	let server = $state<McpToolset>()
+	let serverError = $state<'missing' | 'failed'>()
+	let serverLoading = $state(false)
+	async function loadServer() {
+		serverLoading = true
+		serverError = undefined
+		try {
+			server = await getMcpToolset(workspaceId, toolsetPath)
+		} catch (e) {
+			// Logged out: the root layout is already sending the browser to the login page.
+			if (e?.status !== 401) serverError = e?.status === 404 ? 'missing' : 'failed'
+		} finally {
+			serverLoading = false
+		}
+	}
+	if (toolsetPath) loadServer()
+	const serverName = $derived(server?.summary || toolsetPath)
+	const serverBlocked = $derived.by(() => {
+		if (serverError === 'missing') {
+			return {
+				title: 'This MCP server is not available',
+				text: 'It does not exist, or it is not shared with you. Ask a workspace admin for access, then check again.'
+			}
+		}
+		if (serverError) {
+			return {
+				title: 'This MCP server could not be loaded',
+				text: 'Check again in a moment.'
+			}
+		}
+		if (server && !server.enabled) {
+			return {
+				title: 'This MCP server is disabled',
+				text: `Ask ${server.edited_by} or a workspace admin to enable it, then check again.`
+			}
+		}
+		if (server && unavailable) {
+			return {
+				title: 'MCP is turned off for your role',
+				text: `Ask an admin of ${workspaceId} to turn it on, then check again.`
+			}
+		}
+		return undefined
+	})
+	async function checkAgain() {
+		await Promise.all([loadServer(), loadWorkspaceAccess()])
+	}
+
+	let serverToolsOpen = $state(false)
+	let serverToolsLoading = $state(false)
+	let serverTools = $state<ToolsetEntry[]>([])
+	async function showServerTools() {
+		if (!server) return
+		serverToolsLoading = true
+		try {
+			serverTools = await previewMcpToolsetTools(workspaceId, server.scripts, server.flows)
+			serverToolsOpen = true
+		} catch (e) {
+			sendUserToast(`Could not load tools: ${e?.body ?? e}`, true)
+		} finally {
+			serverToolsLoading = false
+		}
+	}
 
 	async function setAdmin(on: boolean) {
 		admin = on
@@ -428,32 +500,36 @@
 </script>
 
 {#if !redirectUriValid}
-	<CenteredModal title="Authorization Request">
+	<CenteredModal title="Connect to Windmill">
 		<p class="text-center text-sm text-primary break-all">
 			This client's redirect URI {redirectUri} cannot receive the authorization: it must be an http(s)
 			or app URL outside this instance's /api path. Register the client with its own callback URL.
 		</p>
 	</CenteredModal>
 {:else if clientLookupFailed || (client && !redirectRegistered)}
-	<CenteredModal title="Authorization Request">
+	<CenteredModal title="Connect to Windmill">
 		<p class="text-center text-sm text-primary">
 			Error: unknown client, or a redirect_uri it did not register
 		</p>
 	</CenteredModal>
 {:else if !client}
-	<CenteredModal title="Authorization Request">
+	<CenteredModal title="Connect to Windmill">
 		<p class="text-center text-sm text-secondary">Loading...</p>
 	</CenteredModal>
 {:else if !parsedScopes}
-	<CenteredModal title="Authorization Request">
+	<CenteredModal title="Connect to Windmill">
 		<p class="text-center text-sm text-primary">Error: invalid scope</p>
 	</CenteredModal>
 {:else if !isGateway && !workspaceId}
-	<CenteredModal title="Authorization Request">
+	<CenteredModal title="Connect to Windmill">
 		<p class="text-center text-sm text-primary">Error: missing workspace_id</p>
 	</CenteredModal>
 {:else}
-	<CenteredModal title={success ? 'Authorization Approved' : 'Authorization Request'}>
+	<CenteredModal
+		title={success
+			? 'Authorization approved'
+			: `Connect to ${toolsetPath ? serverName : 'Windmill'}`}
+	>
 		{#if success}
 			<div class="text-center">
 				<div class="mb-4 text-green-500">
@@ -501,26 +577,24 @@
 				{/if}
 			</div>
 		{:else}
-			<p class="text-center text-sm text-primary mb-2">
-				<span class="font-semibold text-accent">{clientName}</span>
-				<Badge color="yellow" small>Unverified app</Badge>
-				is requesting access to
-				{#if isGateway}
-					your Windmill workspaces.
+			<p class="text-sm text-primary mb-6">
+				<span class="font-semibold text-emphasis">{clientName}</span>
+				<Tooltip class="align-middle">
+					<Badge color="yellow" small>Unverified app</Badge>
+					{#snippet text()}
+						The app registered itself under this name, and Windmill has not checked who runs it.
+					{/snippet}
+				</Tooltip>
+				wants to connect to
+				{#if toolsetPath}
+					an MCP server
+				{:else if isGateway}
+					Windmill
 				{:else}
-					your
-					<span class="font-semibold text-accent">{workspaceId}</span>
-					workspace.
+					<span class="font-semibold text-emphasis">{workspaceId}</span>
 				{/if}
-			</p>
-			<p class="text-center text-xs text-secondary mb-2">
-				After you approve, the sign-in is sent to
-				<span class="font-mono font-semibold text-emphasis break-all">{redirectOrigin}</span
-				>{#if loopbackRedirect}, an address on this computer{/if}.
-			</p>
-			<p class="text-center text-2xs text-tertiary mb-6">
-				The app registered itself under this name, and Windmill has not checked who runs it. Approve
-				only if you started this sign-in and you recognize the address above.
+				as you{#if email}, <span class="font-semibold text-emphasis break-words">{email}</span
+					>{/if}.
 			</p>
 
 			{#if isGateway}
@@ -597,7 +671,7 @@
 					{/if}
 					{#if isSuperAdmin && !superAdmin && !allWorkspaces}
 						<p class="text-xs text-tertiary">
-							Showing workspaces you are a member of. Superadmin rights opens the rest.
+							Showing workspaces you are a member of. Turn on superadmin rights below for the rest.
 						</p>
 					{/if}
 					{#if leftOut.length > 0}
@@ -618,83 +692,86 @@
 				</p>
 			{/if}
 
-			{#if adminSomewhere || isSuperAdmin}
-				<div class="mb-6 flex flex-col gap-1">
-					{#if superAdmin}
-						<Toggle
-							checked
-							disabled
-							options={{
-								right: 'Workspace admin rights',
-								rightTooltip:
-									'Included in superadmin rights: the token is admin in every workspace it reaches.'
-							}}
-							size="xs"
-						/>
-					{:else if adminSomewhere}
-						<Toggle
-							bind:checked={() => admin, setAdmin}
-							disabled={loadingWorkspaces}
-							options={{
-								right: 'Workspace admin rights',
-								rightTooltip:
-									'The client gets your admin rights in the workspaces where you are admin. Off, it acts as a regular member there.'
-							}}
-							size="xs"
-						/>
-					{/if}
-					{#if isSuperAdmin}
-						<Toggle
-							bind:checked={() => superAdmin, setSuperAdmin}
-							disabled={loadingWorkspaces}
-							options={{
-								right: 'Superadmin rights',
-								rightTooltip:
-									'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
-							}}
-							size="xs"
-						/>
-					{/if}
-					{#if adminSomewhere && !admin && !superAdmin}
-						<div class="mt-2">
-							<AdminRelianceNotice
-								noun="connection"
-								workspaceIds={coversAll ? undefined : coveredIds}
-								{scopes}
-								readOnly={access === 'read'}
-							/>
-						</div>
-					{/if}
-				</div>
-			{/if}
-
 			{#snippet pen()}
-				{#if editable}
+				{#if requestedAccess === 'selected'}
 					<Button
 						variant="subtle"
 						unifiedSize="xs"
 						iconOnly
 						startIcon={{ icon: Pencil }}
-						aria-label="Limit access"
-						title="Limit access"
+						aria-label="Change access"
+						title="Change access"
 						disabled={loadingWorkspaces}
 						onClick={openEdit}
 					/>
 				{/if}
 			{/snippet}
 			{#if toolsetPath}
-				<div class="mb-6 rounded-md border border-light bg-surface-secondary/50 px-3.5 py-3 text-xs">
-					<div class="font-semibold text-emphasis mb-1">
-						MCP server: <code class="font-mono">{toolsetPath}</code>
-					</div>
-					<p class="text-secondary">
-						This client will only be able to list and call the scripts and flows exposed by this
-						MCP server in workspace <code class="font-mono">{workspaceId}</code>.
-					</p>
+				<div class="mb-6 flex flex-col gap-3">
+					{#if server}
+						<div class="flex flex-col gap-2 rounded-md border border-light bg-surface-tertiary p-3">
+							<div class="flex items-start justify-between gap-2">
+								<div class="flex min-w-0 flex-col gap-0.5">
+									<div class="flex items-center gap-2 text-xs font-semibold text-emphasis">
+										<span class="break-words min-w-0">{serverName}</span>
+										{#if !server.enabled}<Badge small>Disabled</Badge>{/if}
+									</div>
+									{#if server.summary}
+										<span class="text-2xs text-secondary font-mono break-all">{toolsetPath}</span>
+									{/if}
+									<span class="text-2xs text-secondary">
+										In {workspaceId}, last edited by {server.edited_by}
+									</span>
+								</div>
+								{#if !serverBlocked}
+									<Button
+										variant="subtle"
+										unifiedSize="2xs"
+										startIcon={{ icon: Wrench }}
+										loading={serverToolsLoading}
+										onClick={showServerTools}
+									>
+										Show tools
+									</Button>
+								{/if}
+							</div>
+							{#if !serverBlocked}
+								<p class="text-xs text-primary">
+									{clientName} can run this server's scripts and flows, including ones added later. Nothing
+									else in Windmill.
+								</p>
+							{/if}
+						</div>
+					{:else if serverLoading}
+						<p class="text-xs text-secondary">Loading MCP server...</p>
+					{/if}
+					{#if serverBlocked}
+						<Alert type="warning" title={serverBlocked.title} size="xs">{serverBlocked.text}</Alert>
+					{/if}
+				</div>
+			{:else if requestedAccess !== 'selected' && levels.length > 1 && !toolsOnly && !accessLoadFailed}
+				<div class="mb-6">
+					<McpAccessSection title="What it can do" tools={{ level: shown.level }}>
+						<div class="flex flex-col gap-2" role="radiogroup" aria-label="What it can do">
+							{#each levels as l (l.value)}
+								<RadioCard
+									label={l.label}
+									description={ACCESS_HINTS[l.value]}
+									selected={(shown.level ?? access) === l.value}
+									disabled={loadingWorkspaces}
+									onSelect={() => pickLevel(l.value)}
+								/>
+							{/each}
+						</div>
+						<McpAccessLine workspaces={served} {access} />
+					</McpAccessSection>
 				</div>
 			{:else if !loadingWorkspaces && (served.length > 0 || access === 'selected')}
 				<div class="mb-6">
-					<McpAccessSection tools={{ level: connectionTools, workspace: runnablesHere }}>
+					<McpAccessSection
+						title="What it can do"
+						tools={{ level: shown.level, workspace: runnablesHere }}
+					>
 						{#if served.length > 0}
 							<McpAccessLine labelled workspaces={served} {access} edit={pen} />
 						{:else}
@@ -709,16 +786,69 @@
 				</div>
 			{/if}
 
+			{#if (adminSomewhere || isSuperAdmin) && !serverBlocked}
+				<div class="mb-6 flex flex-col gap-1">
+					<CollapseLink
+						text={`Admin rights: ${superAdmin ? 'superadmin' : admin ? 'on' : 'off'}`}
+						class="text-secondary"
+					>
+						<div class="flex flex-col gap-1">
+							{#if superAdmin}
+								<Toggle
+									checked
+									disabled
+									options={{
+										right: 'Workspace admin rights',
+										rightTooltip:
+											'Included in superadmin rights: the token is admin in every workspace it reaches.'
+									}}
+									size="xs"
+								/>
+							{:else if adminSomewhere}
+								<Toggle
+									bind:checked={() => admin, setAdmin}
+									disabled={loadingWorkspaces}
+									options={{
+										right: 'Workspace admin rights',
+										rightTooltip:
+											'The client gets your admin rights in the workspaces where you are admin. Off, it acts as a regular member there.'
+									}}
+									size="xs"
+								/>
+							{/if}
+							{#if isSuperAdmin}
+								<Toggle
+									bind:checked={() => superAdmin, setSuperAdmin}
+									disabled={loadingWorkspaces}
+									options={{
+										right: 'Superadmin rights',
+										rightTooltip:
+											'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
+									}}
+									size="xs"
+								/>
+							{/if}
+						</div>
+					</CollapseLink>
+					{#if adminSomewhere && !admin && !superAdmin}
+						<AdminRelianceNotice
+							noun="connection"
+							workspaceIds={coversAll ? undefined : coveredIds}
+							{scopes}
+							readOnly={access === 'read'}
+						/>
+					{/if}
+				</div>
+			{/if}
+
 			<Modal
-				title="Limit access"
+				title="Change access"
 				enterConfirms={false}
 				bind:open={() => editing, (v) => (v ? (editing = true) : closeEdit(false))}
 			>
 				<McpAccessPicker
 					workspaceId={scopeWorkspaceId ?? ''}
-					max={ceiling}
 					initialScopes={scopes}
-					sessionOnly={isGateway}
 					bind:scopes
 					bind:access={() => access, setAccess}
 				>
@@ -754,23 +884,56 @@
 				{/snippet}
 			</Modal>
 
-			<div class="flex flex-row justify-around gap-x-4">
-				<Button variant="default" unifiedSize="lg" disabled={loading} onClick={onDeny}>Deny</Button>
-				<Button
-					variant="accent"
-					unifiedSize="lg"
-					disabled={loading ||
-						loadingWorkspaces ||
-						accessLoadFailed ||
-						!grantsWorkspace ||
-						unavailable ||
-						(isGateway && !coversAll && served.length === 0) ||
-						selectionMissing ||
-						scopes.length === 0}
-					{loading}
-					onClick={onApprove}>Approve</Button
-				>
-			</div>
+			{#if toolsetPath}
+				<McpToolsModal
+					bind:open={serverToolsOpen}
+					entries={serverTools}
+					description={`The scripts and flows of ${serverName} that you can run, one tool each.${
+						adminSomewhere && !admin && !superAdmin
+							? ' With admin rights off, the client may get fewer.'
+							: ''
+					}`}
+				/>
+			{/if}
+
+			{#if serverBlocked}
+				<div class="grid grid-cols-2 gap-2">
+					<Button variant="default" unifiedSize="lg" onClick={onDeny}>Cancel sign-in</Button>
+					<Button
+						variant="accent"
+						unifiedSize="lg"
+						loading={serverLoading || loadingWorkspaces}
+						onClick={checkAgain}>Check again</Button
+					>
+				</div>
+			{:else}
+				<p class="text-xs text-secondary mb-4">
+					The sign-in goes to
+					<span class="font-mono font-semibold text-emphasis break-all">{redirectOrigin}</span
+					>{#if loopbackRedirect}, on this computer{/if}. Approve only if you started it{#if !loopbackRedirect}{' '}and
+						recognize this address{/if}.
+				</p>
+				<div class="grid grid-cols-2 gap-2">
+					<Button variant="default" unifiedSize="lg" disabled={loading} onClick={onDeny}
+						>Deny</Button
+					>
+					<Button
+						variant="accent"
+						unifiedSize="lg"
+						disabled={loading ||
+							loadingWorkspaces ||
+							accessLoadFailed ||
+							(!!toolsetPath && !server) ||
+							!grantsWorkspace ||
+							unavailable ||
+							(isGateway && !coversAll && served.length === 0) ||
+							selectionMissing ||
+							scopes.length === 0}
+						{loading}
+						onClick={onApprove}>Approve</Button
+					>
+				</div>
+			{/if}
 		{/if}
 	</CenteredModal>
 {/if}
