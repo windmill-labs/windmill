@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { FlowModule, OpenFlow } from '$lib/gen'
-import { dfsByModule, getPreviousIds, getPreviousModule } from './previousResults'
+import { dfsByModule, getPreviousIds, getPreviousModule, isInCatch } from './previousResults'
 
 function makeRawModule(id: string): FlowModule {
 	return {
@@ -70,5 +70,23 @@ describe('previousResults', () => {
 		])
 		expect(getPreviousIds('sum', flow, false)).toEqual(['lookup_user', 'setup'])
 		expect(getPreviousModule('sum', flow)?.id).toBe('lookup_user')
+	})
+})
+
+describe('isInCatch', () => {
+	it('holds at any depth of a catch, and only there', () => {
+		const step = (id: string, value: object) => ({ id, value }) as unknown as FlowModule
+		const loop = step('loop', { type: 'forloopflow', modules: [makeRawModule('nested')] })
+		const flow = {
+			summary: '',
+			value: {
+				modules: [
+					step('t', { type: 'trycatch', try: [makeRawModule('tried')], catch: [loop] }),
+					makeRawModule('after')
+				]
+			}
+		} as OpenFlow
+		const inCatch = ['t', 'tried', 'loop', 'nested', 'after'].filter((id) => isInCatch(id, flow))
+		expect(inCatch).toEqual(['loop', 'nested'])
 	})
 })

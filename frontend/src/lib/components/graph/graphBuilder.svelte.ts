@@ -1198,8 +1198,8 @@ export function graphBuilder(
 							{ label: 'Try', preLabel: undefined, suffix: 'default', modules: module.value.try },
 							{ label: 'Catch', preLabel: catch_if, suffix: '0', modules: module.value.catch }
 						]
-						lanes.forEach((lane, laneIndex) => {
-							const startNode: NodeLayout = {
+						const startNodes = lanes.map(
+							(lane, laneIndex): NodeLayout => ({
 								id: `${module.id}-branch-${lane.suffix}`,
 								data: {
 									label: lane.label,
@@ -1214,19 +1214,21 @@ export function graphBuilder(
 									isTry: laneIndex === 0
 								},
 								type: 'branchOneStart'
-							}
-
-							nodes.push(startNode)
-
-							addEdge(module.id, startNode.id, { rootId: module.id, branch: laneIndex }, prefix, {
-								type: 'empty'
 							})
+						)
+						nodes.push(...startNodes)
+						addEdge(module.id, startNodes[0].id, { rootId: module.id, branch: 0 }, prefix, {
+							type: 'empty'
+						})
 
+						// `catch` hangs off the end of `try`, not off the step: that is what makes the
+						// layout put it below rather than beside.
+						startNodes.forEach((startNode, laneIndex) => {
 							processModules(
 								item.branches[laneIndex]?.children ?? [],
 								{ rootId: module.id, branch: laneIndex },
 								startNode,
-								endNode,
+								startNodes[laneIndex + 1] ?? endNode,
 								false,
 								prefix,
 								localDisableMoveIds,
@@ -1234,6 +1236,9 @@ export function graphBuilder(
 								endNode.id
 							)
 						})
+						for (const edge of edges) {
+							if (edge.target === startNodes[1].id) edge.data = { ...edge.data, intoCatch: true }
+						}
 
 						previousId = endNode.id
 					} else {

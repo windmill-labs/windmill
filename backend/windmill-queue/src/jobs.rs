@@ -7204,8 +7204,9 @@ async fn push_inner<'c, 'd>(
     // viewer's, as the later of two equal keys. The final strip stays, harmless once this
     // has run.
     let normalized_args;
-    // Only the worker sets a caught error, on the child jobs of a `trycatch` step.
-    let forged_caught_error = parent_job.is_none() && args.args.contains_key(CAUGHT_ERROR_ARG);
+    // Only the worker sets a caught error, on the jobs of a flow's steps. A caller may name a
+    // `parent_job`, but no step.
+    let forged_caught_error = flow_step_id.is_none() && args.args.contains_key(CAUGHT_ERROR_ARG);
     let mut args = {
         let mut extra = args.extra;
         if let Some(extra) = extra.as_mut() {
@@ -7216,7 +7217,7 @@ async fn push_inner<'c, 'd>(
             // dropped from both and only the `JobPayload::Code` arm below sets it, from the
             // server-side `RawCode::modules`.
             extra.remove(MODULES_ARG);
-            if parent_job.is_none() {
+            if flow_step_id.is_none() {
                 extra.remove(CAUGHT_ERROR_ARG);
             }
         }
@@ -7227,7 +7228,7 @@ async fn push_inner<'c, 'd>(
             let mut stripped = args.args.clone();
             normalize_nul_in_args(&mut stripped);
             stripped.remove(MODULES_ARG);
-            if parent_job.is_none() {
+            if flow_step_id.is_none() {
                 stripped.remove(CAUGHT_ERROR_ARG);
             }
             normalized_args = stripped;

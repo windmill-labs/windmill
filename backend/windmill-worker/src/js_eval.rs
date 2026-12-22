@@ -24,6 +24,18 @@ use crate::handle_child::run_future_with_polling_update_job_poller;
 // Re-export IdContext from windmill-jseval for backward compatibility
 pub use windmill_jseval::IdContext;
 
+/// What `expr` reads as `error` in the steps of a `catch`: the caught error rather than the
+/// previous step's.
+fn caught_error(
+    expr: &str,
+    flow_input: Option<&HashMap<String, Box<RawValue>>>,
+) -> Option<Arc<Box<RawValue>>> {
+    flow_input
+        .filter(|_| expr.contains("error"))?
+        .get(windmill_common::jobs::CAUGHT_ERROR_ARG)
+        .map(|error| Arc::new(error.clone()))
+}
+
 pub async fn eval_timeout(
     expr: String,
     mut transform_context: HashMap<String, Arc<Box<RawValue>>>,
@@ -35,14 +47,8 @@ pub async fn eval_timeout(
 ) -> anyhow::Result<Box<RawValue>> {
     let expr = expr.trim().to_string();
 
-    // In the steps of a `catch`, `error` is the caught error rather than the previous step's.
-    if expr.contains("error") {
-        if let Some(error) = flow_input
-            .as_ref()
-            .and_then(|args| args.get(windmill_common::jobs::CAUGHT_ERROR_ARG))
-        {
-            transform_context.insert("error".to_string(), Arc::new(error.clone()));
-        }
+    if let Some(error) = caught_error(&expr, flow_input.as_deref()) {
+        transform_context.insert("error".to_string(), error);
     }
 
     tracing::debug!(
@@ -123,8 +129,9 @@ pub async fn eval_timeout(
     }
 }
 
-/// [`eval_timeout`] for an expression that only reads `flow_input`, `flow_env` and `results`,
-/// bounded by `timeout` in total: no retry, and QuickJS is interrupted at the limit.
+/// [`eval_timeout`] for an expression that only reads `flow_input`, `flow_env`, `results` and,
+/// in a `catch`, `error`, bounded by `timeout` in total: no retry, and QuickJS is interrupted
+/// at the limit.
 pub async fn eval_within(
     timeout: std::time::Duration,
     expr: &str,
@@ -139,6 +146,9 @@ pub async fn eval_within(
     {
         return Ok(value);
     }
+    let context = caught_error(expr, Some(&flow_input))
+        .map(|error| HashMap::from([("error".to_string(), error)]))
+        .unwrap_or_default();
     let eval = async {
         if let Some(result) = windmill_jseval::handle_full_regex(expr, authed_client, by_id).await {
             return result;
@@ -146,7 +156,7 @@ pub async fn eval_within(
         windmill_jseval::eval_timeout_quickjs_within(
             timeout,
             expr.to_string(),
-            HashMap::new(),
+            context,
             Some(flow_input),
             flow_env,
             Some(authed_client),
