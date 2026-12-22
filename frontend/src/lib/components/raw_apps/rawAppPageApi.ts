@@ -62,13 +62,15 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string): () => vo
 			silent,
 			requireInteraction
 		})
+		const id = register('notification', notification)
 		for (const event of ['show', 'click', 'close', 'error']) {
 			notification.addEventListener(event, () => {
 				if (event === 'click') window.focus()
+				if (event === 'close') targets.delete(id)
 				port.postMessage({ notification: key, event })
 			})
 		}
-		return register('notification', notification)
+		return id
 	}
 
 	async function run({ target, method, args }: Request): Promise<any> {
@@ -87,6 +89,7 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string): () => vo
 			for await (const child of object.values()) children.push(child)
 			return children
 		}
+		if (method === 'close' || method === 'abort') targets.delete(target)
 		return object[method](...args.map(decode))
 	}
 
