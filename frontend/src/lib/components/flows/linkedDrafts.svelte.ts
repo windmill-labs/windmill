@@ -1,6 +1,7 @@
 import { getContext, setContext } from 'svelte'
-import { DraftService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
-import { discardDraft } from '$lib/utils_draft_deploy'
+import { DraftService, ScriptService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
+import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
+import { settleDraft } from './linkedAgentDrafts'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -26,7 +27,6 @@ export class LinkedDrafts {
 	get workspaceId(): string | undefined {
 		return this.workspace()
 	}
-
 
 	has(kind: LinkedDraftKind, path: string | undefined): boolean {
 		return !!path && this.#keys.has(`${kind}:${path}`)
@@ -83,6 +83,66 @@ export async function draftedScriptPaths(
 	} catch {
 		return new Set()
 	}
+}
+
+/** A workspace script a test of the flow takes from the user's draft, as the deploy dialog lists it. */
+export interface LinkedScriptDraft {
+	path: string
+	/** Nothing is deployed at this path, so the flow cannot run until the draft is. */
+	noDeployed: boolean
+	/** A newer version was deployed after the draft began, which deploying it would revert. */
+	stale: boolean
+	/** Of the deployed script, to tell whether the user may write it. */
+	extraPerms: Record<string, boolean>
+	/** Why it cannot be deployed from the flow. */
+	refusal: string | undefined
+}
+
+/**
+ * The script drafts a test of this flow runs, for the deploy to offer. Throws where
+ * `draftedScriptPaths` reads a failure as none: a deploy must not claim there are no drafts.
+ */
+export async function loadLinkedScriptDrafts(
+	value: FlowValue,
+	workspace: string | undefined
+): Promise<LinkedScriptDraft[]> {
+	const candidates = linkedDraftCandidates(value).split('\n')
+	// Agents count too: a drafted agent's tools can run scripts the flow does not name.
+	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
+	const named = candidates.filter((c) => /^script:./.test(c)).map((c) => c.slice('script:'.length))
+	await Promise.all([...new Set(named)].map((path) => settleDraft('script', path, workspace)))
+	const linked = await DraftService.listLinkedDrafts({
+		workspace,
+		requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
+	})
+	const drafts = await Promise.all(
+		linked
+			.filter((d) => d.kind === 'script')
+			.map(async ({ path }): Promise<LinkedScriptDraft | undefined> => {
+				// Again for the scripts only a drafted agent's tools name: deploying a stored draft drops
+				// an edit whose save has not landed.
+				await settleDraft('script', path, workspace)
+				const r = (await ScriptService.getScriptByPath({
+					workspace,
+					path,
+					getDraft: true
+				})) as Script & { draft?: { path?: string }; no_deployed?: boolean }
+				if (!r.draft) return undefined
+				const to = r.draft.path
+				return {
+					path,
+					noDeployed: r.no_deployed === true,
+					stale: draftBaseIsStale('script', r),
+					extraPerms: r.extra_perms ?? {},
+					// It would move the script out from under the flow's step.
+					refusal:
+						to && to !== path
+							? `This draft renames the script to ${to}. Deploy it from the script editor instead.`
+							: undefined
+				}
+			})
+	)
+	return drafts.filter((d) => d !== undefined)
 }
 
 export function setLinkedDraftsContext(drafts: LinkedDrafts): void {

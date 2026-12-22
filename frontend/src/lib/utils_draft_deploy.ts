@@ -533,6 +533,9 @@ export async function deployDraft(
 		} else if (kind === 'script') {
 			const r = (await ScriptService.getScriptByPath({ workspace, path, getDraft: true })) as any
 			const d = r.draft ?? r
+			// The draft has gone since it was listed: `r` is then the deployed script itself, and
+			// deploying it would only add a version identical to the current one.
+			noop = !r.draft && !draftOnly && !r.no_deployed
 			// Drop editor-only / server-managed keys; deploy as a real (non-draft) version.
 			// A draft seeded from the deployed script carries its `lock`, and the backend skips
 			// the dependency job whenever `lock` is set, so the new content would keep the old lock.
@@ -546,25 +549,27 @@ export async function deployDraft(
 			const scriptPath = deployPath ?? d.path ?? path
 			// Deploy at the draft's path so a rename in the draft is honored (same as
 			// the editor: createScript at the new path with parent_hash links lineage).
-			await ScriptService.createScript({
-				workspace,
-				requestBody: {
-					...rest,
-					...identityOf(rest),
-					path: scriptPath,
-					parent_hash: r.hash,
-					// The deployed script's: muting applies to it at once, so a draft's copy is stale.
-					// Before the first deploy the draft's is the only one.
-					ws_error_handler_muted:
-						draftOnly || r.no_deployed ? rest.ws_error_handler_muted : r.ws_error_handler_muted,
-					deployment_message: deploymentMessage,
-					// Deploy the draft's on-behalf-of as-is; the backend resets it to the
-					// deploying user without this flag, gated by can_preserve_on_behalf_of.
-					preserve_on_behalf_of: identityOf(rest).on_behalf_of_email ? true : undefined
-				}
-			})
-			// Then deploy any draft trigger edits, so they aren't dropped with the draft.
-			await deployDraftTriggers(draftTriggers, workspace, scriptPath, true)
+			if (!noop) {
+				await ScriptService.createScript({
+					workspace,
+					requestBody: {
+						...rest,
+						...identityOf(rest),
+						path: scriptPath,
+						parent_hash: r.hash,
+						// The deployed script's: muting applies to it at once, so a draft's copy is stale.
+						// Before the first deploy the draft's is the only one.
+						ws_error_handler_muted:
+							draftOnly || r.no_deployed ? rest.ws_error_handler_muted : r.ws_error_handler_muted,
+						deployment_message: deploymentMessage,
+						// Deploy the draft's on-behalf-of as-is; the backend resets it to the
+						// deploying user without this flag, gated by can_preserve_on_behalf_of.
+						preserve_on_behalf_of: identityOf(rest).on_behalf_of_email ? true : undefined
+					}
+				})
+				// Then deploy any draft trigger edits, so they aren't dropped with the draft.
+				await deployDraftTriggers(draftTriggers, workspace, scriptPath, true)
+			}
 		} else if (kind === 'flow') {
 			const r = (await FlowService.getFlowByPath({ workspace, path, getDraft: true })) as any
 			const d = r.draft ?? r

@@ -327,6 +327,25 @@ describe('deployDraft: script lock', () => {
 	})
 })
 
+describe('deployDraft: script with no draft', () => {
+	beforeEach(() => vi.clearAllMocks())
+
+	it('does not redeploy the deployed version when the draft has gone', async () => {
+		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
+			path: 'f/admin/fetch',
+			hash: 'v1',
+			content: 'deployed'
+		} as any)
+
+		expect(await deployDraft('script', 'f/admin/fetch', 'ws')).toEqual({
+			success: true,
+			noop: true
+		})
+		expect(ScriptService.createScript).not.toHaveBeenCalled()
+		expect(UserDraftDbSyncer.save).not.toHaveBeenCalled()
+	})
+})
+
 // The resource branch reads the item again when the deploy lands, and falls back to the deployed
 // row when the draft has gone. That row keeps its value under `value` and carries no `args` at
 // all, so reading it as a draft (`value: d.args ?? {}`) would replace a live resource with `{}`.
