@@ -291,6 +291,18 @@ describe('deployDraft: script lock', () => {
 		expect(body).not.toHaveProperty('lock_error_logs')
 	})
 
+	it('omits emptied concurrency and debounce keys, which every script holding one would share', async () => {
+		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
+			hash: 'v1',
+			draft: { path: 'f/admin/fetch', content: '', concurrency_key: '', debounce_key: '' }
+		} as any)
+
+		await deployDraft('script', 'f/admin/fetch', 'ws')
+		const body = vi.mocked(ScriptService.createScript).mock.calls[0][0].requestBody
+		expect(body.concurrency_key).toBeUndefined()
+		expect(body.debounce_key).toBeUndefined()
+	})
+
 	it('flow: drops the lock of a step whose code differs from the deployed one only', async () => {
 		const step = (id: string, content: string) => ({
 			id,
