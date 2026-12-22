@@ -253,19 +253,8 @@ async fn deadlock_for_waiting_parent(
     let Some(parent) = parent else {
         return Ok(None);
     };
-    // The stuck job gets the priority of a job launched to be waited on, above flow steps: behind
-    // the older jobs of its tag, a freed worker would start one more that waits and deadlock
-    // again. A low (negative) or higher priority is the user's choice and is kept.
     sqlx::query!(
-        r#"WITH raised AS (
-            UPDATE v2_job_queue SET priority = 2
-            WHERE id = $3 AND NOT running AND COALESCE(priority, 0) IN (0, 1)
-            RETURNING id
-        ), _ AS (
-            -- a flow's steps take the priority stored on its job
-            UPDATE v2_job SET priority = 2 WHERE id IN (SELECT id FROM raised)
-        )
-        UPDATE v2_job_queue
+        r#"UPDATE v2_job_queue
         SET extras = jsonb_set(COALESCE(extras, '{}'::jsonb), '{waiting_on}',
             jsonb_build_object('child', $2::uuid, 'stuck', $3::uuid, 'at', now()))
         WHERE id = $1 AND running
@@ -317,7 +306,7 @@ fn holding(deadlocks: Vec<TagDeadlock>, parent: Uuid, tag: &str) -> Option<TagDe
 ///
 /// `waiter` must be the authenticated caller's own job, or `None` only when the caller created
 /// `child` in this request: the check marks that parent as waiting and fails its wait. The caller
-/// must be allowed to read `child`, whose tag the error names and whose priority may be raised.
+/// must be allowed to read `child`, whose tag the error names.
 pub async fn fail_fast_waiting_parent(
     db: &DB,
     child: Uuid,
@@ -331,12 +320,39 @@ pub async fn fail_fast_waiting_parent(
     sqlx::query!("SELECT pg_advisory_xact_lock(hashtext('tag_deadlock'))")
         .fetch_one(&mut *tx)
         .await?;
-    let Some(d) = holding(deadlocked_tags(&mut *tx).await?, parent, &tag) else {
+    let deadlocks = deadlocked_tags(&mut *tx).await?;
+    let spared: Vec<Uuid> = deadlocks
+        .iter()
+        .flat_map(|d| &d.parents)
+        .filter(|p| **p != parent)
+        .copied()
+        .collect();
+    let Some(d) = holding(deadlocks, parent, &tag) else {
         return Ok(None);
     };
     sqlx::query!(
         "UPDATE v2_job_queue SET extras = extras - 'waiting_on' WHERE id = $1",
         parent
+    )
+    .execute(&mut *tx)
+    .await?;
+    // What the other parents wait on gets the priority of a job launched to be waited on, above
+    // flow steps: behind the older jobs of its tag, the freed worker would start one more that
+    // waits and deadlock again. A low (negative) or higher priority is the user's and is kept.
+    sqlx::query!(
+        r#"WITH raised AS (
+            UPDATE v2_job_queue SET priority = 2
+            WHERE id IN (
+                    SELECT COALESCE(extras->'waiting_on'->>'stuck',
+                                    extras->'waiting_on'->>'child')::uuid
+                    FROM v2_job_queue WHERE id = ANY($1)
+                )
+                AND NOT running AND COALESCE(priority, 0) IN (0, 1)
+            RETURNING id
+        )
+        -- a flow's steps take the priority stored on its job
+        UPDATE v2_job SET priority = 2 WHERE id IN (SELECT id FROM raised)"#,
+        &spared
     )
     .execute(&mut *tx)
     .await?;
@@ -583,10 +599,25 @@ mod tests {
             "a job waiting on a stuck job it did not queue holds its worker all the same"
         );
 
+        assert!(deadlock_for_waiting_parent(&db, c2, Some(p2))
+            .await?
+            .is_some());
+
         // One failed parent drains the tag. It stops counting as waiting, so the other holder
         // is spared while the failed one still holds its worker, whichever process it polls.
         assert!(fail_fast_waiting_parent(&db, c1, Some(p1)).await?.is_some());
         assert!(fail_fast_waiting_parent(&db, c2, Some(p2)).await?.is_none());
+        // The freed worker is to start what the spared parent waits on, not what no one does.
+        for (child, expected) in [(c1, None), (c2, Some(2))] {
+            let priorities: (Option<i16>, Option<i16>) = sqlx::query_as(
+                "SELECT q.priority, j.priority FROM v2_job_queue q JOIN v2_job j USING (id)
+                 WHERE id = $1",
+            )
+            .bind(child)
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(priorities, (expected, expected));
+        }
         Ok(())
     }
 
@@ -635,17 +666,6 @@ mod tests {
             .await?
             .expect("deadlocked through the preview's step");
         assert_eq!((d.tag.as_str(), d.workers, parent), ("tf", 1, test));
-
-        let priority: Option<i16> =
-            sqlx::query_scalar("SELECT priority FROM v2_job_queue WHERE id = $1")
-                .bind(step)
-                .fetch_one(&db)
-                .await?;
-        assert_eq!(
-            priority,
-            Some(2),
-            "ahead of the flow steps queued before it"
-        );
 
         // A job cannot act on another workspace's by polling on its id.
         sqlx::query("UPDATE v2_job SET workspace_id = 'other' WHERE id = $1")

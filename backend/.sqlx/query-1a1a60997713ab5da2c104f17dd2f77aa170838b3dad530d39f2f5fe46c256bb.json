@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH raised AS (\n            UPDATE v2_job_queue SET priority = 2\n            WHERE id IN (\n                    SELECT COALESCE(extras->'waiting_on'->>'stuck',\n                                    extras->'waiting_on'->>'child')::uuid\n                    FROM v2_job_queue WHERE id = ANY($1)\n                )\n                AND NOT running AND COALESCE(priority, 0) IN (0, 1)\n            RETURNING id\n        )\n        -- a flow's steps take the priority stored on its job\n        UPDATE v2_job SET priority = 2 WHERE id IN (SELECT id FROM raised)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1a1a60997713ab5da2c104f17dd2f77aa170838b3dad530d39f2f5fe46c256bb"
+}
