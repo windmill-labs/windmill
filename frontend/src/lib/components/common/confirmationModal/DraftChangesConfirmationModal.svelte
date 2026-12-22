@@ -153,15 +153,16 @@
 })}
 	{@const Icon = kind === 'script' ? Code2 : Bot}
 	<div class="flex flex-col gap-2">
-		<div class="text-secondary text-sm">
+		<div class="text-secondary text-xs">
 			{intro}
 		</div>
 
-		<div class={drafts.length > 5 ? 'h-[300px]' : ''}>
+		<div class={drafts.length > 5 ? 'h-72' : ''}>
 			<DataTable size="sm" tableFixed={true}>
 				<thead>
-					<tr class="bg-gray-50 dark:bg-gray-700 text-secondary dark:text-gray-300 text-xs">
-						<th class="text-left py-2 px-4">{kind === 'script' ? 'Scripts' : 'Agents'} to deploy</th
+					<tr class="bg-surface-secondary text-secondary text-2xs">
+						<th class="text-left font-normal py-2 px-4"
+							>{kind === 'script' ? 'Scripts' : 'Agents'} to deploy</th
 						>
 						<!-- Wider than the trigger table's: "Keep as draft" does not fit its w-32. -->
 						<th class="w-48 text-center py-2 px-1 justify-center"> </th>
@@ -173,7 +174,7 @@
 						{@const selected = isSelected(draft)}
 						<tr
 							class={twMerge(
-								'transition-colors border-t border-gray-200 dark:border-gray-700',
+								'transition-colors border-t border-border-light',
 								allowed.state === 'deploy' ? 'hover:bg-surface-hover ' : ''
 							)}
 						>
@@ -190,7 +191,10 @@
 											<!-- Dimmed rather than struck through: keeping a draft destroys nothing, so the
 												     trigger table's deletion styling would say the wrong thing. -->
 											<span
-												class={twMerge('truncate text-xs', selected ? '' : 'text-tertiary')}
+												class={twMerge(
+													'truncate text-2xs font-mono',
+													selected ? 'text-emphasis' : 'text-hint'
+												)}
 												title={draft.path}
 											>
 												{draft.path}
@@ -210,7 +214,7 @@
 											<!-- The section's promise — the flow falls back to the deployed one — does not
 												     hold for one that has never been deployed. There is nothing to fall back to,
 												     so the flow would land naming a path that does not resolve. -->
-											<span class="text-xs text-red-600 dark:text-red-400 whitespace-normal">
+											<span class="text-2xs text-red-500 whitespace-normal">
 												Never deployed, so the flow will not run until this {kind} is deployed.
 											</span>
 										{/if}
@@ -268,7 +272,7 @@
 <ConfirmationModal
 	{open}
 	{title}
-	confirmationText={isFlow ? 'Deploy Flow' : 'Deploy Script'}
+	confirmationText={isFlow ? 'Deploy flow' : 'Deploy script'}
 	type="reload"
 	showIcon={false}
 	on:canceled={() => dispatch('canceled')}
@@ -277,15 +281,15 @@
 	<div class="flex flex-col w-full gap-8 pb-4">
 		{#if draftTriggers.length > 0}
 			<div class="flex flex-col gap-2">
-				<div class="text-secondary text-sm">
-					{`Your ${runnable} has draft triggers. Select which draft triggers to deploy with the ${runnable}. Undeployed draft triggers will be permanently deleted.`}
+				<div class="text-secondary text-xs">
+					{`Select which draft triggers to deploy with the ${runnable}. Undeployed draft triggers will be permanently deleted.`}
 				</div>
 
-				<div class={draftTriggers.length > 5 ? 'h-[300px]' : ''}>
+				<div class={draftTriggers.length > 5 ? 'h-72' : ''}>
 					<DataTable size="sm" tableFixed={true}>
 						<thead>
-							<tr class="bg-gray-50 dark:bg-gray-700 text-secondary dark:text-gray-300 text-xs">
-								<th class="text-left py-2 px-4">Triggers to deploy</th>
+							<tr class="bg-surface-secondary text-secondary text-2xs">
+								<th class="text-left font-normal py-2 px-4">Triggers to deploy</th>
 								<th class="w-32 text-center py-2 px-1 justify-center"> </th>
 							</tr>
 						</thead>
@@ -296,7 +300,7 @@
 								{@const isSelectedTrigger = isSelected(selectedTriggers, trigger)}
 								<tr
 									class={twMerge(
-										'transition-colors h-12 border-t border-gray-200 dark:border-gray-700 whitespace-nowrap',
+										'transition-colors h-12 border-t border-border-light whitespace-nowrap',
 										permission === 'deploy' ? 'hover:bg-surface-hover ' : ''
 									)}
 								>
@@ -333,7 +337,7 @@
 															value={'discard'}
 															{item}
 															small
-															class="data-[state=on]:text-white data-[state=on]:bg-red-400 justify-center"
+															class="data-[state=on]:text-white data-[state=on]:bg-red-500 justify-center"
 														/>
 														<ToggleButton
 															label={!trigger.isDraft && trigger.draftConfig ? 'Update' : 'Deploy'}
@@ -363,7 +367,7 @@
 			{@render linkedDrafts({
 				kind: 'script',
 				intro:
-					'Scripts this flow uses have unsaved changes. Select which ones to deploy with the flow. A deployed script changes everywhere it is used. A script kept as a draft stays editable, and the flow runs the script as currently deployed.',
+					'Deploying a script updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
 				drafts: draftScripts,
 				permission: scriptPermission,
 				isSelected: (s) => selectedScripts.some((d) => d.path === s.path),
@@ -375,7 +379,7 @@
 			{@render linkedDrafts({
 				kind: 'agent',
 				intro:
-					'Saved agents this flow uses have unsaved changes. Select which ones to deploy with the flow. An agent kept as a draft stays editable, and the flow runs the agent as currently deployed.',
+					'Deploying an agent updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
 				drafts: draftAgents,
 				permission: agentPermission,
 				isSelected: (a) => selectedAgents.some((d) => d.path === a.path),
