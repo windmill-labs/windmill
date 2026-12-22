@@ -1,5 +1,6 @@
 use anyhow::anyhow;
-use std::{collections::HashMap, sync::Arc, vec};
+use chrono::Utc;
+use std::{collections::HashMap, str::FromStr, sync::Arc, vec};
 use windmill_parser::Arg;
 
 use futures::{future::BoxFuture, FutureExt, StreamExt};
@@ -23,8 +24,8 @@ use windmill_queue::CanceledBy;
 use crate::{
     common::{
         build_args_values, check_executor_binary_exists, get_reserved_variables,
-        parse_datetime_arg, s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs,
-        OccupancyMetrics, S3ModeWorkerData,
+        s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs, OccupancyMetrics,
+        S3ModeWorkerData,
     },
     handle_child::run_future_with_polling_update_job_poller,
     sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args,
@@ -422,8 +423,8 @@ fn get_statement_values(
                     || arg_t == "date"
                     || arg_t == "time" =>
             {
-                if let Some(d) = parse_datetime_arg(s) {
-                    Box::new(d.and_utc())
+                if let Ok(d) = chrono::DateTime::<Utc>::from_str(s.as_str()) {
+                    Box::new(d)
                 } else {
                     Box::new(s.clone())
                 }
