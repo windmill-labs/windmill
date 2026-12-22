@@ -626,7 +626,7 @@ describe('details read from the URL or the page', () => {
 	it('dates a Discord message from its id and keeps a Telegram post text', () => {
 		expect(
 			servicePreview('https://discord.com/channels/1/2/1300000000000000000', {})?.detail
-		).toBeTruthy()
+		).toContain('2024')
 		expect(
 			servicePreview('https://t.me/durov/400', { title: 'Pavel Durov', description: 'Text' })
 		).toMatchObject({ detail: 'by Pavel Durov', description: 'Text' })
@@ -637,5 +637,11 @@ describe('details read from the URL or the page', () => {
 			'Test mode'
 		)
 		expect(servicePreview('https://dashboard.stripe.com/constructor/x_1', {})).toBeUndefined()
+		expect(servicePreview('https://figma.com/constructor/x_1', {})).toBeUndefined()
+	})
+
+	it('reads a `www.` host like the bare one', () => {
+		expect(servicePreview('https://www.youtu.be/dQw4w9WgXcQ', {})).toBeDefined()
+		expect(servicePreview('https://www.paypal.me/windmill', {})).toBeDefined()
 	})
 })

@@ -79,6 +79,8 @@ export function servicePreview(href: string, preview: LinkPreview): ServicePrevi
 	} catch {
 		return undefined
 	}
+	// Routes read the host too, so `www.` comes off for them as well as for the match.
+	url.hostname = url.hostname.replace(/^www\./, '')
 	const service = serviceFor(url.hostname)
 	if (!service) return undefined
 	const parts = url.pathname

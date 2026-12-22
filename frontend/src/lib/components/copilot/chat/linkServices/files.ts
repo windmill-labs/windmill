@@ -92,7 +92,7 @@ export const fileServices: Service[] = [
 			{
 				path: ':kind/:key/:name?',
 				card: ({ params }) => {
-					const label = FIGMA_KINDS[params.kind!]
+					const label = own(FIGMA_KINDS, params.kind)
 					return label
 						? {
 								icon: 'design',
@@ -112,7 +112,7 @@ export const fileServices: Service[] = [
 				// A shared file serves its real title; a private one nothing or a sign-in page.
 				path: ':kind/d/:id',
 				card: ({ params, preview }) => {
-					const doc = GOOGLE_DOCS[params.kind!]
+					const doc = own(GOOGLE_DOCS, params.kind)
 					if (!doc) return undefined
 					const title = pageTitle(
 						preview,

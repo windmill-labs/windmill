@@ -5,7 +5,8 @@ import type { Route, ServiceIcon } from './types'
 export function slugTitle(slug: string | undefined): string | undefined {
 	if (!slug) return undefined
 	const text = slug.replace(/[-_+]+/g, ' ').trim()
-	if (!text || /^[0-9a-f]+$/i.test(text)) return undefined
+	// A hex word with no digit (`face`, `decade`) is a word, not an id.
+	if (!text || /^(?=.*\d)[0-9a-f]+$/i.test(text)) return undefined
 	return text.charAt(0).toUpperCase() + text.slice(1)
 }
 

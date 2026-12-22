@@ -17,7 +17,8 @@ const RENDER_KINDS: Record<string, string> = {
 	web: 'Web service',
 	static: 'Static site',
 	worker: 'Background worker',
-	cron: 'Cron job'
+	cron: 'Cron job',
+	cronjob: 'Cron job'
 }
 
 export const monitoringServices: Service[] = [
@@ -141,7 +142,7 @@ export const monitoringServices: Service[] = [
 				path: ':kind/:id',
 				card: ({ params, url }) => {
 					const kind = own(RENDER_KINDS, params.kind)
-					if (!kind || !params.id!.startsWith('srv-')) return undefined
+					if (!kind || !/^(srv|crn)-/.test(params.id!)) return undefined
 					return segmentAfter(url, 'deploys')
 						? { icon: 'deploy', context: 'Render', title: 'Render deploy' }
 						: { icon: 'server', context: 'Render', title: kind }

@@ -51,6 +51,8 @@ const SALESFORCE_ID_PREFIXES: Record<string, string> = {
 	'01Z': 'Dashboard'
 }
 
+const SALESFORCE_RECORD_ID = /^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$/
+
 function salesforceCard(object: string | undefined, subdomain: string): ServicePreview {
 	// A sandbox host is `<org>--<sandbox>.sandbox.lightning.force.com`.
 	const context = `Salesforce · ${subdomain.split('--')[0]}`
@@ -120,13 +122,16 @@ export const crmServices: Service[] = [
 		routes: [
 			{
 				path: 'lightning/r/:object/:id',
-				card: ({ params, subdomain }) => salesforceCard(params.object, subdomain)
+				card: ({ params, subdomain }) =>
+					SALESFORCE_RECORD_ID.test(params.id!)
+						? salesforceCard(params.object, subdomain)
+						: undefined
 			},
 			{
 				// Classic UI: the record id alone.
 				path: ':id',
 				card: ({ params, subdomain }) =>
-					/^[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?$/.test(params.id!) && /\d/.test(params.id!)
+					SALESFORCE_RECORD_ID.test(params.id!) && /\d/.test(params.id!)
 						? salesforceCard(own(SALESFORCE_ID_PREFIXES, params.id!.slice(0, 3)), subdomain)
 						: undefined
 			}

@@ -13,6 +13,8 @@ use crate::db::ApiAuthed;
 
 const MAX_URL_LEN: usize = 2048;
 const MAX_REDIRECTS: usize = 3;
+/// For all hops together, their DNS resolution included.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// `<head>` is all that is read; a page whose head runs past this has no preview.
 const MAX_BODY_BYTES: usize = 512 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -76,7 +78,10 @@ async fn link_preview(
         }
     }
     let host = parsed.host_str().unwrap_or_default().to_string();
-    let (preview, ttl) = match fetch_head(parsed).await {
+    let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_head(parsed))
+        .await
+        .unwrap_or_else(|_| Err(Error::BadRequest("timed out".to_string())));
+    let (preview, ttl) = match fetched {
         Ok(Some(head)) => (parse_preview(&head), CACHE_TTL),
         Ok(None) => (LinkPreview::default(), CACHE_TTL),
         Err(e) => {
@@ -132,7 +137,7 @@ async fn fetch_head(mut url: reqwest::Url) -> Result<Option<String>, Error> {
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|c| c.to_str().ok())
-            .is_some_and(|c| c.contains("html"));
+            .is_some_and(|c| c.to_ascii_lowercase().contains("html"));
         if !is_html {
             return Ok(None);
         }
