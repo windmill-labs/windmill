@@ -334,9 +334,9 @@ pub enum FlowStatusModule {
         /// On a `trycatch` step whose `catch` was started: the job of the `try` that failed.
         #[serde(skip_serializing_if = "Option::is_none")]
         caught_job: Option<Uuid>,
-        /// An iteration or branch of this parallel step failed on a worker crash or a cancel,
-        /// which no enclosing `trycatch` may handle. The iteration that completes the step is
-        /// often another one, so it is kept here.
+        /// An iteration or branch of this step failed on a worker crash, an out of memory kill or
+        /// a cancel, which no enclosing `trycatch` may handle. The iteration that completes the
+        /// step is often another one, so it is kept here.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         uncatchable: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -391,8 +391,8 @@ pub enum FlowStatusModule {
         branch_chosen: Option<BranchChosen>,
         #[serde(skip_serializing_if = "Option::is_none")]
         caught_job: Option<Uuid>,
-        /// The step failed on a worker crash or a cancel, which no enclosing `trycatch` may
-        /// handle. Kept for the flow's failure module, which runs before the parent hears of it.
+        /// The step failed on a worker crash, an out of memory kill or a cancel, which no
+        /// enclosing `trycatch` may handle. Kept for the flow's failure module, which runs before the parent hears of it.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         uncatchable: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]

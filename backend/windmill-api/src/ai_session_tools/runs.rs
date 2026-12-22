@@ -3531,7 +3531,8 @@ fn card_steps(entries: &[Value], job: &Value) -> Vec<Value> {
     let mut modules = HashMap::new();
     collect_modules(&job["raw_flow"], &mut modules);
     name_steps(&mut steps, &modules);
-    // Which branch a top-level branch-one step took, which only the flow's status says.
+    // Which branch a top-level branch-one step took, or side a try/catch ended on, which only the
+    // flow's status says.
     for status in job["flow_status"]["modules"]
         .as_array()
         .into_iter()
@@ -3541,7 +3542,12 @@ fn card_steps(entries: &[Value], job: &Value) -> Vec<Value> {
         let Some(step) = steps.iter_mut().find(|s| s["step"] == status["id"]) else {
             continue;
         };
+        let is_trycatch = modules
+            .get(status["id"].as_str().unwrap_or_default())
+            .is_some_and(|m| m["value"]["type"] == "trycatch");
         let taken = match (chosen["type"].as_str(), chosen["branch"].as_u64()) {
+            (Some("default"), _) if is_trycatch => "Try".to_string(),
+            (Some("branch"), _) if is_trycatch => "Catch".to_string(),
             (Some("default"), _) => "Default branch".to_string(),
             (Some("branch"), Some(i)) => modules
                 .get(status["id"].as_str().unwrap_or_default())
@@ -3626,7 +3632,7 @@ fn collect_modules<'a>(value: &'a Value, out: &mut HashMap<&'a str, &'a Value>) 
         }
         collect_modules(&module["value"], out);
     };
-    for key in ["modules", "default"] {
+    for key in ["modules", "default", "try", "catch"] {
         for module in value[key].as_array().into_iter().flatten() {
             visit(module, out);
         }

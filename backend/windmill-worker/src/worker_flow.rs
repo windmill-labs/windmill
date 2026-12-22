@@ -316,13 +316,15 @@ pub struct RecUpdateFlowStatusAfterJobCompletion {
     /// failure as it would any other, so the same steps run; only a root flow that this failure
     /// ends turns green.
     recovered_by_child: bool,
-    /// The failure is a worker crash or a cancel, at any depth: no enclosing `trycatch` handles
-    /// it, so that an infrastructure problem is not hidden as a handled error.
+    /// The failure is a worker crash, an out of memory kill or a cancel, at any depth: no
+    /// enclosing `trycatch` handles it, so that an infrastructure problem is not hidden as a
+    /// handled error.
     uncatchable: bool,
 }
 
 /// Whether a step's process was killed for running out of memory, going by its error: its exit
-/// code when a shell or tini relays the signal, or the signal itself.
+/// code when a shell or tini relays the signal, or the signal itself. Nothing tells that kill
+/// from another SIGKILL, or from a script that exits 137 of its own accord.
 fn killed_out_of_memory(result: &RawValue) -> bool {
     #[derive(Deserialize)]
     struct ErrorShape {
@@ -348,7 +350,8 @@ fn killed_out_of_memory(result: &RawValue) -> bool {
 /// outside of a `catch` derive `error` from `previous_result` (`eval_quickjs_inner`).
 fn error_of_result(result: &RawValue) -> Value {
     let result: Value = serde_json::from_str(result.get()).unwrap_or(Value::Null);
-    let multiple = |message: String| json!({ "name": "MultipleErrors", "message": message, "errors": result });
+    let multiple =
+        |message: String| json!({ "name": "MultipleErrors", "message": message, "errors": result });
     if let Some(error) = result.get("error").filter(|e| !e.is_null()) {
         return error.clone();
     }
@@ -379,7 +382,9 @@ fn error_of_result(result: &RawValue) -> Value {
             }
         }
         Value::Null => json!({ "name": "UnknownError", "message": "No error found" }),
-        _ => json!({ "name": "UnknownError", "message": "Could not parse the error", "error": result }),
+        _ => {
+            json!({ "name": "UnknownError", "message": "Could not parse the error", "error": result })
+        }
     }
 }
 
@@ -528,6 +533,12 @@ async fn evaluate_stop_after_all_iters_if(
 
 const FAILURE_THRESHOLD_ERROR: &str = "FailureThresholdReached";
 const FAILURE_THRESHOLD_CANCELER: &str = "failure threshold";
+
+/// The iterations a loop's failure threshold cancels are part of the loop's own failure, not a
+/// cancel of the flow.
+fn is_threshold_cancel(canceled_by: Option<&str>) -> bool {
+    canceled_by == Some(FAILURE_THRESHOLD_CANCELER)
+}
 
 fn failure_threshold_message(threshold: u32, parallel: bool) -> String {
     let s = if threshold == 1 { "" } else { "s" };
@@ -848,7 +859,10 @@ pub async fn update_flow_status_after_job_completion_internal(
         // as an identity job.  We must skip the stop_after_if evaluation in that
         // case because the result is just a pass-through of the previous step's
         // result, not the output of the actual step logic.
-        let is_identity_job = if current_module.is_some_and(|m| m.skip_if.is_some()) {
+        // An empty `catch` is an identity job too, on a step that did run.
+        let is_identity_job = if current_module.is_some_and(|m| m.skip_if.is_some())
+            && module_status.caught_job().is_none()
+        {
             sqlx::query_scalar!(
                 "SELECT kind = 'identity' FROM v2_job WHERE id = $1",
                 job_id_for_status
@@ -1031,13 +1045,19 @@ pub async fn update_flow_status_after_job_completion_internal(
             _ => false,
         };
 
-        // The iterations a loop's failure threshold cancels are part of the loop's own failure.
+        // A loop that reaches its failure threshold fails on all its failed iterations, one that
+        // ran out of iterations or time on none of them.
+        let reached_threshold = |err: &Option<(&str, String)>| {
+            err.as_ref()
+                .is_some_and(|(name, _)| *name == FAILURE_THRESHOLD_ERROR)
+        };
         uncatchable = !success
-            && loop_err.is_none()
+            && (loop_err.is_none() || reached_threshold(&loop_err_msg))
             && (uncatchable
                 || canceled_by
                     .as_ref()
-                    .is_some_and(|c| c.username.as_deref() != Some(FAILURE_THRESHOLD_CANCELER)));
+                    .is_some_and(|c| !is_threshold_cancel(c.username.as_deref()))
+                || (reached_threshold(&loop_err_msg) && module_status.is_uncatchable()));
         if is_failure_step {
             // The flow fails on what its failure module handled.
             let handled = old_status.failure_module.parent_module.as_deref();
@@ -1093,7 +1113,12 @@ pub async fn update_flow_status_after_job_completion_internal(
 
         let mut tx = db.begin().await?;
 
-        if uncatchable && (parallel_loop || parallel_branchall) {
+        if uncatchable
+            && matches!(
+                module_status,
+                FlowStatusModule::InProgress { flow_jobs: Some(_), .. }
+            )
+        {
             sqlx::query!(
                 "UPDATE v2_job_status
                  SET flow_status = JSONB_SET(flow_status, ARRAY['modules', $1::TEXT, 'uncatchable'], 'true')
@@ -1443,7 +1468,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                          }
                      } else {
                          success = false;
-                         uncatchable = loop_err.is_none()
+                         uncatchable = (loop_err.is_none() || reached_threshold(&loop_err_msg))
                              && sqlx::query_scalar!(
                                  "SELECT coalesce((flow_status->'modules'->$1::int->'uncatchable')::boolean, false) AS \"uncatchable!\"
                                   FROM v2_job_status WHERE id = $2",
@@ -2703,7 +2728,10 @@ pub async fn update_flow_status_after_job_completion_internal(
                         has_triggered_error_handler: has_triggered_error_handler || is_failure_step,
                         recovered_by_child: failure_step_recovers
                             || (recovered_by_child && !success),
-                        uncatchable: !own_timeout && (uncatchable || flow_job.is_canceled()),
+                        uncatchable: !own_timeout
+                            && (uncatchable
+                                || (flow_job.is_canceled()
+                                    && !is_threshold_cancel(flow_job.canceled_by.as_deref()))),
                     },
                 ));
             }
@@ -6203,7 +6231,10 @@ async fn push_next_flow_job(
                 flow_jobs_labels,
                 branch_chosen: None,
                 caught_job: None,
-                uncatchable: false,
+                uncatchable: matches!(
+                    status_module,
+                    FlowStatusModule::InProgress { uncatchable: true, .. }
+                ),
                 branchall: None,
                 id: status_module.id(),
                 parallel: false,
@@ -7296,7 +7327,9 @@ async fn compute_next_flow_transform(
                 None if caught_job.is_some() => {
                     JobPayload::Identity { mocked: false, skipped: false }
                 }
-                None => return Ok(NextFlowTransform::EmptyInnerFlows { branch_chosen: Some(branch) }),
+                None => {
+                    return Ok(NextFlowTransform::EmptyInnerFlows { branch_chosen: Some(branch) })
+                }
             };
             Ok(NextFlowTransform::Continue(
                 ContinuePayload::SingleJob(JobPayloadWithTag {

@@ -30,6 +30,22 @@ fn parallel_loop(id: &str, step: Value) -> Value {
     }})
 }
 
+/// Sequential, over three items, failing at its second failed iteration.
+fn threshold_loop(content: &str) -> Value {
+    json!({"id": "l", "value": {
+        "type": "forloopflow",
+        "iterator": {"type": "javascript", "expr": "[1, 2, 3]"},
+        "modules": [{"id": "a", "value": {
+            "type": "rawscript",
+            "language": "bash",
+            "content": format!("x=\"$1\"\n{content}"),
+            "input_transforms": {"x": {"type": "javascript", "expr": "flow_input.iter.value"}}
+        }}],
+        "skip_failures": true,
+        "failure_threshold": 2
+    }})
+}
+
 #[cfg(feature = "quickjs")]
 #[sqlx::test(fixtures("base"))]
 async fn test_trycatch_catches_step_errors_but_not_kills(db: Pool<Postgres>) -> anyhow::Result<()> {
@@ -78,6 +94,20 @@ async fn test_trycatch_catches_step_errors_but_not_kills(db: Pool<Postgres>) -> 
         (
             "step killed in a parallel loop",
             json!([parallel_loop("l", bash("a", "kill -9 $$"))]),
+            json!([read_error()]),
+            None,
+            None,
+        ),
+        (
+            "failure threshold",
+            json!([threshold_loop("exit 3")]),
+            json!([echo("c", "error.name")]),
+            None,
+            Some("FailureThresholdReached"),
+        ),
+        (
+            "failure threshold after a kill",
+            json!([threshold_loop("[ \"$x\" = 1 ] && kill -9 $$; exit 3")]),
             json!([read_error()]),
             None,
             None,

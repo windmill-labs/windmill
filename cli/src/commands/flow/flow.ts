@@ -174,6 +174,8 @@ function collectPathSteps(flowValue: any): { type: string; path: string; hash?: 
       }
       walk(v.modules);
       walk(v.default);
+      walk(v.try);
+      walk(v.catch);
       for (const b of v.branches ?? []) walk(b?.modules);
       // AI-agent tools are step-like and can carry script paths too.
       walk(v.tools);

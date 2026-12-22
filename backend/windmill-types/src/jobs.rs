@@ -773,8 +773,9 @@ pub const PS_ERROR_ACTION_ARG: &str = "_wm_ps_error_action";
 /// Job-arg keys that steer *how* a runnable runs rather than what it is given: which
 /// function the worker calls instead of `main` ([`ENTRYPOINT_OVERRIDE`]), what module files
 /// are written into the job directory ([`MODULES_ARG`]), where its workspace imports
-/// resolve from ([`TEMP_SCRIPT_REFS_ARG`]), where its state lives ([`FLOW_PATH_ARG`]) and
-/// PowerShell's preference variables ([`PS_VERBOSE_ARG`] and its siblings).
+/// resolve from ([`TEMP_SCRIPT_REFS_ARG`]), where its state lives ([`FLOW_PATH_ARG`]),
+/// PowerShell's preference variables ([`PS_VERBOSE_ARG`] and its siblings) and what a flow's
+/// expressions read as `error` ([`CAUGHT_ERROR_ARG`]).
 ///
 /// Each is legitimate for a caller that runs code it authored under its own identity (the
 /// script editor's preprocessor test, dynamic-select helpers, the CLI, workflow-as-code), so
@@ -782,7 +783,7 @@ pub const PS_ERROR_ACTION_ARG: &str = "_wm_ps_error_action";
 /// payload runs under somebody else's identity — an HTTP route body, a native trigger
 /// message, a public app viewer's inputs — which is what `sanitize_untrusted_args` in
 /// `windmill_common::jobs` drops.
-pub const RESERVED_CONTROL_ARGS: [&str; 7] = [
+pub const RESERVED_CONTROL_ARGS: [&str; 8] = [
     ENTRYPOINT_OVERRIDE,
     MODULES_ARG,
     TEMP_SCRIPT_REFS_ARG,
@@ -790,6 +791,7 @@ pub const RESERVED_CONTROL_ARGS: [&str; 7] = [
     PS_VERBOSE_ARG,
     PS_DEBUG_ARG,
     PS_ERROR_ACTION_ARG,
+    CAUGHT_ERROR_ARG,
 ];
 
 /// Reserved job-arg key holding the inbound W3C `traceparent` captured from the
