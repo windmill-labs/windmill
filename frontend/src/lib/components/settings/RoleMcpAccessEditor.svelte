@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { encodePathParam } from '$lib/apiPathParams'
 	import Select from '$lib/components/select/Select.svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
@@ -25,8 +26,7 @@
 		inherits?: boolean
 		/** What the role allows; undefined while not known. */
 		caps?: RoleCapabilities
-		/** The workspace overriding the role. Without one the role is the instance's, which cannot
-		 * choose scripts and flows: their paths are a workspace's. */
+		/** The workspace overriding the role. Without one the role is the instance's. */
 		workspace?: string
 		/** Without a valid license a stored setting keeps applying and can only be removed. */
 		frozen?: boolean
@@ -69,13 +69,11 @@
 	const unset = $derived(inherits ? INHERIT : ROLE)
 	const selected = $derived(setting?.access ?? unset)
 
-	// Only what lowers the access: a role that cannot run already reads only, and gets nothing
-	// from running tools. Read only stays, since workspace admins holding the role still run. A
-	// stored entry stays listed.
+	// Only what lowers the access: a role that cannot run already reads only. Read only stays, since
+	// workspace admins holding the role still run. Scripts and flows as tools is listed only where
+	// stored: an MCP server shared with the members gives them those.
 	const lowers = (value: Access) =>
-		value === 'off' ||
-		value === 'read_only' ||
-		(canRun !== false && (workspace !== undefined || value !== 'runnables'))
+		value === 'off' || value === 'read_only' || (value === 'read_run' && canRun !== false)
 
 	const items = $derived(
 		[
@@ -105,7 +103,10 @@
 	// What members of the role get, in the role's own terms: an operator on no limit is served the
 	// full toolset, but only what the role allows works.
 	const gets = $derived.by(() => {
-		if (effective === 'off') return 'Nothing: members of this role cannot connect an AI client.'
+		if (effective === 'off')
+			return canRun === false
+				? 'Nothing: this role cannot run scripts and flows, so MCP servers give it none either.'
+				: 'Nothing from Windmill MCP. MCP servers shared with them still work.'
 		if (canRun === false) {
 			if (effective === 'runnables') return 'No tools: this role cannot run scripts and flows.'
 			// Workspace admins holding the role run all the same, unless read only holds them.
@@ -157,7 +158,11 @@
 	)
 
 	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
-	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${encodePathParam('workspace', workspace ?? '')}/mcp` : '')
+	const workspaceUrl = $derived(
+		workspace
+			? `${apiBaseUrl('mcp')}/api/mcp/w/${encodePathParam('workspace', workspace ?? '')}/mcp`
+			: ''
+	)
 
 	function setAccess(value: string) {
 		if (value === selected) return
@@ -244,9 +249,9 @@
 	<div class="flex flex-col gap-1 pb-1.5">
 		<div class="flex items-center gap-4 pt-1.5">
 			<div class="flex flex-col grow min-w-0">
-				<span class="text-xs font-semibold text-emphasis">Access</span>
+				<span class="text-xs font-semibold text-emphasis">Windmill MCP</span>
 				<span class="text-2xs text-secondary">
-					What an AI client may do for members of this role.
+					What an AI client connected to Windmill may do for members of this role.
 				</span>
 				{#if details}
 					<span class="text-2xs text-secondary">{details}</span>
@@ -260,7 +265,7 @@
 					variant="default"
 					unifiedSize="sm"
 					endIcon={{ icon: frozen || disabled ? Eye : Pen }}
-					title={frozen || disabled ? 'View MCP access' : 'Edit MCP access'}
+					title={frozen || disabled ? 'View Windmill MCP access' : 'Edit Windmill MCP access'}
 					onclick={() => (open = true)}
 				>
 					<span class="truncate">{limitLabel(effective)}</span>
@@ -292,8 +297,8 @@
 
 <Modal
 	bind:open
-	title="MCP access"
-	description="What an AI client may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill, or MCP servers, which follow their own sharing."
+	title="Windmill MCP access"
+	description="What an AI client connected to Windmill may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill, or MCP servers, which follow their own sharing."
 	cancelText="Done"
 	enterConfirms={false}
 	class="sm:max-w-3xl"
@@ -312,6 +317,22 @@
 			<span class="font-semibold">Members get:</span>
 			{gets}
 		</span>
+		{#if canRun !== false}
+			<span class="text-2xs text-secondary">
+				To give members only a chosen set of scripts and flows, pick "{MCP_ROLE_LIMIT_LABELS.off}"
+				and share an
+				{#if workspace}
+					<a
+						href="{base}/mcp?workspace={encodeURIComponent(workspace)}"
+						target="_blank"
+						class="text-accent hover:underline">MCP server</a
+					>
+				{:else}
+					MCP server
+				{/if}
+				with them.
+			</span>
+		{/if}
 		{#if setting?.access === 'runnables'}
 			{#if frozen || disabled}
 				<span class="text-2xs text-secondary font-mono break-all">
