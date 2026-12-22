@@ -25,7 +25,10 @@ const METHODS = {
 
 type Request = { id: number; release?: number; target?: number; method: string; args: any[] }
 
-export function serveRawAppPageApi(port: MessagePort, appPath: string) {
+/** Answers with a function that stops serving. Call it once the app's document is gone: an app
+ * can hand its end of the port to a popup, which would go on raising prompts and reading picked
+ * files after the viewer left. */
+export function serveRawAppPageApi(port: MessagePort, appPath: string): () => void {
 	const targets = new Map<number, { kind: keyof typeof METHODS; object: any }>()
 	let lastTarget = 0
 	function register(kind: keyof typeof METHODS, object: any): number {
@@ -99,4 +102,6 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string) {
 			port.postMessage({ id, error: { name: e?.name, message: e?.message } })
 		}
 	}
+
+	return () => port.close()
 }

@@ -162,12 +162,10 @@
 		return apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
 	})
 
-	// Closed with the document it serves: an app can hand its end to a popup, which would go on
-	// raising prompts and reading picked files after the viewer left the app.
-	let pageApiPort: MessagePort | undefined = undefined
+	let stopPageApi: (() => void) | undefined = undefined
 	$effect(() => {
 		iframeSrc
-		return () => pageApiPort?.close()
+		return () => stopPageApi?.()
 	})
 
 	// Revoke blob: URLs (unsandboxed path) when they change or on unmount.
@@ -309,6 +307,8 @@
 			if (data?.type === 'windmill:ready') {
 				// Hand the bundle its context + shared storage before it evaluates.
 				const nonceEcho = typeof data.nonce === 'string' ? data.nonce : undefined
+				// A new document replaced the one the page API was serving.
+				stopPageApi?.()
 				const port = event.ports?.[0]
 				if (!framed) {
 					bundleStorage = readRawAppStorage(SHARED_LS_KEY)
@@ -327,9 +327,8 @@
 				// so a document navigated into the frame must not be able to raise them.
 				const port = event.ports?.[0]
 				if (!port || data.nonce !== handshakeNonce) return
-				pageApiPort?.close()
-				pageApiPort = port
-				serveRawAppPageApi(port, path)
+				stopPageApi?.()
+				stopPageApi = serveRawAppPageApi(port, path)
 			} else if (data?.type === 'wm_ls_op') {
 				// The bundle mutated localStorage — apply it to the shared store.
 				if (!framed) {

@@ -90,6 +90,7 @@
 		DEFAULT_DATA,
 		extractDataConfig
 	} from './dataTableRefUtils'
+	import { serveRawAppPageApi } from './rawAppPageApi'
 	import { randomSecret, randomUUID } from '$lib/utils/uuid'
 	import { editorFontSize } from '$lib/editorFontSize.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -438,6 +439,11 @@ addEventListener('message', function (e) {
 	// app code can read) replaces it, so it carries nothing the preview's app may not see.
 	let previewPort: MessagePort | undefined = undefined
 	let externalPreviewPort: MessagePort | undefined = undefined
+	const stopPageApi: { inline?: () => void; popout?: () => void } = {}
+	onDestroy(() => {
+		stopPageApi.inline?.()
+		stopPageApi.popout?.()
+	})
 	let lastBuild: { css: string; js: string } | undefined = undefined
 	// Detached preview tab/window rendering the same app-preview bundle as the
 	// inline pane. Kept live-synced: every build is replayed into it until the
@@ -1074,6 +1080,7 @@ addEventListener('message', function (e) {
 		if (data?.type === 'windmill:ready') {
 			const port = e.ports?.[0]
 			if (!sandboxed || !port || data.nonce !== handshakeNonce) return
+			stopPageApi[relayed ? 'popout' : 'inline']?.()
 			if (e.source === previewIframe?.contentWindow) {
 				previewPort = port
 				onPreviewShellReady()
@@ -1082,6 +1089,17 @@ addEventListener('message', function (e) {
 				externalPreviewReady = true
 				feedExternalPreview()
 			}
+			return
+		}
+		// A sandboxed app's file pickers and notifications. A popped-out one's pickers are refused:
+		// the click they need happened in the other window.
+		if (data?.type === 'windmill:pageApi') {
+			const port = e.ports?.[0]
+			if (!sandboxed || !port || data.nonce !== handshakeNonce) return
+			if (!relayed && e.source !== previewIframe?.contentWindow) return
+			const frame = relayed ? 'popout' : 'inline'
+			stopPageApi[frame]?.()
+			stopPageApi[frame] = serveRawAppPageApi(port, path)
 			return
 		}
 		// A sandboxed app's localStorage write, inline or popped out.
@@ -1451,7 +1469,8 @@ addEventListener('message', function (e) {
 				js: lastBuild.js,
 				ctx: previewCtx(),
 				sdk: previewSdk,
-				storage: previewStorage()
+				storage: previewStorage(),
+				notificationPermission: globalThis.Notification?.permission
 			})
 		}
 	}
@@ -1479,7 +1498,8 @@ addEventListener('message', function (e) {
 			js: build.js,
 			ctx: previewCtx(),
 			sdk: previewSdk,
-			storage: previewStorage()
+			storage: previewStorage(),
+			notificationPermission: globalThis.Notification?.permission
 		})
 	}
 
