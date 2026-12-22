@@ -176,6 +176,8 @@ export function draftableScriptPath(module: FlowModule): string | undefined {
 }
 
 export type OwnScriptDraft = {
+	/** Where it deploys to, which for a new script is not where the draft is stored. */
+	path?: string
 	content: string
 	language: Script['language']
 	schema?: unknown

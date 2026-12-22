@@ -64,7 +64,7 @@
 </script>
 
 <script lang="ts">
-	import { createEventDispatcher, getContext } from 'svelte'
+	import { createEventDispatcher, getContext, onDestroy } from 'svelte'
 	import { Bot, Building, Code2, Zap } from 'lucide-svelte'
 	import DrillPicker from '../../DrillPicker.svelte'
 	import {
@@ -82,7 +82,8 @@
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
 	import { DraftService } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
-	import { getLinkedDraftsContext } from '../linkedDrafts.svelte'
+	import { getLinkedDraftsContext, ownScriptDraft } from '../linkedDrafts.svelte'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { settleDraft } from '../linkedAgentDrafts'
 	import type { FlowEditorContext } from '../types'
 	import StepPickerRow from './StepPickerRow.svelte'
@@ -138,7 +139,11 @@
 	// An agent's own editor deploys the agent alone, and a preprocessor always runs deployed.
 	const flowEditor = getContext<FlowEditorContext | undefined>('FlowEditorContext')
 	const inFlowEditor = !!getLinkedDraftsContext() && !flowEditor?.agentEditorHost
-	const drafts = $derived(inFlowEditor && kind !== 'preprocessor')
+	const roleCaps = useRoleCapabilities()
+	// Only a role that builds whole flows has its script drafts used by them.
+	const drafts = $derived(
+		inFlowEditor && kind !== 'preprocessor' && $roleCaps.flows === 'full' && $roleCaps.code
+	)
 	const emptyState = $derived(
 		drafts && kind !== 'flow'
 			? { ...emptyStates[kind], title: emptyStates[kind].title.replace('deployed ', '') }
@@ -264,32 +269,49 @@
 	}
 
 	let moving = false
-	async function pick({ path, summary, kind, scriptKind, draftPath }: StepItem) {
+	let closed = false
+	onDestroy(() => (closed = true))
+	async function pick({ path, summary, kind, scriptKind, draftOnly, draftPath }: StepItem) {
+		if (moving) return
 		if (kind === 'agent') agents?.pick(path)
 		else if (kind === 'flow') dispatch('pickFlow', { path, summary })
 		else {
-			// A new script's draft is stored under a generated path until it deploys to the one it is
-			// given. The step has to name the latter, or deploying the script would break it.
-			if (draftPath) {
-				if (moving) return
+			let stepPath = path
+			if (draftOnly) {
 				moving = true
 				try {
 					await settleDraft('script', path, workspace)
-					await DraftService.moveDraft({
-						workspace,
-						kind: 'script',
-						path,
-						requestBody: { new_path: draftPath }
-					})
-					moves++
+					// Read again: the list may be a minute old, and does not tell a multi-file script.
+					const draft = await ownScriptDraft(path, workspace)
+					if (!draft) {
+						sendUserToast(
+							`${draftPath ?? path} cannot run from a draft. Deploy it first to use it here.`,
+							true
+						)
+						return
+					}
+					// A new script's draft is stored under a generated path until it deploys to the one it
+					// is given. The step has to name the latter, or deploying the script would break it.
+					if (draft.path && draft.path !== path) {
+						await DraftService.moveDraft({
+							workspace,
+							kind: 'script',
+							path,
+							requestBody: { new_path: draft.path }
+						})
+						stepPath = draft.path
+						moves++
+					}
 				} catch (e) {
-					sendUserToast(`Could not add ${draftPath}: ${e.body ?? e.message}`, true)
+					sendUserToast(`Could not add the script: ${e.body ?? e.message}`, true)
 					return
 				} finally {
 					moving = false
 				}
+				// Closing the picker while the draft moves cancels the pick.
+				if (closed) return
 			}
-			dispatch('pickScript', { path: draftPath ?? path, summary, kind: scriptKind })
+			dispatch('pickScript', { path: stepPath, summary, kind: scriptKind })
 		}
 	}
 

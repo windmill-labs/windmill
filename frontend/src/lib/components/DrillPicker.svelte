@@ -788,7 +788,7 @@ it covers the current branch and its descendants.
 					{/if}
 					{#if badge}
 						<div
-							class="col-start-1 row-start-1 transition-[opacity,visibility] duration-150 {action
+							class="flex col-start-1 row-start-1 transition-[opacity,visibility] duration-150 {action
 								? 'group-hover:invisible group-hover:opacity-0'
 								: ''}"
 						>
