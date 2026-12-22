@@ -1,13 +1,17 @@
-//! Same-tag wait deadlocks: every live worker serving a tag is executing a job that has a child
-//! queued on that same tag, so none of those children can start until a parent gives up.
+//! Same-tag wait deadlocks: every live worker serving a tag is executing a job that waits on a
+//! job queued on that same tag, so none of those can start until a waiting job gives up.
 //!
 //! A parent that merely queued a child and carries on (fire-and-forget), or that reads its
 //! child's status between other work, looks the same from the queue, and its worker frees up
 //! once it finishes. So a holder counts only while it is provably blocked on that very child:
 //! the SDK wait helpers say so on each poll (`wait_for_child`), as does a sync `run_wait_result`,
 //! and each such check marks the parent's queue row with the child (`extras.waiting_on`). A tag
-//! is deadlocked only when every holder is freshly marked as waiting on one of its stuck
-//! children; a parent waiting on a child of another tag is not one.
+//! is deadlocked only when every holder is freshly marked as waiting on a job stuck on it; a
+//! parent waiting on a job of another tag is not one.
+//!
+//! A flow holds no worker while its steps run, so a job waiting on a flow is blocked on the
+//! flow's step that cannot start: the mark then also names that step (`waiting_on.stuck`), and
+//! the step's tag is the one deadlocked.
 //!
 //! Everything here reads the queue across workspaces and writes instance-level alerts: it is
 //! for the server's own maintenance and wait paths, never a workspace-facing query.
@@ -32,7 +36,15 @@ lazy_static::lazy_static! {
 
     static ref CACHE: Mutex<HashMap<String, (Instant, Option<TagDeadlock>)>> =
         Mutex::new(HashMap::new());
+
+    /// The job each waited-on job is held up by ([`stuck_job`]). Reaching a flow's stuck step
+    /// walks the flow's children, which a waiter would otherwise repeat on every poll.
+    static ref STUCK_CACHE: Mutex<HashMap<Uuid, (Instant, Option<(Uuid, String)>)>> =
+        Mutex::new(HashMap::new());
 }
+
+/// How deep [`stuck_job`] follows flows nested in flows.
+const MAX_FLOW_DEPTH: i32 = 8;
 
 const CACHE_TTL: Duration = Duration::from_secs(5);
 /// How long a parent's last wait check on its stuck child counts as it still waiting. Checks
@@ -49,9 +61,9 @@ pub struct TagDeadlock {
 }
 
 /// Every tag (or only `tag`) whose live workers are all held by a running job freshly marked as
-/// waiting on its own child queued on that tag for longer than the grace period (see the module
-/// doc). The child is reached through the mark rather than by walking the parent's children,
-/// which on a backlog costs a lookup per queued child.
+/// waiting on a job queued on that tag for longer than the grace period (see the module doc).
+/// That job is reached through the mark rather than by walking the parent's children, which on
+/// a backlog costs a lookup per queued child.
 ///
 /// Instance-wide and unauthorized: the parents it returns belong to any workspace, so they may
 /// reach superadmin alerts but not a workspace caller.
@@ -71,8 +83,8 @@ pub async fn deadlocked_tags(
             SELECT DISTINCT r.worker, c.tag, r.id AS parent
             FROM v2_job_queue r
                 JOIN v2_job rj ON rj.id = r.id
-                JOIN v2_job_queue c ON c.id = (r.extras->'waiting_on'->>'child')::uuid
-                JOIN v2_job cj ON cj.id = c.id AND cj.parent_job = r.id
+                JOIN v2_job_queue c ON c.id = COALESCE(r.extras->'waiting_on'->>'stuck',
+                                                       r.extras->'waiting_on'->>'child')::uuid
             WHERE r.running AND r.worker IS NOT NULL AND r.suspend = 0 AND r.started_at IS NOT NULL
                 AND (r.extras->'waiting_on'->>'at')::timestamptz
                     > now() - make_interval(secs => $3)
@@ -110,40 +122,92 @@ pub async fn deadlocked_tags(
         .collect())
 }
 
-/// The deadlock that the parent waiting on `child` is part of, if any: `child` has not started
-/// past the grace period, and every worker of its tag, the parent's included, is held by a job
-/// waiting on a child stuck on that tag. `waiter` is the job known to be waiting; `None` takes
-/// the child's own `parent_job`, for a caller that created the child and is waiting on it.
-/// Marks that parent as waiting on `child`, which is what lets the other holders' checks count it.
+/// The job a wait on `child` is held up by, with its tag: `child` itself while it has not
+/// started past the grace period, or, while `child` is a running flow, the earliest of its steps
+/// (in nested flows included) that has not. A flow holds no worker, so it waits on that step.
+async fn stuck_job(db: &DB, child: Uuid) -> error::Result<Option<(Uuid, String)>> {
+    let cached = STUCK_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&child)
+        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+        .map(|(_, s)| s.clone());
+    if let Some(stuck) = cached {
+        return Ok(stuck);
+    }
+    let stuck = sqlx::query!(
+        r#"WITH RECURSIVE tree AS (
+            SELECT j.id, j.kind, q.running, q.suspend, q.scheduled_for, q.tag, 0 AS depth
+            FROM v2_job j JOIN v2_job_queue q ON q.id = j.id
+            WHERE j.id = $1
+            UNION ALL
+            SELECT c.id, c.kind, cq.running, cq.suspend, cq.scheduled_for, cq.tag, t.depth + 1
+            FROM tree t
+                JOIN v2_job c ON c.parent_job = t.id
+                JOIN v2_job_queue cq ON cq.id = c.id
+            WHERE t.running AND t.depth < $3
+                AND t.kind IN ('flow', 'flowpreview', 'singlestepflow', 'flownode',
+                               'unassigned_flow', 'unassigned_singlestepflow')
+        )
+        SELECT id AS "id!", tag AS "tag!" FROM tree
+        WHERE NOT running AND suspend = 0
+            AND scheduled_for <= now() - make_interval(secs => $2::bigint::double precision)
+        ORDER BY depth, scheduled_for
+        LIMIT 1"#,
+        child,
+        *TAG_DEADLOCK_GRACE_SECS,
+        MAX_FLOW_DEPTH,
+    )
+    .fetch_optional(db)
+    .await?
+    .map(|r| (r.id, r.tag));
+    let mut cache = STUCK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+    cache.insert(child, (Instant::now(), stuck.clone()));
+    Ok(stuck)
+}
+
+/// The deadlock that the parent waiting on `child` is part of, if any: `child` is held up by a
+/// job that has not started past the grace period ([`stuck_job`]), and every worker of that job's
+/// tag, the parent's included, is held by a job waiting on a job stuck on that tag.
+///
+/// `waiter` is the job known to be waiting, the authenticated caller's own: it need not have
+/// queued `child` (a flow preview records no parent), since only its own wait can be failed and
+/// a job polling on a stuck job does hold its worker. `None` takes the child's own `parent_job`,
+/// for a caller that created the child and is waiting on it. Marks that parent as waiting on
+/// `child`, which is what lets the other holders' checks count it.
 async fn deadlock_for_waiting_parent(
     db: &DB,
     child: Uuid,
     waiter: Option<Uuid>,
 ) -> error::Result<Option<(TagDeadlock, Uuid)>> {
-    let stuck = sqlx::query!(
-        r#"SELECT q.tag, j.parent_job AS "parent!"
-        FROM v2_job_queue q JOIN v2_job j ON j.id = q.id
-        WHERE q.id = $1 AND j.parent_job = COALESCE($2, j.parent_job)
-            AND NOT q.running AND q.suspend = 0
-            AND q.scheduled_for <= now() - make_interval(secs => $3::bigint::double precision)"#,
-        child,
-        waiter,
-        *TAG_DEADLOCK_GRACE_SECS,
-    )
-    .fetch_optional(db)
-    .await?;
-    let Some((tag, parent)) = stuck.map(|r| (r.tag, r.parent)) else {
+    let Some((stuck, tag)) = stuck_job(db, child).await? else {
         return Ok(None);
+    };
+    let parent = match waiter {
+        Some(w) => w,
+        None => {
+            let parent = sqlx::query_scalar!("SELECT parent_job FROM v2_job WHERE id = $1", child)
+                .fetch_optional(db)
+                .await?
+                .flatten();
+            let Some(parent) = parent else {
+                return Ok(None);
+            };
+            parent
+        }
     };
     sqlx::query!(
         r#"UPDATE v2_job_queue
         SET extras = jsonb_set(COALESCE(extras, '{}'::jsonb), '{waiting_on}',
-            jsonb_build_object('child', $2::uuid, 'at', now()))
+            jsonb_build_object('child', $2::uuid, 'stuck', $3::uuid, 'at', now()))
         WHERE id = $1 AND running
             AND (extras->'waiting_on'->>'child' IS DISTINCT FROM $2::uuid::text
+                OR extras->'waiting_on'->>'stuck' IS DISTINCT FROM $3::uuid::text
                 OR (extras->'waiting_on'->>'at')::timestamptz < now() - interval '5 seconds')"#,
         parent,
         child,
+        stuck,
     )
     .execute(db)
     .await?;
@@ -157,10 +221,7 @@ async fn deadlock_for_waiting_parent(
     let deadlock = match cached {
         Some(d) => d,
         None => {
-            let d = deadlocked_tags(db, Some(&tag))
-                .await?
-                .into_iter()
-                .next();
+            let d = deadlocked_tags(db, Some(&tag)).await?.into_iter().next();
             let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
             cache.insert(tag, (Instant::now(), d.clone()));
@@ -220,10 +281,11 @@ fn deadlock_error(child: Uuid, d: &TagDeadlock) -> error::Error {
     error::Error::Generic(
         hyper::StatusCode::CONFLICT,
         format!(
-            "job {child} cannot start: every worker serving tag `{}` ({} worker{}) is running a job \
-             that waits on a child queued on that same tag, this one included. Run the child on \
-             another tag, add workers to `{}`, or use workflow-as-code so the parent releases its \
-             worker while it waits.",
+            "job {child} cannot complete: every worker serving tag `{}` ({} worker{}) is running \
+             a job that waits on a job queued on that same tag, directly or as a step of a flow it \
+             waits on, this one included. Run that job on another tag (a flow run with a tag runs \
+             its steps there), add workers to `{}`, or use workflow-as-code so the parent \
+             releases its worker while it waits.",
             d.tag,
             d.workers,
             if d.workers == 1 { "" } else { "s" },
@@ -256,8 +318,8 @@ async fn alert_unless_open(db: &DB, d: &TagDeadlock, open: &[String]) {
     }
     crate::utils::report_critical_error(
         format!(
-            "Tag `{}` is deadlocked: all {} of its workers are running a job waiting on a child \
-             queued on `{}` for over {}s, which none of them can start. One waiting job is failed \
+            "Tag `{}` is deadlocked: all {} of its workers are running a job waiting on a job, or \
+             a flow step, queued on `{}` for over {}s, which none of them can start. One waiting job is failed \
              to break it. Jobs holding the workers: {}",
             d.tag,
             d.workers,
@@ -309,12 +371,15 @@ pub async fn recover_tag_deadlock_alerts(db: &DB) -> error::Result<()> {
 mod tests {
     use super::*;
 
-    async fn live_worker(db: &DB, worker: &str) -> anyhow::Result<()> {
+    /// A live worker serving `tag`. Tests run in one process and share the per-tag cache, so
+    /// each test uses its own tag.
+    async fn live_worker(db: &DB, worker: &str, tag: &str) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO worker_ping (worker, worker_instance, ping_at, custom_tags)
-             VALUES ($1, 'test', now(), ARRAY['t1'])",
+             VALUES ($1, 'test', now(), ARRAY[$2])",
         )
         .bind(worker)
+        .bind(tag)
         .execute(db)
         .await?;
         Ok(())
@@ -373,8 +438,8 @@ mod tests {
     async fn a_tag_is_deadlocked_only_when_every_worker_holds_a_blocked_parent(
         db: DB,
     ) -> anyhow::Result<()> {
-        live_worker(&db, "w1").await?;
-        live_worker(&db, "w2").await?;
+        live_worker(&db, "w1", "t1").await?;
+        live_worker(&db, "w2", "t1").await?;
         let (p1, c1) = parent_with_stuck_child(&db, "w1", "script").await?;
         mark_waiting(&db, p1, c1).await?;
         assert!(deadlocked_tags(&db, None).await?.is_empty(), "w2 is free");
@@ -442,14 +507,92 @@ mod tests {
         assert!(
             deadlock_for_waiting_parent(&db, c1, Some(p2))
                 .await?
-                .is_none(),
-            "not its child"
+                .is_some(),
+            "a job waiting on a stuck job it did not queue holds its worker all the same"
         );
 
         // One failed parent drains the tag. It stops counting as waiting, so the other holder
         // is spared while the failed one still holds its worker, whichever process it polls.
         assert!(fail_fast_waiting_parent(&db, c1, Some(p1)).await?.is_some());
         assert!(fail_fast_waiting_parent(&db, c2, Some(p2)).await?.is_none());
+        Ok(())
+    }
+
+    async fn job(
+        db: &DB,
+        kind: &str,
+        tag: &str,
+        parent: Option<Uuid>,
+        worker: Option<&str>,
+    ) -> anyhow::Result<Uuid> {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO v2_job (id, workspace_id, kind, tag, parent_job)
+             VALUES ($1, 'admins', $2::job_kind, $3, $4)",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(tag)
+        .bind(parent)
+        .execute(db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running, started_at, worker, tag)
+             VALUES ($1, 'admins', now() - interval '2 minutes', $2, CASE WHEN $2 THEN now() END, $3, $4)",
+        )
+        .bind(id)
+        .bind(worker.is_some())
+        .bind(worker)
+        .bind(tag)
+        .execute(db)
+        .await?;
+        Ok(id)
+    }
+
+    #[sqlx::test(migrations = "../migrations")]
+    async fn a_job_waiting_on_a_flow_is_blocked_on_its_stuck_step(db: DB) -> anyhow::Result<()> {
+        live_worker(&db, "w1", "tf").await?;
+        // A test script on `tf` waits on a flow preview it launched, which records no parent;
+        // the preview runs a sub-flow whose step is queued on `tf` too.
+        let test = job(&db, "script", "tf", None, Some("w1")).await?;
+        let preview = job(&db, "flowpreview", "flow", None, Some("wf")).await?;
+        let subflow = job(&db, "flow", "flow", Some(preview), Some("wf")).await?;
+        let step = job(&db, "script", "tf", Some(subflow), None).await?;
+
+        let (d, parent) = deadlock_for_waiting_parent(&db, preview, Some(test))
+            .await?
+            .expect("deadlocked through the preview's step");
+        assert_eq!((d.tag.as_str(), d.workers, parent), ("tf", 1, test));
+
+        // A step queued on a tag of other workers starts once they are free.
+        sqlx::query("UPDATE v2_job_queue SET tag = 'tf2' WHERE id = $1")
+            .bind(step)
+            .execute(&db)
+            .await?;
+        STUCK_CACHE.lock().unwrap().clear();
+        CACHE.lock().unwrap().clear();
+        assert!(deadlock_for_waiting_parent(&db, preview, Some(test))
+            .await?
+            .is_none());
+
+        sqlx::query("UPDATE v2_job_queue SET tag = 'tf' WHERE id = $1")
+            .bind(step)
+            .execute(&db)
+            .await?;
+        STUCK_CACHE.lock().unwrap().clear();
+        CACHE.lock().unwrap().clear();
+        let err = fail_fast_waiting_parent(&db, preview, Some(test))
+            .await?
+            .expect("the waiting test is failed");
+        assert!(err.to_string().contains("tag `tf`"), "{err}");
+
+        // Once the step runs, the flow is no longer held up.
+        sqlx::query("UPDATE v2_job_queue SET running = true, started_at = now(), worker = 'w1' WHERE id = $1")
+            .bind(step)
+            .execute(&db)
+            .await?;
+        STUCK_CACHE.lock().unwrap().clear();
+        assert!(stuck_job(&db, preview).await?.is_none());
         Ok(())
     }
 }
