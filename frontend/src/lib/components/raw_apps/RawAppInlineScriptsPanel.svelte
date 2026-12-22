@@ -31,7 +31,7 @@
 
 {#if !selectedRunnable}
 	<div class="text-sm text-secondary text-center py-8 px-2">
-		Select a runnable on the left panel
+		Select a backend function in the left panel
 	</div>
 {:else if runnables?.[selectedRunnable]}
 	{#key selectedRunnable}
@@ -52,6 +52,6 @@
 		/>{/key}
 {:else}
 	<div class="text-sm text-primary text-center py-8 px-2">
-		No runnable at id {selectedRunnable}
+		No backend function named {selectedRunnable}
 	</div>
 {/if}

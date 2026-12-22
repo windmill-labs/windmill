@@ -18,7 +18,7 @@
 	import { Button, Tab, TabContent, Tabs, CopyButton } from '../common'
 	import { LanguageIcon } from '../common/languageIcons'
 	import DropdownV2 from '../DropdownV2.svelte'
-	import { Pencil, Play, Trash } from 'lucide-svelte'
+	import { Code2, Pencil, Play, Trash } from 'lucide-svelte'
 	import { SQL_LANGUAGES } from '$lib/infer'
 	import RawAppInputsSpecEditor from './RawAppInputsSpecEditor.svelte'
 	import SchemaForm from '../SchemaForm.svelte'
@@ -35,7 +35,8 @@
 	} from '$lib/gen'
 	import { getScriptByPath } from '$lib/scripts'
 	import TestButton from '../scriptEditor/TestButton.svelte'
-	import { isHubFlowPath, type Item } from '$lib/utils'
+	import { getModifierKey, isHubFlowPath, type Item } from '$lib/utils'
+	import type { SourceLoadFailure } from '../SourceLoadError.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import {
 		useOperatingUser,
@@ -105,6 +106,8 @@
 	const inputKeys = $derived(Object.keys(runnable?.fields ?? {}))
 	const testFormSize = $derived(inputKeys.length ? 40 : 16)
 	let panes = $state<ScriptEditorPanes>()
+	let sourceFailure = $state<SourceLoadFailure>()
+	const canToggleTest = $derived(isScript && selectedTab === 'source' && !sourceFailure)
 	const reference = $derived(`backend.${id}`)
 	const disabledArgs = $derived(
 		new Map(
@@ -166,6 +169,15 @@
 			fixedArgs.push(key)
 			args[key] =
 				field.type === 'static' ? field.value : field.ctx ? getCtxValue(field.ctx) : undefined
+		}
+	}
+
+	// Captured, since the Test form's fields keep their key events to themselves.
+	function onKeyDown(event: KeyboardEvent) {
+		if ((event.ctrlKey || event.metaKey) && event.key === 'u' && canToggleTest) {
+			event.preventDefault()
+			event.stopPropagation()
+			panes?.toggleTestPanel()
 		}
 	}
 
@@ -257,12 +269,16 @@
 						<LanguageIcon lang={language} width={16} height={16} />
 					</div>
 				{/if}
-				<span class="truncate text-sm font-medium text-emphasis" title={reference}>
+				<span class="min-w-0 truncate text-sm font-medium text-emphasis" title={reference}>
 					<span class="font-normal text-secondary">backend.</span>{id}
 				</span>
 				<CopyButton value={reference} title="Copy reference to {reference}" />
 				{#if runnable?.name && runnable.name !== id}
-					<span class="truncate text-xs text-secondary ml-1" title="Display name: {runnable.name}">
+					<!-- The function's name only shortens once this has given up all its width. -->
+					<span
+						class="min-w-0 shrink-[9999] truncate text-xs text-secondary ml-1"
+						title="Display name: {runnable.name}"
+					>
 						{runnable.name}
 					</span>
 				{/if}
@@ -298,7 +314,7 @@
 				</div>
 			{/if}
 		</div>
-		<div class="flex flex-col flex-1 min-h-0">
+		<div class="flex flex-col flex-1 min-h-0" role="presentation" onkeydowncapture={onKeyDown}>
 			<Tabs bind:selected={selectedTab} wrapperClass="shrink-0">
 				<Tab value="source" label={sourceLabel} />
 				<Tab value="inputs" label="Inputs" />
@@ -307,9 +323,21 @@
 				{/if}
 				{#if selectedTab === 'source'}
 					{@render tools?.()}
-					{#if panes?.isCollapsed()}
-						<div class="mr-2 self-center">
-							{@render testToggle(true)}
+					{#if canToggleTest && (panes?.isCollapsed() || panes?.isCovering())}
+						<div class="mr-2 self-center {tools ? '' : 'ml-auto'}">
+							{#if panes.isCovering()}
+								<Button
+									variant="default"
+									unifiedSize="sm"
+									startIcon={{ icon: Code2 }}
+									title={`Back to code (${getModifierKey()}U)`}
+									onClick={() => panes?.toggleTestPanel()}
+								>
+									Back to code
+								</Button>
+							{:else}
+								{@render testToggle(true)}
+							{/if}
 						</div>
 					{/if}
 				{/if}
@@ -319,6 +347,7 @@
 							<ScriptEditorPanes
 								bind:this={panes}
 								collapseWhenNarrow
+								testPanelCollapsed={!!sourceFailure}
 								codePane={source}
 								testPane={testPanel}
 							/>
@@ -360,6 +389,7 @@
 			bind:fields={runnable.fields}
 			bind:delete_after_secs={runnable.delete_after_secs}
 			bind:viewer_data_access={runnable.viewer_data_access}
+			bind:panes
 			path={appPath}
 		/>
 	{:else if isRunnableByPath(runnable)}
@@ -376,6 +406,8 @@
 			bind:runnable
 			bind:fields={runnable.fields}
 			bind:hubFlowPreview
+			bind:sourceFailure
+			on:delete={() => dispatch('delete')}
 			on:fork={(e) => fork(e.detail)}
 			{id}
 		/>
@@ -400,14 +432,10 @@
 		{hidden}
 		panelName="Test"
 		variant={hidden ? 'accent-secondary' : 'subtle'}
+		shortcut="U"
 		customHiddenIcon={{ icon: Play }}
-		usePopoverOverride
 		on:click={() => panes?.toggleTestPanel()}
-	>
-		{#snippet popoverOverride()}
-			{hidden ? 'Show' : 'Hide'} the Test panel
-		{/snippet}
-	</HideButton>
+	/>
 {/snippet}
 
 {#snippet testPanel()}
@@ -415,7 +443,7 @@
 		<Pane size={testFormSize}>
 			<div class="px-4 pt-1 h-full overflow-auto">
 				<div class="mx-auto flex items-center justify-center flex-wrap gap-x-3 min-h-9">
-					{#if isScript}
+					{#if isScript && !panes?.isCovering()}
 						{@render testToggle(false)}
 					{/if}
 					<TestButton

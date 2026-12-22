@@ -12,6 +12,8 @@
 		icon?: any
 		/** Optional class applied to the icon (e.g. `text-accent` to tint it). */
 		iconClass?: string
+		/** Further props for `icon`, when it is a component that needs more than a size. */
+		iconProps?: Record<string, unknown>
 		/** Optional class applied to the label text (e.g. `text-accent` to tint it). */
 		labelClass?: string
 		/** Defaults to true. Set false to hide the × close button. */
@@ -267,7 +269,7 @@
 		onkeydowncapture={(e) => handleKeydown(e, tab)}
 	>
 		{#if Icon}
-			<Icon size={12} class={tab.iconClass} />
+			<Icon size={12} class={tab.iconClass} {...tab.iconProps} />
 		{/if}
 		{#if tab.labelSuffix}
 			<span class={twMerge('flex min-w-0 max-w-[180px]', tab.labelClass)}>

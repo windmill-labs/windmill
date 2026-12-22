@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { Button, CopyButton } from '$lib/components/common'
-	import { Code2, Ellipsis, Pencil } from 'lucide-svelte'
-	import LanguageIcon from '../common/languageIcons/LanguageIcon.svelte'
-	import RunnableIcon from '../RunnableIcon.svelte'
+	import { Ellipsis, Pencil } from 'lucide-svelte'
+	import BackendFunctionIcon from './BackendFunctionIcon.svelte'
 	import { isRunnableByPath } from '../apps/inputType'
 	import DropdownV2 from '../DropdownV2.svelte'
 	import type { Runnable } from './utils'
@@ -42,13 +41,7 @@
 		onClick={onSelect}
 	>
 		<span class="flex shrink-0 items-center justify-center w-4">
-			{#if source}
-				<RunnableIcon kind={source.runType} path={source.path} size={14} />
-			{:else if runnable.inlineScript?.language}
-				<LanguageIcon lang={runnable.inlineScript.language} width={14} height={14} />
-			{:else}
-				<Code2 size={14} />
-			{/if}
+			<BackendFunctionIcon {runnable} />
 		</span>
 		<span class="truncate text-xs font-normal text-left">{id}</span>
 		{#if source}

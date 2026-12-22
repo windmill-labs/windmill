@@ -7,7 +7,6 @@
 			language: ScriptLang | undefined
 			lock: string | undefined
 			date: string | undefined
-			notFound: boolean
 			tag: string | undefined
 		}
 	> = {}
@@ -15,6 +14,10 @@
 
 <script lang="ts">
 	import HighlightCode from '$lib/components/HighlightCode.svelte'
+	import SourceLoadError, {
+		sourceLoadFailure,
+		type SourceLoadFailure
+	} from '$lib/components/SourceLoadError.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
 	import { ScriptService, type Script, type ScriptLang } from '$lib/gen'
 	import { getScriptByPath, scriptLangToEditorLang } from '$lib/scripts'
@@ -61,7 +64,7 @@
 	let previousCode: string | undefined = $state()
 	let lock: string | undefined = $state(undefined)
 	let date: string | undefined = $state(undefined)
-	let notFound = $state(false)
+	let failure = $state<SourceLoadFailure>()
 
 	function getCachedKey(path: string, hash: string | undefined) {
 		return `${opWs}-${path}-${hash ?? ''}`
@@ -74,7 +77,6 @@
 		date = cachedValues[key]?.date
 		previousCode = cachedValues[key]?.previousCode
 		tag = cachedValues[key]?.tag
-		notFound = cachedValues[key]?.notFound ?? false
 	}
 
 	getCachedValues(
@@ -105,7 +107,7 @@
 
 	async function loadCode(path: string, hash: string | undefined, preloaded?: Script) {
 		try {
-			notFound = false
+			failure = undefined
 			const script =
 				preloaded ??
 				(path.startsWith('hub/')
@@ -129,7 +131,7 @@
 				tag: script.tag
 			}
 		} catch (e) {
-			notFound = true
+			failure = sourceLoadFailure(e)
 			console.error(e)
 		}
 	}
@@ -158,8 +160,13 @@
 		{#if tag}
 			<div class="text-xs text-primary mb-4">tag: {tag}</div>
 		{/if}
-		{#if notFound}
-			<div class="text-red-400">script not found at {path} in workspace {opWs}</div>
+		{#if failure}
+			<SourceLoadError
+				{failure}
+				kind={path.startsWith('hub/') ? 'Hub script' : 'script'}
+				{path}
+				onRetry={() => loadCode(path, hash, preloadedScript)}
+			/>
 		{:else if showAllCode}
 			{#if showDiff}
 				{#key (previousCode ?? '') + (code ?? '')}

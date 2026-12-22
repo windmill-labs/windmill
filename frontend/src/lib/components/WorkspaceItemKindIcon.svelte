@@ -7,8 +7,8 @@ The glyph the rest of the app gives a workspace item's kind (see RowIcon), at th
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import type { WorkspaceItemKind } from '$lib/components/workspacePicker'
 
-	export const workspaceItemIcons = {
-		script: { icon: Code2, classes: 'text-blue-500' },
+	const workspaceItemIcons = {
+		script: { icon: Code2, classes: 'text-blue-500 dark:text-blue-300' },
 		flow: { icon: BarsStaggered, classes: 'text-teal-500' },
 		app: { icon: LayoutDashboard, classes: 'text-orange-500' },
 		agent: { icon: Bot, classes: 'text-violet-500' }

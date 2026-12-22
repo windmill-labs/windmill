@@ -7,6 +7,7 @@
 	import type { ScriptLang } from '$lib/gen'
 	import type Editor from '../Editor.svelte'
 	import ScriptEditor from '../ScriptEditor.svelte'
+	import type ScriptEditorPanes from '../scriptEditor/ScriptEditorPanes.svelte'
 	import type { InlineScript, StaticAppInput, UserAppInput, CtxAppInput } from '../apps/inputType'
 	import CacheTtlPopup from '../apps/editor/inlineScriptsPanel/CacheTtlPopup.svelte'
 	import TagPopup from '../apps/editor/inlineScriptsPanel/TagPopup.svelte'
@@ -28,6 +29,7 @@
 		previewOnBehalfOf?: string
 		delete_after_secs?: number
 		viewer_data_access?: boolean
+		panes?: ScriptEditorPanes
 	}
 
 	let {
@@ -41,7 +43,8 @@
 		runnables,
 		previewOnBehalfOf,
 		delete_after_secs = $bindable(),
-		viewer_data_access = $bindable()
+		viewer_data_access = $bindable(),
+		panes = $bindable()
 	}: Props = $props()
 
 	let editor: Editor | undefined = $state()
@@ -89,6 +92,7 @@
 		bind:schema={inlineScript.schema}
 		bind:assets={inlineScript.assets}
 		bind:editor
+		bind:panes
 		bind:args
 		{previewOnBehalfOf}
 		rawApp={{

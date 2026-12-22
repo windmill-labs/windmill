@@ -82,7 +82,7 @@
 					{/if}
 				{/each}
 			{:else}
-				<div class="px-1 text-xs text-secondary">No scripts or flows yet</div>
+				<div class="px-1 text-xs text-secondary">No backend functions yet</div>
 			{/if}
 		</div>
 

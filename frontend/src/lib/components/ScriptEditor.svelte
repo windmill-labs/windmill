@@ -132,7 +132,10 @@
 		lang: Preview['language']
 		/** Identity the test runs as instead of the user (see `previewOnBehalfOf`). */
 		previewOnBehalfOf?: string
-		/** Full-code apps own their runnable's inputs, preview dependencies and AI context. */
+		/** The code and Test panels, for a host that puts their toggle in its own header. */
+		panes?: ScriptEditorPanes
+		/** Full-code apps own their runnable's inputs, preview dependencies and AI context, and
+		 * the Test panel's toggle and shortcut. */
 		rawApp?: {
 			path: string
 			id: string
@@ -258,6 +261,7 @@
 		lastDeployedCode = undefined,
 		disableAi = false,
 		assets = $bindable(),
+		panes = $bindable(),
 		inferredColumnLineage = $bindable(),
 		modules = $bindable(undefined),
 		editorBarRight,
@@ -1694,7 +1698,6 @@
 
 	setContext('disableTooltips', untrack(() => customUi)?.disableTooltips === true)
 
-	let panes = $state<ScriptEditorPanes>()
 	let rawTestPanelSize = $state(30)
 
 	// When the compact preview shows a SchemaForm above the logs
@@ -1915,14 +1918,16 @@
 							<!-- min-h keeps room for the absolute controls when debug mode hides the run buttons -->
 							<div class="flex justify-center pt-1 relative min-h-9">
 								<div class="absolute top-2 left-2">
-									<HideButton
-										hidden={false}
-										direction="right"
-										panelName="Test"
-										shortcut="U"
-										size="md"
-										on:click={() => panes?.toggleTestPanel()}
-									/>
+									{#if !panes?.isCovering()}
+										<HideButton
+											hidden={false}
+											direction="right"
+											panelName="Test"
+											shortcut="U"
+											size="md"
+											on:click={() => panes?.toggleTestPanel()}
+										/>
+									{/if}
 								</div>
 								{#if !(debugMode && isDebuggableScript)}
 									{@const showCapture =
@@ -2548,7 +2553,7 @@
 						Delegating to git repo
 					</Button>
 				{/if}
-				{#if panes?.isCollapsed()}
+				{#if !rawApp && panes?.isCollapsed()}
 					<HideButton
 						hidden={true}
 						direction="right"

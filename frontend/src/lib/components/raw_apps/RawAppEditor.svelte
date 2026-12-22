@@ -52,7 +52,7 @@
 	import { getAppliedDarkModeVariant, type DarkModeVariant } from '$lib/darkModeVariant'
 	import RawAppSidebar from './RawAppSidebar.svelte'
 	import RawAppRunnableDetails from './RawAppRunnableDetails.svelte'
-	import { workspaceItemIcons } from '../WorkspaceItemKindIcon.svelte'
+	import BackendFunctionIcon from './BackendFunctionIcon.svelte'
 	import type { Modules } from './RawAppModules.svelte'
 	import { getContext, onMount, onDestroy, untrack } from 'svelte'
 	import { registerPendingEditor } from '../pendingEditorFlush'
@@ -77,7 +77,6 @@
 		Columns2,
 		ChevronDown,
 		Eye,
-		Globe2,
 		SquareArrowOutUpRight
 	} from 'lucide-svelte'
 	import DraggableTabs, { type TabItem } from '$lib/components/common/tabs/DraggableTabs.svelte'
@@ -558,14 +557,13 @@ addEventListener('message', function (e) {
 	function decorateTab(t: TabItem): TabItem {
 		if (t.id.startsWith(RUNNABLE_PREFIX)) {
 			const source = runnables[t.id.slice(RUNNABLE_PREFIX.length)]
-			if (!isRunnableByPath(source)) {
-				return { ...t, icon: undefined, iconClass: undefined, title: `backend.${t.label}` }
+			const title = `backend.${t.label}`
+			return {
+				...t,
+				icon: BackendFunctionIcon,
+				iconProps: { runnable: source },
+				title: isRunnableByPath(source) ? `${title} · ${source.path}` : title
 			}
-			const { icon, classes } =
-				source.runType === 'hubscript'
-					? { icon: Globe2, classes: workspaceItemIcons.script.classes }
-					: workspaceItemIcons[source.runType]
-			return { ...t, icon, iconClass: classes, title: `backend.${t.label} · ${source.path}` }
 		}
 		if (t.id !== PREVIEW_TAB_ID || !buildError) return t
 		const errClass = 'text-red-600 dark:text-red-400'
@@ -704,8 +702,10 @@ addEventListener('message', function (e) {
 		if (!runnable || (newId !== key && newId in runnables)) return
 		runnable.name = name
 		if (key === newId) return
-		runnables[newId] = runnable
-		delete runnables[key]
+		// Rebuilt rather than reassigned under the new key, which would move it to the end.
+		runnables = Object.fromEntries(
+			Object.entries(runnables).map(([k, r]) => [k === key ? newId : k, r])
+		)
 		const oldTab = runnableTabId(key)
 		const tab = tabs.find((t) => t.id === oldTab)
 		if (tab) {

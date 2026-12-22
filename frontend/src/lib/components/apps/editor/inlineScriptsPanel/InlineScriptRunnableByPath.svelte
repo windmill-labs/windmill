@@ -54,6 +54,10 @@
 	import { agentMemoryMode } from '$lib/components/flows/agentFormFields'
 	import { loadHubFlowPreview } from '$lib/hub'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import SourceLoadError, {
+		sourceLoadFailure,
+		type SourceLoadFailure
+	} from '$lib/components/SourceLoadError.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const roleCaps = useRoleCapabilities()
@@ -77,6 +81,7 @@
 			]
 		>
 		hubFlowPreview?: OpenFlow | undefined
+		sourceFailure?: SourceLoadFailure
 	}
 
 	let {
@@ -84,7 +89,8 @@
 		fields = $bindable(),
 		id,
 		rawAppTabs,
-		hubFlowPreview = $bindable(undefined)
+		hubFlowPreview = $bindable(undefined),
+		sourceFailure = $bindable(undefined)
 	}: Props = $props()
 
 	const viewerContext = getContext<AppViewerContext>('AppViewerContext')
@@ -93,7 +99,6 @@
 	let flowPath: string = $state('')
 	let expandedStep = $state<FlowStepSelection>({})
 	let drawerShowsHubFlow = $state(false)
-	let notFound = $state(false)
 	let hubFlowId = $derived(getHubFlowIdFromPath(runnable.path))
 	let workspaceScript = $state.raw<Script>()
 	let latestHash = $state<string>()
@@ -113,7 +118,7 @@
 	const fromHub = $derived(runnable.path.startsWith('hub/'))
 	const isWorkspaceScript = $derived(rawApps && runnable.runType === 'script' && !fromHub)
 	const pinnedHash = $derived(isWorkspaceScript ? runnable.hash : undefined)
-	const canEditScript = $derived(isWorkspaceScript && $roleCaps.code && !notFound)
+	const canEditScript = $derived(isWorkspaceScript && $roleCaps.code && !sourceFailure)
 	const sourceHref = $derived(
 		fromHub
 			? kind === 'flow'
@@ -160,7 +165,7 @@
 			}
 		} catch (e) {
 			if (lastRunnable !== runnable || hash !== pinnedHash) return
-			notFound = true
+			sourceFailure = sourceLoadFailure(e)
 			console.error(e)
 		}
 	}
@@ -172,7 +177,7 @@
 			if (hubFlowId !== undefined) {
 				const flow = await loadHubFlowPreview(hubFlowId)
 				if (!flow) {
-					notFound = true
+					sourceFailure = 'missing'
 					return
 				}
 
@@ -198,7 +203,7 @@
 				syncFields(schema)
 			}
 		} catch (e) {
-			notFound = true
+			sourceFailure = sourceLoadFailure(e)
 			console.error(e)
 		}
 	}
@@ -239,7 +244,7 @@
 				fields = computeFields(schema, true, {})
 			}
 		} catch (e) {
-			notFound = true
+			sourceFailure = sourceLoadFailure(e)
 			console.error(e)
 		}
 	}
@@ -321,7 +326,7 @@
 			items.push({
 				displayName: kind === 'flow' ? 'Edit shared flow' : 'Edit shared agent',
 				icon: Pen,
-				disabled: notFound,
+				disabled: !!sourceFailure,
 				...(kind === 'flow'
 					? { action: () => openFlowEditor(runnable.path) }
 					: {
@@ -362,7 +367,7 @@
 		if (deepEqual(runnable, lastRunnable)) {
 			return
 		}
-		notFound = false
+		sourceFailure = undefined
 		latestHash = undefined
 		workspaceScript = undefined
 		if (runnable.runType == 'script') {
@@ -419,8 +424,8 @@
 						{...expandedStep}
 						flow={{ ...hubFlowPreview, path: flowPath }}
 					/>
-				{:else if notFound}
-					<div class="p-4 text-red-400">Hub flow not found at {flowPath}</div>
+				{:else if sourceFailure}
+					{@render loadError(sourceFailure)}
 				{:else}
 					<div class="p-4">
 						<Skeleton layout={[[40]]} />
@@ -598,7 +603,7 @@
 			onFork={kind === 'script' && $roleCaps.apps === 'full'
 				? () => fork(runnable.path)
 				: undefined}
-			forkDisabled={notFound || converting || (isWorkspaceScript && !workspaceScript)}
+			forkDisabled={!!sourceFailure || converting || (isWorkspaceScript && !workspaceScript)}
 			extraItems={sourceItems}
 		>
 			{#snippet layout(reference, actions)}
@@ -612,6 +617,16 @@
 		{@render source()}
 	</div>
 {/if}
+
+{#snippet loadError(failure: SourceLoadFailure)}
+	<SourceLoadError
+		{failure}
+		kind={fromHub ? `Hub ${kind}` : kind}
+		path={runnable.path}
+		onRetry={reloadPreview}
+		onRemove={rawApps ? () => dispatch('delete') : undefined}
+	/>
+{/snippet}
 
 {#snippet scriptTools()}
 	{#if scriptViewer}
@@ -639,14 +654,8 @@
 			: ''}"
 	>
 		{#key `${viewerContext?.stateId ? get(viewerContext.stateId) : 0}-${refreshKey}`}
-			{#if notFound}
-				<div class="text-red-400" class:p-2={rawApps && kind !== 'script'}>
-					{#if runnable.runType == 'flow' && isHubFlowPath(runnable.path)}
-						Hub flow not found at {runnable.path}
-					{:else}
-						{runnable.runType} not found at {runnable.path} in workspace {$operatingWorkspace}
-					{/if}
-				</div>
+			{#if sourceFailure}
+				{@render loadError(sourceFailure)}
 			{:else if isWorkspaceScript && !workspaceScript}
 				<Skeleton layout={[[40]]} />
 			{:else if rawApps && kind === 'script'}
