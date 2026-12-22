@@ -735,17 +735,9 @@ fn validate_editable(
         if module_id(&module) != id {
             return Err(format!("Invalid {key}: id must be \"{id}\""));
         }
-        let (kinds, expected): (&[&str], _) = if key == "failure_module" {
-            (
-                &["rawscript", "script", "flow"],
-                "\"rawscript\", \"script\" and \"flow\"",
-            )
-        } else {
-            (&["rawscript", "script"], "\"rawscript\" and \"script\"")
-        };
-        if !kinds.contains(&module_type(&module)) {
+        if !["rawscript", "script"].contains(&module_type(&module)) {
             return Err(format!(
-                "Invalid {key}: only {expected} modules are supported"
+                "Invalid {key}: only \"rawscript\" and \"script\" modules are supported"
             ));
         }
     }
@@ -1205,17 +1197,6 @@ mod tests {
         assert_eq!(
             check(json!({ "modules": [], "failure_module": raw("oops", "") })),
             "Invalid failure_module: id must be \"failure\""
-        );
-        let subflow = |id: &str| json!({ "id": id, "value": { "type": "flow", "path": "f/a/b", "input_transforms": {} } });
-        validate_editable(
-            json!({ "modules": [], "failure_module": subflow("failure") }),
-            None,
-            &mut vec![],
-        )
-        .unwrap();
-        assert_eq!(
-            check(json!({ "modules": [], "preprocessor_module": subflow("preprocessor") })),
-            "Invalid preprocessor_module: only \"rawscript\" and \"script\" modules are supported"
         );
         let agent = |tools: Value| {
             json!({ "modules": [{ "id": "agent", "value": {

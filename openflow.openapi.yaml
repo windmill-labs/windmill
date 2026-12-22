@@ -55,7 +55,7 @@ components:
           items:
             $ref: '#/components/schemas/FlowModule'
         failure_module:
-          description: Special module that executes when the flow fails. Receives error object with message, name, stack, and step_id. Must have id 'failure'. Only supports script/rawscript/flow types
+          description: Special module that executes when the flow fails. Receives error object with message, name, stack, and step_id. Must have id 'failure'. Only supports script/rawscript types
           $ref: '#/components/schemas/FlowModule'
         preprocessor_module:
           description: Special module that runs before the first step on external triggers. Must have id 'preprocessor'. Only supports script/rawscript types. Cannot reference other step results
