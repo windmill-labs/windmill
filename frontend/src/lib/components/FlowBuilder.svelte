@@ -682,7 +682,7 @@
 						await loadLinkedAgentDrafts(linkedAgentPaths(flowStore.val.value), opWorkspace)
 					).values()
 				]
-				draftScripts = await loadLinkedScriptDrafts(flowStore.val.value, opWorkspace)
+				draftScripts = await loadLinkedScriptDrafts(flowStore.val.value, draftAgents, opWorkspace)
 			} catch (err: any) {
 				// This runs before the try below, and `deployFlow` does not await the save, so a
 				// rejection here would be unhandled: the button would do nothing at all,

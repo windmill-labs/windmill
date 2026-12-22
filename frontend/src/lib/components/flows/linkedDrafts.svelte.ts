@@ -1,7 +1,7 @@
 import { getContext, setContext } from 'svelte'
 import { DraftService, ScriptService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
 import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
-import { settleDraft } from './linkedAgentDrafts'
+import { settleDraft, type LinkedAgentDraft } from './linkedAgentDrafts'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -101,15 +101,17 @@ export interface LinkedScriptDraft {
 /**
  * The script drafts a test of this flow runs, for the deploy to offer. Throws where
  * `draftedScriptPaths` reads a failure as none: a deploy must not claim there are no drafts.
+ * `agents` are the drafts of the agents it links, whose tools can run scripts the flow does not name.
  */
 export async function loadLinkedScriptDrafts(
 	value: FlowValue,
+	agents: Pick<LinkedAgentDraft, 'args'>[],
 	workspace: string | undefined
 ): Promise<LinkedScriptDraft[]> {
-	const candidates = linkedDraftCandidates(value).split('\n')
-	// Agents count too: a drafted agent's tools can run scripts the flow does not name.
+	const candidates = linkedDraftCandidates([value, agents.map((a) => a.args)]).split('\n')
 	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
 	const named = candidates.filter((c) => /^script:./.test(c)).map((c) => c.slice('script:'.length))
+	// Before the listing, which only sees stored drafts.
 	await Promise.all([...new Set(named)].map((path) => settleDraft('script', path, workspace)))
 	const linked = await DraftService.listLinkedDrafts({
 		workspace,
@@ -119,8 +121,8 @@ export async function loadLinkedScriptDrafts(
 		linked
 			.filter((d) => d.kind === 'script')
 			.map(async ({ path }): Promise<LinkedScriptDraft | undefined> => {
-				// Again for the scripts only a drafted agent's tools name: deploying a stored draft drops
-				// an edit whose save has not landed.
+				// Again for what only the server saw a link to: deploying a stored draft drops an edit
+				// whose save has not landed.
 				await settleDraft('script', path, workspace)
 				const r = (await ScriptService.getScriptByPath({
 					workspace,
@@ -198,7 +200,7 @@ export async function ownScriptDraft(
 
 /** Every path a step of this flow names that could have a draft, with what decides whether it is
  *  swapped, as one string to react on: the linked set only changes when one of these does. */
-export function linkedDraftCandidates(value: FlowValue | undefined): string {
+export function linkedDraftCandidates(value: unknown): string {
 	const out: string[] = []
 	const visit = (node: unknown) => {
 		if (Array.isArray(node)) return node.forEach(visit)
