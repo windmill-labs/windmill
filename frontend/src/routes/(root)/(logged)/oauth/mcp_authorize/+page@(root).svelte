@@ -583,7 +583,8 @@
 				</Tooltip>
 				wants to connect to
 				{#if toolsetPath}
-					an MCP server
+					an MCP server in
+					<span class="font-semibold text-emphasis break-words">{workspaceId}</span>
 				{:else if isGateway}
 					Windmill
 				{:else}
@@ -715,9 +716,6 @@
 									{#if server.summary}
 										<span class="text-2xs text-emphasis font-mono break-all">{toolsetPath}</span>
 									{/if}
-									<span class="text-xs text-secondary">
-										In {workspaceId}, last edited by {server.edited_by}
-									</span>
 								</div>
 								{#if !serverBlocked}
 									<Button
