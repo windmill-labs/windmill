@@ -1349,6 +1349,10 @@ fn raw_app_wrapper_html(secret: &str) -> String {
       devices.getUserMedia = function (constraints) {
         return call(undefined, 'getUserMedia', [constraints]).then(receive);
       };
+      // The native one clones tracks without going through their own `clone`, which counts them.
+      MediaStream.prototype.clone = function () {
+        return new MediaStream(this.getTracks().map(function (t) { return t.clone(); }));
+      };
     }
     function receive(d) {
       var pc = new RTCPeerConnection(), sources = {}, live = 0;
@@ -1402,7 +1406,6 @@ fn raw_app_wrapper_html(secret: &str) -> String {
         var stream = new MediaStream(pc.getTransceivers().map(function (t) {
           return wrapTrack(t.receiver.track, d.tracks.find(function (i) { return i.mid === t.mid; }));
         }));
-        stream.clone = function () { return new MediaStream(stream.getTracks().map(function (t) { return t.clone(); })); };
         return stream;
       }).catch(function (e) {
         pc.close();

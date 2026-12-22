@@ -58,6 +58,7 @@ it('turns the camera off when the app is left, even while its prompt is open', a
 	const answered = new Promise((resolve) => (port1.onmessage = resolve))
 	port1.postMessage({ id: 1, method: 'getUserMedia', args: [{ video: true }] })
 	await answered
+	port1.postMessage({ release: 1 })
 	port1.postMessage({ id: 2, method: 'getUserMedia', args: [{ video: true }] })
 	await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2))
 

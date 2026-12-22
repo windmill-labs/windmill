@@ -117,7 +117,9 @@ export function serveRawAppPageApi(port: MessagePort, appPath: string): () => vo
 	port.onmessage = async (event: MessageEvent<Request>) => {
 		const { id, release } = event.data
 		if (release !== undefined) {
-			targets.delete(release)
+			// Only file handles are released: a capture dropped here would outlive the app.
+			const kind = targets.get(release)?.kind
+			if (kind === 'file' || kind === 'directory') targets.delete(release)
 			return
 		}
 		try {
