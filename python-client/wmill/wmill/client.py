@@ -36,8 +36,8 @@ _GET_RETRIES = 3
 # Total sleep one GET may spend retrying; a Retry-After beyond it ends the retries.
 _GET_RETRY_BUDGET_SECONDS = 15.0
 _REQUEST_TIMEOUT_SECONDS = 900.0
-# A wait that timed out may have done so because the server hangs: its cancel must not hang too.
-_TIMEOUT_CANCEL_SECONDS = 10.0
+# A wait may time out because the server hangs: cancelling its job, then or at exit, must not hang too.
+_CANCEL_TIMEOUT_SECONDS = 10.0
 
 
 def _retry_after_seconds(retry_after: str, default: float) -> float:
@@ -664,6 +664,7 @@ class Windmill:
             self.post(
                 f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
                 json={"reason": "parent script cancelled"},
+                timeout=_CANCEL_TIMEOUT_SECONDS,
             ).raise_for_status()
 
         if cleanup:
@@ -681,8 +682,9 @@ class Windmill:
                     self.post(
                         f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
                         json={"reason": msg},
-                        timeout=_TIMEOUT_CANCEL_SECONDS,
+                        timeout=_CANCEL_TIMEOUT_SECONDS,
                     )
+                    atexit.unregister(cancel_job)
                 except Exception as e:
                     logger.warning(f"could not cancel job {job_id}: {e!r}")
                 raise TimeoutError(msg)
