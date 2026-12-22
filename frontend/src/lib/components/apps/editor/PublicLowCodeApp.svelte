@@ -6,11 +6,12 @@
 	import type { AppWithLastVersion } from '$lib/gen'
 	import { enterpriseLicense, userStore, type UserExt } from '$lib/stores'
 	import { urlParamsToObject } from '$lib/utils'
-	import { getContext } from 'svelte'
+	import { getContext, untrack } from 'svelte'
 	import { writable } from 'svelte/store'
 	import { twMerge } from 'tailwind-merge'
 	import { EMBED_NAV_CONTEXT_KEY, type EditorBreakpoint, type EmbedNav } from '../types'
 	import { loadAppPreview } from './loadAppPreview'
+	import { setAppDarkMode } from './publicAppApi'
 
 	let {
 		app,
@@ -27,6 +28,8 @@
 		inWorkspace: boolean
 		hideRefreshBar: boolean
 	} = $props()
+
+	setAppDarkMode(untrack(() => app).value?.darkMode)
 
 	// The public routes hold the viewer and license as props, while low-code components
 	// read them from the stores (the license gates the app's custom CSS, for one).
