@@ -18,7 +18,8 @@
 	import {
 		loadLinkedAgentDrafts,
 		normalizeAgentRef,
-		type LinkedAgentDraft
+		type LinkedAgentDraft,
+		settleDraft
 	} from './flows/linkedAgentDrafts'
 	import { AGENT_LINKED_STEP_KEYS } from './flows/agentResourceUtils'
 	import { AGENT_OVERRIDE_KEYS, agentTestInputTransforms } from './flows/agentFormFields'
@@ -148,6 +149,8 @@
 			// As a flow test does (`use_drafts`), whether or not the badges have loaded yet. A codebase or
 			// multi-file draft runs the deployed version there too (`script_code`).
 			const draftPath = draftableScriptPath(mod)
+			// The script drawer may have closed on an edit still on its way.
+			if (draftPath) await settleDraft('script', draftPath, opWs!)
 			const draft = draftPath ? await ownScriptDraft(draftPath, opWs!) : undefined
 			// Read for its run-as identity only when a draft stands in, and a draft may have nothing deployed.
 			const script = val.hash
@@ -160,7 +163,8 @@
 				draft?.content ?? script?.content ?? '',
 				(draft?.language ?? script?.language)!,
 				mod.id === 'preprocessor' ? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args } : args,
-				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : draft ? draft.tag || undefined : script?.tag),
+				flowStore?.val?.tag ??
+					(val.tag_override ? val.tag_override : draft ? draft.tag || undefined : script?.tag),
 				draft ? undefined : script?.lock,
 				draft ? undefined : (val.hash ?? script?.hash),
 				callbacks,

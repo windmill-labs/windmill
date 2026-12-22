@@ -1157,6 +1157,18 @@
 		agentDraftSaveCount(opWorkspace, open)
 		untrack(() => void linkedDrafts.refresh())
 	})
+	// The script drawer, and an editor of the same script elsewhere on the page, only write its draft.
+	onDestroy(
+		UserDraftDbSyncer.onAnySaved(({ workspace, itemKind, path }) => {
+			if (
+				itemKind === 'script' &&
+				workspace === opWorkspace &&
+				linkedDraftKey.split('\n').includes(`script:${path}`)
+			) {
+				void linkedDrafts.refresh()
+			}
+		})
+	)
 	let editedAgent: string | undefined
 	$effect(() => {
 		const open = agentEditorTarget()?.path
@@ -1216,7 +1228,8 @@
 			// The editor panel computes the warnings only while it is open.
 			if (loads.length) {
 				void Promise.all(loads).then(() => {
-					if (!destroyed) computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
+					if (!destroyed)
+						computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
 				})
 			}
 		})
@@ -1927,7 +1940,10 @@
 		{/if}
 		<FlowYamlEditor bind:drawer={yamlEditorDrawer} />
 		<FlowImportExportMenu bind:drawer={jsonViewerDrawer} />
-		<ScriptEditorDrawer bind:this={$scriptEditorDrawer} />
+		<ScriptEditorDrawer
+			bind:this={$scriptEditorDrawer}
+			on:save={() => void linkedDrafts.refresh()}
+		/>
 		<WorkspaceScriptSettingsDrawer bind:this={$workspaceScriptSettingsDrawer} />
 		<FlowEditorDrawer bind:this={$flowEditorDrawer} />
 

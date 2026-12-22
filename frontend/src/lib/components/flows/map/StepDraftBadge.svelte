@@ -22,10 +22,13 @@
 
 	let { kind, path, moduleId, tab = false }: Props = $props()
 
-	const pathStore = getContext<FlowEditorContext | undefined>('FlowEditorContext')?.pathStore
+	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+	const pathStore = flowEditorContext?.pathStore
+	const scriptEditorDrawer = flowEditorContext?.scriptEditorDrawer
 
 	const linkedDrafts = getLinkedDraftsContext()
 	const label = $derived(kind === 'agent' ? 'agent' : 'script')
+	const scriptDrawer = $derived(scriptEditorDrawer ? $scriptEditorDrawer : undefined)
 	let confirmOpen = $state(false)
 	let discarding = $state(false)
 
@@ -33,8 +36,9 @@
 		{
 			sectionTitle: 'Test runs use your draft',
 			displayName: 'Open draft',
-			icon: kind === 'agent' ? Pencil : ExternalLink,
-			// The agent editor autosaves and deploys in place; a script opens its full editor.
+			icon: kind === 'agent' || scriptDrawer ? Pencil : ExternalLink,
+			// In place, in the editors this flow editor holds. A host that renders no script drawer opens
+			// the full editor instead.
 			...(kind === 'agent'
 				? {
 						action: () =>
@@ -45,14 +49,16 @@
 								host: pathStore && moduleId ? { flowPath: get(pathStore), moduleId } : undefined
 							})
 					}
-				: {
-						href: `/scripts/edit/${path}${
-							linkedDrafts?.workspaceId
-								? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
-								: ''
-						}`,
-						hrefTarget: '_blank'
-					})
+				: scriptDrawer
+					? { action: () => void scriptDrawer.openDrawer(path) }
+					: {
+							href: `/scripts/edit/${path}${
+								linkedDrafts?.workspaceId
+									? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
+									: ''
+							}`,
+							hrefTarget: '_blank'
+						})
 		},
 		{
 			displayName: 'Discard draft',

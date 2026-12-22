@@ -357,22 +357,14 @@
 		})
 	}
 
-	async function openScriptEditor(path: string) {
-		try {
-			const script = await ScriptService.getScriptByPath({
-				workspace: $operatingWorkspace!,
-				path
-			})
-			scriptEditorDrawer?.openDrawer(script.hash, () => {
-				// Increment refreshKey to force re-mounting of FlowModuleScript (bypasses cache)
-				refreshKey++
-				// Refresh the schema
-				lastRunnable = undefined
-				refresh(runnable)
-			})
-		} catch (e) {
-			sendUserToast(`Failed to load script: ${e}`, true)
-		}
+	function openScriptEditor(path: string) {
+		void scriptEditorDrawer?.openDrawer(path, () => {
+			// Increment refreshKey to force re-mounting of FlowModuleScript (bypasses cache)
+			refreshKey++
+			// Refresh the schema
+			lastRunnable = undefined
+			refresh(runnable)
+		})
 	}
 
 	function openFlowEditor(path: string) {
