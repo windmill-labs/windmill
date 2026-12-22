@@ -457,7 +457,8 @@ pub async fn transform_json_value(
             let path = y.strip_prefix("$var:").unwrap();
             budget.lookup()?;
             let v =
-                crate::sealed_secrets::get_variable_value(client, path, name, job, conn).await?;
+                crate::sealed_secrets::get_variable_value(client, path, name, job, conn, budget)
+                    .await?;
             budget.charge_variable(path, v.len())?;
             Ok(json!(v))
         }
@@ -465,7 +466,8 @@ pub async fn transform_json_value(
             let path = y.strip_prefix("$jsonvar:").unwrap();
             budget.lookup()?;
             let v =
-                crate::sealed_secrets::get_variable_value(client, path, name, job, conn).await?;
+                crate::sealed_secrets::get_variable_value(client, path, name, job, conn, budget)
+                    .await?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))

@@ -10,6 +10,7 @@ use windmill_common::{
         SEALED_REFUSAL,
     },
     worker::Connection,
+    workspaces::InterpolationBudget,
 };
 use windmill_queue::{append_logs, MiniPulledJob};
 
@@ -20,11 +21,17 @@ pub async fn get_variable_value(
     name: &str,
     job: &MiniPulledJob,
     conn: &Connection,
+    budget: &InterpolationBudget,
 ) -> Result<String> {
+    if let Some(v) = budget.sealed_opened(path) {
+        return Ok(v);
+    }
     match client.get_variable_value(path).await {
         Ok(v) => Ok(v),
         Err(e) if format!("{e:#}").contains(SEALED_REFUSAL) => {
-            read_sealed(client, path, job, conn).await
+            let v = read_sealed(client, path, job, conn).await?;
+            budget.remember_sealed_opened(path, &v);
+            Ok(v)
         }
         Err(e) => Err(Error::NotFound(format!(
             "Variable {path} not found for `{name}`: {e:#}"

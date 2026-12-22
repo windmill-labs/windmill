@@ -308,6 +308,15 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     {
         return ScopeAction::Read;
     }
+    // Asking for, approving or denying the read of a sealed secret is a read of it: a job or a
+    // vault member that may read the variable may do each.
+    if method.eq_ignore_ascii_case("POST")
+        && ["variables/sealed/request/", "variables/sealed/request_approve/", "variables/sealed/request_deny/"]
+            .iter()
+            .any(|p| suffix.starts_with(p))
+    {
+        return ScopeAction::Read;
+    }
 
     match method.to_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ScopeAction::Read,
@@ -1295,6 +1304,13 @@ mod tests {
             ),
             ("POST", "/api/w/ws/resources/mcp_tools/u/a/mcp", Read),
             ("POST", "/api/w/ws/drafts/linked", Read),
+            ("POST", "/api/w/ws/variables/sealed/request/f/a/s", Read),
+            (
+                "POST",
+                "/api/w/ws/variables/sealed/request_approve/00000000-0000-0000-0000-000000000000",
+                Read,
+            ),
+            ("POST", "/api/w/ws/variables/sealed/rotate/f/a", Write),
             ("GET", "/api/w/ws/job_helpers/move_s3_file", Write),
             ("POST", "/api/w/ws/job_helpers/move_s3_file", Write),
             (
