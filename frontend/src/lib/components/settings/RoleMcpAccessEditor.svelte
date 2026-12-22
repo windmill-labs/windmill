@@ -293,7 +293,7 @@
 <Modal
 	bind:open
 	title="MCP access"
-	description="What an AI client may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill."
+	description="What an AI client may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill, or MCP servers, which follow their own sharing."
 	cancelText="Done"
 	enterConfirms={false}
 	class="sm:max-w-3xl"
