@@ -174,6 +174,7 @@ fn find_deadlocks(workers: Vec<LiveWorker>) -> Vec<TagDeadlock> {
 /// The job a wait on `child` is held up by, with its tag: `child` itself while it has not
 /// started past the grace period, or, while `child` is a running flow, the earliest of its steps
 /// (in nested flows included) that has not. A flow holds no worker, so it waits on that step.
+/// Only that one: a deadlock on the tag of a later step shows once the earlier one has started.
 async fn stuck_job(db: &DB, child: Uuid) -> error::Result<Option<(Uuid, String)>> {
     let cached = STUCK_CACHE
         .lock()
@@ -195,6 +196,8 @@ async fn stuck_job(db: &DB, child: Uuid) -> error::Result<Option<(Uuid, String)>
                 JOIN v2_job c ON c.parent_job = t.id
                 JOIN v2_job_queue cq ON cq.id = c.id
             WHERE t.running AND t.depth < $3
+                -- a younger flow has no step past the grace period
+                AND t.scheduled_for <= now() - make_interval(secs => $2::bigint::double precision)
                 AND t.kind IN ('flow', 'flowpreview', 'singlestepflow', 'flownode',
                                'unassigned_flow', 'unassigned_singlestepflow')
         )
@@ -216,20 +219,20 @@ async fn stuck_job(db: &DB, child: Uuid) -> error::Result<Option<(Uuid, String)>
     Ok(stuck)
 }
 
+/// Whether a wait on `child` has been held up past the grace period by a job that cannot start:
+/// until then [`fail_fast_waiting_parent`] does nothing.
+pub async fn is_held_up(db: &DB, child: Uuid) -> error::Result<bool> {
+    Ok(stuck_job(db, child).await?.is_some())
+}
+
 /// The deadlock that the parent waiting on `child` is part of, if any: `child` is held up by a
 /// job that has not started past the grace period ([`stuck_job`]), and every worker of that job's
 /// tag is held in the same way ([`deadlocked_tags`]), the parent's among them.
 ///
-/// `waiter` is the job known to be waiting, the authenticated caller's own: it need not have
-/// queued `child` (a flow preview records no parent), since only its own wait can be failed and
-/// a job polling on a stuck job does hold its worker. It must be in `child`'s workspace, as
-/// nothing else ties the id a job polls on to what it may act on. `None` takes the child's own `parent_job`,
-/// for a caller that created the child and is waiting on it. Marks that parent as waiting on
-/// `child`, which is what lets the other holders' checks count it.
-///
-/// Also gives the stuck job the priority of a flow step: a worker is held until it runs. At
-/// priority 0 it sits behind every older job, so on a backlog of jobs that each wait on another,
-/// a freed worker would start one more of them and deadlock again.
+/// `waiter` is the job known to be waiting, the authenticated caller's own; it need not have
+/// queued `child` (a flow preview records no parent) but must be in its workspace. `None` takes
+/// `child`'s own `parent_job`. That job is marked as waiting on `child`, which is what lets the
+/// other holders' checks count it.
 async fn deadlock_for_waiting_parent(
     db: &DB,
     child: Uuid,
@@ -250,10 +253,17 @@ async fn deadlock_for_waiting_parent(
     let Some(parent) = parent else {
         return Ok(None);
     };
+    // The stuck job gets the priority of a job launched to be waited on, above flow steps: behind
+    // the older jobs of its tag, a freed worker would start one more that waits and deadlock
+    // again. A low (negative) or higher priority is the user's choice and is kept.
     sqlx::query!(
-        r#"WITH _ AS (
-            UPDATE v2_job_queue SET priority = 1
-            WHERE id = $3 AND NOT running AND COALESCE(priority, 0) = 0
+        r#"WITH raised AS (
+            UPDATE v2_job_queue SET priority = 2
+            WHERE id = $3 AND NOT running AND COALESCE(priority, 0) IN (0, 1)
+            RETURNING id
+        ), _ AS (
+            -- a flow's steps take the priority stored on its job
+            UPDATE v2_job SET priority = 2 WHERE id IN (SELECT id FROM raised)
         )
         UPDATE v2_job_queue
         SET extras = jsonb_set(COALESCE(extras, '{}'::jsonb), '{waiting_on}',
@@ -306,7 +316,8 @@ fn holding(deadlocks: Vec<TagDeadlock>, parent: Uuid, tag: &str) -> Option<TagDe
 /// cache, so a check that follows one failure sees that parent no longer waiting.
 ///
 /// `waiter` must be the authenticated caller's own job, or `None` only when the caller created
-/// `child` in this request: the check marks that parent as waiting and fails its wait.
+/// `child` in this request: the check marks that parent as waiting and fails its wait. The caller
+/// must be allowed to read `child`, whose tag the error names and whose priority may be raised.
 pub async fn fail_fast_waiting_parent(
     db: &DB,
     child: Uuid,
@@ -630,7 +641,11 @@ mod tests {
                 .bind(step)
                 .fetch_one(&db)
                 .await?;
-        assert_eq!(priority, Some(1), "ahead of the jobs queued before it");
+        assert_eq!(
+            priority,
+            Some(2),
+            "ahead of the flow steps queued before it"
+        );
 
         // A job cannot act on another workspace's by polling on its id.
         sqlx::query("UPDATE v2_job SET workspace_id = 'other' WHERE id = $1")

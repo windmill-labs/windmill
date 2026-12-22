@@ -14190,25 +14190,52 @@ struct CompletedJobResult {
 struct GetCompletedJobQuery {
     get_started: Option<bool>,
     /// The caller is blocked until this job completes (the SDK wait helpers). Only such polls
-    /// may be failed for a same-tag deadlock; a plain status read never is.
+    /// may be failed for a tag deadlock; a plain status read never is.
     wait_for_child: Option<bool>,
 }
 
-/// Why a job blocked on its own child's result should stop waiting: the child is stuck behind a
-/// same-tag deadlock. A failed check answers `None`, so the poll carries on.
+/// Why a job blocked on another's result should stop waiting: what it waits on is stuck behind a
+/// tag deadlock. A failed check, or a job the caller may not read, answers `None`, so the poll
+/// carries on.
 async fn waiting_parent_deadlock(
     db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
     child: Uuid,
     authed: Option<&ApiAuthed>,
+    view_token: Option<&str>,
     wait_for_child: Option<bool>,
 ) -> Option<Error> {
     if wait_for_child != Some(true) {
         return None;
     }
-    let caller = authed?.job_id?;
-    windmill_common::tag_deadlock::fail_fast_waiting_parent(db, child, Some(caller))
+    let authed = authed?;
+    let caller = authed.job_id?;
+    let check = async {
+        if !windmill_common::tag_deadlock::is_held_up(db, child).await? {
+            return Ok(None);
+        }
+        let created_by = sqlx::query_scalar!(
+            "SELECT created_by FROM v2_job WHERE id = $1 AND workspace_id = $2",
+            child,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?;
+        let Some(created_by) = created_by else {
+            return Ok(None);
+        };
+        if require_job_read_access(db, user_db, authed, w_id, &child, &created_by, view_token)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        windmill_common::tag_deadlock::fail_fast_waiting_parent(db, child, Some(caller)).await
+    };
+    check
         .await
-        .inspect_err(|e| tracing::warn!("same-tag deadlock check for job {child} failed: {e}"))
+        .inspect_err(|e: &Error| tracing::warn!("tag deadlock check for job {child} failed: {e}"))
         .ok()
         .flatten()
 }
@@ -14274,7 +14301,16 @@ async fn get_completed_job_result_maybe(
         })
         .into_response())
     } else if let Some(e) =
-        waiting_parent_deadlock(&db, id, opt_authed.as_ref(), wait_for_child).await
+        waiting_parent_deadlock(
+            &db,
+            &user_db,
+            &w_id,
+            id,
+            opt_authed.as_ref(),
+            view_token.as_deref(),
+            wait_for_child,
+        )
+        .await
     {
         Err(e)
     } else if get_started.is_some_and(|x| x) {
