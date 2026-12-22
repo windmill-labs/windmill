@@ -14,6 +14,7 @@
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import { emptySchema, sendUserToast } from '$lib/utils'
+	import { beforeNavigate } from '$app/navigation'
 	import { createEventDispatcher, getContext, tick } from 'svelte'
 	import { get } from 'svelte/store'
 	import { fade } from 'svelte/transition'
@@ -170,6 +171,9 @@
 		// The draft store hands a write to the syncer from an effect.
 		await tick()
 	}
+
+	// Leaving the page unmounts the drawer without closing it.
+	beforeNavigate(() => void saveTyped())
 
 	async function onClose() {
 		const closed = target
