@@ -94,10 +94,11 @@
 
 	function setTimeLater(mins: number) {
 		let newDate = new Date()
-		if (timezone === 'naive' || zoneless) {
-			newDate.setMinutes(newDate.getMinutes() - newDate.getTimezoneOffset())
-		}
 		newDate.setMinutes(newDate.getMinutes() + mins)
+		if (timezone === 'naive' || zoneless) {
+			// The offset of the target time, which a daylight saving change makes differ from now's
+			newDate = new Date(newDate.getTime() - newDate.getTimezoneOffset() * 60_000)
+		}
 		value = formatDateTime(newDate, zoneless)
 		dispatch('change', value)
 	}
