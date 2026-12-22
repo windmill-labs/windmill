@@ -921,6 +921,7 @@ export class FlowChatViewHost implements ChatViewHost, DraftSender<ComposerAttac
 	isSessionChat = false
 	supportsModelSettings = false
 	supportsMessageEditing = false
+	showsLinkCards = false
 	// The input's shape alone: whether this chat takes attachments at all is a fact about the
 	// flow, not about the workspace. Object storage decides whether it can right now, which is
 	// `attachmentsUnavailableReason` — a state on the control rather than a reason to move the

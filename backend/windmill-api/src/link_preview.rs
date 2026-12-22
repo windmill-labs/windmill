@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use axum::{extract::Query, routing::get, Json, Router};
+use axum::{routing::post, Json, Router};
 use futures::StreamExt;
 use quick_cache::sync::Cache;
 use regex::Regex;
@@ -33,7 +33,7 @@ lazy_static::lazy_static! {
 }
 
 #[derive(Deserialize)]
-struct LinkPreviewQuery {
+struct LinkPreviewRequest {
     url: String,
 }
 
@@ -48,14 +48,16 @@ struct LinkPreview {
 }
 
 pub fn workspaced_service() -> Router {
-    Router::new().route("/", get(link_preview))
+    Router::new().route("/", post(link_preview))
 }
 
 /// A page that cannot be previewed (not HTML, an error status, a private address after a
 /// redirect) answers an empty preview rather than an error: the card then shows the URL alone.
+/// The URL can carry a credential (presigned link, meeting password), so it travels in the body
+/// and is never logged: request logs record the query string.
 async fn link_preview(
     _authed: ApiAuthed,
-    Query(LinkPreviewQuery { url }): Query<LinkPreviewQuery>,
+    Json(LinkPreviewRequest { url }): Json<LinkPreviewRequest>,
 ) -> JsonResult<LinkPreview> {
     let url = url.trim();
     if url.len() > MAX_URL_LEN {
@@ -73,11 +75,12 @@ async fn link_preview(
             return Ok(Json(preview));
         }
     }
+    let host = parsed.host_str().unwrap_or_default().to_string();
     let (preview, ttl) = match fetch_head(parsed).await {
         Ok(Some(head)) => (parse_preview(&head), CACHE_TTL),
         Ok(None) => (LinkPreview::default(), CACHE_TTL),
         Err(e) => {
-            tracing::debug!("link preview of {key} failed: {e}");
+            tracing::debug!("link preview of a page on {host} failed: {e}");
             (LinkPreview::default(), FAILURE_CACHE_TTL)
         }
     };
@@ -106,7 +109,7 @@ async fn fetch_head(mut url: reqwest::Url) -> Result<Option<String>, Error> {
             .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
             .send()
             .await
-            .map_err(|e| Error::BadRequest(format!("fetching the page: {e}")))?;
+            .map_err(|e| Error::BadRequest(format!("fetching the page: {}", e.without_url())))?;
 
         if resp.status().is_redirection() {
             let next = resp
@@ -137,7 +140,8 @@ async fn fetch_head(mut url: reqwest::Url) -> Result<Option<String>, Error> {
         let mut stream = resp.bytes_stream();
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| Error::BadRequest(format!("reading the page: {e}")))?;
+            let chunk = chunk
+                .map_err(|e| Error::BadRequest(format!("reading the page: {}", e.without_url())))?;
             // Rescanning the whole buffer per chunk is quadratic under 1-byte chunks.
             let scan_from = body.len().saturating_sub(b"</head>".len() - 1);
             body.extend_from_slice(&chunk);

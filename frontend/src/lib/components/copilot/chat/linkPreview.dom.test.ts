@@ -14,6 +14,8 @@ describe('faviconHostname', () => {
 		['https://grafana.internal/d/x', undefined],
 		['https://nas.local/', undefined],
 		['https://nas.local./', undefined],
+		['https://nas.home.arpa/', undefined],
+		['http://prometheus.monitoring.svc:9090/graph', undefined],
 		['https://grafana./', undefined],
 		['https://github.com./a/b', 'github.com'],
 		['ftp://files.example.com/a', undefined],

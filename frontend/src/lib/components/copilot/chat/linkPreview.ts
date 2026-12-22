@@ -30,7 +30,7 @@ const previews = new Map<string, Promise<LinkPreview>>()
 export function loadLinkPreview(workspace: string, url: string): Promise<LinkPreview> {
 	let preview = previews.get(url)
 	if (!preview) {
-		preview = AiService.getLinkPreview({ workspace, url })
+		preview = AiService.getLinkPreview({ workspace, requestBody: { url } })
 			.catch((): LinkPreview => ({}))
 			.then((p) => {
 				if (!p.title && !p.description && !p.site_name) previews.delete(url)
@@ -59,7 +59,11 @@ const PRIVATE_SUFFIXES = [
 	'.home',
 	'.corp',
 	'.intranet',
-	'.localhost'
+	'.localhost',
+	'.localdomain',
+	'.home.arpa',
+	'.svc',
+	'.test'
 ]
 
 /**

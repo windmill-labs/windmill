@@ -150,6 +150,10 @@ export interface ChatViewHost {
 	/** Someone else's transcript, replayed for a reader who did not write it: markup that
 	 * would execute or render beyond plain text (mermaid diagrams) stays off. */
 	untrustedTranscript?: boolean
+	/** Favicons and hover cards on the transcript's links. They send each hostname to Google, so
+	 * only text a model writes to its own user turns them on: a flow's output can name internal
+	 * services, and disclosing those is the flow author's call. */
+	readonly showsLinkCards: boolean
 	/** Model + reasoning picker. Off where the model is configured elsewhere. */
 	supportsModelSettings: boolean
 	/** The model the host's next turn sends, where `supportsModelSettings` is on. */

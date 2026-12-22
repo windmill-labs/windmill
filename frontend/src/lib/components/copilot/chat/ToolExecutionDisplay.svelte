@@ -124,7 +124,7 @@
 			: isPlanCard && !isPlanReview && Boolean(message.needsConfirmation)
 	)
 
-	setLinkCards(() => !message.isStreamingArguments)
+	setLinkCards(() => chatHost.showsLinkCards && !message.isStreamingArguments)
 	// The preview pane's renderers, so a model-written link opens in a new tab either way.
 	const planPlugins = [
 		gfmPlugin(),
