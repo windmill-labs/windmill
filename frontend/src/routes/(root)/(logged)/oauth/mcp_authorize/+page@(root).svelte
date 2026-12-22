@@ -715,7 +715,7 @@
 									{#if server.summary}
 										<span class="text-2xs text-emphasis font-mono break-all">{toolsetPath}</span>
 									{/if}
-									<span class="text-2xs text-secondary">
+									<span class="text-xs text-secondary">
 										In {workspaceId}, last edited by {server.edited_by}
 									</span>
 								</div>
