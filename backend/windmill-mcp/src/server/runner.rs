@@ -535,7 +535,7 @@ fn find_matching_path<T: ToolableItem>(candidates: Vec<T>, request_name: &str) -
 
 /// Apply a defined MCP toolset's script/flow selection on top of a parsed token scope config,
 /// preserving narrowing flags (`read_only`, `read_run`, `workspaces`) while clearing endpoint
-/// and Hub grants so subsequent role-limit checks apply uniformly.
+/// and Hub grants: a server gives its own scripts and flows only.
 fn apply_toolset_override(
     scope_config: &mut McpScopeConfig,
     ts: crate::common::ToolsetOverride,
