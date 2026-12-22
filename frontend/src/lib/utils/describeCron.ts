@@ -29,7 +29,7 @@ function dayNumber(token: string): number | undefined {
 	if (t in DAY_ALIASES) return DAY_ALIASES[t]
 	if (!isNum(t)) return undefined
 	const n = Number(t)
-	return n >= 0 && n <= 7 ? n % 7 : undefined
+	return n >= 0 && n <= 7 ? n : undefined
 }
 
 /** `1-5`, `MON-FRI`, `1,3,5`, `6` → sorted day numbers; undefined for anything else. */
@@ -40,17 +40,20 @@ function days(field: string): number[] | undefined {
 		const a = dayNumber(from)
 		if (a === undefined) return undefined
 		if (to === undefined) {
-			out.add(a)
+			out.add(a % 7)
 			continue
 		}
+		// SUN-SUN means Sunday in v1 but every day in v2. Show the raw expression.
+		if (to.toUpperCase() === 'SUN') return undefined
 		const b = dayNumber(to)
 		if (b === undefined || b < a) return undefined
-		for (let d = a; d <= b; d++) out.add(d)
+		for (let d = a; d <= b; d++) out.add(d % 7)
 	}
 	return [...out].sort()
 }
 
 function listDays(ds: number[]): string {
+	if (ds.length === 7) return 'day'
 	if (ds.join() === '1,2,3,4,5') return 'weekday'
 	if (ds.join() === '0,6') return 'weekend day'
 	const names = ds.map((d) => DAY_NAMES[d])

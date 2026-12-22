@@ -13,6 +13,9 @@ describe('describeCron', () => {
 		// five fields are padded at the end, like the schedule editor saves them
 		['0 0 12 * *', 'Every day at 12:00'],
 		['0 30 9 * * 1-5', 'Every weekday at 9:30'],
+		['0 0 9 * * 0-7', 'Every day at 9:00'],
+		['0 0 9 * * 6-7', 'Every weekend day at 9:00'],
+		['0 0 9 * * 7', 'Every Sunday at 9:00'],
 		['0 0 9 * * MON', 'Every Monday at 9:00'],
 		['0 0 18 * * 1,3,5', 'Every Monday, Wednesday and Friday at 18:00'],
 		['0 0 8 1 * *', 'Every month on the 1st at 8:00'],
@@ -21,7 +24,7 @@ describe('describeCron', () => {
 		expect(describeCron(cron)).toBe(text)
 	})
 
-	it.each(['0 0 8 1 1 *', '15 0 4 * * *', '0 0 4-6 * * *', 'not a cron'])(
+	it.each(['0 0 8 1 1 *', '15 0 4 * * *', '0 0 4-6 * * *', '0 0 9 * * SUN-SUN', 'not a cron'])(
 		'leaves %s to be shown as is',
 		(cron) => {
 			expect(describeCron(cron)).toBeUndefined()
