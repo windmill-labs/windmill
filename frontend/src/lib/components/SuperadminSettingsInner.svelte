@@ -910,8 +910,9 @@
 			workspace memberships and content will be preserved.</span
 		>
 		<span
-			>Schedules, triggers and other background runs that run as this user will stop. Each schedule
-			is turned off at its next run and must be turned back on after the user is re-enabled.</span
+			>Schedules, triggers and other background runs will stop running as this user. Jobs already
+			queued, including the next run of each schedule, still run. Schedules and triggers turned off
+			this way must be turned back on after the user is re-enabled.</span
 		>
 	</div>
 </ConfirmationModal>
