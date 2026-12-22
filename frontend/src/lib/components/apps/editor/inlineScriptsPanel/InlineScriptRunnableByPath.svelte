@@ -22,7 +22,7 @@
 		sendUserToast,
 		type Item
 	} from '$lib/utils'
-	import { getContext, type Snippet, untrack } from 'svelte'
+	import { getContext, onDestroy, type Snippet, untrack } from 'svelte'
 	import type {
 		ConnectedAppInput,
 		RowAppInput,
@@ -75,6 +75,7 @@
 			[
 				source: Snippet,
 				reference: Snippet,
+				edits: Item[],
 				actions: Item[],
 				language?: Script['language'],
 				tools?: Snippet
@@ -139,6 +140,15 @@
 		fields = computeFields(schema, rawApps, fields ?? {}, { preserveSources: rawApps })
 	}
 
+	let destroyed = false
+	onDestroy(() => (destroyed = true))
+
+	// Once unmounted (a rename remounts under the new ID), `fields` no longer reaches the function:
+	// a late answer would update its schema alone, and the next mount would see nothing to sync.
+	function isStale(runnable: RunnableByPath) {
+		return destroyed || lastRunnable !== runnable
+	}
+
 	async function refreshScript(runnable: RunnableByPath) {
 		hubFlowPreview = undefined
 		const hash = pinnedHash
@@ -147,13 +157,15 @@
 			const latest = isWorkspaceScript
 				? await ScriptService.getScriptByPath({ workspace: workspace!, path: runnable.path })
 				: undefined
+			if (isStale(runnable) || hash !== pinnedHash) return
+			// Before the locked version loads: when it is missing, the menu still offers this one.
+			latestHash = latest?.hash
 			const script =
 				hash && hash !== latest?.hash
 					? await ScriptService.getScriptByHash({ workspace: workspace!, hash })
 					: latest
 			const loaded = script ?? (await getScriptByPath(runnable.path, workspace))
-			if (lastRunnable !== runnable || hash !== pinnedHash) return
-			latestHash = latest?.hash
+			if (isStale(runnable) || hash !== pinnedHash) return
 			workspaceScript = script
 			const schema = loaded.schema ?? emptySchema()
 			if (!deepEqual(runnable.schema, schema)) {
@@ -164,8 +176,9 @@
 				syncFields(schema)
 			}
 		} catch (e) {
-			if (lastRunnable !== runnable || hash !== pinnedHash) return
-			sourceFailure = sourceLoadFailure(e)
+			if (isStale(runnable) || hash !== pinnedHash) return
+			const failure = sourceLoadFailure(e)
+			sourceFailure = failure === 'missing' && latestHash ? 'missingVersion' : failure
 			console.error(e)
 		}
 	}
@@ -176,6 +189,7 @@
 			const hubFlowId = getHubFlowIdFromPath(runnable.path)
 			if (hubFlowId !== undefined) {
 				const flow = await loadHubFlowPreview(hubFlowId)
+				if (isStale(runnable)) return
 				if (!flow) {
 					sourceFailure = 'missing'
 					return
@@ -194,6 +208,7 @@
 			}
 
 			const loaded = await loadSchema($operatingWorkspace ?? '', runnable.path, 'flow')
+			if (isStale(runnable)) return
 			const schema = loaded?.schema ?? emptySchema()
 			if (!deepEqual(runnable.schema, schema)) {
 				runnable.schema = schema
@@ -203,6 +218,7 @@
 				syncFields(schema)
 			}
 		} catch (e) {
+			if (isStale(runnable)) return
 			sourceFailure = sourceLoadFailure(e)
 			console.error(e)
 		}
@@ -224,6 +240,7 @@
 				workspace: $operatingWorkspace ?? '',
 				path: runnable.path
 			})
+			if (isStale(runnable)) return
 			const config = agent.value as any
 			agentInfo = {
 				description: agent.description ?? undefined,
@@ -244,6 +261,7 @@
 				fields = computeFields(schema, true, {})
 			}
 		} catch (e) {
+			if (isStale(runnable)) return
 			sourceFailure = sourceLoadFailure(e)
 			console.error(e)
 		}
@@ -320,28 +338,37 @@
 		lastRunnable = undefined
 	}
 
+	const editItems: Item[] = $derived.by(() => {
+		if (kind !== 'script' && !fromHub && $roleCaps.flows !== 'none') {
+			return [
+				{
+					displayName: kind === 'flow' ? 'Edit shared flow' : 'Edit shared agent',
+					icon: Pen,
+					disabled: !!sourceFailure,
+					...(kind === 'flow'
+						? { action: () => openFlowEditor(runnable.path) }
+						: {
+								href: `/agents/edit/${runnable.path}?workspace=${$operatingWorkspace}`,
+								hrefTarget: '_blank' as const
+							})
+				}
+			]
+		}
+		if (hubFlowId && $roleCaps.flows === 'full') {
+			return [
+				{
+					displayName: 'Fork to workspace',
+					icon: GitFork,
+					href: `/flows/add?hub=${hubFlowId}`,
+					hrefTarget: '_blank'
+				}
+			]
+		}
+		return []
+	})
+
 	const sourceItems: Item[] = $derived.by(() => {
 		const items: Item[] = []
-		if (kind !== 'script' && !fromHub && $roleCaps.flows !== 'none') {
-			items.push({
-				displayName: kind === 'flow' ? 'Edit shared flow' : 'Edit shared agent',
-				icon: Pen,
-				disabled: !!sourceFailure,
-				...(kind === 'flow'
-					? { action: () => openFlowEditor(runnable.path) }
-					: {
-							href: `/agents/edit/${runnable.path}?workspace=${$operatingWorkspace}`,
-							hrefTarget: '_blank' as const
-						})
-			})
-		} else if (hubFlowId && $roleCaps.flows === 'full') {
-			items.push({
-				displayName: 'Fork to workspace',
-				icon: GitFork,
-				href: `/flows/add?hub=${hubFlowId}`,
-				hrefTarget: '_blank'
-			})
-		}
 		const versions = isWorkspaceScript
 			? scriptHashItems({ pinnedHash, latestHash, onSetHash: setHash, onReload: reloadPreview })
 			: []
@@ -604,10 +631,18 @@
 				? () => fork(runnable.path)
 				: undefined}
 			forkDisabled={!!sourceFailure || converting || (isWorkspaceScript && !workspaceScript)}
+			{editItems}
 			extraItems={sourceItems}
 		>
-			{#snippet layout(reference, actions)}
-				{@render rawAppTabs?.(source, reference, actions, scriptViewer?.getLanguage(), scriptTools)}
+			{#snippet layout(reference, edits, actions)}
+				{@render rawAppTabs?.(
+					source,
+					reference,
+					edits,
+					actions,
+					scriptViewer?.getLanguage(),
+					scriptTools
+				)}
 			{/snippet}
 		</RunnableReferenceHeader>
 	</div>
@@ -625,6 +660,7 @@
 		path={runnable.path}
 		onRetry={reloadPreview}
 		onRemove={rawApps ? () => dispatch('delete') : undefined}
+		onUpdate={() => setHash(latestHash)}
 	/>
 {/snippet}
 

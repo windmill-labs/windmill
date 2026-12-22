@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { truncateHash } from '$lib/utils'
+	import { Lock } from 'lucide-svelte'
 	import { Badge } from './common'
 	import RunnableIcon from './RunnableIcon.svelte'
 
@@ -19,6 +20,14 @@
 	</div>
 	<span class="truncate text-xs text-primary">{path}</span>
 	{#if hash && !path.startsWith('hub/')}
-		<Badge>{truncateHash(hash)}</Badge>
+		<Badge
+			color="blue"
+			small
+			icon={{ icon: Lock, position: 'left' }}
+			wrapperClass="shrink-0"
+			title="Always uses version {hash}, even after the script is redeployed"
+		>
+			Locked to {truncateHash(hash)}
+		</Badge>
 	{/if}
 </div>

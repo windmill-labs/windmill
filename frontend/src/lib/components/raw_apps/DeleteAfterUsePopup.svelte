@@ -3,6 +3,7 @@
 	import { Button, SecondsInput } from '$lib/components/common'
 	import { Timer } from 'lucide-svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
+	import { msToCompactDuration } from '$lib/utils'
 	import { autoPlacement } from '@floating-ui/core'
 
 	interface Props {
@@ -12,6 +13,11 @@
 	let { delete_after_secs = $bindable() }: Props = $props()
 
 	const enabled = $derived(typeof delete_after_secs === 'number' && delete_after_secs >= 0)
+	const title = $derived(
+		enabled
+			? `Job retention: deleted ${delete_after_secs ? `${msToCompactDuration(delete_after_secs * 1000)} after it completes` : 'when it completes'}`
+			: 'Job retention'
+	)
 </script>
 
 <Popover
@@ -28,13 +34,13 @@
 	{#snippet triggerButton(props)}
 		<Button
 			{...props}
-			variant="subtle"
+			variant={enabled ? 'default' : 'subtle'}
 			unifiedSize="sm"
 			selected={enabled}
 			iconOnly
 			startIcon={{ icon: Timer }}
-			title="Job retention"
-			aria-label="Job retention"
+			{title}
+			aria-label={title}
 		/>
 	{/snippet}
 	{#snippet content()}

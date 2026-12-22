@@ -17,10 +17,12 @@
 		onSettings?: () => void
 		onFork?: () => void
 		forkDisabled?: boolean
+		/** Ways to change a source this header has no callback for. */
+		editItems?: Item[]
 		extraItems?: Item[]
 		children?: Snippet
 		/** A nested editor can combine the source actions with its own menu. */
-		layout?: Snippet<[reference: Snippet, actions: Item[]]>
+		layout?: Snippet<[reference: Snippet, edits: Item[], actions: Item[]]>
 	}
 
 	let {
@@ -32,14 +34,15 @@
 		onSettings,
 		onFork,
 		forkDisabled,
+		editItems = [],
 		extraItems = [],
 		children,
 		layout
 	}: Props = $props()
 
-	const items: Item[] = $derived.by(() => {
+	const isHub = $derived(path.startsWith('hub/'))
+	const edits: Item[] = $derived.by(() => {
 		const actions: Item[] = []
-		const isHub = path.startsWith('hub/')
 		if (kind === 'script' && !isHub && onEdit) {
 			actions.push({
 				displayName: layout ? 'Edit shared script' : "Edit the script's code",
@@ -69,23 +72,29 @@
 				action: onFork
 			})
 		}
+		return [...actions, ...editItems]
+	})
+	const otherItems: Item[] = $derived.by(() => {
 		const hubVersionId = kind === 'script' && isHub && path.split('/')[1]
-		if (hubVersionId) {
-			const hubBaseUrl =
-				Number(hubVersionId) < PRIVATE_HUB_MIN_VERSION ? DEFAULT_HUB_BASE_URL : $hubBaseUrlStore
-			actions.push({
+		if (!hubVersionId) return extraItems
+		const hubBaseUrl =
+			Number(hubVersionId) < PRIVATE_HUB_MIN_VERSION ? DEFAULT_HUB_BASE_URL : $hubBaseUrlStore
+		return [
+			{
 				displayName: 'Report issue',
 				icon: Flag,
-				separatorTop: actions.length > 0,
 				href: `${hubBaseUrl}/from_version/${hubVersionId}?report_issue=${hubVersionId}`,
 				hrefTarget: '_blank'
-			})
-		}
-		if (actions.length && extraItems.length) {
-			return [...actions, { ...extraItems[0], separatorTop: true }, ...extraItems.slice(1)]
-		}
-		return [...actions, ...extraItems]
+			},
+			...extraItems
+		]
 	})
+	const items = $derived([
+		...edits,
+		...otherItems.map((item, i) =>
+			i === 0 && edits.length ? { ...item, separatorTop: true } : item
+		)
+	])
 </script>
 
 {#snippet reference()}
@@ -107,7 +116,7 @@
 {/snippet}
 
 {#if layout}
-	{@render layout(reference, items)}
+	{@render layout(reference, edits, otherItems)}
 {:else}
 	{@render reference()}
 	{#if items.length > 0}

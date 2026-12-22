@@ -18,7 +18,7 @@
 	import { Button, Tab, TabContent, Tabs, CopyButton } from '../common'
 	import { LanguageIcon } from '../common/languageIcons'
 	import DropdownV2 from '../DropdownV2.svelte'
-	import { Code2, Pencil, Play, Trash } from 'lucide-svelte'
+	import { Code2, ExternalLink, Pencil, Play, Trash } from 'lucide-svelte'
 	import { SQL_LANGUAGES } from '$lib/infer'
 	import RawAppInputsSpecEditor from './RawAppInputsSpecEditor.svelte'
 	import SchemaForm from '../SchemaForm.svelte'
@@ -105,6 +105,7 @@
 	)
 	const inputKeys = $derived(Object.keys(runnable?.fields ?? {}))
 	const testFormSize = $derived(inputKeys.length ? 40 : 16)
+	let headerWidth = $state(0)
 	let panes = $state<ScriptEditorPanes>()
 	let sourceFailure = $state<SourceLoadFailure>()
 	const canToggleTest = $derived(isScript && selectedTab === 'source' && !sourceFailure)
@@ -255,6 +256,7 @@
 	{#snippet tabs(
 		source: Snippet,
 		toolbar: Snippet,
+		edits: Item[] = [],
 		actions: Item[] = [],
 		linkedLanguage?: ScriptLang,
 		tools?: Snippet
@@ -262,7 +264,9 @@
 		{@const language = isRunnableByName(runnable)
 			? runnable.inlineScript?.language
 			: linkedLanguage}
-		<div class="flex shrink-0 flex-col px-3 pt-2">
+		{@const [mainEdit, ...otherEdits] = edits}
+		{@const showEdit = headerWidth >= 480 && edits.some((edit) => !edit.disabled)}
+		<div class="flex shrink-0 flex-col px-3 pt-2" bind:clientWidth={headerWidth}>
 			<div class="flex items-center gap-1 min-w-0">
 				{#if language}
 					<div class="mr-1.5 shrink-0">
@@ -288,13 +292,37 @@
 							{@render toolbar()}
 						</div>
 					{/if}
+					{#if showEdit}
+						<Button
+							variant="default"
+							unifiedSize="sm"
+							startIcon={{ icon: mainEdit.icon }}
+							endIcon={mainEdit.href ? { icon: ExternalLink } : undefined}
+							disabled={mainEdit.disabled}
+							title={mainEdit.disabled ? mainEdit.tooltip : undefined}
+							href={mainEdit.href}
+							target={mainEdit.href ? '_blank' : undefined}
+							onClick={(e) => mainEdit.action?.(e as MouseEvent)}
+							dropdownBtnClasses={mainEdit.disabled ? '!text-primary !cursor-pointer' : ''}
+							dropdownItems={otherEdits.map((edit) => ({
+								label: edit.displayName,
+								icon: edit.icon,
+								disabled: edit.disabled,
+								tooltip: edit.tooltip,
+								onClick: (e) => edit.action?.(e as MouseEvent)
+							}))}
+						>
+							{mainEdit.displayName}
+						</Button>
+					{/if}
 					<DropdownV2
 						size="sm"
 						placement="bottom-end"
 						triggerLabel="Function actions"
 						items={[
 							{ displayName: 'Edit function details', icon: Pencil, action: onEdit },
-							...actions,
+							...(showEdit ? [] : edits),
+							...actions.map((item, i) => (i === 0 ? { ...item, separatorTop: true } : item)),
 							{
 								displayName: 'Remove from app',
 								icon: Trash,
@@ -452,7 +480,9 @@
 						onCancel={() => jobLoader?.cancelJob()}
 					/>
 					{#if isRunnableByPath(runnable) && !runnable.path.startsWith('hub/')}
-						<span class="text-2xs text-secondary">Runs the deployed {kind}</span>
+						<span class="text-2xs text-secondary">
+							{isScript && runnable.hash ? 'Runs the locked version' : `Runs the deployed ${kind}`}
+						</span>
 					{/if}
 				</div>
 				<SchemaForm

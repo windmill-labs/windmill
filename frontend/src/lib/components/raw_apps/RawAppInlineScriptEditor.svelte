@@ -2,7 +2,7 @@
 	import type { Snippet } from 'svelte'
 	import { deepEqual } from 'fast-equals'
 	import { Paintbrush } from 'lucide-svelte'
-	import { getModifierKey } from '$lib/utils'
+	import { getModifierKey, msToCompactDuration } from '$lib/utils'
 	import type { Schema } from '$lib/common'
 	import type { ScriptLang } from '$lib/gen'
 	import type Editor from '../Editor.svelte'
@@ -62,6 +62,16 @@
 		inlineScript.lock = undefined
 	}
 
+	/** The look a runtime setting's button shares with `DeleteAfterUsePopup`: bordered when set. */
+	function settingButton(on: boolean) {
+		return {
+			variant: on ? ('default' as const) : ('subtle' as const),
+			selected: on,
+			unifiedSize: 'sm' as const,
+			btnClasses: ''
+		}
+	}
+
 	function syncFields(schema: Schema) {
 		const next = computeFields(schema, true, fields ?? {}, { preserveSources: true })
 		if (!deepEqual(fields, next)) fields = next
@@ -78,8 +88,16 @@
 	{#if readsData || viewer_data_access}
 		<ViewerDataAccessPopup bind:viewer_data_access />
 	{/if}
-	<TagPopup bind:tag={inlineScript.tag} />
-	<CacheTtlPopup bind:cache_ttl={inlineScript.cache_ttl} />
+	<TagPopup bind:tag={inlineScript.tag} btnProps={settingButton(!!inlineScript.tag)} />
+	<CacheTtlPopup
+		bind:cache_ttl={inlineScript.cache_ttl}
+		btnProps={{
+			...settingButton(!!inlineScript.cache_ttl),
+			title: inlineScript.cache_ttl
+				? `Results cached for ${msToCompactDuration(inlineScript.cache_ttl * 1000)}`
+				: 'Cache settings'
+		}}
+	/>
 	<DeleteAfterUsePopup bind:delete_after_secs />
 {/snippet}
 

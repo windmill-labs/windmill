@@ -36,7 +36,8 @@
 	{#snippet trigger()}
 		<Button
 			nonCaptureEvent={true}
-			variant={viewer_data_access ? 'accent-secondary' : 'default'}
+			variant={viewer_data_access ? 'default' : 'subtle'}
+			selected={viewer_data_access}
 			unifiedSize="sm"
 			startIcon={{ icon: viewer_data_access ? UserRound : AppWindow }}
 			iconOnly

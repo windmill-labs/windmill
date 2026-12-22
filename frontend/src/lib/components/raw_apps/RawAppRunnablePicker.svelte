@@ -60,8 +60,10 @@
 			loaded.schema.order ??= Object.keys(loaded.schema.properties ?? {})
 			const { runnable, fields } = buildPathRunnableSelection(path, runType, loaded, false, true)
 			pick({ ...runnable, fields })
-		} catch (error) {
-			if (pending === request) sendUserToast(`Could not load ${path}: ${error}`, true)
+		} catch (e) {
+			if (pending === request) {
+				sendUserToast(`Could not load ${path}: ${e.body ?? e.message ?? e}`, true)
+			}
 		} finally {
 			if (pending === request) pending = undefined
 		}

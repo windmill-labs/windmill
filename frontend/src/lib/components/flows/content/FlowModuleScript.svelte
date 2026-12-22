@@ -131,7 +131,8 @@
 				tag: script.tag
 			}
 		} catch (e) {
-			failure = sourceLoadFailure(e)
+			const reason = sourceLoadFailure(e)
+			failure = reason === 'missing' && hash ? 'missingVersion' : reason
 			console.error(e)
 		}
 	}
