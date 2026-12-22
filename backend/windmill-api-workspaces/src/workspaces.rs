@@ -8376,17 +8376,27 @@ async fn clone_workspace_data(
 
     progress.step("Copying flows");
     // Clone flows with new versions
-    clone_flows(tx, source_workspace_id, target_workspace_id).await?;
+    let flow_version_mapping = clone_flows(tx, source_workspace_id, target_workspace_id).await?;
 
     // Clone flow nodes
     clone_flow_nodes(tx, source_workspace_id, target_workspace_id).await?;
 
     progress.step("Copying apps");
     // Clone apps with new IDs and app scripts
-    let _app_id_mapping = clone_apps(tx, source_workspace_id, target_workspace_id, authed).await?;
+    let app_version_mapping =
+        clone_apps(tx, source_workspace_id, target_workspace_id, authed).await?;
 
     // Clone raw apps
     clone_raw_apps(tx, source_workspace_id, target_workspace_id).await?;
+
+    clone_deployment_messages(
+        tx,
+        source_workspace_id,
+        target_workspace_id,
+        &flow_version_mapping,
+        &app_version_mapping,
+    )
+    .await?;
 
     progress.step("Copying drafts and dependencies");
     // Clone the forker's own per-user drafts (plus the legacy NULL-email
@@ -9009,6 +9019,25 @@ async fn clone_resources(
     .execute(&mut **tx)
     .await?;
 
+    // The insert above recorded a v1 per path (`record_resource_version`), which becomes the
+    // parent's newest version. Older values stay out: clearing a history to remove a secret from
+    // it reaches one workspace, so every fork would keep that secret readable.
+    sqlx::query!(
+        "UPDATE resource_version f
+         SET version = s.version, created_by = s.created_by, created_at = s.created_at
+         FROM (
+             SELECT DISTINCT ON (path) path, version, created_by, created_at
+             FROM resource_version
+             WHERE workspace_id = $1
+             ORDER BY path, version DESC
+         ) s
+         WHERE f.workspace_id = $2 AND f.path = s.path",
+        source_workspace_id,
+        target_workspace_id,
+    )
+    .execute(&mut **tx)
+    .await?;
+
     Ok(())
 }
 
@@ -9564,11 +9593,12 @@ async fn repoint_unresolvable_cloned_identities(
 }
 
 /// Carries over the recorded principal under the rule spelled out on [`clone_scripts`].
+/// Returns each source flow version id mapped to its copy's id.
 async fn clone_flows(
     tx: &mut Transaction<'_, Postgres>,
     source_workspace_id: &str,
     target_workspace_id: &str,
-) -> Result<()> {
+) -> Result<HashMap<i64, i64>> {
     // First, clone flows without versions
     sqlx::query!(
         "INSERT INTO flow (
@@ -9629,6 +9659,7 @@ async fn clone_flows(
     .fetch_all(&mut **tx)
     .await?;
 
+    let mut version_id_mapping = HashMap::new();
     for version in flow_versions {
         let new_version_id = sqlx::query_scalar!(
             "INSERT INTO flow_version (workspace_id, path, value, schema, created_by, created_at)
@@ -9655,9 +9686,11 @@ async fn clone_flows(
         )
         .execute(&mut **tx)
         .await?;
+
+        version_id_mapping.insert(version.id, new_version_id);
     }
 
-    Ok(())
+    Ok(version_id_mapping)
 }
 
 async fn clone_flow_nodes(
@@ -9699,6 +9732,7 @@ fn repoint_cloned_app_identity(policy: &mut serde_json::Value, authed: &ApiAuthe
     );
 }
 
+/// Returns each source app version id mapped to its copy's id.
 async fn clone_apps(
     tx: &mut Transaction<'_, Postgres>,
     source_workspace_id: &str,
@@ -10019,7 +10053,7 @@ async fn clone_apps(
     .execute(&mut **tx)
     .await?;
 
-    Ok(app_id_mapping)
+    Ok(version_id_mapping)
 }
 
 /// Points every `inlineScript.id` of a cloned lite app value at the fork's copy of that row.
@@ -10062,6 +10096,42 @@ async fn clone_raw_apps(
     .execute(&mut **tx)
     .await?;
 
+    Ok(())
+}
+
+/// Copies the deployment messages of every version the fork holds. A script keeps its hash in the
+/// fork, while flow and app versions get new ids. Only rows with a message: the dependency and
+/// git sync job ids a row also carries name jobs of the parent, which the fork cannot open.
+async fn clone_deployment_messages(
+    tx: &mut Transaction<'_, Postgres>,
+    source_workspace_id: &str,
+    target_workspace_id: &str,
+    flow_version_mapping: &HashMap<i64, i64>,
+    app_version_mapping: &HashMap<i64, i64>,
+) -> Result<()> {
+    let (flow_old, flow_new): (Vec<i64>, Vec<i64>) = flow_version_mapping.iter().unzip();
+    let (app_old, app_new): (Vec<i64>, Vec<i64>) = app_version_mapping.iter().unzip();
+    sqlx::query!(
+        "INSERT INTO deployment_metadata
+            (workspace_id, path, script_hash, flow_version, app_version, deployment_msg)
+         SELECT $2, dm.path, s.hash, fv.new_id, av.new_id, dm.deployment_msg
+         FROM deployment_metadata dm
+         LEFT JOIN script s ON s.workspace_id = $2 AND s.hash = dm.script_hash
+         LEFT JOIN UNNEST($3::bigint[], $4::bigint[]) AS fv(old_id, new_id)
+             ON fv.old_id = dm.flow_version
+         LEFT JOIN UNNEST($5::bigint[], $6::bigint[]) AS av(old_id, new_id)
+             ON av.old_id = dm.app_version
+         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+           AND (s.hash IS NOT NULL OR fv.new_id IS NOT NULL OR av.new_id IS NOT NULL)",
+        source_workspace_id,
+        target_workspace_id,
+        &flow_old,
+        &flow_new,
+        &app_old,
+        &app_new,
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
