@@ -439,6 +439,8 @@ addEventListener('message', function (e) {
 	// app code can read) replaces it, so it carries nothing the preview's app may not see.
 	let previewPort: MessagePort | undefined = undefined
 	let externalPreviewPort: MessagePort | undefined = undefined
+	// As in RawAppPreview: a `load` with no `windmill:ready` before it is not our shell.
+	let readyBeforeLoad = false
 	const stopPageApi: { inline?: () => void; popout?: () => void } = {}
 	onDestroy(() => {
 		stopPageApi.inline?.()
@@ -1083,6 +1085,7 @@ addEventListener('message', function (e) {
 			stopPageApi[relayed ? 'popout' : 'inline']?.()
 			if (e.source === previewIframe?.contentWindow) {
 				previewPort = port
+				readyBeforeLoad = true
 				onPreviewShellReady()
 			} else if (relayed) {
 				externalPreviewPort = port
@@ -2004,6 +2007,8 @@ addEventListener('message', function (e) {
 		// A sandboxed shell is ready on its handshake, not on `load`.
 		el.addEventListener('load', () => {
 			if (!sandboxed) onPreviewShellReady()
+			if (!readyBeforeLoad) stopPageApi.inline?.()
+			readyBeforeLoad = false
 		})
 	})
 	$effect(() => {

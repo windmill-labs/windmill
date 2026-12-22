@@ -163,6 +163,14 @@
 	})
 
 	let stopPageApi: (() => void) | undefined = undefined
+	// Our wrapper says `windmill:ready` before its `load`. A `load` without one is another
+	// document the app navigated the frame to, and the app's access ends with it.
+	let readyBeforeLoad = false
+	function onFrameLoad() {
+		loadedSrc = iframeSrc
+		if (!readyBeforeLoad) stopPageApi?.()
+		readyBeforeLoad = false
+	}
 	$effect(() => {
 		iframeSrc
 		return () => stopPageApi?.()
@@ -309,6 +317,7 @@
 				const nonceEcho = typeof data.nonce === 'string' ? data.nonce : undefined
 				// A new document replaced the one the page API was serving.
 				stopPageApi?.()
+				readyBeforeLoad = true
 				const port = event.ports?.[0]
 				if (!framed) {
 					bundleStorage = readRawAppStorage(SHARED_LS_KEY)
@@ -406,7 +415,7 @@
 		sandbox={sandboxAttr}
 		allow={RAW_APP_ALLOW}
 		referrerpolicy={unsandboxed ? undefined : 'no-referrer'}
-		onload={() => (loadedSrc = iframeSrc)}
+		onload={onFrameLoad}
 		style="display: block; width: 100%; height: 100%; border: none"
 		style:background={loadedSrc === iframeSrc ? 'white' : 'transparent'}
 	></iframe>
