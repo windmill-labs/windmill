@@ -45,7 +45,7 @@ Shown in place of a linked script, flow or agent that could not be loaded.
 			{#if failure === 'missing'}
 				{path} may have been deleted or moved, or you may not have access to it.
 			{:else if failure === 'missingVersion'}
-				The version of {path} this is locked to isn’t in this workspace.
+				{path} is locked to a version that isn’t in this workspace.
 			{:else}
 				{path} may still exist. Check your connection and try again.
 			{/if}

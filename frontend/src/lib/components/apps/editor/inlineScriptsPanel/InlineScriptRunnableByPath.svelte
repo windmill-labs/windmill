@@ -397,6 +397,8 @@
 		sourceFailure = undefined
 		latestHash = undefined
 		workspaceScript = undefined
+		// Before the loaders: they compare against it, some before their first request.
+		lastRunnable = runnable
 		if (runnable.runType == 'script') {
 			refreshScript(runnable)
 		} else if (runnable.runType == 'flow') {
@@ -406,7 +408,6 @@
 		} else {
 			hubFlowPreview = undefined
 		}
-		lastRunnable = runnable
 	}
 	$effect(() => {
 		runnable.path
