@@ -353,7 +353,7 @@ class Windmill:
         endpoint = "/users/tokens/create"
         payload = {
             "label": f"refresh {time.time()}",
-            "expiration": (dt.datetime.now() + duration).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expiration": (dt.datetime.now(dt.timezone.utc) + duration).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         return self.post(endpoint, json=payload).text
 
