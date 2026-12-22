@@ -2676,12 +2676,15 @@
 		}
 	)
 
-	// Cron, zone and summary of the deployed schedules on the graph, for their nodes'
+	// Cron, version, zone and summary of the deployed schedules on the graph, for their nodes'
 	// labels. Re-read with every graph load, so an edit in the schedule drawer shows.
 	let scheduleInfo = resource(
 		[() => $workspaceStore, () => graphRes.current],
 		async ([ws, g]) => {
-			const info = new Map<string, { schedule: string; timezone: string; summary?: string }>()
+			const info = new Map<
+				string,
+				{ schedule: string; timezone: string; cron_version?: string; summary?: string }
+			>()
 			if (!ws || !g) return info
 			const paths = new Set<string>()
 			for (const t of g.triggers) {
@@ -2694,6 +2697,7 @@
 						info.set(path, {
 							schedule: s.schedule,
 							timezone: s.timezone,
+							cron_version: s.cron_version ?? undefined,
 							summary: s.summary || undefined
 						})
 					} catch {

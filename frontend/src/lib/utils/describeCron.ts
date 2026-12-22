@@ -24,33 +24,36 @@ function ordinal(n: number): string {
 	return `${n}${['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`
 }
 
-function dayNumber(token: string): number | undefined {
+/** Days from Sunday = 0. v1 numbers weekdays 1-7 from Sunday; v2 0-6, with 7 as Sunday again. */
+function dayNumber(token: string, v1: boolean): number | undefined {
 	const t = token.toUpperCase()
 	if (t in DAY_ALIASES) return DAY_ALIASES[t]
 	if (!isNum(t)) return undefined
-	const n = Number(t)
-	return n >= 0 && n <= 7 ? n % 7 : undefined
+	const n = v1 ? Number(t) - 1 : Number(t)
+	return n >= 0 && n <= (v1 ? 6 : 7) ? n : undefined
 }
 
 /** `1-5`, `MON-FRI`, `1,3,5`, `6` → sorted day numbers; undefined for anything else. */
-function days(field: string): number[] | undefined {
+function days(field: string, v1: boolean): number[] | undefined {
 	const out = new Set<number>()
 	for (const part of field.split(',')) {
 		const [from, to] = part.split('-')
-		const a = dayNumber(from)
+		const a = dayNumber(from, v1)
 		if (a === undefined) return undefined
 		if (to === undefined) {
-			out.add(a)
+			out.add(a % 7)
 			continue
 		}
-		const b = dayNumber(to)
+		// v2 reads a closing SUN as 7, so SAT-SUN is the weekend and SUN-SUN the whole week.
+		const b = !v1 && to.toUpperCase() === 'SUN' ? 7 : dayNumber(to, v1)
 		if (b === undefined || b < a) return undefined
-		for (let d = a; d <= b; d++) out.add(d)
+		for (let d = a; d <= b; d++) out.add(d % 7)
 	}
 	return [...out].sort()
 }
 
 function listDays(ds: number[]): string {
+	if (ds.length === 7) return 'day'
 	if (ds.join() === '1,2,3,4,5') return 'weekday'
 	if (ds.join() === '0,6') return 'weekend day'
 	const names = ds.map((d) => DAY_NAMES[d])
@@ -66,8 +69,11 @@ function listDays(ds: number[]): string {
  *
  * Windmill crons have six fields, seconds first; a five-field entry is padded
  * at the end the way the schedule editor saves it (`formatCron`).
+ *
+ * `cronVersion` decides which day a weekday number is. Undefined is v1, as the
+ * backend parses a schedule without one.
  */
-export function describeCron(cron: string): string | undefined {
+export function describeCron(cron: string, cronVersion: string | undefined): string | undefined {
 	const fields = formatCron(cron.trim()).split(/\s+/)
 	if (fields.length !== 6) return undefined
 	const [sec, min, hour, dom, month, dow] = fields
@@ -98,7 +104,7 @@ export function describeCron(cron: string): string | undefined {
 
 	if (!isNum(hour) || !isNum(min)) return undefined
 	if (dom === '*') {
-		const ds = days(dow)
+		const ds = days(dow, (cronVersion ?? 'v1') === 'v1')
 		return ds ? `Every ${listDays(ds)} at ${time(hour, min)}` : undefined
 	}
 	if (isNum(dom) && (dow === '*' || dow === '?')) {
@@ -121,8 +127,12 @@ function shortZone(timezone: string): string {
 
 /** `describeCron` of a schedule, naming its zone whenever the text states a
  * wall-clock time: "Every day at 12:00 UTC". */
-export function describeSchedule(cron: string, timezone?: string): string | undefined {
-	const text = describeCron(cron)
+export function describeSchedule(
+	cron: string,
+	cronVersion: string | undefined,
+	timezone?: string
+): string | undefined {
+	const text = describeCron(cron, cronVersion)
 	if (!text || !timezone || !/ at \d/.test(text)) return text
 	return `${text} ${shortZone(timezone)}`
 }
