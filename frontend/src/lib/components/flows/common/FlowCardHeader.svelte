@@ -80,11 +80,13 @@
 	let latestHash: string | undefined = $state(undefined)
 	/** The script is only the user's draft: there is no version to change the settings of, or to lock to. */
 	let draftOnly = $state(false)
+	/** Bumped when the script gets a new version from here. */
+	let versions = $state(0)
 	$effect(() => {
 		const path = scriptPath
 		const workspace = opWs
 		// Deploying or discarding the draft changes the answer.
-		usesDraft
+		;[usesDraft, versions]
 		if (!workspace || !path || isHub) return
 		let superseded = false
 		untrack(async () => {
@@ -147,7 +149,10 @@
 						$workspaceScriptSettingsDrawer?.openDrawer(
 							flowModuleValue.path,
 							flowModuleValue.hash,
-							() => dispatch('reload')
+							() => {
+								versions++
+								dispatch('reload')
+							}
 						)
 					}
 				})

@@ -551,6 +551,8 @@
 	 * see it. Clears the chain state so the next keystroke after this
 	 * flush is a fresh leading fire. */
 	export function flushPendingChanges(): void {
+		// Before Monaco is created `getCode()` is '', which would replace the real content.
+		if (!editor && valueAfterDispose == undefined) return
 		cancelPendingChanges()
 		updateCode()
 	}

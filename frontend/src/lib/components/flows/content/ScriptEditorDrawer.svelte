@@ -14,6 +14,7 @@
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import { emptySchema, sendUserToast } from '$lib/utils'
+	import { beforeNavigate } from '$app/navigation'
 	import { createEventDispatcher, getContext, tick } from 'svelte'
 	import { get } from 'svelte/store'
 	import { fade } from 'svelte/transition'
@@ -85,8 +86,12 @@
 	/** Open the workspace script at `path` on the user's draft of it, if any. `cb` runs once a new
 	 *  version is deployed from here. */
 	export async function openDrawer(path: string, cb?: () => void): Promise<void> {
+		await open({ path, workspace: opWs! }, cb)
+	}
+
+	async function open(at: { path: string; workspace: string }, cb?: () => void): Promise<void> {
 		const seq = ++openSeq
-		const workspace = opWs!
+		const { path, workspace } = at
 		loading = true
 		script = undefined
 		deployed = undefined
@@ -167,6 +172,9 @@
 		await tick()
 	}
 
+	// Leaving the page unmounts the drawer without closing it.
+	beforeNavigate(() => void saveTyped())
+
 	async function onClose() {
 		const closed = target
 		if (!closed) return
@@ -207,7 +215,7 @@
 		await UserDraftDbSyncer.quiesce(query)
 		UserDraftDbSyncer.dropPending(query)
 		UserDraft.forgetLocal('script', path, { workspace })
-		await openDrawer(path, onDeployed)
+		await open({ path, workspace }, onDeployed)
 	}
 
 	/** Deploy the draft as the flow's deploy dialog does, so what the drawer does not show (draft
@@ -259,6 +267,10 @@
 			dispatch('save', { path })
 			if (seq !== openSeq) {
 				sendUserToast(`Deployed ${path}`)
+				// Reopened on this same script meanwhile, it holds the draft that has just gone.
+				if (target?.path === path && target.workspace === workspace) {
+					await open({ path, workspace }, onDeployed)
+				}
 				return
 			}
 			target = undefined
