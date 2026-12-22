@@ -400,8 +400,10 @@ pub async fn do_mysql(
 }
 
 // 2025-04-21 10:08:00 or 2025-04-21T10:08:00
-static DATE_REGEX: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})").unwrap());
+static DATE_REGEX: Lazy<regex::Regex> = Lazy::new(|| {
+    regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
+        .unwrap()
+});
 // 2025-01-05
 static DATE_REGEX_DATE_ONLY: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r"^(\d{4})-(\d{2})-(\d{2})$").unwrap());
@@ -421,6 +423,10 @@ fn string_date_to_mysql_date(s: &str) -> mysql_async::Value {
 
     // What is left is not a calendar date, but may be one to MySQL, such as `2025-00-00`
     if let Some(caps) = DATE_REGEX.captures(s) {
+        let micros = caps
+            .get(7)
+            .and_then(|f| format!("{:0<6}", f.as_str()).parse().ok())
+            .unwrap_or_default();
         return mysql_async::Value::Date(
             get_capture_by_index(&caps, 1),
             get_capture_by_index(&caps, 2),
@@ -428,7 +434,7 @@ fn string_date_to_mysql_date(s: &str) -> mysql_async::Value {
             get_capture_by_index(&caps, 4),
             get_capture_by_index(&caps, 5),
             get_capture_by_index(&caps, 6),
-            0,
+            micros,
         );
     }
 
@@ -518,10 +524,13 @@ mod tests {
 
     #[test]
     fn keeps_dates_only_mysql_accepts() {
-        for s in ["2025-00-00 10:08:00", "2025-00-00T10:08:00.000Z"] {
+        for (s, micros) in [
+            ("2025-00-00 10:08:00", 0),
+            ("2025-00-00T10:08:00.500Z", 500_000),
+        ] {
             assert_eq!(
                 string_date_to_mysql_date(s),
-                mysql_async::Value::Date(2025, 0, 0, 10, 8, 0, 0)
+                mysql_async::Value::Date(2025, 0, 0, 10, 8, 0, micros)
             );
         }
     }
