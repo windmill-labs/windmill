@@ -99,13 +99,13 @@ describe('packageTypeGaps', () => {
 		).toEqual({ untyped: ['lodahs'], incomplete: [] })
 	})
 
-	it('names a package one of whose declaration files did not download', () => {
+	it('names a package one or all of whose declaration files did not download', () => {
 		expect(
 			packageTypeGaps(
-				['lodash', 'zod@3', '@scope/pkg'],
+				['lodash', 'zod@3', '@scope/pkg', 'nanoid'],
 				libs,
-				new Set(['lodash', '@types/scope__pkg'])
+				new Set(['lodash', '@types/scope__pkg', 'nanoid'])
 			)
-		).toEqual({ untyped: [], incomplete: ['lodash', '@scope/pkg'] })
+		).toEqual({ untyped: [], incomplete: ['lodash', '@scope/pkg', 'nanoid'] })
 	})
 })

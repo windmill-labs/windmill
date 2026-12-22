@@ -46,7 +46,11 @@ export async function lintTypescriptCode(
 		return { status: 'incomplete', reason: `could not load the workspace's resource types (${e})` }
 	}
 
-	await initWasmTs()
+	try {
+		await initWasmTs()
+	} catch (e) {
+		return { status: 'incomplete', reason: `could not load the TypeScript parser (${e})` }
+	}
 	const libs: Record<string, string> = {}
 	const imports = parseTypescriptDeps(code)
 	const controller = new AbortController()

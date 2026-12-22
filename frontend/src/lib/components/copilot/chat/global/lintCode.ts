@@ -10,8 +10,8 @@ export function isTsLintLanguage(language: string | undefined): language is TsLi
 
 /** Of the packages imported, named as type acquisition names them, those whose exports are
  * `any`, which hides errors in their use: `untyped` got no declarations (a misspelled or private
- * package, one that ships no types, a lookup that failed), and `incomplete` had a declaration
- * file fail to download, `failedModules` naming the module of each failure. `downloaded` holds
+ * package, one that ships no types, a lookup that failed), and `incomplete` had a file fail to
+ * download, even if it was the only one, `failedModules` naming the module of each failure. `downloaded` holds
  * the paths type acquisition gave the files it fetched (`/node_modules/<package>/...`).
  * Specifiers with a scheme (`bun:sqlite`) are runtime modules, typed by the runtime's package. */
 export function packageTypeGaps(
@@ -28,8 +28,8 @@ export function packageTypeGaps(
 		if (name.includes(':')) continue
 		const unversioned = name.lastIndexOf('@') > 0 ? name.slice(0, name.lastIndexOf('@')) : name
 		const dt = `@types/${unversioned.startsWith('@') ? unversioned.slice(1).replace('/', '__') : unversioned}`
-		if (!has(name) && !has(dt)) untyped.push(name)
-		else if (failedModules.has(unversioned) || failedModules.has(dt)) incomplete.push(name)
+		if (failedModules.has(unversioned) || failedModules.has(dt)) incomplete.push(name)
+		else if (!has(name) && !has(dt)) untyped.push(name)
 	}
 	return { untyped, incomplete }
 }
