@@ -59,6 +59,8 @@
 	let mount = $state(0)
 	let editor = $state<Editor | undefined>(undefined)
 	let openSeq = 0
+	/** Deploys still running, by workspace and path: they outlive a closed drawer. */
+	const deploys = new Map<string, Promise<void>>()
 
 	const query = $derived(target && { ...target, itemKind: 'script' as const })
 
@@ -101,6 +103,9 @@
 		onDeployed = cb
 		drawer?.openDrawer?.()
 		try {
+			// Its deploy deletes the draft at the end, along with any edit made to it until then.
+			await deploys.get(`${workspace}/${path}`)
+			if (seq !== openSeq) return
 			// An edit made here moments ago may still be on its way. One the server refused stays
 			// pending, and is what to open on: the conflict dialog below then offers the choice.
 			const key = { workspace, itemKind: 'script' as const, path }
@@ -223,9 +228,19 @@
 	 *  another script, meanwhile. */
 	async function deploy(overNewer = false) {
 		if (!script || !target || deploying) return
-		const { path, workspace } = target
+		const key = `${target.workspace}/${target.path}`
+		const run = runDeploy(script, target, overNewer)
+		deploys.set(key, run)
+		await run
+		deploys.delete(key)
+	}
+
+	async function runDeploy(
+		edited: EditedScript,
+		{ path, workspace }: { path: string; workspace: string },
+		overNewer: boolean
+	) {
 		const seq = openSeq
-		const edited = script
 		const deployedCb = onDeployed
 		const neverDeployed = draftOnly
 		deploying = true
@@ -267,10 +282,6 @@
 			dispatch('save', { path })
 			if (seq !== openSeq) {
 				sendUserToast(`Deployed ${path}`)
-				// Reopened on this same script meanwhile, it holds the draft that has just gone.
-				if (target?.path === path && target.workspace === workspace) {
-					await open({ path, workspace }, onDeployed)
-				}
 				return
 			}
 			target = undefined
