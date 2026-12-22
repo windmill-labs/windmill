@@ -399,9 +399,9 @@ pub async fn do_mysql(
     return Ok(result);
 }
 
-// 2025-04-21 10:08:00
+// 2025-04-21 10:08:00 or 2025-04-21T10:08:00
 static DATE_REGEX: Lazy<regex::Regex> =
-    Lazy::new(|| regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})").unwrap());
+    Lazy::new(|| regex::Regex::new(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})").unwrap());
 // 2025-01-05
 static DATE_REGEX_DATE_ONLY: Lazy<regex::Regex> =
     Lazy::new(|| regex::Regex::new(r"^(\d{4})-(\d{2})-(\d{2})$").unwrap());
@@ -510,4 +510,19 @@ fn convert_mysql_value_to_json(v: mysql_async::Value, c: ColumnType) -> serde_js
             _ => json!(format!("Unsupported type {:?}", c)),
         },
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_dates_only_mysql_accepts() {
+        for s in ["2025-00-00 10:08:00", "2025-00-00T10:08:00.000Z"] {
+            assert_eq!(
+                string_date_to_mysql_date(s),
+                mysql_async::Value::Date(2025, 0, 0, 10, 8, 0, 0)
+            );
+        }
+    }
 }

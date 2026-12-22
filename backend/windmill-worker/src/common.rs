@@ -1823,6 +1823,7 @@ pub(crate) fn parse_datetime_arg(s: &str) -> Option<chrono::NaiveDateTime> {
     let iso = s.replacen(' ', "T", 1);
     iso.parse::<DateTime<Utc>>()
         .map(|d| d.naive_utc())
+        .or_else(|_| DateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M%#z").map(|d| d.naive_utc()))
         .or_else(|_| NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M"))
         .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
@@ -1844,6 +1845,8 @@ mod parse_datetime_arg_tests {
             ("2026-12-22T10:00:07.500Z", "2026-12-22 10:00:07.500"),
             ("2026-12-22T10:00:07+05:30", "2026-12-22 04:30:07"),
             ("2026-12-22 10:00:07-0800", "2026-12-22 18:00:07"),
+            ("2026-12-22T10:00Z", "2026-12-22 10:00:00"),
+            ("2026-12-22T10:00+05:30", "2026-12-22 04:30:00"),
         ] {
             let parsed = parse_datetime_arg(input).map(|d| d.to_string());
             assert_eq!(parsed.as_deref(), Some(expected), "{input}");
