@@ -10,7 +10,7 @@
 		unlockWithPasskey,
 		type StoredKeys
 	} from '$lib/sealedSecrets/identity'
-	import { openValue, sealForJob, unwrapVaultKey, type VaultKey } from '$lib/sealedSecrets/secret'
+	import { openValue, parseEnvelope, sealForJob, unwrapVaultKey, type VaultKey } from '$lib/sealedSecrets/secret'
 	import { workspaceStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
 	import { displayDate } from '$lib/utils'
@@ -52,9 +52,11 @@
 	const timer = setInterval(() => document.visibilityState == 'visible' && load(), 5000)
 	onDestroy(() => clearInterval(timer))
 
-	async function vaultKey(workspace: string, scope: string): Promise<VaultKey> {
+	async function vaultKey(workspace: string, scope: string, value: string): Promise<VaultKey> {
+		// A vault rotated since its key was cached needs the new one.
+		const { vaultId, keyVersion } = parseEnvelope(value)
 		const cached = vaultKeys.get(scope)
-		if (cached) return cached
+		if (cached && cached.vaultId == vaultId && cached.keyVersion == keyVersion) return cached
 		const keys = (await UserService.getEncryptionKeys()) as StoredKeys | undefined
 		if (!keys) throw new Error('Set up your sealed secret keys in your user settings first')
 		const identity = unlockedIdentity(keys.public_key) ?? (await unlockWithPasskey(keys)).identity
@@ -74,7 +76,7 @@
 		try {
 			for (const r of rs) {
 				if (!r.value) throw new Error(`${r.path} no longer exists`)
-				const value = await openValue(r.value, await vaultKey(workspace, r.scope))
+				const value = await openValue(r.value, await vaultKey(workspace, r.scope, r.value))
 				const response = await sealForJob(value, r.id, r.ephemeral_public_key)
 				await VariableService.approveSealedRequest({
 					workspace,
