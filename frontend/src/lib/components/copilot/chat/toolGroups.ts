@@ -483,6 +483,8 @@ function mcpServerPath(call: ToolDisplayMessage): string | undefined {
 
 function callName(call: ToolDisplayMessage): string {
 	if (call.readsAgent) return 'read agent'
+	// Its tool name would read as if errors had been found.
+	if (call.toolName === 'get_lint_errors') return 'check code'
 	const mcpTool = call.parameters?.tool
 	const name =
 		call.toolName === 'call_mcp_read_tool' && typeof mcpTool === 'string'
