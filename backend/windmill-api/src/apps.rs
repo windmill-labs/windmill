@@ -1240,6 +1240,133 @@ fn raw_app_wrapper_html(secret: &str) -> String {
     window.Worker = Shim;
   })();
 
+  // The File System Access pickers and notifications are refused in a cross-origin frame, so
+  // the parent calls them and keeps the resulting objects, which cannot be posted to another
+  // origin; the ones the app gets relay each call (rawAppPageApi.ts). A browser without an
+  // API stays without, so that apps feature-detecting it use their fallback.
+  if (window.origin === 'null') (function () {
+    var port, seq = 0, calls = new Map(), ids = new WeakMap(), notifications = new Map();
+    function connect() {
+      var ch = new MessageChannel();
+      ch.port1.onmessage = function (e) {
+        if (e.data.event) {
+          var n = notifications.get(e.data.notification);
+          if (e.data.event === 'close') notifications.delete(e.data.notification);
+          n.dispatchEvent(new Event(e.data.event));
+          return;
+        }
+        var c = calls.get(e.data.id), err = e.data.error;
+        calls.delete(e.data.id);
+        if (!err) c.resolve(wrap(e.data.result));
+        else c.reject(err.name === 'TypeError' ? new TypeError(err.message) : new DOMException(err.message, err.name));
+      };
+      window.parent.postMessage({ type: 'windmill:pageApi', nonce: hs }, '*', [ch.port2]);
+      return ch.port1;
+    }
+    function call(target, method, args) {
+      return new Promise(function (resolve, reject) {
+        port = port || connect();
+        var id = ++seq;
+        port.postMessage({ id: id, target: target, method: method, args: args.map(ref) });
+        calls.set(id, { resolve: resolve, reject: reject });
+      });
+    }
+    function ref(v) { return ids.has(v) ? { wmHandle: ids.get(v) } : v; }
+    function wrap(v) {
+      if (Array.isArray(v)) return v.map(wrap);
+      if (v && v.wmHandle !== undefined) return makeHandle(v);
+      if (v && v.wmStream !== undefined) return makeStream(v.wmStream);
+      return v;
+    }
+    function makeHandle(d) {
+      var dir = d.kind === 'directory';
+      // The native prototype keeps `instanceof` working.
+      var h = Object.create((dir ? FileSystemDirectoryHandle : FileSystemFileHandle).prototype);
+      function def(k, v) { Object.defineProperty(h, k, { value: v, configurable: true }); }
+      ids.set(h, d.wmHandle);
+      def('kind', d.kind);
+      def('name', d.name);
+      ['queryPermission', 'requestPermission', 'isSameEntry', 'remove'].concat(
+        dir ? ['getFileHandle', 'getDirectoryHandle', 'removeEntry', 'resolve'] : ['getFile', 'createWritable']
+      ).forEach(function (m) {
+        def(m, function () { return call(d.wmHandle, m, Array.from(arguments)); });
+      });
+      if (dir) {
+        var lister = function (pick) {
+          return async function* () {
+            for (var c of await call(d.wmHandle, 'values', [])) yield pick(c);
+          };
+        };
+        var entries = lister(function (c) { return [c.name, c]; });
+        def('entries', entries);
+        def(Symbol.asyncIterator, entries);
+        def('keys', lister(function (c) { return c.name; }));
+        def('values', lister(function (c) { return c; }));
+      }
+      return h;
+    }
+    function makeStream(target) {
+      var s = new WritableStream({
+        write: function (chunk) { return call(target, 'write', [chunk]); },
+        close: function () { return call(target, 'close', []); },
+        abort: function () { return call(target, 'abort', []); }
+      });
+      s.write = function (chunk) {
+        try {
+          var w = s.getWriter();
+          var done = w.write(chunk);
+          w.releaseLock();
+          return done;
+        } catch (e) { return Promise.reject(e); }
+      };
+      s.seek = function (position) { return s.write({ type: 'seek', position: position }); };
+      s.truncate = function (size) { return s.write({ type: 'truncate', size: size }); };
+      return s;
+    }
+    ['showOpenFilePicker', 'showSaveFilePicker', 'showDirectoryPicker'].forEach(function (m) {
+      if (typeof window[m] !== 'function') return;
+      window[m] = function (options) {
+        var o = Object.assign({}, options);
+        if (o.startIn !== undefined) o.startIn = ref(o.startIn);
+        return call(undefined, m, [o]);
+      };
+    });
+
+    if (typeof window.Notification !== 'function') return;
+    // `permission` is read synchronously, so the handshake below brings its first value.
+    var Notif = class Notification extends EventTarget {
+      static permission = 'default';
+      static requestPermission(callback) {
+        return call(undefined, 'requestNotificationPermission', []).then(function (p) {
+          Notif.permission = p;
+          if (callback) callback(p);
+          return p;
+        });
+      }
+      #target;
+      constructor(title, options) {
+        super();
+        var o = options || {}, self = this, key = ++seq;
+        this.title = String(title);
+        this.body = o.body === undefined ? '' : String(o.body);
+        this.tag = o.tag === undefined ? '' : String(o.tag);
+        this.data = o.data === undefined ? null : o.data;
+        ['show', 'click', 'close', 'error'].forEach(function (type) {
+          self['on' + type] = null;
+          self.addEventListener(type, function (e) { if (typeof self['on' + type] === 'function') self['on' + type](e); });
+        });
+        notifications.set(key, this);
+        this.#target = call(undefined, 'notify', [key, this.title, {
+          body: this.body, tag: this.tag, lang: o.lang, dir: o.dir, silent: o.silent, requireInteraction: o.requireInteraction
+        }]);
+        this.#target.catch(function () { self.dispatchEvent(new Event('error')); });
+      }
+      close() { this.#target.then(function (t) { return call(t, 'close', []); }).catch(function () {}); }
+    };
+    window.Notification = Notif;
+    window.__wmNotificationPermission = function (p) { Notif.permission = p; };
+  })();
+
   // Keep the iframe hash in sync with the parent so app URLs stay shareable.
   function notifyParent() {
     try { if (window.parent !== window) { window.parent.postMessage({ type: 'windmill:hashchange', hash: window.location.hash }, '*'); } } catch (_) {}
@@ -1351,6 +1478,7 @@ fn raw_app_wrapper_html(secret: &str) -> String {
   function applyCtx(d) {
     if (!d || d.type !== 'windmill:ctx') return;
     window.ctx = d.ctx;
+    if (window.__wmNotificationPermission && d.notificationPermission) window.__wmNotificationPermission(d.notificationPermission);
     if (window.__wmStorageShim && d.storage) {
       window.__wmStorageShim.local.__hydrate(d.storage.local);
       window.__wmStorageShim.session.__hydrate(d.storage.session);

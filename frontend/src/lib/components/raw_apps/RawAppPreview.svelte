@@ -4,6 +4,7 @@
 	import type { Runnable } from './rawAppPolicy'
 	import { getContext, onMount, untrack } from 'svelte'
 	import {
+		RAW_APP_ALLOW,
 		RAW_APP_SANDBOX_FLAGS,
 		applyRawAppStorageOp,
 		rawAppStorageKey,
@@ -11,6 +12,7 @@
 		readRawAppStorage,
 		unsandboxedRawAppHtml
 	} from './utils'
+	import { serveRawAppPageApi } from './rawAppPageApi'
 	import { randomSecret } from '$lib/utils/uuid'
 	import { apiPath } from '$lib/apiPathParams'
 
@@ -213,6 +215,7 @@
 			// caller's `$state` user is a proxy, which postMessage cannot clone.
 			ctx: appCtx($state.snapshot(user)),
 			initialHash,
+			notificationPermission: globalThis.Notification?.permission,
 			storage: { local: bundleStorage ?? {}, session: {} },
 			// The wrapper turns this into `window.process.env` before it injects the
 			// bundle, which is what a bundled `windmill-client` reads at module load.
@@ -311,6 +314,11 @@
 				}
 			} else if (data?.type === 'windmill:asset') {
 				respondAsset(data.ext, data.nonce, event.ports?.[0])
+			} else if (data?.type === 'windmill:pageApi') {
+				// Nonce-gated as in `respondCtx`: the browser's prompts name this origin,
+				// so a document navigated into the frame must not be able to raise them.
+				const port = event.ports?.[0]
+				if (port && data.nonce === handshakeNonce) serveRawAppPageApi(port, path)
 			} else if (data?.type === 'wm_ls_op') {
 				// The bundle mutated localStorage — apply it to the shared store.
 				if (!framed) {
@@ -386,7 +394,7 @@
 		title="raw-app"
 		src={iframeSrc}
 		sandbox={sandboxAttr}
-		allow="clipboard-read; clipboard-write; fullscreen"
+		allow={RAW_APP_ALLOW}
 		referrerpolicy={unsandboxed ? undefined : 'no-referrer'}
 		onload={() => (loadedSrc = iframeSrc)}
 		style="display: block; width: 100%; height: 100%; border: none"

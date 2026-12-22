@@ -327,6 +327,13 @@ export function formatAppRunsForChat(runs: RawAppRunSummary[]): string {
 export const RAW_APP_SANDBOX_FLAGS =
 	'allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals allow-top-navigation-by-user-activation'
 
+/** `allow` attribute of a full-code app's frame: features the browser denies a cross-origin
+ * frame unless named here. The browser records a viewer's grant for this page's origin, so
+ * a location or device allowed in one app is allowed in every app framed with this. No camera
+ * or microphone: `getUserMedia` refuses an opaque origin whatever this says. */
+export const RAW_APP_ALLOW =
+	'clipboard-read; clipboard-write; fullscreen; serial; usb; hid; screen-wake-lock; geolocation'
+
 /** Envelope type for a sandboxed pop-out's relayed messages. */
 export const RAW_APP_PREVIEW_RELAY = 'wm:previewRelay'
 
