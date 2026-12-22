@@ -86,12 +86,14 @@
 		// Deploying or discarding the draft changes the answer.
 		usesDraft
 		if (!workspace || !path || isHub) return
+		let superseded = false
 		untrack(async () => {
 			const script = await ScriptService.getScriptByPath({ workspace, path, getDraft: true })
-			if (path !== scriptPath || workspace !== opWs) return
+			if (superseded) return
 			draftOnly = script.no_deployed === true
 			latestHash = draftOnly ? undefined : script.hash
 		})
+		return () => (superseded = true)
 	})
 
 	function reportIssueHref(): string {
