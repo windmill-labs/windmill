@@ -8996,35 +8996,56 @@ async fn clone_resources(
     source_workspace_id: &str,
     target_workspace_id: &str,
 ) -> Result<()> {
-    sqlx::query!(
-        "INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)
-         SELECT $2, path, value, description, resource_type, extra_perms, edited_at, created_by, labels
-         FROM resource
-         WHERE workspace_id = $1",
-        source_workspace_id,
-        target_workspace_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    // The insert above recorded a v1 per path (`record_resource_version`), which becomes the
-    // parent's version of that value: matched on the value, since the parent can be edited between
-    // the two statements. Older values stay out: clearing a history to remove a secret from it
-    // reaches one workspace, so every fork would keep that secret readable.
-    sqlx::query!(
-        "UPDATE resource_version f
-         SET version = p.version, created_by = p.created_by, created_at = p.created_at
+    // One statement, so that the versions read are those of the values copied: a parent edit
+    // committed between two would name its author on a value someone else wrote, and that author
+    // decides whether an MCP server may be sent a secret.
+    let newest_versions = sqlx::query!(
+        "WITH copied AS (
+             INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)
+             SELECT $2, path, value, description, resource_type, extra_perms, edited_at, created_by, labels
+             FROM resource
+             WHERE workspace_id = $1
+         )
+         SELECT r.path, v.version, v.created_by, v.created_at
          FROM resource r
          CROSS JOIN LATERAL (
              SELECT version, created_by, created_at
              FROM resource_version
-             WHERE workspace_id = $1 AND path = r.path AND value IS NOT DISTINCT FROM r.value
+             WHERE workspace_id = $1 AND path = r.path
              ORDER BY version DESC
              LIMIT 1
-         ) p
-         WHERE r.workspace_id = $2 AND f.workspace_id = $2 AND f.path = r.path",
+         ) v
+         WHERE r.workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut paths = vec![];
+    let mut versions = vec![];
+    let mut authors = vec![];
+    let mut dates = vec![];
+    for v in newest_versions {
+        paths.push(v.path);
+        versions.push(v.version);
+        authors.push(v.created_by);
+        dates.push(v.created_at);
+    }
+    // The copy recorded a v1 per path (`record_resource_version`), which becomes the parent's
+    // newest version. Older values stay out: clearing a history to remove a secret from it reaches
+    // one workspace, so every fork would keep that secret readable.
+    sqlx::query!(
+        "UPDATE resource_version f
+         SET version = p.version, created_by = p.created_by, created_at = p.created_at
+         FROM UNNEST($2::text[], $3::bigint[], $4::text[], $5::timestamptz[])
+             AS p(path, version, created_by, created_at)
+         WHERE f.workspace_id = $1 AND f.path = p.path",
+        target_workspace_id,
+        &paths,
+        &versions,
+        &authors as &[Option<String>],
+        &dates,
     )
     .execute(&mut **tx)
     .await?;
@@ -10104,18 +10125,25 @@ async fn clone_deployment_messages(
 ) -> Result<()> {
     let (flow_old, flow_new): (Vec<i64>, Vec<i64>) = flow_version_mapping.iter().unzip();
     let (app_old, app_new): (Vec<i64>, Vec<i64>) = app_version_mapping.iter().unzip();
+    // One arm per kind, each joined on the kind's column: the table's only indexes on the
+    // workspace are partial on those columns, and without them every workspace's rows are read.
     sqlx::query!(
         "INSERT INTO deployment_metadata
             (workspace_id, path, script_hash, flow_version, app_version, deployment_msg)
-         SELECT $2, dm.path, s.hash, fv.new_id, av.new_id, dm.deployment_msg
+         SELECT $2, dm.path, s.hash, NULL::bigint, NULL::bigint, dm.deployment_msg
          FROM deployment_metadata dm
-         LEFT JOIN script s ON s.workspace_id = $2 AND s.hash = dm.script_hash
-         LEFT JOIN UNNEST($3::bigint[], $4::bigint[]) AS fv(old_id, new_id)
-             ON fv.old_id = dm.flow_version
-         LEFT JOIN UNNEST($5::bigint[], $6::bigint[]) AS av(old_id, new_id)
-             ON av.old_id = dm.app_version
+         JOIN script s ON s.workspace_id = $2 AND s.hash = dm.script_hash
          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
-           AND (s.hash IS NOT NULL OR fv.new_id IS NOT NULL OR av.new_id IS NOT NULL)",
+         UNION ALL
+         SELECT $2, dm.path, NULL, v.new_id, NULL, dm.deployment_msg
+         FROM deployment_metadata dm
+         JOIN UNNEST($3::bigint[], $4::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.flow_version
+         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+         UNION ALL
+         SELECT $2, dm.path, NULL, NULL, v.new_id, dm.deployment_msg
+         FROM deployment_metadata dm
+         JOIN UNNEST($5::bigint[], $6::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.app_version
+         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL",
         source_workspace_id,
         target_workspace_id,
         &flow_old,
