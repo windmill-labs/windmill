@@ -85,7 +85,7 @@
 			variant="subtle"
 			unifiedSize="2xs"
 			btnClasses="p-0 h-auto hover:bg-transparent"
-			title="Test runs use your draft of {path}"
+			aria-label="Test runs use your draft of {path}"
 		>
 			<!-- The home listing's draft pill, with its compact variant's pencil: the draft is always the caller's own. -->
 			<Badge small color="indigo" class={tab ? 'gap-0.5 rounded-b-none' : 'gap-0.5'}>
