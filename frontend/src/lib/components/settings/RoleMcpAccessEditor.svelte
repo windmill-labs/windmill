@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { encodePathParam } from '$lib/apiPathParams'
 	import Select from '$lib/components/select/Select.svelte'
 	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
@@ -7,7 +8,7 @@
 	import type { McpRoleSetting, RoleCapabilities } from '$lib/gen'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
-	import { Badge, Button } from '$lib/components/common'
+	import { Alert, Badge, Button } from '$lib/components/common'
 	import { Eye, Pen, RotateCcw } from 'lucide-svelte'
 	import {
 		MCP_ROLE_INSTRUCTIONS_MAX_CHARS,
@@ -19,14 +20,15 @@
 
 	interface Props {
 		setting: McpRoleSetting | undefined
+		/** The setting as last loaded or saved. */
+		savedSetting?: McpRoleSetting
 		/** The limit of the layer below, which an unset `setting` inherits. */
 		instanceLimit?: McpRoleSetting
 		/** The role is the instance's, overridden here: unset follows the instance's setting. */
 		inherits?: boolean
 		/** What the role allows; undefined while not known. */
 		caps?: RoleCapabilities
-		/** The workspace overriding the role. Without one the role is the instance's, which cannot
-		 * choose scripts and flows: their paths are a workspace's. */
+		/** The workspace overriding the role. Without one the role is the instance's. */
 		workspace?: string
 		/** Without a valid license a stored setting keeps applying and can only be removed. */
 		frozen?: boolean
@@ -38,6 +40,7 @@
 
 	let {
 		setting,
+		savedSetting,
 		instanceLimit,
 		inherits = false,
 		baseName = inherits ? 'instance' : 'default',
@@ -69,20 +72,21 @@
 	const unset = $derived(inherits ? INHERIT : ROLE)
 	const selected = $derived(setting?.access ?? unset)
 
-	// Only what lowers the access: a role that cannot run already reads only, and gets nothing
-	// from running tools. Read only stays, since workspace admins holding the role still run. A
-	// stored entry stays listed.
+	// Only what lowers the access: a role that cannot run already reads only. Read only stays, since
+	// workspace admins holding the role still run. Scripts and flows as tools is listed only where
+	// stored, until a change away from it is saved: an MCP server shared with the members gives
+	// them those.
 	const lowers = (value: Access) =>
-		value === 'off' ||
-		value === 'read_only' ||
-		(canRun !== false && (workspace !== undefined || value !== 'runnables'))
+		value === 'off' || value === 'read_only' || (value === 'read_run' && canRun !== false)
 
 	const items = $derived(
 		[
 			...(inherits ? [INHERIT] : []),
 			ROLE,
 			...(Object.keys(MCP_ROLE_LIMIT_LABELS) as Access[]).filter(
-				(value) => value === setting?.access || (!frozen && lowers(value))
+				(value) =>
+					value === setting?.access ||
+					(!frozen && (value === savedSetting?.access || lowers(value)))
 			)
 		]
 			// Frozen, a stored setting can only be removed.
@@ -105,7 +109,10 @@
 	// What members of the role get, in the role's own terms: an operator on no limit is served the
 	// full toolset, but only what the role allows works.
 	const gets = $derived.by(() => {
-		if (effective === 'off') return 'Nothing: members of this role cannot connect an AI client.'
+		if (effective === 'off')
+			return canRun === false
+				? 'Nothing: this role cannot run scripts and flows, so MCP servers give it none either.'
+				: 'Nothing from Windmill MCP. MCP servers shared with them still work.'
 		if (canRun === false) {
 			if (effective === 'runnables') return 'No tools: this role cannot run scripts and flows.'
 			// Workspace admins holding the role run all the same, unless read only holds them.
@@ -157,14 +164,19 @@
 	)
 
 	const globalUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
-	const workspaceUrl = $derived(workspace ? `${apiBaseUrl('mcp')}/api/mcp/w/${encodePathParam('workspace', workspace ?? '')}/mcp` : '')
+	const workspaceUrl = $derived(
+		workspace
+			? `${apiBaseUrl('mcp')}/api/mcp/w/${encodePathParam('workspace', workspace ?? '')}/mcp`
+			: ''
+	)
 
 	function setAccess(value: string) {
 		if (value === selected) return
 		if (value === INHERIT) return onchange(undefined)
 		// Over an instance role, following the role is stored: it holds whatever the instance sets.
 		if (value === ROLE) return onchange(inherits ? { access: ROLE } : undefined)
-		onchange({ access: value as Access })
+		// Picked again before saving, the stored selection comes back with it.
+		onchange(value === savedSetting?.access ? savedSetting : { access: value as Access })
 	}
 
 	function setPaths(scripts: string[], flows: string[]) {
@@ -215,13 +227,14 @@
 	{:else if effective !== 'off'}
 		{#if workspace}
 			<div class="flex flex-col gap-1">
-				<span class="text-2xs font-semibold text-emphasis">URL for this workspace</span>
+				<span class="text-2xs font-semibold text-emphasis">URL for this workspace only</span>
 				<ClipboardPanel content={workspaceUrl} size="sm" />
-				<span class="text-2xs font-semibold text-emphasis">URL for several workspaces</span>
+				<span class="text-2xs font-semibold text-emphasis"
+					>URL for several workspaces, chosen at sign-in</span
+				>
 				<ClipboardPanel content={globalUrl} size="sm" />
 				<span class="text-2xs text-secondary">
-					Members add one to their AI client and sign in. With the second, they choose the
-					workspaces then.
+					Members add one of these URLs to their AI client, then sign in.
 				</span>
 			</div>
 		{:else}
@@ -229,11 +242,23 @@
 				<span class="text-2xs font-semibold text-emphasis">URL for members</span>
 				<ClipboardPanel content={globalUrl} size="sm" />
 				<span class="text-2xs text-secondary">
-					They add it to their AI client, sign in and choose the workspaces. Each workspace also has
-					its own URL, in its role settings.
+					Members add this URL to their AI client, sign in and choose their workspaces. For a URL
+					limited to one workspace, see that workspace's role settings.
 				</span>
 			</div>
 		{/if}
+	{/if}
+{/snippet}
+
+{#snippet mcpServerLink()}
+	{#if workspace}
+		<a
+			href="{base}/mcp?workspace={encodeURIComponent(workspace)}"
+			target="_blank"
+			class="text-accent underline">MCP server</a
+		>
+	{:else}
+		MCP server
 	{/if}
 {/snippet}
 
@@ -244,9 +269,9 @@
 	<div class="flex flex-col gap-1 pb-1.5">
 		<div class="flex items-center gap-4 pt-1.5">
 			<div class="flex flex-col grow min-w-0">
-				<span class="text-xs font-semibold text-emphasis">Access</span>
+				<span class="text-xs font-semibold text-emphasis">Windmill MCP</span>
 				<span class="text-2xs text-secondary">
-					What an AI client may do for members of this role.
+					What an AI client connected to Windmill may do for members of this role.
 				</span>
 				{#if details}
 					<span class="text-2xs text-secondary">{details}</span>
@@ -260,7 +285,7 @@
 					variant="default"
 					unifiedSize="sm"
 					endIcon={{ icon: frozen || disabled ? Eye : Pen }}
-					title={frozen || disabled ? 'View MCP access' : 'Edit MCP access'}
+					title={frozen || disabled ? 'View Windmill MCP access' : 'Edit Windmill MCP access'}
 					onclick={() => (open = true)}
 				>
 					<span class="truncate">{limitLabel(effective)}</span>
@@ -292,8 +317,8 @@
 
 <Modal
 	bind:open
-	title="MCP access"
-	description="What an AI client may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill, or MCP servers, which follow their own sharing."
+	title="Windmill MCP access"
+	description="What an AI client connected to Windmill may do for members of this role, admins holding it included, at most what the role allows. Does not affect the chat in Windmill, or MCP servers, which follow their own sharing."
 	cancelText="Done"
 	enterConfirms={false}
 	class="sm:max-w-3xl"
@@ -312,6 +337,19 @@
 			<span class="font-semibold">Members get:</span>
 			{gets}
 		</span>
+		{#if canRun !== false}
+			{#if setting?.access === 'runnables'}
+				<Alert type="info" size="xs" title="This option is legacy, use an MCP server instead">
+					Add these scripts and flows to an {@render mcpServerLink()}, share it with the members,
+					then set this role to "{MCP_ROLE_LIMIT_LABELS.off}".
+				</Alert>
+			{:else}
+				<span class="text-2xs text-secondary">
+					To offer members specific scripts and flows as tools, share an {@render mcpServerLink()}
+					with them.
+				</span>
+			{/if}
+		{/if}
 		{#if setting?.access === 'runnables'}
 			{#if frozen || disabled}
 				<span class="text-2xs text-secondary font-mono break-all">
