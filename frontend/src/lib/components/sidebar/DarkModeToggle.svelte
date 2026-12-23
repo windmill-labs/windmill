@@ -5,11 +5,14 @@
 	import DarkModeObserver from '../DarkModeObserver.svelte'
 
 	interface Props {
-		darkMode?: boolean;
-		forcedDarkMode?: boolean;
+		darkMode?: boolean
+		forcedDarkMode?: boolean
 	}
 
-	let { darkMode = $bindable(document.documentElement.classList.contains('dark')), forcedDarkMode = true }: Props = $props();
+	let {
+		darkMode = $bindable(document.documentElement.classList.contains('dark')),
+		forcedDarkMode = true
+	}: Props = $props()
 
 	export function toggle() {
 		if (!document.documentElement.classList.contains('dark')) {
@@ -28,6 +31,8 @@
 		forcedDarkMode ? 'text-white hover:bg-gray-600' : 'text-secondary hover:bg-surface-hover'
 	)}
 	onclick={toggle}
+	aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+	title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
 >
 	{#if darkMode}
 		<Sun class="w-4 h-4" />

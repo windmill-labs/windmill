@@ -487,6 +487,7 @@
 		<Dropdown
 			items={computeDropdowns(dropdownItems)}
 			class="h-auto w-fit"
+			triggerLabel="More actions"
 			hidePopup={hideDropdown}
 			usePointerDownOutside
 			on:open={() => dispatch('dropdownOpen', true)}
