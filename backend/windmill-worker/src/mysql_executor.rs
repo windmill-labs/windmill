@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::anyhow;
 use base64::Engine;
+use chrono::{Datelike, Timelike};
 use futures::{future::BoxFuture, FutureExt, StreamExt};
 use itertools::Itertools;
 use mysql_async::{
@@ -27,7 +28,7 @@ use windmill_queue::MiniPulledJob;
 
 use crate::{
     common::{
-        build_args_values, get_reserved_variables, s3_mode_args_to_worker_data,
+        build_args_values, get_reserved_variables, parse_datetime_arg, s3_mode_args_to_worker_data,
         s3_stream_and_upload_with_logs, OccupancyMetrics, S3ModeWorkerData,
     },
     handle_child::run_future_with_polling_update_job_poller,
@@ -449,6 +450,20 @@ fn string_date_to_mysql_date(s: &str) -> mysql_async::Value {
         );
     }
 
+    // Must stay after the formats above: scripts depend on how those bind, including `.500Z` as
+    // 500 microseconds and an offset after a space-separated datetime being ignored.
+    if let Some(d) = parse_datetime_arg(s) {
+        return mysql_async::Value::Date(
+            d.year() as u16,
+            d.month() as u8,
+            d.day() as u8,
+            d.hour() as u8,
+            d.minute() as u8,
+            d.second() as u8,
+            d.nanosecond() / 1000,
+        );
+    }
+
     // Fallback for invalid format
     mysql_async::Value::Date(0, 0, 0, 0, 0, 0, 0)
 }
@@ -514,4 +529,36 @@ fn convert_mysql_value_to_json(v: mysql_async::Value, c: ColumnType) -> serde_js
             _ => json!(format!("Unsupported type {:?}", c)),
         },
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mysql_async::Value::Date;
+
+    #[test]
+    fn new_datetime_formats_do_not_change_existing_ones() {
+        for (s, expected) in [
+            // Existing bindings
+            (
+                "2026-12-22T10:00:07.789Z",
+                Date(2026, 12, 22, 10, 0, 7, 789),
+            ),
+            ("2026-12-22 10:00:07+05:30", Date(2026, 12, 22, 10, 0, 7, 0)),
+            ("2026-12-22 10:00:07.5", Date(2026, 12, 22, 10, 0, 7, 0)),
+            ("2025-00-00 10:08:00", Date(2025, 0, 0, 10, 8, 0, 0)),
+            ("2025-00-00", Date(2025, 0, 0, 0, 0, 0, 0)),
+            ("tomorrow", Date(0, 0, 0, 0, 0, 0, 0)),
+            // Used to bind as the zero date
+            ("2026-12-22T10:00:07", Date(2026, 12, 22, 10, 0, 7, 0)),
+            (
+                "2026-12-22T10:00:07.5",
+                Date(2026, 12, 22, 10, 0, 7, 500_000),
+            ),
+            ("2026-12-22T10:00:07Z", Date(2026, 12, 22, 10, 0, 7, 0)),
+            ("2026-12-22T10:00:07+05:30", Date(2026, 12, 22, 4, 30, 7, 0)),
+        ] {
+            assert_eq!(string_date_to_mysql_date(s), expected, "{s}");
+        }
+    }
 }

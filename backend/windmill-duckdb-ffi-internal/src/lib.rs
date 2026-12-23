@@ -1518,18 +1518,39 @@ fn json_value_to_duckdb_value(
     Ok(duckdb_value)
 }
 
+/// Same rules as `parse_datetime_arg` in windmill-worker, which this crate cannot depend on.
+fn parse_datetime_arg(s: &str) -> Option<chrono::NaiveDateTime> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+
+    let s = s.trim();
+    let iso = s.replacen(' ', "T", 1);
+    iso.parse::<DateTime<Utc>>()
+        .map(|d| d.naive_utc())
+        .or_else(|_| DateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M%#z").map(|d| d.naive_utc()))
+        .or_else(|_| NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|_| NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M"))
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
+        .ok()
+}
+
 fn string_to_duckdb_timestamp(s: &str) -> Result<duckdb::types::Value, String> {
-    let ts =
-        chrono::DateTime::parse_from_rfc3339(s).map_err(|e: chrono::ParseError| e.to_string())?;
+    let millis = chrono::DateTime::parse_from_rfc3339(s)
+        .map(|d| d.timestamp_millis())
+        .or_else(|e| {
+            parse_datetime_arg(s)
+                .map(|d| d.and_utc().timestamp_millis())
+                .ok_or(e.to_string())
+        })?;
     Ok(duckdb::types::Value::Timestamp(
         TimeUnit::Millisecond,
-        ts.timestamp_millis(),
+        millis,
     ))
 }
 
 /// `Date32` counts days from the Unix epoch.
 fn string_to_duckdb_date(s: &str) -> Result<duckdb::types::Value, String> {
     let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.date()).ok_or(e))
         .map_err(|e| format!("Invalid date format: {}", e))?;
     let days = date
         .signed_duration_since(chrono::DateTime::UNIX_EPOCH.date_naive())
@@ -1541,6 +1562,7 @@ fn string_to_duckdb_date(s: &str) -> Result<duckdb::types::Value, String> {
 
 fn string_to_duckdb_time(s: &str) -> Result<duckdb::types::Value, String> {
     let time = chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f")
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.time()).ok_or(e))
         .map_err(|e| format!("Invalid time format: {}", e))?;
     let micros = time
         .signed_duration_since(chrono::NaiveTime::MIN)
@@ -1569,5 +1591,30 @@ mod date_time_arg_tests {
         assert_eq!(bound_as_text("12:34:56", "time"), "12:34:56");
         assert_eq!(bound_as_text("23:59:59.25", "time"), "23:59:59.25");
         assert!(json_value_to_duckdb_value(&serde_json::json!("noon"), "time").is_err());
+    }
+
+    #[test]
+    fn datetime_args_bind_with_or_without_a_timezone() {
+        for (value, arg_type, expected) in [
+            (
+                "2026-12-22T10:00:07.000Z",
+                "timestamp",
+                "2026-12-22 10:00:07",
+            ),
+            (
+                "2026-12-22T10:00:07+05:30",
+                "timestamp",
+                "2026-12-22 04:30:07",
+            ),
+            ("2026-12-22T10:00:07", "timestamp", "2026-12-22 10:00:07"),
+            ("2026-12-22T10:00", "timestamp", "2026-12-22 10:00:00"),
+            ("2026-12-22", "timestamp", "2026-12-22 00:00:00"),
+            // What the datetime picker submits for date and time args
+            ("2026-12-22T10:00:07.000Z", "date", "2026-12-22"),
+            ("2026-12-22T10:00:07", "time", "10:00:07"),
+        ] {
+            assert_eq!(bound_as_text(value, arg_type), expected, "{value}");
+        }
+        assert!(json_value_to_duckdb_value(&serde_json::json!("noon"), "timestamp").is_err());
     }
 }
