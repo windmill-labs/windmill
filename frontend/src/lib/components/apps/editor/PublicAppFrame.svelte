@@ -148,6 +148,7 @@
 
 	const EMBED_PARAM = 'wm_embed'
 	const ORIGIN_PARAM = 'wm_embedder_origin'
+	const MOVED_PARAM = 'wm_moved'
 
 	const framed = BROWSER && window.parent !== window
 	// The viewer is only ever the embedder's sandboxed iframe; anywhere else the page
@@ -162,6 +163,15 @@
 	// the page carries `wm_embed` but isn't actually framed by a Windmill embedder.
 	let viewerOrphaned = $state(false)
 	const expectedEmbedderOrigin = BROWSER ? page.url.searchParams.get(ORIGIN_PARAM) : null
+
+	/** The URL an embed redirected from the app's old address should use instead. */
+	const movedEmbedUrl = (() => {
+		if (!BROWSER || !framed || page.url.searchParams.get(MOVED_PARAM) !== '1') return undefined
+		const url = new URL(page.url)
+		url.searchParams.delete(MOVED_PARAM)
+		return url.toString()
+	})()
+	let movedEmbedDismissed = $state(false)
 
 	// Components that embed the token in a URL (images, PDFs, downloads, SSE) read
 	// it from the `AuthToken` context. In viewer mode that must be the embed token;
@@ -478,10 +488,10 @@
 				// app's own state come along. A visit gets no link, so that nothing on the main host
 				// leads to author-written content.
 				if (framed) {
-					const { protocol, port, pathname, search, hash } = window.location
-					window.location.replace(
-						`${protocol}//${resp.moved_to}${port ? ':' + port : ''}${pathname}${search}${hash}`
-					)
+					const url = new URL(window.location.href)
+					url.hostname = resp.moved_to
+					url.searchParams.set(MOVED_PARAM, '1')
+					window.location.replace(url)
 				} else status = 'moved'
 				return
 			}
@@ -887,6 +897,23 @@
 	{#if autoIsolated && !framed}
 		{#await import('./AutoIsolatedAction.svelte') then { default: AutoIsolatedAction }}
 			<AutoIsolatedAction deployedBy={autoIsolated.deployed_by} onOpen={openWithAccess} />
+		{/await}
+	{/if}
+	{#if movedEmbedUrl && !movedEmbedDismissed}
+		{#await loadFrameUi() then { Alert }}
+			<div
+				class="fixed bottom-3 left-3 right-3 z-50 max-w-xl mx-auto shadow-md rounded-md bg-surface"
+			>
+				<Alert
+					type="warning"
+					title="This embed uses an old address"
+					actions={[{ label: 'Dismiss', onClick: () => (movedEmbedDismissed = true) }]}
+				>
+					It stops working in January 2027. If you manage this page, change the embed's address to <code
+						class="break-all select-all">{movedEmbedUrl}</code
+					>
+				</Alert>
+			</div>
 		{/await}
 	{/if}
 {:else}
