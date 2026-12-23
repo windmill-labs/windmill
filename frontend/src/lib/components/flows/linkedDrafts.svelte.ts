@@ -147,7 +147,7 @@ export async function loadLinkedScriptDrafts(
 					// It would move the script out from under the flow's step.
 					refusal:
 						to && to !== path
-							? `This draft renames the script to ${to}. Deploy it from the script editor instead.`
+							? `This draft renames the script to ${to}. Deploying it from here would leave the flow on a path that no longer exists. Deploy it from the script editor, then point the flow to the new path.`
 							: undefined
 				}
 			})

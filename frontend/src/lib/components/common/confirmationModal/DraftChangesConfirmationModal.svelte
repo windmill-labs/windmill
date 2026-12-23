@@ -1,6 +1,6 @@
 <script lang="ts">
 	import ConfirmationModal from './ConfirmationModal.svelte'
-	import { createEventDispatcher, untrack } from 'svelte'
+	import { createEventDispatcher, untrack, type Snippet } from 'svelte'
 	import type { Trigger } from '$lib/components/triggers/utils'
 	import DataTable from '$lib/components/table/DataTable.svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -151,6 +151,24 @@
 	})
 </script>
 
+{#snippet hint(trigger: Snippet, text: Snippet)}
+	<!-- Above this dialog, which is over a popover's own layer. -->
+	<Popover openOnHover debounceDelay={50} contentClasses="z-[10000]" {trigger}>
+		{#snippet content()}
+			<div class="text-xs p-3 max-w-xs text-left text-primary">{@render text()}</div>
+		{/snippet}
+	</Popover>
+{/snippet}
+
+{#snippet outdatedIcon()}
+	<AlertTriangle size={14} class="text-orange-500" />
+{/snippet}
+
+{#snippet outdatedText()}
+	Started from an older deployed version. A newer version was deployed after this draft began.
+	Review the latest deploy before deploying.
+{/snippet}
+
 {#snippet linkedDrafts<T extends LinkedDraft>({
 	kind,
 	intro,
@@ -213,31 +231,17 @@
 												     trigger table's deletion styling would say the wrong thing. -->
 											<span
 												class={twMerge(
-													'truncate text-2xs font-mono',
+													'break-all text-2xs font-mono',
 													selected ? 'text-emphasis' : 'text-hint'
 												)}
-												title={draft.path}
 											>
 												{draft.path}
 											</span>
 											{#if draft.noDeployed}
-												<Badge small color="indigo" title="Never deployed and is only a draft"
-													>Draft only</Badge
-												>
+												<Badge small color="indigo">Draft only</Badge>
 											{/if}
 											{#if draft.stale}
-												<!-- Above this dialog, which is over a popover's own layer. -->
-												<Popover openOnHover debounceDelay={50} contentClasses="z-[10000]">
-													{#snippet trigger()}
-														<AlertTriangle size={14} class="text-orange-500" />
-													{/snippet}
-													{#snippet content()}
-														<div class="text-xs p-3 max-w-xs text-primary">
-															Started from an older deployed version. A newer version was deployed
-															after this draft began. Review the latest deploy before deploying.
-														</div>
-													{/snippet}
-												</Popover>
+												{@render hint(outdatedIcon, outdatedText)}
 											{/if}
 										</div>
 										{#if draft.noDeployed && usedBy?.(draft).length}
@@ -289,13 +293,15 @@
 										</ToggleButtonGroup>
 									</div>
 								{:else if allowed.state === 'read-only'}
-									<Badge color="red" title="You do not have write access to this {kind}">
-										Read-only
-									</Badge>
+									{#snippet readOnly()}<Badge color="red">Read-only</Badge>{/snippet}
+									{#snippet readOnlyText()}You do not have write access to this {kind}.{/snippet}
+									{@render hint(readOnly, readOnlyText)}
 								{:else}
-									<Badge color="red" title={allowed.reason}>
-										{kind === 'script' ? 'Renamed' : 'Invalid config'}
-									</Badge>
+									{#snippet refused()}
+										<Badge color="red">{kind === 'script' ? 'Renamed' : 'Invalid config'}</Badge>
+									{/snippet}
+									{#snippet refusedText()}{allowed.reason}{/snippet}
+									{@render hint(refused, refusedText)}
 								{/if}
 							</td>
 						</tr>
