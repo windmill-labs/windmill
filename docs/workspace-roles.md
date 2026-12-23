@@ -148,8 +148,9 @@ workspace-only roles too. A lapsed license freezes it where it freezes capabilit
 instance's role definitions and on workspace-only roles, while a workspace's override of an
 instance role stays editable. The setting is one of `follow_role`, `read_run`, `read_only`, `runnables` (listed
 scripts and flows as tools, nothing else) or `off`.
-`runnables` is refused on an instance role, since the paths are a workspace's. The setting
-is a maximum for every MCP connection of the role's members, whatever the token and whenever it was
+`runnables` is refused on an instance role, since the paths are a workspace's. The role editor lists it
+only where it is stored: a defined MCP server shared with the members, over `off`, gives the same. The setting
+is a maximum for every MCP connection of the role's members but those to a defined MCP server, whatever the token and whenever it was
 made, and never widens one; the in-app chat does not read it. Layers fall through as capabilities
 do, so `follow_role` is stored by a workspace lifting the instance's limit. It is not a capability:
 it must not restrict a role, cost a seat or reach an authoring gate.
@@ -165,6 +166,8 @@ it must not restrict a role, cost a seat or reach an authoring gate.
 - The connect page and the MCP tab of the home page read `workspace_access`, the same computation
   as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
+- A defined MCP server (`/api/mcp/w/{workspace}/mcp/{path}`) is outside the setting, `off` included:
+  its sharing decides who may use it, and `check_role_can_run` still refuses a role that cannot run.
 - `runnables` may carry `instructions`, which the tools server appends to its own on `initialize`
   and `discover` for a connection bound to that workspace, whichever MCP URL it uses: only a
   connection spanning several workspaces gets none. Capped at 2000

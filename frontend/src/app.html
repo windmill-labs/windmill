@@ -170,8 +170,9 @@
 			// The sandboxed viewer of a low-code app (PublicAppFrame.svelte) sends no cookie, so a
 			// cookie-checking reverse proxy can refuse its API calls, its modules, or both. What a
 			// direct request cannot get then goes through the embedding page (embedRelay.ts).
-			// The choice is made once for the API, from a probe, and not by retrying a failed
-			// call: a run could have been started twice.
+			// Each choice is made once, from a probe, and not by retrying what failed: a run could
+			// have been started twice. The probes skip the HTTP cache: Safari shares the embedding
+			// page's with this frame, and what is cached says nothing of what is not.
 			;(function () {
 				if (self.origin !== 'null' || window.parent === window) return
 				var params = new URLSearchParams(location.search)
@@ -193,7 +194,7 @@
 						}))
 				}
 				var directFetch = window.fetch
-				var apiFetch = directFetch('/api/ee_license')
+				var apiFetch = directFetch('/api/ee_license', { cache: 'no-store' })
 					.then(function (r) {
 						return r.ok && /^text\/plain/.test(r.headers.get('content-type') || '')
 					})
@@ -209,24 +210,43 @@
 					})
 				window.fetch = function (input, init) {
 					var url = new URL(input instanceof Request ? input.url : input, location.href)
+					// SvelteKit asks whether a new version is out when a page fails to load, to
+					// reload it. Reloaded from here, the frame would lose the proxy's cookie.
+					if (url.origin === location.origin && url.pathname === '/_app/version.json')
+						return Promise.resolve(Response.error())
 					if (url.origin !== location.origin || url.pathname.indexOf('/api/') !== 0)
 						return directFetch.call(window, input, init)
 					return apiFetch.then(function (f) {
 						return f.call(window, input, init)
 					})
 				}
+				// SvelteKit's start script is held in a <template>, opened just before it below.
+				window.__wmHoldStart = true
 				addEventListener('DOMContentLoaded', function () {
-					// The modules SvelteKit's own script imports: the same promise of the same module.
-					var entries = document.querySelectorAll('link[rel="modulepreload"][href*="/entry/"]')
-					Promise.all(
-						Array.prototype.map.call(entries, function (link) {
-							return import(link.href)
+					var held = document.getElementById('wm-held-start')
+					var start = document.createElement('script')
+					start.text = held.content.querySelector('script').text
+					// The dev server has no such link, and no proxy in front.
+					var entry = document.querySelector('link[rel="modulepreload"][href*="/entry/"]')
+					var direct =
+						!entry ||
+						directFetch(entry.href, { cache: 'no-store' })
+							.then(function (r) {
+								return r.ok && /javascript/.test(r.headers.get('content-type') || '')
+							})
+							.catch(function () {
+								return false
+							})
+					Promise.resolve(direct)
+						.then(function (direct) {
+							if (!direct)
+								return getRelay().then(function (r) {
+									r.boot(start)
+								})
 						})
-					).catch(function () {
-						getRelay().then(function (r) {
-							r.boot()
+						.then(function () {
+							held.replaceWith(start)
 						})
-					})
 				})
 			})()
 		</script>
@@ -491,6 +511,9 @@
 						document.documentElement.removeAttribute('data-wm-home-snapshot')
 					}
 				})()
+			</script>
+			<script>
+				if (window.__wmHoldStart) document.write('<template id="wm-held-start">')
 			</script>
 			%sveltekit.body%
 		</div>

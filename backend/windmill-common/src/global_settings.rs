@@ -386,7 +386,7 @@ pub struct InstanceUi {
     pub accent_color: Option<serde_json::Value>,
     pub api_base_url: Option<serde_json::Value>,
     pub api_base_url_applies_to: Option<serde_json::Value>,
-    /// Where share links of anonymous apps point (`anonymous_app_domain`).
+    /// Where links to anonymous apps and open HTTP routes point (`anonymous_app_domain`).
     pub public_app_domain: Option<String>,
 }
 

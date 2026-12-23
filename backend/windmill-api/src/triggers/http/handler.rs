@@ -255,7 +255,13 @@ fn static_website_access_location(
             _ => s,
         })
         .filter(|s| !s.is_empty())
-        .map(|s| format!("{}{}", encode_path_segments(s), if trailing { "/" } else { "" }))
+        .map(|s| {
+            format!(
+                "{}{}",
+                encode_path_segments(s),
+                if trailing { "/" } else { "" }
+            )
+        })
         .unwrap_or_default();
     let location = match subpath {
         // `.../site` resolves relative URLs from the parent directory.
@@ -699,6 +705,57 @@ async fn get_http_route_trigger(
     ))
 }
 
+/// On the cloud, refuses a route with an authentication on the public app domain, where only what
+/// anyone can reach belongs. `Ok(true)` for an open route called on the main host, whose response
+/// must go through [`refuse_page_on_main_host`].
+fn check_route_host(trigger: &TriggerRoute) -> Result<bool> {
+    if windmill_common::apps::anonymous_app_domain().is_none() {
+        return Ok(false);
+    }
+    let on_public_domain = crate::public_app_layer::on_public_app_domain();
+    let open = trigger.authentication_method.is_open();
+    if on_public_domain && !open {
+        return Err(Error::NotFound(
+            "This HTTP route is not served from this domain. Its URL is in the route's settings \
+             in Windmill."
+                .to_string(),
+        ));
+    }
+    Ok(open && !on_public_domain)
+}
+
+/// Off until open routes have had time to move to the public app domain: meanwhile, each page
+/// served on the main host is only logged, so that their owners can be found.
+const REFUSE_PAGES_ON_MAIN_HOST: bool = false;
+
+/// Keeps pages anyone can publish off the main host. Only the response says what a route serves,
+/// so the job has run by the time it is refused.
+fn refuse_page_on_main_host(workspace_id: &str, route: &str, response: Response) -> Response {
+    if !crate::jobs::serves_more_than_data(&response) {
+        return response;
+    }
+    if !REFUSE_PAGES_ON_MAIN_HOST {
+        tracing::warn!(
+            workspace_id,
+            route,
+            "an open HTTP route served a page, redirect or download on the main host"
+        );
+        return response;
+    }
+    tracing::warn!(
+        workspace_id,
+        route,
+        "refused a page, redirect or download of an open HTTP route on the main host"
+    );
+    // Plain text naming only the domain, never a link: the main host must not lead to it.
+    Error::BadRequest(format!(
+        "The route ran, but its response was refused: without authentication, web pages, \
+         redirects, downloads and XML are served only from {}. Open the same path there.",
+        windmill_common::apps::anonymous_app_domain().unwrap_or("the public app domain")
+    ))
+    .into_response()
+}
+
 async fn route_job(
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
@@ -729,6 +786,8 @@ async fn route_job(
     // Publish before anything else can fail: the CORS middleware stamps this
     // response either way, and it must reflect the trigger actually served.
     cors_policy.publish(&trigger, routable_method(&args.0.metadata.method), &headers);
+
+    let open_on_main_host = check_route_host(&trigger).map_err(|e| e.into_response())?;
 
     if let StaticWebsiteAccess::Session { subpath } = &static_website_access {
         let navigation = headers
@@ -1010,7 +1069,12 @@ async fn route_job(
         };
         match build_static_response_f.await {
             Ok((status, headers, body_stream)) => {
-                return Ok((status, headers, body_stream).into_response())
+                let response = (status, headers, body_stream).into_response();
+                return Ok(if open_on_main_host {
+                    refuse_page_on_main_host(&trigger.workspace_id, &trigger.path, response)
+                } else {
+                    response
+                });
             }
             Err(e) => return Err(e.into_response()),
         }
@@ -1175,6 +1239,13 @@ async fn route_job(
             trigger_info,
         )
         .await
+        .map(|response| {
+            if open_on_main_host {
+                refuse_page_on_main_host(&trigger.workspace_id, &trigger.path, response)
+            } else {
+                response
+            }
+        })
         .map_err(|e| e.into_response()),
     }
 }
@@ -1188,7 +1259,10 @@ mod tests {
     fn access_redirect_keeps_the_requested_file() {
         assert_eq!(location("ws/site", None, "T", None), "./site/~T/");
         // Decoded segments are written back escaped, so the target stays under the route.
-        assert_eq!(location("ws/site/\\\\evil.test", None, "T", None), "./%5C%5Cevil.test/~T/");
+        assert_eq!(
+            location("ws/site/\\\\evil.test", None, "T", None),
+            "./%5C%5Cevil.test/~T/"
+        );
         assert_eq!(
             location("ws/site/a", Some("\\\\evil.test/x?y#z"), "T", None),
             "../~T/%5C%5Cevil.test/x%3Fy%23z"
@@ -1200,22 +1274,35 @@ mod tests {
             "../~T/a/b.html?x=1"
         );
         assert_eq!(location("ws/site/a/", Some("a"), "T", None), "../~T/a/");
-        assert!(super::path_segments_survive_decoding("/api/r/ws/site/a/b%20c.html"));
-        for encoded in ["/api/r/ws/site/a%2Fb", "/api/r/ws/site/%5Cx", "/api/r/ws/site/%2E%2E/x"] {
+        assert!(super::path_segments_survive_decoding(
+            "/api/r/ws/site/a/b%20c.html"
+        ));
+        for encoded in [
+            "/api/r/ws/site/a%2Fb",
+            "/api/r/ws/site/%5Cx",
+            "/api/r/ws/site/%2E%2E/x",
+        ] {
             assert!(!super::path_segments_survive_decoding(encoded), "{encoded}");
         }
         // Resolved by a browser against the URL it sent, the redirect stays under the route.
         for (sent, raw, subpath) in [
             ("site", "ws/site", None),
             ("site/", "ws/site/", None),
-            ("site/a/b%20c.html", "ws/site/a/b c.html", Some("a/b c.html")),
+            (
+                "site/a/b%20c.html",
+                "ws/site/a/b c.html",
+                Some("a/b c.html"),
+            ),
             ("site/%3F/x", "ws/site/?/x", Some("?/x")),
             ("site/~old/a/", "ws/site/~old/a/", Some("~old/a")),
         ] {
             let base = url::Url::parse(&format!("https://h/api/r/ws/{sent}")).unwrap();
             assert!(super::path_segments_survive_decoding(base.path()));
             let target = base.join(&location(raw, subpath, "T", None)).unwrap();
-            assert!(target.path().starts_with("/api/r/ws/site/~T/"), "{sent} -> {target}");
+            assert!(
+                target.path().starts_with("/api/r/ws/site/~T/"),
+                "{sent} -> {target}"
+            );
         }
         // A stale token is replaced, not nested.
         assert_eq!(location("ws/site/~old", Some("~old"), "T", None), "~T/");

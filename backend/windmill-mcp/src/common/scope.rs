@@ -36,6 +36,7 @@ pub struct McpScopeConfig {
 }
 
 /// The most a member's workspace role lets an MCP connection do, whatever its token grants.
+/// Not applied to a defined MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpLimit {
     ReadAndRun,
