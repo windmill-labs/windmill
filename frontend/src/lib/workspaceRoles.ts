@@ -262,8 +262,8 @@ export const MCP_ROLE_LIMIT_LABELS: Record<
 > = {
 	read_run: 'Read and run',
 	read_only: 'Read only',
-	runnables: 'Specific scripts and flows as tools',
-	off: 'No MCP access'
+	runnables: 'Specific scripts and flows as tools (legacy)',
+	off: 'No Windmill MCP'
 }
 
 export function authorLevelLabel(level: AuthorLevel): string {
