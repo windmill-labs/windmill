@@ -6,6 +6,7 @@
 	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
 	import { useFolderDefaultPermissionedAs } from '$lib/components/useFolderDefaultPermissionedAs.svelte'
 	import {
+		type FlowValue,
 		FlowService,
 		type Flow,
 		type PathScript,
@@ -113,6 +114,7 @@
 		draftedScriptPaths,
 		linkedDraftCandidates,
 		loadLinkedScriptDrafts,
+		repointScript,
 		setLinkedDraftsContext,
 		type LinkedScriptDraft
 	} from './flows/linkedDrafts.svelte'
@@ -332,12 +334,13 @@
 		})
 	}
 
-	/** Deploy each selected script's draft, as `deployAgentDrafts` does an agent's. */
-	async function deployScriptDrafts(scripts: LinkedScriptDraft[]) {
+	/** Deploy each selected script's draft, as `deployAgentDrafts` does an agent's. The steps of a
+	 *  renamed one follow it, in the editor and in the value being deployed. */
+	async function deployScriptDrafts(scripts: LinkedScriptDraft[], deploying: FlowValue) {
 		const ws = opWorkspace
 		if (!ws || scripts.length === 0) return
 		try {
-			for (const { path } of scripts) {
+			for (const { path, renamedTo } of scripts) {
 				const deployed = await deployDraft('script', path, ws)
 				if (!deployed.success) {
 					throw new Error(`Could not deploy script ${path}: ${deployed.error}`)
@@ -348,6 +351,10 @@
 					)
 				}
 				UserDraft.forgetLocal('script', path, { workspace: ws })
+				if (renamedTo) {
+					repointScript(flowStore.val.value, path, renamedTo)
+					repointScript(deploying, path, renamedTo)
+				}
 			}
 		} finally {
 			// Also after a failure: the scripts before it are deployed.
@@ -682,7 +689,12 @@
 						await loadLinkedAgentDrafts(linkedAgentPaths(flowStore.val.value), opWorkspace)
 					).values()
 				]
-				draftScripts = await loadLinkedScriptDrafts(flowStore.val.value, draftAgents, opWorkspace)
+				draftScripts = await loadLinkedScriptDrafts(
+					flowStore.val.value,
+					draftAgents,
+					opWorkspace,
+					initialPath
+				)
 			} catch (err: any) {
 				// This runs before the try below, and `deployFlow` does not await the save, so a
 				// rejection here would be unhandled: the button would do nothing at all,
@@ -761,7 +773,7 @@
 			// resource of its own, so the flow should land on top of the agent set it was tested
 			// against rather than the other way round.
 			// Scripts first, since an agent's tools can run them.
-			await deployScriptDrafts(toDeploy?.scripts ?? [])
+			await deployScriptDrafts(toDeploy?.scripts ?? [], flow.value)
 			await deployAgentDrafts(toDeploy?.agents ?? [])
 
 			// `newFlow` comes from the embedder, and updating a path that has no
@@ -1216,7 +1228,8 @@
 			// The editor panel computes the warnings only while it is open.
 			if (loads.length) {
 				void Promise.all(loads).then(() => {
-					if (!destroyed) computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
+					if (!destroyed)
+						computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
 				})
 			}
 		})

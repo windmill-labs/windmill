@@ -6,7 +6,7 @@
 	import { twMerge } from 'tailwind-merge'
 	import TriggerLabel from '$lib/components/triggers/TriggerLabel.svelte'
 	import { triggerIconMap } from '$lib/components/triggers/utils'
-	import { AlertTriangle, Bot, Code2, Star } from 'lucide-svelte'
+	import { AlertTriangle, Bot, Code2, Info, Star } from 'lucide-svelte'
 	import ToggleButtonGroup from '../toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../toggleButton-v2/ToggleButton.svelte'
 	import Badge from '../badge/Badge.svelte'
@@ -38,7 +38,13 @@
 		isFlow?: boolean
 	}
 
-	type LinkedDraft = { path: string; noDeployed: boolean; stale?: boolean }
+	type LinkedDraft = {
+		path: string
+		noDeployed: boolean
+		stale?: boolean
+		renamedTo?: string
+		usedElsewhere?: string[]
+	}
 	type Permission = { state: 'deploy' | 'read-only' | 'invalid-config'; reason?: string }
 
 	let {
@@ -132,7 +138,10 @@
 		if (!open) return
 		selectedTriggers = [...draftTriggers].filter((t) => checkSavePermissions(t) === 'deploy')
 		selectedAgents = draftAgents.filter((a) => agentPermission(a).state === 'deploy')
-		selectedScripts = draftScripts.filter((s) => scriptPermission(s).state === 'deploy')
+		// A rename that breaks something else is not a default.
+		selectedScripts = draftScripts.filter(
+			(s) => scriptPermission(s).state === 'deploy' && s.usedElsewhere.length === 0
+		)
 	})
 
 	const runnable = $derived(isFlow ? 'flow' : 'script')
@@ -246,8 +255,38 @@
 										</div>
 										{#if draft.noDeployed && usedBy?.(draft).length}
 											<span class="text-2xs text-hint truncate">
-												Tool of {usedBy(draft).join(', ')}
+												Tool of <span class="font-mono">{usedBy(draft).join(', ')}</span>
 											</span>
+										{/if}
+										{#if draft.renamedTo && allowed.state === 'deploy'}
+											<div class="flex items-center gap-2 text-2xs text-hint">
+												<span class="break-all">
+													Renamed to <span class="font-mono">{draft.renamedTo}</span>
+												</span>
+												{#snippet renameIcon()}
+													{#if draft.usedElsewhere?.length}
+														<AlertTriangle size={14} class="text-orange-500" />
+													{:else}
+														<Info size={12} />
+													{/if}
+												{/snippet}
+												{#snippet renameText()}
+													Deploying moves the script to its new path and updates the steps of this
+													flow.
+													{#if draft.usedElsewhere?.length}
+														These also use it and will break until you update them:
+														<ul class="mt-2 text-2xs break-all">
+															{#each draft.usedElsewhere.slice(0, 5) as user (user)}
+																<li class="font-mono">{user}</li>
+															{/each}
+															{#if draft.usedElsewhere.length > 5}
+																<li>and {draft.usedElsewhere.length - 5} more</li>
+															{/if}
+														</ul>
+													{/if}
+												{/snippet}
+												{@render hint(renameIcon, renameText)}
+											</div>
 										{/if}
 										{#if draft.noDeployed && !selected && isUsed(draft)}
 											<span class="text-2xs text-red-500 whitespace-normal">

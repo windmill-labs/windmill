@@ -4,7 +4,8 @@ import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 import {
 	draftableScriptPath,
 	linkedDraftCandidates,
-	loadLinkedScriptDrafts
+	loadLinkedScriptDrafts,
+	repointScript
 } from './linkedDrafts.svelte'
 
 const step = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
@@ -96,6 +97,29 @@ describe('loadLinkedScriptDrafts', () => {
 			['u/a/step', []],
 			['u/a/tool', ['u/a/agent']],
 			['u/a/both', []]
+		])
+	})
+})
+
+describe('repointScript', () => {
+	it('moves the steps and inline tools that run the latest version, and no pinned one', () => {
+		const script = (extra = {}) => step({ type: 'script', path: 'u/a/old', ...extra })
+		const value = {
+			modules: [
+				step({ type: 'forloopflow', modules: [script()] }),
+				step({ type: 'aiagent', tools: [script({ tool_type: 'flowmodule' })] }),
+				script({ hash: 'h' })
+			],
+			failure_module: script(),
+			preprocessor_module: script()
+		}
+		repointScript(value, 'u/a/old', 'u/a/new')
+		expect(JSON.stringify(value).match(/u\/a\/\w+/g)).toEqual([
+			'u/a/new',
+			'u/a/new',
+			'u/a/old',
+			'u/a/new',
+			'u/a/new'
 		])
 	})
 })
