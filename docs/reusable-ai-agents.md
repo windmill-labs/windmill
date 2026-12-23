@@ -324,7 +324,7 @@ A flow does not wait for that deploy to see the draft:
   viewer) stay on the deployed agent: they resolve tools through `publishLinkedAgentTools` without
   the draft flag.
 - Deploying the flow lists every linked agent that has a draft in the confirmation dialog, beside
-  the draft triggers. Deploying one writes the resource and drops the draft; leaving one out keeps
+  the draft triggers and the drafts of the workspace scripts the flow runs, which deploy first. Deploying one writes the resource and drops the draft; leaving one out keeps
   its draft untouched, and the flow runs the agent as currently deployed. That is the one place
   the two kinds differ: an undeployed draft trigger is deleted, because it belongs to the flow,
   while an agent draft belongs to a resource other flows also use.

@@ -1,19 +1,25 @@
 <script lang="ts">
 	import ConfirmationModal from './ConfirmationModal.svelte'
-	import { createEventDispatcher, untrack } from 'svelte'
+	import { createEventDispatcher, untrack, type Snippet } from 'svelte'
 	import type { Trigger } from '$lib/components/triggers/utils'
 	import DataTable from '$lib/components/table/DataTable.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import TriggerLabel from '$lib/components/triggers/TriggerLabel.svelte'
 	import { triggerIconMap } from '$lib/components/triggers/utils'
-	import { Bot, Star } from 'lucide-svelte'
+	import { AlertTriangle, Bot, Code2, ExternalLink, Star } from 'lucide-svelte'
 	import ToggleButtonGroup from '../toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../toggleButton-v2/ToggleButton.svelte'
 	import Badge from '../badge/Badge.svelte'
+	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import type { LinkedAgentDraft } from '$lib/components/flows/linkedAgentDrafts'
-	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
+	import type { LinkedScriptDraft } from '$lib/components/flows/linkedDrafts.svelte'
+	import {
+		useOperatingUser,
+		useOperatingWorkspaceHref
+	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingUser = useOperatingUser()
+	const operatingHref = useOperatingWorkspaceHref()
 	const actingUser = $derived(operatingUser.current)
 
 	interface Props {
@@ -29,8 +35,32 @@
 		 *  by the caller: this is a generic dialog the script editor mounts too, and agent validation
 		 *  has no business in its bundle. */
 		agentRefusal?: Record<string, string | undefined>
+		/** Workspace scripts this flow runs that the user has a draft of. */
+		draftScripts?: LinkedScriptDraft[]
+		/** Whether this user may write each listed script, keyed by path. */
+		scriptCanWrite?: Record<string, boolean>
 		isFlow?: boolean
 	}
+
+	type LinkedDraft = {
+		path: string
+		noDeployed: boolean
+		stale?: boolean
+		renamedTo?: string
+	}
+	/** One line of the scripts and agents tables. */
+	type Row = {
+		kind: 'script' | 'agent'
+		draft: LinkedDraft
+		/** A tool of the agent above it. */
+		nested?: boolean
+		allowed: Permission
+		selected: boolean
+		/** Whether what gets deployed uses it. */
+		used: boolean
+		toggle: (deploy: boolean) => void
+	}
+	type Permission = { state: 'deploy' | 'read-only' | 'invalid-config'; reason?: string }
 
 	let {
 		open = $bindable(false),
@@ -38,15 +68,22 @@
 		draftAgents = [],
 		agentCanWrite = {},
 		agentRefusal = {},
+		draftScripts = [],
+		scriptCanWrite = {},
 		isFlow = false
 	}: Props = $props()
 
 	let selectedTriggers: Trigger[] = $state(untrack(() => draftTriggers))
 	let selectedAgents: LinkedAgentDraft[] = $state([])
+	let selectedScripts: LinkedScriptDraft[] = $state([])
 
 	const dispatch = createEventDispatcher<{
 		canceled: void
-		confirmed: { selectedTriggers: Trigger[]; selectedAgents: LinkedAgentDraft[] }
+		confirmed: {
+			selectedTriggers: Trigger[]
+			selectedAgents: LinkedAgentDraft[]
+			selectedScripts: LinkedScriptDraft[]
+		}
 	}>()
 
 	function toggleTrigger(trigger: Trigger, selected: 'discard' | 'deploy') {
@@ -71,12 +108,9 @@
 		}
 	}
 
-	function toggleAgent(agent: LinkedAgentDraft, selected: 'discard' | 'deploy') {
-		if (selected === 'discard') {
-			selectedAgents = selectedAgents.filter((a) => a.path !== agent.path)
-		} else if (!selectedAgents.some((a) => a.path === agent.path)) {
-			selectedAgents = [...selectedAgents, agent]
-		}
+	function toggled<T extends LinkedDraft>(selected: T[], draft: T, deploy: boolean): T[] {
+		const others = selected.filter((d) => d.path !== draft.path)
+		return deploy ? [...others, draft] : others
 	}
 
 	function checkSavePermissions(trigger: Trigger) {
@@ -92,21 +126,60 @@
 		return invalidConfig ? 'invalid-config' : adminOnly ? 'admin-only' : 'deploy'
 	}
 
-	function checkAgentPermissions(agent: LinkedAgentDraft): {
-		state: 'deploy' | 'read-only' | 'invalid-config'
-		reason?: string
-	} {
-		if (agentCanWrite[agent.path] === false) {
-			return { state: 'read-only' }
-		}
-		const refusal = agentRefusal[agent.path]
+	function permissionOf(canWrite: boolean | undefined, refusal: string | undefined): Permission {
+		if (canWrite === false) return { state: 'read-only' }
 		return refusal ? { state: 'invalid-config', reason: refusal } : { state: 'deploy' }
 	}
+
+	const agentPermission = (a: LinkedAgentDraft) =>
+		permissionOf(agentCanWrite[a.path], agentRefusal[a.path])
+	const scriptPermission = (s: LinkedScriptDraft) => permissionOf(scriptCanWrite[s.path], undefined)
+
+	/** Whether the flow, once deployed, runs this script: one that only an agent's draft brings in
+	 *  is left out with that draft. */
+	const scriptUsed = (s: LinkedScriptDraft) =>
+		s.viaAgents.length === 0 || selectedAgents.some((a) => s.viaAgents.includes(a.path))
+
+	// A script never deployed is not a choice of its own: what uses it cannot run without it.
+	const scriptsToDeploy = $derived(
+		draftScripts.filter((s) =>
+			s.noDeployed
+				? scriptPermission(s).state === 'deploy' && scriptUsed(s)
+				: selectedScripts.some((d) => d.path === s.path)
+		)
+	)
+
+	const scriptRow = (s: LinkedScriptDraft, nested = false): Row => ({
+		kind: 'script',
+		draft: s,
+		nested,
+		allowed: scriptPermission(s),
+		selected: scriptsToDeploy.some((d) => d.path === s.path),
+		used: scriptUsed(s),
+		toggle: (deploy) => (selectedScripts = toggled(selectedScripts, s, deploy))
+	})
+	const scriptRows = $derived(
+		draftScripts.filter((s) => s.viaAgents.length === 0).map((s) => scriptRow(s))
+	)
+	const agentRows = $derived(
+		draftAgents.flatMap((a): Row[] => [
+			{
+				kind: 'agent',
+				draft: a,
+				allowed: agentPermission(a),
+				selected: selectedAgents.some((d) => d.path === a.path),
+				used: true,
+				toggle: (deploy) => (selectedAgents = toggled(selectedAgents, a, deploy))
+			},
+			...draftScripts.filter((s) => s.viaAgents.includes(a.path)).map((s) => scriptRow(s, true))
+		])
+	)
 
 	$effect(() => {
 		if (!open) return
 		selectedTriggers = [...draftTriggers].filter((t) => checkSavePermissions(t) === 'deploy')
-		selectedAgents = [...draftAgents].filter((a) => checkAgentPermissions(a).state === 'deploy')
+		selectedAgents = draftAgents.filter((a) => agentPermission(a).state === 'deploy')
+		selectedScripts = draftScripts.filter((s) => scriptPermission(s).state === 'deploy')
 	})
 
 	const runnable = $derived(isFlow ? 'flow' : 'script')
@@ -115,35 +188,207 @@
 	// headings below it. "Unsaved changes detected" is taken by the leave-the-page guard, which means
 	// the opposite of this dialog: there, unlisted work is about to be lost.
 	const title = $derived.by(() => {
-		const triggers = draftTriggers.length > 0
-		const agents = draftAgents.length > 0
-		if (triggers && agents) return 'Draft triggers and agents detected'
-		if (agents) return 'Draft agents detected'
-		return 'Draft triggers detected'
+		const kinds = [
+			draftTriggers.length > 0 && 'triggers',
+			scriptRows.length > 0 && 'scripts',
+			draftAgents.length > 0 && 'agents'
+		].filter((k) => k !== false)
+		const last = kinds.pop() ?? 'triggers'
+		return `Draft ${kinds.length > 0 ? `${kinds.join(', ')} and ${last}` : last} detected`
 	})
 </script>
+
+{#snippet hint(trigger: Snippet, text: Snippet)}
+	<!-- Above this dialog, which is over a popover's own layer. -->
+	<Popover openOnHover debounceDelay={50} contentClasses="z-[10000]" {trigger}>
+		{#snippet content()}
+			<div class="text-xs p-3 max-w-xs text-left text-primary">{@render text()}</div>
+		{/snippet}
+	</Popover>
+{/snippet}
+
+{#snippet outdatedIcon()}
+	<AlertTriangle size={14} class="text-orange-500" />
+{/snippet}
+
+{#snippet outdatedText()}
+	Started from an older deployed version. A newer version was deployed after this draft began.
+	Review the latest deploy before deploying.
+{/snippet}
+
+{#snippet linkedDrafts(heading: string, intro: string, rows: Row[])}
+	<div class="flex flex-col gap-2">
+		<div class="text-secondary text-xs">
+			{intro}
+		</div>
+
+		<div class={rows.length > 5 ? 'h-72' : ''}>
+			<DataTable size="sm" tableFixed={true}>
+				<thead>
+					<tr class="bg-surface-secondary text-secondary text-2xs">
+						<th class="text-left font-normal py-2 px-4">{heading}</th>
+						<!-- Wider than the trigger table's: "Keep as draft" does not fit its w-32. -->
+						<th class="w-48 text-center py-2 px-1 justify-center"> </th>
+					</tr>
+				</thead>
+				<tbody>
+					{#each rows as { kind, draft, nested, allowed, selected, used, toggle }, i (i)}
+						{@const Icon = kind === 'script' ? Code2 : Bot}
+						<tr
+							class={twMerge(
+								'transition-colors border-t border-border-light',
+								allowed.state === 'deploy' ? 'hover:bg-surface-hover ' : ''
+							)}
+						>
+							<!-- No fixed height, unlike the trigger table's `h-12` row: a never-deployed one
+								     carries a second line of warning under the path, so the row grows with it. -->
+							<td class={twMerge('py-2 px-4', nested && 'pl-10')}>
+								<div class="flex flex-row items-center gap-2">
+									<Icon
+										size={14}
+										class={twMerge('shrink-0', selected ? 'text-accent' : 'text-hint')}
+									/>
+									<div class="flex grow min-w-0 flex-col text-left">
+										<div class="flex items-center gap-2 min-w-0">
+											<!-- Dimmed rather than struck through: keeping a draft destroys nothing, so the
+												     trigger table's deletion styling would say the wrong thing. -->
+											<span
+												class={twMerge(
+													'break-all text-2xs font-mono',
+													selected ? 'text-emphasis' : 'text-hint'
+												)}
+											>
+												{draft.path}
+											</span>
+											{#if draft.noDeployed}
+												<Badge small color="indigo">Draft only</Badge>
+											{/if}
+											{#if draft.renamedTo && allowed.state === 'deploy'}
+												{#snippet renamed()}<AlertTriangle size={14} class="text-hint" />{/snippet}
+												{#snippet renamedText()}
+													This script is renamed to <span class="font-mono text-2xs break-all"
+														>{draft.renamedTo}</span
+													> in your draft, but deploying from here keeps its current path. Your other
+													changes are deployed. To rename it, use the script editor afterwards.
+												{/snippet}
+												{@render hint(renamed, renamedText)}
+											{/if}
+											{#if allowed.state !== 'deploy'}
+												{#snippet blocked()}
+													<Badge small>
+														{allowed.state === 'read-only' ? 'No write access' : 'Invalid config'}
+													</Badge>
+												{/snippet}
+												{#snippet blockedText()}
+													<div class="flex flex-col gap-2">
+														<div>
+															{#if allowed.state === 'read-only'}
+																You cannot edit this {kind}. The flow will run the deployed version,
+																not your draft. Ask someone with write access to make the change.
+															{:else}
+																{allowed.reason}
+															{/if}
+														</div>
+														<a
+															class="inline-flex items-center gap-1 text-accent"
+															target="_blank"
+															href={operatingHref(
+																`/${kind === 'script' ? 'scripts' : 'agents'}/edit/${draft.path}`
+															)}
+														>
+															Open {kind}
+															<ExternalLink size={12} />
+														</a>
+													</div>
+												{/snippet}
+												{@render hint(blocked, blockedText)}
+											{/if}
+											{#if draft.stale}
+												{@render hint(outdatedIcon, outdatedText)}
+											{/if}
+										</div>
+										{#if draft.noDeployed && !selected && used}
+											<span class="text-2xs text-red-500 whitespace-normal">
+												Never deployed, so any step or agent that uses it will fail.
+											</span>
+										{/if}
+									</div>
+								</div>
+							</td>
+
+							<!-- Right-aligned, unlike the trigger column: this one is `w-48` to fit "Keep as
+								     draft", so left-aligned content would float in the slack instead of lining up
+								     with the trigger rows above it. -->
+							<td class="text-right py-1 pr-2">
+								{#if allowed.state === 'deploy' && draft.noDeployed}
+									<!-- No choice: what uses it would name a path that does not resolve. -->
+									<span class="text-2xs text-secondary pr-2">
+										{selected ? 'Will deploy' : 'Kept as draft'}
+									</span>
+								{:else if allowed.state === 'deploy'}
+									<div class="flex justify-end">
+										<ToggleButtonGroup
+											class="w-fit h-fit"
+											selected={selected ? 'deploy' : 'discard'}
+											on:selected={(e) => toggle(e.detail === 'deploy')}
+										>
+											{#snippet children({ item })}
+												<ToggleButton
+													label="Keep as draft"
+													value={'discard'}
+													{item}
+													small
+													class="justify-center"
+												/>
+												<ToggleButton
+													label="Update"
+													value={'deploy'}
+													{item}
+													small
+													class="data-[state=on]:bg-surface-accent-primary data-[state=on]:text-white justify-center"
+												/>
+											{/snippet}
+										</ToggleButtonGroup>
+									</div>
+								{:else}
+									<span class="text-2xs text-secondary pr-2">Kept as draft</span>
+								{/if}
+							</td>
+						</tr>
+					{/each}
+				</tbody>
+			</DataTable>
+		</div>
+	</div>
+{/snippet}
 
 <ConfirmationModal
 	{open}
 	{title}
-	confirmationText={isFlow ? 'Deploy Flow' : 'Deploy Script'}
+	confirmationText={isFlow ? 'Deploy flow' : 'Deploy script'}
 	type="reload"
 	showIcon={false}
+	maxWidthClass="max-w-2xl"
 	on:canceled={() => dispatch('canceled')}
-	on:confirmed={() => dispatch('confirmed', { selectedTriggers, selectedAgents })}
+	on:confirmed={() =>
+		dispatch('confirmed', {
+			selectedTriggers,
+			selectedAgents,
+			selectedScripts: scriptsToDeploy
+		})}
 >
 	<div class="flex flex-col w-full gap-8 pb-4">
 		{#if draftTriggers.length > 0}
 			<div class="flex flex-col gap-2">
-				<div class="text-secondary text-sm">
-					{`Your ${runnable} has draft triggers. Select which draft triggers to deploy with the ${runnable}. Undeployed draft triggers will be permanently deleted.`}
+				<div class="text-secondary text-xs">
+					{`Select which draft triggers to deploy with the ${runnable}. Undeployed draft triggers will be permanently deleted.`}
 				</div>
 
-				<div class={draftTriggers.length > 5 ? 'h-[300px]' : ''}>
+				<div class={draftTriggers.length > 5 ? 'h-72' : ''}>
 					<DataTable size="sm" tableFixed={true}>
 						<thead>
-							<tr class="bg-gray-50 dark:bg-gray-700 text-secondary dark:text-gray-300 text-xs">
-								<th class="text-left py-2 px-4">Triggers to deploy</th>
+							<tr class="bg-surface-secondary text-secondary text-2xs">
+								<th class="text-left font-normal py-2 px-4">Triggers to deploy</th>
 								<th class="w-32 text-center py-2 px-1 justify-center"> </th>
 							</tr>
 						</thead>
@@ -154,7 +399,7 @@
 								{@const isSelectedTrigger = isSelected(selectedTriggers, trigger)}
 								<tr
 									class={twMerge(
-										'transition-colors h-12 border-t border-gray-200 dark:border-gray-700 whitespace-nowrap',
+										'transition-colors h-12 border-t border-border-light whitespace-nowrap',
 										permission === 'deploy' ? 'hover:bg-surface-hover ' : ''
 									)}
 								>
@@ -191,7 +436,7 @@
 															value={'discard'}
 															{item}
 															small
-															class="data-[state=on]:text-white data-[state=on]:bg-red-400 justify-center"
+															class="data-[state=on]:text-white data-[state=on]:bg-red-500 justify-center"
 														/>
 														<ToggleButton
 															label={!trigger.isDraft && trigger.draftConfig ? 'Update' : 'Deploy'}
@@ -217,110 +462,20 @@
 			</div>
 		{/if}
 
-		{#if draftAgents.length > 0}
-			<div class="flex flex-col gap-2">
-				<div class="text-secondary text-sm">
-					Saved agents this flow uses have unsaved changes. Select which ones to deploy with the
-					flow. An agent kept as a draft stays editable, and the flow runs the agent as currently
-					deployed.
-				</div>
+		{#if scriptRows.length > 0}
+			{@render linkedDrafts(
+				'Scripts to deploy',
+				'Deploying a script updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
+				scriptRows
+			)}
+		{/if}
 
-				<div class={draftAgents.length > 5 ? 'h-[300px]' : ''}>
-					<DataTable size="sm" tableFixed={true}>
-						<thead>
-							<tr class="bg-gray-50 dark:bg-gray-700 text-secondary dark:text-gray-300 text-xs">
-								<th class="text-left py-2 px-4">Agents to deploy</th>
-								<!-- Wider than the trigger table's: "Keep as draft" does not fit its w-32. -->
-								<th class="w-48 text-center py-2 px-1 justify-center"> </th>
-							</tr>
-						</thead>
-						<tbody>
-							{#each draftAgents as agent (agent.path)}
-								{@const permission = checkAgentPermissions(agent)}
-								{@const isSelectedAgent = selectedAgents.some((a) => a.path === agent.path)}
-								<tr
-									class={twMerge(
-										'transition-colors border-t border-gray-200 dark:border-gray-700',
-										permission.state === 'deploy' ? 'hover:bg-surface-hover ' : ''
-									)}
-								>
-									<!-- No fixed height, unlike the trigger table's `h-12` row: a never-deployed agent
-									     carries a second line of warning under the path, so the row grows with it. -->
-									<td class="py-2 px-4">
-										<div class="flex flex-row items-center gap-2">
-											<Bot size={14} class={isSelectedAgent ? 'text-accent' : 'text-hint'} />
-											<div class="flex grow min-w-0 flex-col text-left">
-												<div class="flex items-center gap-2 min-w-0">
-													<!-- Dimmed rather than struck through: keeping a draft destroys nothing, so the
-													     trigger table's deletion styling would say the wrong thing. -->
-													<span
-														class={twMerge(
-															'truncate text-xs',
-															isSelectedAgent ? '' : 'text-tertiary'
-														)}
-														title={agent.path}
-													>
-														{agent.path}
-													</span>
-													{#if agent.noDeployed}
-														<Badge small color="indigo">Never deployed</Badge>
-													{/if}
-												</div>
-												{#if agent.noDeployed && !isSelectedAgent}
-													<!-- The section's promise — the flow falls back to the deployed agent — does not
-													     hold for one that has never been deployed. There is nothing to fall back to,
-													     so the flow would land naming a path that does not resolve. -->
-													<span class="text-xs text-red-600 dark:text-red-400 whitespace-normal">
-														Never deployed, so the flow will not run until this agent is deployed.
-													</span>
-												{/if}
-											</div>
-										</div>
-									</td>
-
-									<!-- Right-aligned, unlike the trigger column: this one is `w-48` to fit "Keep as
-									     draft", so left-aligned content would float in the slack instead of lining up
-									     with the trigger rows above it. -->
-									<td class="text-right py-1 pr-2">
-										{#if permission.state === 'deploy'}
-											<div class="flex justify-end">
-												<ToggleButtonGroup
-													class="w-fit h-fit"
-													selected={isSelectedAgent ? 'deploy' : 'discard'}
-													on:selected={(e) => toggleAgent(agent, e.detail)}
-												>
-													{#snippet children({ item })}
-														<ToggleButton
-															label="Keep as draft"
-															value={'discard'}
-															{item}
-															small
-															class="justify-center"
-														/>
-														<ToggleButton
-															label={agent.noDeployed ? 'Deploy' : 'Update'}
-															value={'deploy'}
-															{item}
-															small
-															class="data-[state=on]:bg-surface-accent-primary data-[state=on]:text-white justify-center"
-														/>
-													{/snippet}
-												</ToggleButtonGroup>
-											</div>
-										{:else if permission.state === 'read-only'}
-											<Badge color="red" title="You do not have write access to this agent">
-												Read-only
-											</Badge>
-										{:else}
-											<Badge color="red" title={permission.reason}>Invalid config</Badge>
-										{/if}
-									</td>
-								</tr>
-							{/each}
-						</tbody>
-					</DataTable>
-				</div>
-			</div>
+		{#if agentRows.length > 0}
+			{@render linkedDrafts(
+				'Agents to deploy',
+				'Deploying an agent updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
+				agentRows
+			)}
 		{/if}
 	</div>
 </ConfirmationModal>

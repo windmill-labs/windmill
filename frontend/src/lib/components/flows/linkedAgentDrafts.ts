@@ -88,7 +88,16 @@ export class AgentDraftUnavailable extends Error {}
  * reached yet. `flush` replays the parked save and is a no-op when there is none.
  */
 export async function settleAgentDraft(path: string, workspace: string): Promise<void> {
-	const query = { workspace, itemKind: 'resource' as const, path }
+	return settleDraft('resource', path, workspace)
+}
+
+/** `settleAgentDraft` for a draft of any kind a flow names. */
+export async function settleDraft(
+	itemKind: 'resource' | 'script',
+	path: string,
+	workspace: string
+): Promise<void> {
+	const query = { workspace, itemKind, path }
 	await UserDraftDbSyncer.flush(query)
 	// `flush` resolves whether or not the save actually landed: `postSave` catches network and
 	// server errors into its failure map, and answers a conflicting write by parking a snapshot,
@@ -102,7 +111,7 @@ export async function settleAgentDraft(path: string, workspace: string): Promise
 	}
 	if (UserDraftDbSyncer.getConflict(query).conflict) {
 		throw new AgentDraftUnavailable(
-			`The unsaved changes to ${path} could not be saved because it was edited elsewhere. Open the agent to resolve it.`
+			`The unsaved changes to ${path} could not be saved because it was edited elsewhere. Open the ${itemKind === 'resource' ? 'agent' : 'script'} to resolve it.`
 		)
 	}
 }

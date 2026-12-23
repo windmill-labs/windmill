@@ -1,6 +1,7 @@
 import { getContext, setContext } from 'svelte'
-import { DraftService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
-import { discardDraft } from '$lib/utils_draft_deploy'
+import { DraftService, ScriptService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
+import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
+import { settleDraft, type LinkedAgentDraft } from './linkedAgentDrafts'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -26,7 +27,6 @@ export class LinkedDrafts {
 	get workspaceId(): string | undefined {
 		return this.workspace()
 	}
-
 
 	has(kind: LinkedDraftKind, path: string | undefined): boolean {
 		return !!path && this.#keys.has(`${kind}:${path}`)
@@ -85,6 +85,72 @@ export async function draftedScriptPaths(
 	}
 }
 
+/** A workspace script a test of the flow takes from the user's draft, as the deploy dialog lists it. */
+export interface LinkedScriptDraft {
+	path: string
+	/** Nothing is deployed at this path. */
+	noDeployed: boolean
+	/** The agents whose drafts are all that brings this script in, by a tool. Empty when the flow
+	 *  uses it whatever happens to those drafts. */
+	viaAgents: string[]
+	/** A newer version was deployed after the draft began, which deploying it would revert. */
+	stale: boolean
+	/** Of the deployed script, to tell whether the user may write it. */
+	extraPerms: Record<string, boolean>
+	/** The path the draft gives it, when not the one it is at. Deploying it from here leaves it. */
+	renamedTo?: string
+}
+
+/**
+ * The script drafts a test of this flow runs, for the deploy to offer. Throws where
+ * `draftedScriptPaths` reads a failure as none: a deploy must not claim there are no drafts.
+ * `agents` are the drafts of the agents it links, whose tools can run scripts the flow does not name.
+ */
+export async function loadLinkedScriptDrafts(
+	value: FlowValue,
+	agents: Pick<LinkedAgentDraft, 'path' | 'args'>[],
+	workspace: string | undefined
+): Promise<LinkedScriptDraft[]> {
+	const candidates = linkedDraftCandidates([value, agents.map((a) => a.args)]).split('\n')
+	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
+	const names = (v: unknown, path: string) =>
+		linkedDraftCandidates(v).split('\n').includes(`script:${path}`)
+	const named = candidates.filter((c) => /^script:./.test(c)).map((c) => c.slice('script:'.length))
+	// Before the listing, which only sees stored drafts.
+	await Promise.all([...new Set(named)].map((path) => settleDraft('script', path, workspace)))
+	const linked = await DraftService.listLinkedDrafts({
+		workspace,
+		requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
+	})
+	const drafts = await Promise.all(
+		linked
+			.filter((d) => d.kind === 'script')
+			.map(async ({ path }): Promise<LinkedScriptDraft | undefined> => {
+				// Again for what only the server saw a link to: deploying a stored draft drops an edit
+				// whose save has not landed.
+				await settleDraft('script', path, workspace)
+				const r = (await ScriptService.getScriptByPath({
+					workspace,
+					path,
+					getDraft: true
+				})) as Script & { draft?: { path?: string }; no_deployed?: boolean }
+				if (!r.draft) return undefined
+				const to = r.draft.path
+				return {
+					path,
+					noDeployed: r.no_deployed === true,
+					viaAgents: names(value, path)
+						? []
+						: agents.filter((a) => names(a.args, path)).map((a) => a.path),
+					stale: draftBaseIsStale('script', r),
+					extraPerms: r.extra_perms ?? {},
+					renamedTo: to && to !== path ? to : undefined
+				}
+			})
+	)
+	return drafts.filter((d) => d !== undefined)
+}
+
 export function setLinkedDraftsContext(drafts: LinkedDrafts): void {
 	setContext(CONTEXT_KEY, drafts)
 }
@@ -138,7 +204,7 @@ export async function ownScriptDraft(
 
 /** Every path a step of this flow names that could have a draft, with what decides whether it is
  *  swapped, as one string to react on: the linked set only changes when one of these does. */
-export function linkedDraftCandidates(value: FlowValue | undefined): string {
+export function linkedDraftCandidates(value: unknown): string {
 	const out: string[] = []
 	const visit = (node: unknown) => {
 		if (Array.isArray(node)) return node.forEach(visit)

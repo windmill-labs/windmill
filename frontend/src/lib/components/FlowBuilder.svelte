@@ -104,6 +104,7 @@
 	import { flowUsesWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import OpenInSessionButton from './sessions/OpenInSessionButton.svelte'
 	import { invalidateWorkspacePaths } from './PathNameAutocomplete.svelte'
+	import { canEditItem } from '$lib/editRights'
 	import type { Trigger } from './triggers/utils'
 	import { deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
 	import {
@@ -111,7 +112,9 @@
 		draftableScriptPath,
 		draftedScriptPaths,
 		linkedDraftCandidates,
-		setLinkedDraftsContext
+		loadLinkedScriptDrafts,
+		setLinkedDraftsContext,
+		type LinkedScriptDraft
 	} from './flows/linkedDrafts.svelte'
 	import { loadSchemaFromModule } from './flows/flowInfers'
 	import { computeMissingInputWarnings } from './flows/missingInputWarnings'
@@ -259,11 +262,17 @@
 	/** The unsaved agent drafts the pending deploy found. Loaded rather than derived: it takes a
 	 *  request per linked agent, so it is resolved when the deploy asks. */
 	let draftAgents = $state<LinkedAgentDraft[]>([])
+	let draftScripts = $state<LinkedScriptDraft[]>([])
 	let agentCanWrite = $state<Record<string, boolean>>({})
+	let scriptCanWrite = $state<Record<string, boolean>>({})
 	let agentRefusal = $state<Record<string, string | undefined>>({})
 
 	/** What the dialog's confirm hands back to `saveFlow`. */
-	type DraftChangesToDeploy = { triggers: Trigger[]; agents: LinkedAgentDraft[] }
+	type DraftChangesToDeploy = {
+		triggers: Trigger[]
+		agents: LinkedAgentDraft[]
+		scripts: LinkedScriptDraft[]
+	}
 
 	// Top-bar responsive collapse. Measured via bind:clientWidth — we can't
 	// rely on viewport `md:` because the editor lives inside other panes
@@ -307,12 +316,44 @@
 	let showJobStatus = $state(false)
 
 	async function handleDraftChangesConfirmed(
-		event: CustomEvent<{ selectedTriggers: Trigger[]; selectedAgents: LinkedAgentDraft[] }>
+		event: CustomEvent<{
+			selectedTriggers: Trigger[]
+			selectedAgents: LinkedAgentDraft[]
+			selectedScripts: LinkedScriptDraft[]
+		}>
 	) {
-		const { selectedTriggers, selectedAgents } = event.detail
+		const { selectedTriggers, selectedAgents, selectedScripts } = event.detail
 		// Continue with saving the flow
 		draftChangesModalOpen = false
-		confirmDeploymentCallback({ triggers: selectedTriggers, agents: selectedAgents })
+		confirmDeploymentCallback({
+			triggers: selectedTriggers,
+			agents: selectedAgents,
+			scripts: selectedScripts
+		})
+	}
+
+	/** Deploy each selected script's draft, as `deployAgentDrafts` does an agent's. At the path it is
+	 *  at, whatever name the draft gives it: that is where the flow and its agents look for it. */
+	async function deployScriptDrafts(scripts: LinkedScriptDraft[]) {
+		const ws = opWorkspace
+		if (!ws || scripts.length === 0) return
+		try {
+			for (const { path } of scripts) {
+				const deployed = await deployDraft('script', path, ws, { deployPath: path })
+				if (!deployed.success) {
+					throw new Error(`Could not deploy script ${path}: ${deployed.error}`)
+				}
+				if (deployed.noop) {
+					throw new Error(
+						`The draft for ${path} was deployed or discarded elsewhere while this deploy ran, so nothing was written for it.`
+					)
+				}
+				UserDraft.forgetLocal('script', path, { workspace: ws })
+			}
+		} finally {
+			// Also after a failure: the scripts before it are deployed.
+			void linkedDrafts.refresh()
+		}
 	}
 
 	/** Deploy each selected agent's draft, the same way the Review & Deploy page deploys the same
@@ -633,7 +674,7 @@
 
 	async function saveFlow(deploymentMsg?: string, toDeploy?: DraftChangesToDeploy): Promise<void> {
 		if (!toDeploy) {
-			// Draft triggers and drafts on the agents this flow links: both are unsaved changes the
+			// Draft triggers and drafts of the scripts and agents this flow uses: unsaved changes the
 			// deploy would otherwise leave behind, so they are confirmed together.
 			const draftTriggers = triggersState.triggers.filter((trigger) => trigger.draftConfig)
 			try {
@@ -642,11 +683,12 @@
 						await loadLinkedAgentDrafts(linkedAgentPaths(flowStore.val.value), opWorkspace)
 					).values()
 				]
+				draftScripts = await loadLinkedScriptDrafts(flowStore.val.value, draftAgents, opWorkspace)
 			} catch (err: any) {
 				// This runs before the try below, and `deployFlow` does not await the save, so a
 				// rejection here would be unhandled: the button would do nothing at all,
 				// with no toast and no `onDeployError`. Report it the way the rest of the save does.
-				// Deploying anyway is not the fallback — this throws only when an agent's unsaved changes
+				// Deploying anyway is not the fallback — this throws only when a draft the flow uses
 				// cannot be read, which is exactly when the dialog must not claim there are none.
 				onDeployError?.({ error: err })
 				sendUserToast(`The flow could not be saved: ${err?.body ?? err}`, true)
@@ -654,7 +696,8 @@
 			}
 			agentCanWrite = {}
 			agentRefusal = {}
-			if (draftAgents.length > 0) {
+			scriptCanWrite = {}
+			if (draftAgents.length > 0 || draftScripts.length > 0) {
 				// One lookup for the whole list: an agent lives in a folder, and the groups and admin
 				// flag that answer for it are per workspace, so the nav user would answer for the wrong
 				// membership when a session editor operates on another workspace.
@@ -666,6 +709,9 @@
 				agentCanWrite = Object.fromEntries(
 					draftAgents.map((a) => [a.path, agentDraftCanWrite(a, user, caps)])
 				)
+				scriptCanWrite = Object.fromEntries(
+					draftScripts.map((s) => [s.path, canEditItem('script', s.path, s.extraPerms, user, caps)])
+				)
 				// The path is passed, so a draft that renames the agent is refused here too: a rename is
 				// the agent editor's to deploy, and this dialog lists the agent under the path the flow
 				// links.
@@ -673,7 +719,7 @@
 					draftAgents.map((a) => [a.path, agentDraftDeployRefusal(a.state, a.path)])
 				)
 			}
-			if (draftTriggers.length > 0 || draftAgents.length > 0) {
+			if (draftTriggers.length > 0 || draftAgents.length > 0 || draftScripts.length > 0) {
 				draftChangesModalOpen = true
 				confirmDeploymentCallback = async (confirmed: DraftChangesToDeploy) => {
 					await saveFlow(deploymentMsg, confirmed)
@@ -715,6 +761,8 @@
 			// Ahead of the flow itself, as the update branch deploys its triggers: an agent is a
 			// resource of its own, so the flow should land on top of the agent set it was tested
 			// against rather than the other way round.
+			// Scripts first, since an agent's tools can run them.
+			await deployScriptDrafts(toDeploy?.scripts ?? [])
 			await deployAgentDrafts(toDeploy?.agents ?? [])
 
 			// `newFlow` comes from the embedder, and updating a path that has no
@@ -1169,7 +1217,8 @@
 			// The editor panel computes the warnings only while it is open.
 			if (loads.length) {
 				void Promise.all(loads).then(() => {
-					if (!destroyed) computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
+					if (!destroyed)
+						computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
 				})
 			}
 		})
@@ -1864,6 +1913,8 @@
 	{draftAgents}
 	{agentCanWrite}
 	{agentRefusal}
+	{draftScripts}
+	{scriptCanWrite}
 	isFlow={true}
 	on:canceled={() => {
 		draftChangesModalOpen = false

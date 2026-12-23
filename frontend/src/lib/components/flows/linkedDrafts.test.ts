@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest'
-import type { FlowModule, FlowValue } from '$lib/gen'
-import { draftableScriptPath, linkedDraftCandidates } from './linkedDrafts.svelte'
+import { describe, expect, it, vi } from 'vitest'
+import { DraftService, ScriptService, type FlowModule, type FlowValue } from '$lib/gen'
+import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
+import {
+	draftableScriptPath,
+	linkedDraftCandidates,
+	loadLinkedScriptDrafts
+} from './linkedDrafts.svelte'
 
 const step = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
 	({ id: 'a', value: { input_transforms: {}, ...value }, ...extra }) as unknown as FlowModule
@@ -35,5 +40,62 @@ describe('linkedDraftCandidates', () => {
 		expect(linkedDraftCandidates(flow([step({ type: 'aiagent', agent: 'u/a/one' })]))).not.toBe(
 			linkedDraftCandidates(flow([step({ type: 'aiagent', agent: 'u/a/two' })]))
 		)
+	})
+})
+
+describe('loadLinkedScriptDrafts', () => {
+	it("lands the saves of a drafted agent's tool scripts before listing the stored drafts", async () => {
+		const calls: string[] = []
+		vi.spyOn(UserDraftDbSyncer, 'flush').mockImplementation(async (q) => {
+			calls.push(`flush ${q.itemKind} ${q.path}`)
+		})
+		vi.spyOn(DraftService, 'listLinkedDrafts').mockImplementation((async () => {
+			calls.push('list')
+			return []
+		}) as any)
+		const flow = { modules: [step({ type: 'aiagent', agent: 'u/a/agent' })] } as FlowValue
+		const args = { tools: [step({ tool_type: 'flowmodule', type: 'script', path: 'u/a/tool' })] }
+
+		await loadLinkedScriptDrafts(flow, [{ path: 'u/a/agent', args: args as any }], 'ws')
+
+		expect(calls).toEqual(['flush script u/a/tool', 'list'])
+	})
+
+	it('ties a script only an agent draft names to that agent, not one the flow names too', async () => {
+		vi.spyOn(UserDraftDbSyncer, 'flush').mockResolvedValue(undefined)
+		vi.spyOn(DraftService, 'listLinkedDrafts').mockResolvedValue([
+			{ kind: 'script', path: 'u/a/step' },
+			{ kind: 'script', path: 'u/a/tool' },
+			{ kind: 'script', path: 'u/a/both' }
+		] as any)
+		vi.spyOn(ScriptService, 'getScriptByPath').mockImplementation((async ({ path }: any) => ({
+			path,
+			no_deployed: true,
+			draft: { path }
+		})) as any)
+		const flow = {
+			modules: [
+				step({ type: 'script', path: 'u/a/step' }),
+				step({ type: 'script', path: 'u/a/both' }),
+				step({ type: 'aiagent', agent: 'u/a/agent' })
+			]
+		} as FlowValue
+		const args = {
+			tools: ['u/a/tool', 'u/a/both'].map((path) =>
+				step({ tool_type: 'flowmodule', type: 'script', path })
+			)
+		}
+
+		const drafts = await loadLinkedScriptDrafts(
+			flow,
+			[{ path: 'u/a/agent', args: args as any }],
+			'ws'
+		)
+
+		expect(drafts.map((d) => [d.path, d.viaAgents])).toEqual([
+			['u/a/step', []],
+			['u/a/tool', ['u/a/agent']],
+			['u/a/both', []]
+		])
 	})
 })

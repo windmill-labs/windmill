@@ -97,6 +97,20 @@ describe('deployDraft preserves on_behalf_of', () => {
 		)
 	})
 
+	it('script: stays at the path asked for when its draft renames it', async () => {
+		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
+			hash: 'v1',
+			draft: { path: 'f/admin/new_name' }
+		} as any)
+
+		await deployDraft('script', 'f/admin/old_name', 'ws', { deployPath: 'f/admin/old_name' })
+		expect(ScriptService.createScript).toHaveBeenCalledWith(
+			expect.objectContaining({
+				requestBody: expect.objectContaining({ path: 'f/admin/old_name', parent_hash: 'v1' })
+			})
+		)
+	})
+
 	it('script: omits the flag when the draft has no on_behalf_of_email', async () => {
 		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
 			hash: 'v1',
@@ -324,6 +338,25 @@ describe('deployDraft: script lock', () => {
 		const [copied] = vi.mocked(FlowService.createFlow).mock.calls[0][0].requestBody.value
 			.modules as any[]
 		expect(copied.value.lock).toBe('requests==2.0')
+	})
+})
+
+describe('deployDraft: script with no draft', () => {
+	beforeEach(() => vi.clearAllMocks())
+
+	it('does not redeploy the deployed version when the draft has gone', async () => {
+		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
+			path: 'f/admin/fetch',
+			hash: 'v1',
+			content: 'deployed'
+		} as any)
+
+		expect(await deployDraft('script', 'f/admin/fetch', 'ws')).toEqual({
+			success: true,
+			noop: true
+		})
+		expect(ScriptService.createScript).not.toHaveBeenCalled()
+		expect(UserDraftDbSyncer.save).not.toHaveBeenCalled()
 	})
 })
 
