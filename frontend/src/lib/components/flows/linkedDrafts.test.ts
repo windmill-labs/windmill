@@ -120,8 +120,8 @@ describe('repointScript', () => {
 			'u/a/new',
 			'u/a/new',
 			'u/a/old',
-			'u/a/other',
 			'u/a/old',
+			'u/a/other',
 			'u/a/new',
 			'u/a/new'
 		])
