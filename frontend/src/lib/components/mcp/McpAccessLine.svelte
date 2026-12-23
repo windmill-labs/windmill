@@ -25,9 +25,16 @@
 			? shown.less && shown.level !== 'full'
 			: access !== 'full' && workspaces.some((w) => narrows(w, access))
 	)
+	const off = $derived(workspaces.length > 0 && workspaces.every((w) => w.access === 'off'))
 </script>
 
-{#if labelled}
+{#if labelled && off}
+	<p class="text-xs text-primary">
+		Your role doesn't allow Windmill MCP in {workspaces.length === 1
+			? workspaces[0].name
+			: 'any of these workspaces'}.
+	</p>
+{:else if labelled}
 	<div class="flex items-center gap-1.5 text-xs text-primary">
 		{shown.label}
 		{#if shown.hint}<Tooltip small>{shown.hint}</Tooltip>{/if}

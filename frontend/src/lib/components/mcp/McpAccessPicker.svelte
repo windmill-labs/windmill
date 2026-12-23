@@ -32,7 +32,8 @@
 	import McpAccessSection from './McpAccessSection.svelte'
 	import McpLevelCards from './McpLevelCards.svelte'
 	import type { Snippet } from 'svelte'
-	import { ACCESS_HINTS, RANK, connectionLevel } from './workspaceAccess'
+	import McpAccessLine from './McpAccessLine.svelte'
+	import { ACCESS_HINTS, RANK, connectionLevel, givesAnything } from './workspaceAccess'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { ToolsetLevel } from './toolsets.svelte'
 
@@ -106,6 +107,20 @@
 				? connectionLevel(served, access).level
 				: access
 	)
+
+	// With `levelsOnly`, the cards stop at what the roles in the served workspaces give, as on the
+	// sign-in page. A level that leaves nothing of what a role offers keeps them all, to pick another.
+	const cards = $derived.by(() => {
+		const levels = LEVELS as { value: ToolsetLevel; label: string }[]
+		if (!served?.length || !access) return levels
+		const top = connectionLevel(served, 'full').level
+		if (top) return levels.filter((l) => RANK[l.value] <= RANK[top])
+		const picked = access
+		return served.some((w) => givesAnything(w, 'full')) &&
+			!served.some((w) => givesAnything(w, picked))
+			? levels
+			: []
+	})
 </script>
 
 <div class="flex flex-col gap-4">
@@ -113,19 +128,22 @@
 		title={levelsOnly ? 'What it can do' : undefined}
 		tools={showTools && toolsetAccess ? { level: toolsetAccess } : undefined}
 	>
-		{#if levelsOnly}
+		{#if levelsOnly && cards.length > 1}
 			<McpLevelCards
-				levels={LEVELS as { value: ToolsetLevel; label: string }[]}
-				selected={access}
+				levels={cards}
+				selected={toolsetAccess ?? access}
 				onSelect={(v) => (access = v)}
 			/>
+			{@render belowAccess?.()}
+		{:else if levelsOnly && served && access}
+			<McpAccessLine labelled workspaces={served} {access} />
 		{:else}
 			<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
 			{#if access}
 				<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
 			{/if}
+			{@render belowAccess?.()}
 		{/if}
-		{@render belowAccess?.()}
 	</McpAccessSection>
 	{@render afterAccess?.()}
 	{#if access === 'selected'}

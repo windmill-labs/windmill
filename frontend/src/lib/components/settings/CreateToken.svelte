@@ -34,7 +34,7 @@
 	import { KeyRound } from 'lucide-svelte'
 	import { sendUserToast } from '$lib/toast'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
-	import { servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
+	import { givesAnything, servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
 	import McpNotIncludedCard from '../mcp/McpNotIncludedCard.svelte'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
 	import McpAccessLine from '../mcp/McpAccessLine.svelte'
@@ -406,6 +406,12 @@
 		)
 	)
 	const mcpServed = $derived(servedOn(mcpCovered, mcpAllWorkspaces, mcpAccess))
+	// A token for all workspaces also covers those joined later, so it can be made all the same.
+	const mcpGivesNothing = $derived(
+		!mcpAllWorkspaces &&
+			mcpServed.length > 0 &&
+			mcpServed.every((w) => !givesAnything(w, mcpAccess))
+	)
 	// Left out of a token reaching several workspaces, as on the consent page.
 	const mcpLeftOut = $derived(
 		mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
@@ -513,7 +519,7 @@
 		<div class="flex justify-end">
 			<Button
 				onclick={() => createToken(true)}
-				disabled={!mcpReachesWorkspaces || mcpScopes.length === 0}
+				disabled={!mcpReachesWorkspaces || mcpScopes.length === 0 || mcpGivesNothing}
 				loading={creating}
 				variant="accent"
 				unifiedSize="sm"
