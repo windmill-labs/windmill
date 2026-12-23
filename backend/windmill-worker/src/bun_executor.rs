@@ -2809,7 +2809,14 @@ async fn collect_transitive_import_versions(
             Ok(Some(hash)) => hash,
             // Not a deployed script at this path (deleted, or not a script):
             // excluded from the key, matching what the bundler can inline.
-            Ok(None) => continue,
+            Ok(None) => {
+                // Not a warning: a companion module file (`./helper.ts`) lands here every run.
+                tracing::debug!(
+                    "import {path} of {script_path} matches no deployed script in {w_id}; \
+                    left out of the bundle cache key"
+                );
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(
                     "could not resolve import {path} while computing bundle cache key for \
@@ -2904,20 +2911,20 @@ pub async fn compute_bundle_local_and_remote_path_for(
     let mut input_src = format!("{version}\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
+        // Imports must resolve from the same path as in `render_relative_loader`, or the key
+        // misses scripts the bundle inlines. `input_src` keeps the job's own path.
+        let root_path = crate::common::use_flow_root_path(script_path);
         // The bundle inlines the whole transitive relative-import closure, so a
         // new deployed version of ANY script in it must change the key.
         for (path, hash) in
-            collect_transitive_import_versions(db, w_id, script_path, inner_content).await
+            collect_transitive_import_versions(db, w_id, &root_path, inner_content).await
         {
             input_src.push_str(&path);
             input_src.push_str(&hash.to_string());
         }
         // Modules are inlined too, and so is every deployed script they import: those are
         // reached through the module files, never through the entrypoint's own imports.
-        let dir = script_path
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("");
+        let dir = root_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         let mut module_entries = modules.into_iter().flatten().collect_vec();
         module_entries.sort_by(|a, b| a.0.cmp(b.0));
         for (key, module) in module_entries {

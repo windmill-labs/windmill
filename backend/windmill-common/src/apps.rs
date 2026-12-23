@@ -20,9 +20,9 @@ lazy_static::lazy_static! {
         std::env::var("PUBLIC_APP_DOMAIN").ok().filter(|d| !d.is_empty());
 }
 
-/// The domain anonymous apps are served from, and only from. Cloud only: on a self-hosted
-/// instance `PUBLIC_APP_DOMAIN` restricts what that domain serves, and the main host keeps
-/// serving every app.
+/// The domain anonymous apps are served from, and only from, and where open HTTP routes point.
+/// Cloud only: on a self-hosted instance `PUBLIC_APP_DOMAIN` restricts what that domain serves,
+/// and the main host keeps serving every app and route.
 pub fn anonymous_app_domain() -> Option<&'static str> {
     if *crate::worker::CLOUD_HOSTED {
         PUBLIC_APP_DOMAIN.as_deref()

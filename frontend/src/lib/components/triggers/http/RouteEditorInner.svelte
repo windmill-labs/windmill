@@ -220,6 +220,15 @@
 	let originalConfig = $state<NewHttpTrigger | undefined>(undefined)
 	let userSettings = $state<TokensDrawer | undefined>(undefined)
 
+	// If the user selects "signature" with the "custom_script" option,
+	// we explicitly set the authentication method to "custom_script"
+	// (which is a valid enum on its own in the backend)
+	const effectiveAuthMethod: AuthenticationMethod = $derived(
+		authentication_method === 'signature' && signature_options_type === 'custom_script'
+			? 'custom_script'
+			: authentication_method
+	)
+
 	let hasChanged = $derived(!deepEqual(getRouteConfig(), originalConfig ?? {}))
 	let scopes = $derived(['http_triggers:read:' + path])
 
@@ -495,14 +504,6 @@
 	}
 
 	function getRouteConfig(): NewHttpTrigger {
-		// If the user selects "signature" with the "custom_script" option,
-		// we explicitly set the authentication method to "custom_script"
-		// (which is a valid enum on its own in the backend)
-		const auth_method: AuthenticationMethod =
-			authentication_method === 'signature' && signature_options_type === 'custom_script'
-				? 'custom_script'
-				: authentication_method
-
 		const nCfg = {
 			script_path,
 			is_flow,
@@ -516,7 +517,7 @@
 			raw_string,
 			allowed_origins,
 			authentication_resource_path,
-			authentication_method: auth_method,
+			authentication_method: effectiveAuthMethod,
 			static_asset_config,
 			is_static_website,
 			extra_perms: extraPerms,
@@ -870,6 +871,8 @@
 				bind:static_asset_config
 				showTestingBadge={isEditor}
 				isDraftOnly={trigger ? trigger.isDraft : false}
+				authentication_method={effectiveAuthMethod}
+				deployedAuthenticationMethod={edit ? originalConfig?.authentication_method : undefined}
 			/>
 
 			{#if !is_static_website}

@@ -1317,6 +1317,17 @@ fn paid_plan_refusal(
     None
 }
 
+/// Whether a browser opening this response would see more than data: a page, a redirect or one of
+/// [`PAID_ONLY_HEADERS`]. The same line [`paid_plan_refusal`] draws, read off a built response.
+pub fn serves_more_than_data(response: &Response) -> bool {
+    let headers = response.headers();
+    response.status().is_redirection()
+        || headers
+            .get(http::header::CONTENT_TYPE)
+            .is_some_and(|ct| !ct.to_str().is_ok_and(content_type_allowed))
+        || PAID_ONLY_HEADERS.iter().any(|h| headers.contains_key(*h))
+}
+
 /// [`result_to_response`] for a response served over HTTP, with the workspace's plan applied.
 /// The plan is looked up only for a result that needs it, so a plan lookup failure never
 /// holds up an ordinary response. Callers must already have authorized the request for `w_id`
@@ -2410,6 +2421,23 @@ mod result_to_response_tests {
             .await
             .expect("read body")
             .to_vec()
+    }
+
+    #[test]
+    fn a_page_redirect_or_download_is_more_than_data() {
+        for (json, more) in [
+            (r#"{"ok":true}"#, false),
+            (r#"{"wm_content_type":"text/plain","result":"<h1>"}"#, false),
+            (r#"{"wm_headers":{"X-Custom":"1"},"result":1}"#, false),
+            (r#"{"wm_content_type":"text/html","result":"<h1>"}"#, true),
+            (r#"{"wm_headers":{"Content-Type":"TEXT/HTML"},"result":1}"#, true),
+            (r#"{"wm_content_type":"text/plain, text/html","result":"<h1>"}"#, true),
+            (r#"{"wm_status_code":302,"result":1}"#, true),
+            (r#"{"wm_headers":{"Refresh":"0;url=/x"},"result":1}"#, true),
+        ] {
+            let resp = result_to_response(raw(json), true, true).expect("response");
+            assert_eq!(serves_more_than_data(&resp), more, "{json}");
+        }
     }
 
     #[tokio::test]

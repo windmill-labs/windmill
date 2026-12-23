@@ -1,18 +1,14 @@
 <script lang="ts">
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import AssistantToolsSection from '$lib/components/copilot/chat/AssistantToolsSection.svelte'
-	import {
-		runnableToolset,
-		toolset,
-		type ToolsetEntry,
-		type ToolsetLevel
-	} from './toolsets.svelte'
+	import { runnableToolset, toolset, type ToolsetEntry, type ToolsetLevel } from './toolsets.svelte'
 
 	let {
 		open = $bindable(false),
 		level,
 		workspace,
-		entries
+		entries,
+		description
 	}: {
 		open: boolean
 		level?: ToolsetLevel
@@ -20,6 +16,8 @@
 		workspace?: string
 		/** Explicit tool entries to display (e.g. a defined MCP toolset preview). */
 		entries?: ToolsetEntry[]
+		/** What the list is, for `entries`. */
+		description?: string
 	} = $props()
 
 	let blocksClose = $state(false)
@@ -60,9 +58,10 @@
 				providerTools={[]}
 				active={open}
 				bind:blocksClose
-				description={workspace
-					? `The scripts and flows your role offers in ${workspace}, one tool each.`
-					: "Where a workspace's role allows less, the call is refused there."}
+				description={description ??
+					(workspace
+						? `The scripts and flows your role offers in ${workspace}, one tool each.`
+						: "Where a workspace's role allows less, the call is refused there.")}
 			/>
 		{:else}
 			<p class="p-4 text-xs text-secondary">Loading tools…</p>

@@ -582,6 +582,12 @@ async fn summarize_prefix(
     .map(|token| ProviderCredentials { api_key: Some(token.to_string()), ..credentials.clone() });
     let credentials = vertex_credentials.as_ref().unwrap_or(credentials);
 
+    let azure_credentials = credentials
+        .azure_workload_identity_token()
+        .await?
+        .map(|token| ProviderCredentials { access_token: Some(token), ..credentials.clone() });
+    let credentials = azure_credentials.as_ref().unwrap_or(credentials);
+
     // Summaries are rare enough that exchanging afresh costs less than threading the
     // agent loop's cached token through.
     let mut federated_token = None;
