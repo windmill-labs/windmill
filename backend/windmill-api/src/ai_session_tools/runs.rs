@@ -116,6 +116,7 @@ pub(super) async fn run_flow_preview(
     }
     body.insert("value".into(), value.clone());
     body.insert("args".into(), args);
+    body.insert("use_drafts".into(), true.into());
     let query = memory_id
         .map(|id| format!("?memory_id={}", enc(id)))
         .unwrap_or_default();
@@ -781,9 +782,6 @@ pub(super) async fn start_run(
                     &args,
                     form_keys,
                 ));
-                // After the inputs are wired: a linked agent's draft brings its own brain
-                // and tools, and the step's run inputs stay on top.
-                with_agent_drafts(ctx, &mut step).await?;
             } else {
                 // The inputs given here override the step's own, so a state that reads an
                 // earlier step can be passed directly.
@@ -916,6 +914,40 @@ async fn run_resolved(
     .await
 }
 
+/// Which of the user's drafts a test run of `resolved` takes for the scripts and agents its flow or
+/// step names. The chat says the same (`usedDraftsNote`).
+async fn used_drafts_note(ctx: &Ctx<'_>, resolved: &Resolved) -> Option<String> {
+    let flow = match (&resolved.target, &resolved.module) {
+        (RunTarget::FlowPreview { value, .. }, _) => value.clone(),
+        (_, Some(module)) => json!({ "modules": [module] }),
+        _ => return None,
+    };
+    let linked = ctx
+        .post(
+            &ctx.ws("drafts/linked"),
+            json!({ "flow": { "value": flow } }),
+        )
+        .await
+        .ok()?;
+    let names: Vec<String> = linked
+        .as_array()?
+        .iter()
+        .filter_map(|d| {
+            Some(format!(
+                "{} \"{}\"",
+                d["kind"].as_str()?,
+                d["path"].as_str()?
+            ))
+        })
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "This run used the user's drafts of {} instead of their deployed versions. Each needs its own deploy.",
+            names.join(", ")
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_resolved_with(
     ctx: &Ctx<'_>,
@@ -927,11 +959,13 @@ async fn run_resolved_with(
     label: &str,
     action: &str,
 ) -> ToolResult {
+    let used_drafts = used_drafts_note(ctx, &resolved).await;
     let schema = resolved.schema;
-    let prepared = match prepare_args(ctx, path, proposed, schema.as_ref(), schema_noun).await {
+    let mut prepared = match prepare_args(ctx, path, proposed, schema.as_ref(), schema_noun).await {
         Ok(prepared) => prepared,
         Err(message) => return Ok(message),
     };
+    prepared.notes.extend(used_drafts);
     let started = start_run(
         ctx,
         &resolved.target,
@@ -1561,39 +1595,6 @@ fn agent_test_transforms(
     out
 }
 
-fn linked_agent_paths(module: &Value, paths: &mut Vec<String>) {
-    let value = &module["value"];
-    if value["type"] != "aiagent" {
-        return;
-    }
-    if let Some(agent) = value["agent"].as_str().filter(|a| !a.is_empty()) {
-        let path = normalize_agent_ref(agent).to_string();
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-    }
-    for tool in modules_of(value, "tools") {
-        linked_agent_paths(tool, paths);
-    }
-}
-
-/// Inline the drafts of the linked agents in `module` and its tools. A draft's own tools are left
-/// as they are: two drafts linking each other would otherwise expand without end. The flow editor's
-/// `inlineAgentDrafts` swaps only the links the flow itself has, too.
-fn inline_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) {
-    if inline_one_agent_draft(module, drafts) {
-        return;
-    }
-    if let Some(tools) = module["value"]
-        .get_mut("tools")
-        .and_then(Value::as_array_mut)
-    {
-        for tool in tools {
-            inline_agent_draft(tool, drafts);
-        }
-    }
-}
-
 /// Replace `module`, when it links an agent that has a draft, with the step the draft would run
 /// as. Returns whether it did.
 pub(crate) fn inline_one_agent_draft(module: &mut Value, drafts: &HashMap<String, Value>) -> bool {
@@ -1644,38 +1645,6 @@ pub(crate) fn inline_one_agent_draft(module: &mut Value, drafts: &HashMap<String
     );
     map.insert("input_transforms".into(), Value::Object(transforms));
     true
-}
-
-/// Replace every linked agent that has an unsaved draft with the draft's own
-/// configuration, so the test runs what the agent editor shows.
-async fn with_agent_drafts(ctx: &Ctx<'_>, module: &mut Value) -> Result<(), String> {
-    let mut paths = Vec::new();
-    linked_agent_paths(module, &mut paths);
-    let mut drafts = HashMap::new();
-    for path in paths {
-        let route = ctx.ws(&format!("resources/get/{}?get_draft=true", path_enc(&path)));
-        match ctx.get(&route).await {
-            Ok(resource) => {
-                // Only an agent's draft may stand in: a link can name any resource, and a draft of
-                // a database resource would inline its credentials into the run.
-                let draft = resource.get("draft").filter(|d| !d.is_null()).filter(|d| {
-                    d.get("resource_type").unwrap_or(&resource["resource_type"]) == "ai_agent"
-                });
-                if let Some(draft) = draft {
-                    drafts.insert(
-                        path,
-                        draft.get("args").cloned().unwrap_or_else(|| json!({})),
-                    );
-                }
-            }
-            // A deleted or unreadable agent is an ordinary state of a link: the step
-            // then runs against whatever is deployed.
-            Err(e) if ["401", "403", "404"].iter().any(|s| e.starts_with(s)) => {}
-            Err(e) => return Err(format!("Could not load the agent {path}: {e}")),
-        }
-    }
-    inline_agent_draft(module, &drafts);
-    Ok(())
 }
 
 async fn resolve_step(ctx: &Ctx<'_>, path: &str, step_id: &str) -> Result<Resolved, String> {
@@ -1729,10 +1698,10 @@ async fn resolve_step(ctx: &Ctx<'_>, path: &str, step_id: &str) -> Result<Resolv
         ),
         "script" => {
             let target = text("path");
+            // A pinned step runs its version whatever drafts exist, as the flow's own test does.
             let hash = value["hash"].as_str().filter(|h| !h.is_empty());
-            // A draft of the script runs even where the step pins a hash.
             let (content, language, schema) = match hash {
-                Some(hash) if get_draft(ctx, "script", &target).await?.is_none() => {
+                Some(hash) => {
                     let deployed = ctx
                         .get(&ctx.ws(&format!("scripts/get/h/{}", enc(hash))))
                         .await?;
@@ -1745,7 +1714,7 @@ async fn resolve_step(ctx: &Ctx<'_>, path: &str, step_id: &str) -> Result<Resolv
                         deployed.get("schema").filter(|s| !s.is_null()).cloned(),
                     )
                 }
-                _ => {
+                None => {
                     let loaded = load_script_to_run(ctx, &target).await?;
                     (loaded.content, loaded.language, loaded.schema)
                 }

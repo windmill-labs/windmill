@@ -1,7 +1,12 @@
 import { getContext, setContext } from 'svelte'
 import { DraftService, ScriptService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
 import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
-import { settleDraft, type LinkedAgentDraft } from './linkedAgentDrafts'
+import {
+	linkedAgentPaths,
+	loadLinkedAgentDrafts,
+	settleDraft,
+	type LinkedAgentDraft
+} from './linkedAgentDrafts'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -83,6 +88,24 @@ export async function draftedScriptPaths(
 	} catch {
 		return new Set()
 	}
+}
+
+/** The drafts a test run of this flow takes, once their pending saves have landed: the server reads
+ *  the stored rows. Throws when one could not be saved, as the run would test an older version. */
+export async function settleLinkedDrafts(
+	value: FlowValue,
+	workspace: string
+): Promise<{ kind: LinkedDraftKind; path: string }[]> {
+	// The agents first: the server lists stored drafts only, so a tool that just an agent's draft
+	// names is known from that draft alone.
+	const agents = await loadLinkedAgentDrafts(linkedAgentPaths(value), workspace)
+	const scripts = linkedDraftCandidates([value, [...agents.values()].map((a) => a.args)])
+		.split('\n')
+		.filter((c) => /^script:./.test(c))
+		.map((c) => c.slice('script:'.length))
+	if (agents.size === 0 && scripts.length === 0) return []
+	await Promise.all([...new Set(scripts)].map((path) => settleDraft('script', path, workspace)))
+	return await DraftService.listLinkedDrafts({ workspace, requestBody: { flow: { value } } })
 }
 
 /** A workspace script a test of the flow takes from the user's draft, as the deploy dialog lists it. */
