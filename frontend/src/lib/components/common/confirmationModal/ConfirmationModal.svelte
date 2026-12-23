@@ -24,6 +24,8 @@
 		showIcon?: boolean
 		id?: string
 		trashbin?: boolean
+		/** Tailwind max-width class for the panel, for content `max-w-lg` is too narrow for. */
+		maxWidthClass?: string
 		/** Tailwind z-index class for the modal root. Override to stack this modal
 		 * above another modal that's already open (both default to `z-[9999]`). */
 		zIndexClass?: string
@@ -64,7 +66,8 @@
 		confirmIcon,
 		children,
 		onConfirmed,
-		onCanceled
+		onCanceled,
+		maxWidthClass = 'max-w-lg'
 	}: Props = $props()
 	const type = $derived(_type ?? 'danger')
 
@@ -194,7 +197,8 @@
 							// otherwise be sized by its content's min-content width, and since the
 							// wrapper centres it without scrolling, anything wider than the viewport
 							// gets clipped on both sides with the left half unreachable.
-							'relative transform overflow-hidden rounded-lg bg-surface px-4 pt-5 pb-4 text-left shadow-xl transition-all w-full max-w-lg sm:my-8 sm:p-6',
+							'relative transform overflow-hidden rounded-lg bg-surface px-4 pt-5 pb-4 text-left shadow-xl transition-all w-full sm:my-8 sm:p-6',
+							maxWidthClass,
 							open
 								? 'ease-out duration-300 opacity-100 translate-y-0 sm:scale-100'
 								: 'ease-in duration-200 opacity-0 translate-y-4 sm:translate-y-0 sm:scale-95'
