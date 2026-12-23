@@ -255,7 +255,13 @@ fn static_website_access_location(
             _ => s,
         })
         .filter(|s| !s.is_empty())
-        .map(|s| format!("{}{}", encode_path_segments(s), if trailing { "/" } else { "" }))
+        .map(|s| {
+            format!(
+                "{}{}",
+                encode_path_segments(s),
+                if trailing { "/" } else { "" }
+            )
+        })
         .unwrap_or_default();
     let location = match subpath {
         // `.../site` resolves relative URLs from the parent directory.
@@ -729,12 +735,12 @@ fn refuse_page_on_main_host(workspace_id: &str, route: &str, response: Response)
         route,
         "refused a page, redirect or download of an open HTTP route on the main host"
     );
-    Error::BadRequest(
+    // Plain text naming only the domain, never a link: the main host must not lead to it.
+    Error::BadRequest(format!(
         "The route ran, but its response was refused: without authentication, web pages, \
-         redirects and downloads are not served from this domain. Use the URL shown in the \
-         route's settings in Windmill."
-            .to_string(),
-    )
+         redirects, downloads and XML are served only from {}. Open the same path there.",
+        windmill_common::apps::anonymous_app_domain().unwrap_or("the public app domain")
+    ))
     .into_response()
 }
 
@@ -1241,7 +1247,10 @@ mod tests {
     fn access_redirect_keeps_the_requested_file() {
         assert_eq!(location("ws/site", None, "T", None), "./site/~T/");
         // Decoded segments are written back escaped, so the target stays under the route.
-        assert_eq!(location("ws/site/\\\\evil.test", None, "T", None), "./%5C%5Cevil.test/~T/");
+        assert_eq!(
+            location("ws/site/\\\\evil.test", None, "T", None),
+            "./%5C%5Cevil.test/~T/"
+        );
         assert_eq!(
             location("ws/site/a", Some("\\\\evil.test/x?y#z"), "T", None),
             "../~T/%5C%5Cevil.test/x%3Fy%23z"
@@ -1253,22 +1262,35 @@ mod tests {
             "../~T/a/b.html?x=1"
         );
         assert_eq!(location("ws/site/a/", Some("a"), "T", None), "../~T/a/");
-        assert!(super::path_segments_survive_decoding("/api/r/ws/site/a/b%20c.html"));
-        for encoded in ["/api/r/ws/site/a%2Fb", "/api/r/ws/site/%5Cx", "/api/r/ws/site/%2E%2E/x"] {
+        assert!(super::path_segments_survive_decoding(
+            "/api/r/ws/site/a/b%20c.html"
+        ));
+        for encoded in [
+            "/api/r/ws/site/a%2Fb",
+            "/api/r/ws/site/%5Cx",
+            "/api/r/ws/site/%2E%2E/x",
+        ] {
             assert!(!super::path_segments_survive_decoding(encoded), "{encoded}");
         }
         // Resolved by a browser against the URL it sent, the redirect stays under the route.
         for (sent, raw, subpath) in [
             ("site", "ws/site", None),
             ("site/", "ws/site/", None),
-            ("site/a/b%20c.html", "ws/site/a/b c.html", Some("a/b c.html")),
+            (
+                "site/a/b%20c.html",
+                "ws/site/a/b c.html",
+                Some("a/b c.html"),
+            ),
             ("site/%3F/x", "ws/site/?/x", Some("?/x")),
             ("site/~old/a/", "ws/site/~old/a/", Some("~old/a")),
         ] {
             let base = url::Url::parse(&format!("https://h/api/r/ws/{sent}")).unwrap();
             assert!(super::path_segments_survive_decoding(base.path()));
             let target = base.join(&location(raw, subpath, "T", None)).unwrap();
-            assert!(target.path().starts_with("/api/r/ws/site/~T/"), "{sent} -> {target}");
+            assert!(
+                target.path().starts_with("/api/r/ws/site/~T/"),
+                "{sent} -> {target}"
+            );
         }
         // A stale token is replaced, not nested.
         assert_eq!(location("ws/site/~old", Some("~old"), "T", None), "~T/");
