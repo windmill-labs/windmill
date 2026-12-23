@@ -2064,8 +2064,7 @@
 								{@render failedAttempts(localModuleStates[mod.id ?? '']?.failed_retries ?? [])}
 							{/if}
 							{#if ['InProgress', 'Success', 'Failure'].includes(mod.type)}
-								{#if job.raw_flow?.modules[i]?.value.type == 'flow' || (mod['parent_module'] != undefined && job.raw_flow?.failure_module?.value.type == 'flow')}
-									<!-- Its steps' states are prefixed: they can share ids with this flow's own steps. -->
+								{#if job.raw_flow?.modules[i]?.value.type == 'flow'}
 									<FlowStatusViewerInner
 										topModuleStates={getTopModuleStates}
 										{isSelectedBranch}
