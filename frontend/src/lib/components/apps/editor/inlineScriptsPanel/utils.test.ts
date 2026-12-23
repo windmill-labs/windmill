@@ -33,3 +33,25 @@ it('keeps a fixed app input out of viewer control when the linked source adds an
 		limit: { type: 'user' }
 	})
 })
+
+it('keeps the user resource permission across syncs until the resource type changes', () => {
+	const schemaFor = (format: string): Schema => ({
+		$schema: undefined,
+		type: 'object',
+		required: [],
+		properties: { db: { type: 'object', format } }
+	})
+	const sync = (format: string, fields: Parameters<typeof computeFields>[2]) =>
+		computeFields(schemaFor(format), true, fields, { preserveSources: true })
+	const generated = { db: { type: 'user', value: undefined, allowUserResources: true } } as any
+
+	const synced = sync('resource-postgresql', sync('resource-postgresql', generated))
+	expect(synced).toMatchObject({ db: { allowUserResources: true, format: 'resource-postgresql' } })
+
+	const savedWithoutFormat = { db: { ...generated.db, fieldType: 'object' } }
+	expect(sync('resource-postgresql', savedWithoutFormat)).toMatchObject({
+		db: { allowUserResources: true }
+	})
+
+	expect(sync('resource-mysql', synced)['db'].allowUserResources).toBeUndefined()
+})

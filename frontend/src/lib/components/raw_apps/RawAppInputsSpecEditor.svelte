@@ -108,7 +108,7 @@
 	function staticValueError(value: unknown, choices: SchemaProperty['enum']) {
 		if (value == null || !choices?.length) return
 		if (typeof value === 'string' && /^\$(?:var|res|jsonvar):/.test(value)) return
-		if (!choices.some((item) => (typeof item === 'object' ? item.value : item) === value)) {
+		if (!choices.some((item) => (typeof item === 'object' ? item?.value : item) === value)) {
 			return 'This fixed value is no longer available. Choose a new value.'
 		}
 	}

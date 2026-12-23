@@ -47,8 +47,13 @@ export function computeFields(
 			if (oldInput.type === 'ctx') {
 				result[key] = oldInput
 			} else if (oldInput.fieldType === undefined) {
-				// For raw app inputs without fieldType, preserve the input but add the fieldType from schema
-				result[key] = Object.assign({}, oldInput, { fieldType: newInput.fieldType })
+				// For raw app inputs without fieldType, preserve the input but add the type from schema.
+				// All of it: a missing format or options would read as a change on the next sync.
+				result[key] = Object.assign({}, oldInput, {
+					fieldType: newInput.fieldType,
+					format: newInput.format,
+					...('selectOptions' in newInput ? { selectOptions: newInput.selectOptions } : {})
+				})
 			} else if (
 				(preserveSources && newInput.fieldType !== oldInput.fieldType) ||
 				fieldTypeToTsType(newInput.fieldType) !== fieldTypeToTsType(oldInput.fieldType) ||
@@ -66,7 +71,14 @@ export function computeFields(
 				if (preserveSources && oldInput.type === 'static') {
 					result[key] = { ...newInput, type: 'static', value: oldInput.value }
 				} else if (preserveSources && oldInput.type === 'user') {
-					result[key] = { ...newInput, type: 'user', sensitive: oldInput.sensitive }
+					// The permission is for one resource type. Saved inputs may lack the format.
+					const sameFormat = !oldInput.format || oldInput.format === newInput.format
+					result[key] = {
+						...newInput,
+						type: 'user',
+						sensitive: oldInput.sensitive,
+						allowUserResources: sameFormat ? oldInput.allowUserResources : undefined
+					}
 				} else {
 					result[key] = newInput
 				}
