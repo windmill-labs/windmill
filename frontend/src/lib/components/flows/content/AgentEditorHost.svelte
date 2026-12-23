@@ -194,7 +194,6 @@
 	const outer = getContext<FlowEditorContext | undefined>('FlowEditorContext')
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		scriptEditorDrawer: writable(undefined),
-		workspaceScriptSettingsDrawer: writable(undefined),
 		flowEditorDrawer: writable(undefined),
 		initialPathStore: writable(''),
 		fakeInitialPath: '',

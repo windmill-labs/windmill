@@ -90,12 +90,20 @@
 	const hasDraft = $derived(draftOnly || sync.hasDraft)
 
 	/** Open the workspace script at `path` on the user's draft of it, if any. `cb` runs once a new
-	 *  version is deployed from here. */
-	export async function openDrawer(path: string, cb?: () => void): Promise<void> {
-		await open({ path, workspace: opWs! }, cb)
+	 *  version is deployed from here. `settings` opens its runtime settings on top. */
+	export async function openDrawer(
+		path: string,
+		cb?: () => void,
+		opts: { settings?: boolean } = {}
+	): Promise<void> {
+		await open({ path, workspace: opWs! }, cb, opts.settings)
 	}
 
-	async function open(at: { path: string; workspace: string }, cb?: () => void): Promise<void> {
+	async function open(
+		at: { path: string; workspace: string },
+		cb?: () => void,
+		settings = false
+	): Promise<void> {
 		const seq = ++openSeq
 		const { path, workspace } = at
 		loading = true
@@ -156,6 +164,7 @@
 			}
 			mount++
 			loading = false
+			if (settings) settingsDrawer?.openDrawer()
 			await sync.maybeRestore()
 		} catch (e) {
 			if (seq !== openSeq) return
