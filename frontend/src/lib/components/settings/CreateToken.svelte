@@ -656,7 +656,7 @@
 				{/if}
 
 				<p class="text-2xs text-secondary">
-					To give an AI client only a chosen set of scripts and flows, use an
+					To offer specific scripts and flows as tools, use an
 					<a href="{base}/mcp" class="text-accent hover:underline">MCP server</a> instead.
 				</p>
 
