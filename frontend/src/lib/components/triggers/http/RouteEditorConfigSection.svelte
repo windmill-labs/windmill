@@ -233,14 +233,15 @@
 				{#if publicDomain && changesHost}
 					<Alert type="warning" size="xs" title="Deploying this changes the route's URL">
 						{open
-							? `Anyone can call a route without authentication or with a custom script, so its URL is on ${publicDomain}. The one on ${window.location.host} will only return data, not web pages, redirects or downloads.`
+							? `Anyone can call a route without authentication or with a custom script, so its URL is on ${publicDomain}. From January 2027, the one on ${window.location.host} will only return data, not web pages, redirects or downloads.`
 							: `A route with authentication is served from ${window.location.host} only.`}
 						Update whatever calls this route to use the URL above.
 					</Alert>
 				{:else if publicDomain && open}
 					<div class="text-2xs text-secondary">
-						Anyone can call this route, so its URL is on {publicDomain}. On {window.location.host} it only
-						returns data, not web pages, redirects or downloads.
+						Anyone can call this route, so its URL is on {publicDomain}. From January 2027, on {window
+							.location.host}
+						it will only return data, not web pages, redirects or downloads.
 					</div>
 				{/if}
 
