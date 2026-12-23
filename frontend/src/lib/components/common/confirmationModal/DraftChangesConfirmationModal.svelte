@@ -362,6 +362,7 @@
 	confirmationText={isFlow ? 'Deploy flow' : 'Deploy script'}
 	type="reload"
 	showIcon={false}
+	maxWidthClass="max-w-2xl"
 	on:canceled={() => dispatch('canceled')}
 	on:confirmed={() =>
 		dispatch('confirmed', {
