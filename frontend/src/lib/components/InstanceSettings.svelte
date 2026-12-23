@@ -348,7 +348,7 @@
 			const cc = oauths[name].connect_config
 			if (cc?.extra_params?.[key] === v) continue
 			if (hasExplicitUrls(tmpl, v, cc)) continue
-			oauths[name].connect_config = templatedConnectConfig(tmpl, v)
+			oauths[name].connect_config = templatedConnectConfig(name, tmpl, v)
 		}
 	}
 
