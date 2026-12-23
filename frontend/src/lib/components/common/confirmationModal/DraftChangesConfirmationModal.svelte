@@ -226,7 +226,8 @@
 												>
 											{/if}
 											{#if draft.stale}
-												<Popover openOnHover debounceDelay={50}>
+												<!-- Above this dialog, which is over a popover's own layer. -->
+												<Popover openOnHover debounceDelay={50} contentClasses="z-[10000]">
 													{#snippet trigger()}
 														<AlertTriangle size={14} class="text-orange-500" />
 													{/snippet}
