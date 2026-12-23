@@ -1528,10 +1528,7 @@ class Windmill:
         Returns:
             Signed S3 object
         """
-        return self.post(
-            f"/w/{self.workspace}/apps/sign_s3_objects",
-            json=_sign_s3_objects_body([s3_object], expiry_secs),
-        ).json()[0]
+        return self.sign_s3_objects([s3_object], expiry_secs)[0]
 
     def get_presigned_s3_public_urls(
         self,
