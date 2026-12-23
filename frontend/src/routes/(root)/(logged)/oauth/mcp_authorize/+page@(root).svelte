@@ -5,8 +5,7 @@
 <script lang="ts">
 	import { page } from '$app/state'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
-	import { Alert, Badge, Button, RadioCard } from '$lib/components/common'
-	import CollapseLink from '$lib/components/CollapseLink.svelte'
+	import { Alert, Badge, Button } from '$lib/components/common'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import MultiSelect from '$lib/components/select/MultiSelect.svelte'
@@ -20,6 +19,8 @@
 		type McpAccess
 	} from '$lib/components/mcp/McpAccessPicker.svelte'
 	import McpAccessSection from '$lib/components/mcp/McpAccessSection.svelte'
+	import McpAdminRights from '$lib/components/mcp/McpAdminRights.svelte'
+	import McpLevelCards from '$lib/components/mcp/McpLevelCards.svelte'
 	import McpNotIncludedCard from '$lib/components/mcp/McpNotIncludedCard.svelte'
 	import AdminRelianceNotice from '$lib/components/settings/AdminRelianceNotice.svelte'
 	import McpAccessLine from '$lib/components/mcp/McpAccessLine.svelte'
@@ -31,7 +32,6 @@
 	} from '$lib/components/mcp/mcpToolsetApi'
 	import type { ToolsetEntry, ToolsetLevel } from '$lib/components/mcp/toolsets.svelte'
 	import {
-		ACCESS_HINTS,
 		defaultConnection,
 		connectionLevel,
 		givesAnything,
@@ -746,17 +746,12 @@
 			{:else if requestedAccess !== 'selected' && levels.length > 1 && !toolsOnly && !accessLoadFailed}
 				<div class="mb-6">
 					<McpAccessSection title="What it can do" tools={{ level: shown.level }}>
-						<div class="flex flex-col gap-2" role="radiogroup" aria-label="What it can do">
-							{#each levels as l (l.value)}
-								<RadioCard
-									label={l.label}
-									description={ACCESS_HINTS[l.value]}
-									selected={(shown.level ?? access) === l.value}
-									disabled={loadingWorkspaces}
-									onSelect={() => pickLevel(l.value)}
-								/>
-							{/each}
-						</div>
+						<McpLevelCards
+							{levels}
+							selected={shown.level ?? access}
+							disabled={loadingWorkspaces}
+							onSelect={pickLevel}
+						/>
 						<McpAccessLine workspaces={served} {access} />
 					</McpAccessSection>
 				</div>
@@ -782,45 +777,15 @@
 
 			{#if (adminSomewhere || isSuperAdmin) && !serverBlocked}
 				<div class="mb-6 flex flex-col gap-1">
-					<CollapseLink text={`Admin rights: ${superAdmin ? 'superadmin' : admin ? 'on' : 'off'}`}>
-						<div class="flex flex-col gap-1">
-							{#if superAdmin}
-								<Toggle
-									checked
-									disabled
-									options={{
-										right: 'Workspace admin rights',
-										rightTooltip:
-											'Included in superadmin rights: the token is admin in every workspace it reaches.'
-									}}
-									size="xs"
-								/>
-							{:else if adminSomewhere}
-								<Toggle
-									bind:checked={() => admin, setAdmin}
-									disabled={loadingWorkspaces}
-									options={{
-										right: 'Workspace admin rights',
-										rightTooltip:
-											'The client gets your admin rights in the workspaces where you are admin. Off, it acts as a regular member there.'
-									}}
-									size="xs"
-								/>
-							{/if}
-							{#if isSuperAdmin}
-								<Toggle
-									bind:checked={() => superAdmin, setSuperAdmin}
-									disabled={loadingWorkspaces}
-									options={{
-										right: 'Superadmin rights',
-										rightTooltip:
-											'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
-									}}
-									size="xs"
-								/>
-							{/if}
-						</div>
-					</CollapseLink>
+					<McpAdminRights
+						{admin}
+						{superAdmin}
+						canAdmin={adminSomewhere}
+						canSuperAdmin={isSuperAdmin}
+						disabled={loadingWorkspaces}
+						onAdmin={setAdmin}
+						onSuperAdmin={setSuperAdmin}
+					/>
 					{#if adminSomewhere && !admin && !superAdmin}
 						<AdminRelianceNotice
 							noun="connection"

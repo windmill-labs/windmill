@@ -30,6 +30,7 @@
 	import McpScopeSelector from './McpScopeSelector.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import McpAccessSection from './McpAccessSection.svelte'
+	import McpLevelCards from './McpLevelCards.svelte'
 	import type { Snippet } from 'svelte'
 	import { ACCESS_HINTS, RANK, connectionLevel } from './workspaceAccess'
 	import type { McpWorkspaceAccess } from '$lib/gen'
@@ -108,10 +109,21 @@
 </script>
 
 <div class="flex flex-col gap-4">
-	<McpAccessSection tools={showTools && toolsetAccess ? { level: toolsetAccess } : undefined}>
-		<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
-		{#if access}
-			<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
+	<McpAccessSection
+		title={levelsOnly ? 'What it can do' : undefined}
+		tools={showTools && toolsetAccess ? { level: toolsetAccess } : undefined}
+	>
+		{#if levelsOnly}
+			<McpLevelCards
+				levels={LEVELS as { value: ToolsetLevel; label: string }[]}
+				selected={access}
+				onSelect={(v) => (access = v)}
+			/>
+		{:else}
+			<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
+			{#if access}
+				<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
+			{/if}
 		{/if}
 		{@render belowAccess?.()}
 	</McpAccessSection>

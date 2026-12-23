@@ -1,8 +1,7 @@
 <script lang="ts">
 	import { workspaceStore } from '$lib/stores'
 	import { Button, Drawer, DrawerContent, Tab, TabContent, Tabs } from '$lib/components/common'
-	import McpUpgradeNotice from '$lib/components/mcp/McpUpgradeNotice.svelte'
-	import CreateToken from '$lib/components/settings/CreateToken.svelte'
+	import WindmillMcpPanel from '$lib/components/mcp/WindmillMcpPanel.svelte'
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import { Bot, ExternalLink, Terminal } from 'lucide-svelte'
 	import { shell } from 'svelte-highlight/languages'
@@ -20,8 +19,6 @@
 wmill workspace add ${workspaceId} ${workspaceId} ${origin}
 wmill init
 wmill sync pull`)
-
-	function noop() {}
 
 	export function openDrawer(tab: ConnectTab = 'mcp') {
 		selectedTab = tab
@@ -97,40 +94,9 @@ wmill sync pull`)
 								</TabContent>
 
 								<TabContent value="mcp">
-									<div class="flex flex-col gap-4">
-										<div class="flex items-start justify-between gap-3 flex-wrap">
-											<div class="flex flex-col gap-1">
-												<h3 class="text-sm font-semibold text-emphasis"
-													>Build and run from your AI client</h3
-												>
-												<p class="text-xs text-secondary max-w-xl">
-													Connect Claude, ChatGPT or Cursor to Windmill: build scripts, flows and
-													apps, run your automations and check their runs, from your chat.
-												</p>
-											</div>
-
-											<Button
-												variant="subtle"
-												unifiedSize="sm"
-												href="https://www.windmill.dev/docs/core_concepts/mcp"
-												target="_blank"
-												startIcon={{ icon: ExternalLink }}
-											>
-												MCP docs
-											</Button>
-										</div>
-
-										{#key openVersion}
-											<McpUpgradeNotice />
-											<CreateToken
-												mcpOnly
-												lockWorkspace
-												title="Generate MCP URL"
-												defaultNewTokenWorkspace={$workspaceStore}
-												onTokenCreated={noop}
-											/>
-										{/key}
-									</div>
+									{#key openVersion}
+										<WindmillMcpPanel />
+									{/key}
 								</TabContent>
 							</div>
 						{/snippet}

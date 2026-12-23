@@ -30,12 +30,15 @@
 
 	import TextInput from '../text_input/TextInput.svelte'
 	import Select from '../select/Select.svelte'
-	import Section from '../Section.svelte'
+	import Modal from '../common/modal/Modal.svelte'
+	import { KeyRound } from 'lucide-svelte'
+	import { sendUserToast } from '$lib/toast'
 	import ClipboardPanel from '../details/ClipboardPanel.svelte'
 	import { servedOn, workspaceMcpUrl } from '../mcp/workspaceAccess'
 	import McpNotIncludedCard from '../mcp/McpNotIncludedCard.svelte'
 	import McpAccessPicker, { type McpAccess } from '../mcp/McpAccessPicker.svelte'
 	import McpAccessLine from '../mcp/McpAccessLine.svelte'
+	import McpAdminRights from '../mcp/McpAdminRights.svelte'
 	import MultiSelect from '../select/MultiSelect.svelte'
 	import ToggleButtonGroup from '../common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../common/toggleButton-v2/ToggleButton.svelte'
@@ -74,7 +77,16 @@
 	let newTokenTestOpen = $state(false)
 	let newMcpToken = $state<string | undefined>(undefined)
 	let newMcpTokenUrl = $state('')
-	let newMcpWorkspaceTokenUrl = $state('')
+	let newMcpTokenEndpoint = $state('')
+	// How the generated token is handed over: inside the URL, or beside it for a header.
+	let mcpTokenIn = $state<'url' | 'header'>('url')
+	const MCP_TOKEN_TITLE = 'Connect with a token'
+	let mcpTokenModalOpen = $state(false)
+	function closeMcpToken() {
+		mcpTokenModalOpen = false
+		newMcpToken = undefined
+	}
+	let creating = $state(false)
 	// What an MCP token may do, as the access picker sets it.
 	let mcpAccess = $state<McpAccess>('full')
 	let mcpScopes = $state<string[]>(['mcp:all'])
@@ -216,13 +228,13 @@
 			!!$superadmin &&
 			!!current &&
 			!($usersWorkspaceStore?.workspaces ?? []).some((w) => w.id === current)
-		// Every workspace by default, as a sign-in does, with the current one kept picked for
-		// narrowing; but superadmin rights stay confined to the workspace that needs them.
-		mcpAllWorkspaces = !mcpSuperAdmin
 		mcpWorkspaces =
 			current && (lockWorkspace || mcpWorkspaceItems.some((w) => w.value === current))
 				? [current]
 				: []
+		// The current workspace by default: a token does not expire on its own, so reaching every
+		// workspace is left to be asked for.
+		mcpAllWorkspaces = mcpWorkspaces.length === 0
 		newToken = undefined
 		newMcpToken = undefined
 		if (!newTokenLabel) {
@@ -256,6 +268,7 @@
 	}
 
 	async function createToken(mcpMode: boolean = false): Promise<void> {
+		creating = true
 		try {
 			let date: Date | undefined
 			if (newTokenExpiration) {
@@ -283,15 +296,8 @@
 			if (mcpMode) {
 				newToken = undefined
 				newMcpToken = `${createdToken}`
-				newMcpTokenUrl = `${urlFor(mcpBoundWorkspace)}?token=${createdToken}`
-				// The token reaches the home workspace's own URL too when it covers that workspace.
-				newMcpWorkspaceTokenUrl =
-					workspaceUrlOffered &&
-					homeWorkspace &&
-					mcpBoundWorkspace !== homeWorkspace &&
-					(mcpAllWorkspaces || mcpWorkspaces.includes(homeWorkspace))
-						? `${workspaceMcpUrl(homeWorkspace)}?token=${createdToken}`
-						: ''
+				newMcpTokenEndpoint = mcpBoundWorkspace ? workspaceMcpUrl(mcpBoundWorkspace) : globalMcpUrl
+				newMcpTokenUrl = `${newMcpTokenEndpoint}?token=${createdToken}`
 			} else {
 				newMcpToken = undefined
 				newToken = `${createdToken}`
@@ -305,6 +311,9 @@
 			}
 		} catch (err) {
 			console.error('Failed to create token:', err)
+			sendUserToast(`Failed to create token: ${err?.body ?? err?.message ?? err}`, true)
+		} finally {
+			creating = false
 		}
 	}
 
@@ -385,12 +394,11 @@
 	)
 	const asTools = (id: string | undefined) =>
 		!!id && !!mcpWorkspaceAccess.current?.some((w) => w.id === id && w.access === 'runnables')
-	// The home page's tab is about its own workspace, whatever the token form picks.
+	// The Windmill MCP panel is about the current workspace, whatever the token form picks.
 	const homeWorkspace = $derived(
 		lockWorkspace ? (defaultNewTokenWorkspace ?? $operatingWorkspace) : undefined
 	)
-	const signInWorkspace = $derived(homeWorkspace ?? mcpBoundWorkspace)
-	const mcpAsTools = $derived(asTools(signInWorkspace))
+	const mcpAsTools = $derived(asTools(homeWorkspace))
 	// Shown only where a workspace gives other than the picked access.
 	const mcpCovered = $derived(
 		(mcpWorkspaceAccess.current ?? []).filter(
@@ -402,11 +410,12 @@
 	const mcpLeftOut = $derived(
 		mcpCovered.filter((w) => w.access === 'runnables' && !mcpServed.includes(w))
 	)
-	// The home page's tab also offers the workspace's own URL where `/api/mcp` is the main one.
+	// The panel also offers the workspace's own URL where `/api/mcp` is the main one.
 	const workspaceUrlOffered = $derived(!!homeWorkspace && !mcpAsTools)
-	const urlFor = (id: string | undefined) =>
-		id && asTools(id) ? workspaceMcpUrl(id) : `${apiBaseUrl('mcp')}/api/mcp`
-	const mcpUrl = $derived(urlFor(signInWorkspace))
+	const globalMcpUrl = $derived(`${apiBaseUrl('mcp')}/api/mcp`)
+	const mcpUrl = $derived(
+		homeWorkspace && mcpAsTools ? workspaceMcpUrl(homeWorkspace) : globalMcpUrl
+	)
 
 	$effect(() => {
 		const requestedMcpMode = mcpOnly || openWithMcpMode
@@ -445,6 +454,7 @@
 		{/if}
 		<McpAccessPicker
 			workspaceId={scopeWorkspaceId}
+			initialScopes={mcpScopes}
 			bind:scopes={mcpScopes}
 			bind:access={mcpAccess}
 			levelsOnly
@@ -456,22 +466,19 @@
 			{/snippet}
 			{#snippet afterAccess()}
 				{#if canCarryAdmin}
-					{@render adminToggle(mcpSuperAdmin)}
-				{/if}
-				{#if $superadmin}
-					<Toggle
-						bind:checked={() => mcpSuperAdmin, setMcpSuperAdmin}
+					<McpAdminRights
+						admin={carryAdmin}
+						superAdmin={mcpSuperAdmin}
+						canAdmin
+						canSuperAdmin={!!$superadmin}
 						disabled={mcpWorkspaceAccess.loading}
-						options={{
-							right: 'Superadmin rights',
-							rightTooltip:
-								'The token carries your superadmin rights: admin in every workspace of the instance, including ones you are not a member of.'
-						}}
-						size="xs"
-					/>
-				{/if}
-				{#if carryAdmin || mcpSuperAdmin}
-					{@render scopesBoundRights(true, true)}
+						onAdmin={(on) => (carryAdmin = on)}
+						onSuperAdmin={setMcpSuperAdmin}
+					>
+						{#if carryAdmin || mcpSuperAdmin}
+							{@render scopesBoundRights(true, true)}
+						{/if}
+					</McpAdminRights>
 				{/if}
 			{/snippet}
 		</McpAccessPicker>
@@ -503,15 +510,51 @@
 				scopes={mcpScopes}
 			/>
 		{/if}
-		<div class="flex">
+		<div class="flex justify-end">
 			<Button
 				onclick={() => createToken(true)}
 				disabled={!mcpReachesWorkspaces || mcpScopes.length === 0}
-				variant="default"
+				loading={creating}
+				variant="accent"
 				unifiedSize="sm"
 			>
-				Generate URL with token
+				Generate URL
 			</Button>
+		</div>
+	</div>
+{/snippet}
+
+{#snippet mcpTokenResult(token: string)}
+	<div class="flex flex-col gap-4">
+		<ToggleButtonGroup bind:selected={mcpTokenIn} allowEmpty={false}>
+			{#snippet children({ item })}
+				<ToggleButton value="url" label="Token in URL" {item} />
+				<ToggleButton value="header" label="Token in header" {item} />
+			{/snippet}
+		</ToggleButtonGroup>
+		{#if mcpTokenIn === 'url'}
+			<div class="flex flex-col gap-1">
+				<span class="text-xs font-semibold text-emphasis">URL with token</span>
+				<p class="text-xs text-secondary">Add it to your AI client as a remote MCP server.</p>
+				<ClipboardPanel content={newMcpTokenUrl} size="sm" />
+			</div>
+		{:else}
+			<div class="flex flex-col gap-1">
+				<span class="text-xs font-semibold text-emphasis">URL</span>
+				<p class="text-xs text-secondary">Add it to your AI client as a remote MCP server.</p>
+				<ClipboardPanel content={newMcpTokenEndpoint} size="sm" />
+			</div>
+			<div class="flex flex-col gap-1">
+				<span class="text-xs font-semibold text-emphasis">Token</span>
+				<p class="text-xs text-secondary">
+					Send it in the header <code>Authorization: Bearer &lt;token&gt;</code>.
+				</p>
+				<ClipboardPanel content={token} size="sm" />
+			</div>
+		{/if}
+		<Alert type="warning" size="xs" title="Copy it now">The token is not shown again.</Alert>
+		<div class="flex justify-end">
+			<Button variant="accent" unifiedSize="sm" onclick={closeMcpToken}>Done</Button>
 		</div>
 	</div>
 {/snippet}
@@ -583,7 +626,7 @@
 		{/if}
 		{#if $superadmin && !mcpSuperAdmin && !mcpAllWorkspaces}
 			<p class="text-xs text-tertiary">
-				Showing workspaces you are a member of. Superadmin rights, under Access, opens the rest.
+				Showing workspaces you are a member of. Turn on superadmin rights below for the rest.
 			</p>
 		{/if}
 	</div>
@@ -592,7 +635,7 @@
 <div>
 	<!-- Stays bounded by the panel width: a content-driven width (min-w-min) would let a long
 	     scope chip stretch this card and push the rest of the form out of view. -->
-	<div class="p-4 rounded-md bg-surface-tertiary {!mcpOnly || newMcpToken ? 'mb-6' : ''}">
+	<div class="p-4 rounded-md bg-surface-tertiary {!mcpOnly ? 'mb-6' : ''}">
 		{#if !mcpOnly}
 			<h3 class="pb-2 font-semibold text-emphasis text-sm">{title}</h3>
 		{/if}
@@ -627,8 +670,7 @@
 					<span class="text-xs font-semibold text-emphasis"
 						>{workspaceUrlOffered ? 'Global MCP URL' : 'MCP URL'}</span
 					>
-					<ClipboardPanel content={mcpUrl} size="sm" />
-					<p class="text-2xs text-secondary">
+					<p class="text-xs text-secondary">
 						Add it to your client as a remote MCP server.
 						{#if mcpAsTools}
 							It opens a Windmill page where you sign in, and gives the client the scripts and flows
@@ -638,24 +680,32 @@
 							what the client may do there.
 						{/if}
 					</p>
+					<ClipboardPanel content={mcpUrl} size="sm" />
 				</div>
 				{#if workspaceUrlOffered && homeWorkspace}
 					<div class="flex flex-col gap-1">
 						<span class="text-xs font-semibold text-emphasis">{homeWorkspace} MCP URL</span>
-						<ClipboardPanel content={workspaceMcpUrl(homeWorkspace)} size="sm" />
-						<p class="text-2xs text-secondary">
+						<p class="text-xs text-secondary">
 							The sign-in skips the workspace choice, and the client reaches no other workspace.
 						</p>
+						<ClipboardPanel content={workspaceMcpUrl(homeWorkspace)} size="sm" />
 					</div>
 				{/if}
 
 				{#if mcpUrlPolicy === 'token'}
-					<Section label="Use a token instead of signing in" small collapsable collapsed>
-						{@render mcpTokenForm()}
-					</Section>
+					<div class="flex">
+						<Button
+							variant="default"
+							unifiedSize="sm"
+							startIcon={{ icon: KeyRound }}
+							onclick={() => (mcpTokenModalOpen = true)}
+						>
+							Use a token instead of signing in
+						</Button>
+					</div>
 				{/if}
 
-				<p class="text-2xs text-secondary">
+				<p class="text-xs text-secondary">
 					To expose specific scripts and flows as tools, use an
 					<a href="{base}/mcp" class="text-accent hover:underline">MCP server</a> instead.
 				</p>
@@ -856,12 +906,26 @@
 		</div>
 	{/if}
 
-	{#if newMcpToken && displayCreateToken}
-		<TokenDisplay
-			token={newMcpToken}
-			mcpUrl={newMcpTokenUrl}
-			workspaceMcpUrl={newMcpWorkspaceTokenUrl || undefined}
-			workspace={homeWorkspace}
-		/>
-	{/if}
+	<!-- Closed other than by Done or the way back, it opens again on the generated token: a stray
+	     click outside would otherwise lose it. -->
+	<Modal
+		bind:open={mcpTokenModalOpen}
+		title={MCP_TOKEN_TITLE}
+		trail={newMcpToken
+			? [
+					{ label: MCP_TOKEN_TITLE, onclick: () => (newMcpToken = undefined) },
+					{ label: 'MCP URL generated' }
+				]
+			: undefined}
+		kind="X"
+		enterConfirms={false}
+		fitHeight
+		class="sm:max-w-xl"
+	>
+		{#if newMcpToken}
+			{@render mcpTokenResult(newMcpToken)}
+		{:else}
+			{@render mcpTokenForm()}
+		{/if}
+	</Modal>
 </div>
