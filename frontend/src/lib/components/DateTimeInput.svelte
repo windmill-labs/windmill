@@ -27,6 +27,8 @@
 		 * Either way, a value that has no timezone is shown as is and stays without one when edited
 		 */
 		timezone?: 'naive' | 'local'
+		/** Says under the inputs whether they hold local time or a time without a timezone */
+		showTimezone?: boolean
 	}
 
 	let {
@@ -38,7 +40,8 @@
 		maxDate = undefined,
 		disabled = undefined,
 		inputClass = undefined,
-		timezone = 'local'
+		timezone = 'local',
+		showTimezone = false
 	}: Props = $props()
 
 	let date: string | undefined = $state(undefined)
@@ -47,7 +50,7 @@
 	// let format: 'local' | 'utc' = 'local'
 
 	// Outlives an emptied value: typing over a date empties the input before it is complete
-	let zoneless = false
+	let zoneless = $state(false)
 
 	function parseValue(value: string | null | undefined = undefined) {
 		if (value) zoneless = isZoneless(value)
@@ -187,3 +190,14 @@
 		</ToggleButtonGroup>
 	</div> -->
 </div>
+{#if showTimezone}
+	{@const noTimezone = timezone === 'naive' || zoneless}
+	<div
+		class="text-2xs text-hint mt-0.5 w-fit"
+		title={noTimezone
+			? 'Used exactly as shown, without converting between timezones'
+			: `Your browser's timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`}
+	>
+		{noTimezone ? 'No timezone' : 'Local time'}
+	</div>
+{/if}

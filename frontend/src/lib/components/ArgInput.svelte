@@ -1467,10 +1467,17 @@
 		{:else if inputCat == 'date'}
 			{#if format === 'date'}
 				<DateInput {disabled} {autofocus} bind:value dateFormat={extra?.['dateFormat']} />
-			{:else if format === 'naive-date-time'}
-				<DateTimeInput {disabled} useDropdown {autofocus} bind:value timezone="naive" />
 			{:else}
-				<DateTimeInput {disabled} useDropdown {autofocus} bind:value />
+				<div class="w-full">
+					<DateTimeInput
+						{disabled}
+						useDropdown
+						showTimezone
+						{autofocus}
+						bind:value
+						timezone={format === 'naive-date-time' ? 'naive' : 'local'}
+					/>
+				</div>
 			{/if}
 		{:else if isRawStringEditor(inputCat)}
 			{#if disabled}
