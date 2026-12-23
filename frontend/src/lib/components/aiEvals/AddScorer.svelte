@@ -40,7 +40,7 @@
 		mode: 'new' | 'existing'
 		onAdd: (scorer: Scorer) => Promise<void>
 		/** Opens the script editor on what was just created, by hash. */
-		onEditScript: (hash: string) => void
+		onEditScript: (path: string) => void
 	} = $props()
 
 	/** Prefilled rather than left empty: it names the column and derives the path. */
@@ -168,7 +168,7 @@ Expected: the case's expected value`
 	}
 
 	async function createScript() {
-		const hash = await ScriptService.createScript({
+		await ScriptService.createScript({
 			workspace,
 			requestBody: {
 				path,
@@ -179,7 +179,7 @@ Expected: the case's expected value`
 			}
 		})
 		await onAdd({ kind: 'script', path, name: summary || undefined, pass_if: threshold.value })
-		onEditScript(hash)
+		onEditScript(path)
 	}
 
 	async function create() {
