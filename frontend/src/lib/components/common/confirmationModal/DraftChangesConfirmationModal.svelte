@@ -264,11 +264,12 @@
 												<Badge small color="indigo">Draft only</Badge>
 											{/if}
 											{#if draft.renamedTo && allowed.state === 'deploy'}
-												{#snippet renamed()}<Badge small>Rename not included</Badge>{/snippet}
+												{#snippet renamed()}<AlertTriangle size={14} class="text-hint" />{/snippet}
 												{#snippet renamedText()}
-													The changes are deployed at the current path. To rename it to
-													<span class="font-mono text-2xs break-all">{draft.renamedTo}</span>, use
-													the script editor afterwards.
+													This script is renamed to <span class="font-mono text-2xs break-all"
+														>{draft.renamedTo}</span
+													> in your draft, but deploying from here keeps its current path. Your other
+													changes are deployed. To rename it, use the script editor afterwards.
 												{/snippet}
 												{@render hint(renamed, renamedText)}
 											{/if}
