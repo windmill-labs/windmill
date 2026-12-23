@@ -321,6 +321,7 @@
 	async function openDiff() {
 		await saveTyped()
 		if (!deployed || !script) return
+		settingsDrawer?.closeDrawer()
 		displayEditor = false
 		diffDrawer?.openDrawer()
 		diffDrawer?.setDiff({
