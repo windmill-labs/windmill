@@ -4,8 +4,15 @@ import type { Schema } from '$lib/common'
 import { emptySchema } from '$lib/utils'
 import type { FlowModule, InputTransform } from '$lib/gen'
 import { AGENT_LINKED_STEP_KEYS } from './agentResourceUtils'
+import { ownScriptDraft } from './linkedDrafts.svelte'
+import { get } from 'svelte/store'
+import { workspaceStore } from '$lib/stores'
 import { AGENT_UNSEEDED_KEYS } from './agentFormFields'
 import { mcpPassedInputs, withMcpInputs } from './mcpPassedInputs'
+
+function isSchema(s: unknown): s is Schema {
+	return !!s && typeof s === 'object' && 'properties' in s
+}
 
 /** Display names for the memory field's options, so anything else naming the setting an author
  *  picked cannot drift from the button they see. */
@@ -338,7 +345,9 @@ function migrateAiAgentInputTransforms(
 export async function loadSchemaFromModule(
 	module: FlowModule,
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
-	workspace?: string
+	workspace?: string,
+	/** A script step test runs take from the user's draft: its inputs are the draft's. */
+	fromDraft = false
 ): Promise<{
 	input_transforms: Record<string, InputTransform>
 	schema: Schema
@@ -356,7 +365,15 @@ export async function loadSchemaFromModule(
 				module.id === 'preprocessor' ? 'preprocessor' : undefined
 			)
 		} else if (mod.type == 'script' && mod.path && mod.path != '') {
-			schema = await loadSchemaFromPath(mod.path!, mod.hash, workspace)
+			const draft = fromDraft
+				? await ownScriptDraft(mod.path, workspace ?? get(workspaceStore)!).catch(() => undefined)
+				: undefined
+			if (draft) {
+				schema = isSchema(draft.schema) ? draft.schema : emptySchema()
+				if (!isSchema(draft.schema)) await inferArgs(draft.language, draft.content, schema)
+			} else {
+				schema = await loadSchemaFromPath(mod.path!, mod.hash, workspace)
+			}
 		} else if (mod.type == 'flow' && mod.path && mod.path != '') {
 			schema = await loadSchemaFlow(mod.path!, workspace)
 		} else {
@@ -383,6 +400,7 @@ export async function loadSchemaFromModule(
 				accu[key] = nv
 				return accu
 			}, {})
+			// A draft is undone by a discard: the inputs it drops keep their values for then.
 		}
 
 		return {

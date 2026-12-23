@@ -47,6 +47,7 @@
 	import DiffEditor from '$lib/components/DiffEditor.svelte'
 	import type { ButtonProp } from '$lib/components/diffEditorTypes'
 	import { loadSchemaFromModule } from '../flowInfers'
+	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 	import { type Job } from '$lib/gen'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { checkIfParentLoop } from '../utils.svelte'
@@ -280,7 +281,8 @@
 	const referencedScriptSettings = useWorkspaceScriptSettings(
 		() => (flowModule.value.type === 'script' ? flowModule.value.path : undefined),
 		() => (flowModule.value.type === 'script' ? flowModule.value.hash : undefined),
-		() => opWs
+		() => opWs,
+		() => usesDraft
 	)
 	// Not for hub scripts, hash-pinned steps, embeddings that disable script editing, or roles
 	// without code (why: FlowCardHeader's edit item). The drawer must also be mounted: local-dev
@@ -289,6 +291,7 @@
 		flowModule.value.type === 'script' &&
 			!flowModule.value.path?.startsWith('hub/') &&
 			flowModule.value.hash == undefined &&
+			!referencedScriptSettings.draftOnly &&
 			customUi?.scriptEdit != false &&
 			$roleCaps.code &&
 			$workspaceScriptSettingsDrawer != undefined
@@ -317,9 +320,11 @@
 				? 'Hub scripts cannot be edited from here.'
 				: flowModule.value.hash != undefined
 					? 'Steps pinned to a specific version cannot be edited from here.'
-					: !$roleCaps.code
-						? 'Your role cannot edit scripts.'
-						: 'Editing script settings is not available in this editor.'
+					: referencedScriptSettings.draftOnly
+						? 'This script is not deployed yet. Set them in its draft.'
+						: !$roleCaps.code
+							? 'Your role cannot edit scripts.'
+							: 'Editing script settings is not available in this editor.'
 	)
 	// Non-positive concurrent_limit / cache_ttl are treated as unset by the runtime (legacy rows).
 	let referencedConcurrentLimit = $derived(
@@ -374,16 +379,47 @@
 	// The linked agent's memory, which decides which history inputs the step offers.
 	let linkedAgentConfig: { memory: unknown; provider?: unknown } | undefined = $state(undefined)
 
+	// A test of this step runs the user's draft: its inputs and code shown are the draft's.
+	const linkedDrafts = getLinkedDraftsContext()
+	const usesDraft = $derived(!!linkedDrafts?.has('script', draftableScriptPath(flowModule)))
+	// A field edits its input in place, so one the draft adds needs an entry to be shown: made, empty,
+	// once the step is opened, never on the flow's load. Only added, so no answer order loses a value.
+	$effect(() => {
+		const state = flowStateStore.val[flowModule.id]
+		if (!state?.schemaFromDraft || flowModule.value.type !== 'script') return
+		const current = flowModule.value.input_transforms ?? {}
+		const missing = Object.keys(state.schema?.properties ?? {}).filter((k) => !(k in current))
+		if (!missing.length) return
+		untrack(() => {
+			if (flowModule.value.type !== 'script') return
+			flowModule.value.input_transforms = {
+				...Object.fromEntries(missing.map((k) => [k, { type: 'static', value: undefined }])),
+				...flowModule.value.input_transforms
+			}
+		})
+	})
+
 	let reloadError: string | undefined = $state(undefined)
 	async function reload(flowModule: FlowModule) {
 		reloadError = undefined
 		try {
-			const { input_transforms, schema } = await loadSchemaFromModule(flowModule, opWs)
+			const fromDraft = untrack(() => usesDraft)
+			const draftAnswer = untrack(() => linkedDrafts?.version)
+			const { input_transforms, schema } = await loadSchemaFromModule(flowModule, opWs, fromDraft)
 			validCode = true
+			// The badge answered while this loaded: its own load has the newer schema, and a step whose
+			// draft came or went keeps its inputs.
+			if (
+				fromDraft !== untrack(() => usesDraft) ||
+				(fromDraft && draftAnswer !== untrack(() => linkedDrafts?.version))
+			) {
+				return
+			}
 
-			if (inputTransformSchemaForm) {
+			// A step on a draft shows the draft's inputs without taking them.
+			if (!fromDraft && inputTransformSchemaForm) {
 				inputTransformSchemaForm.setArgs(input_transforms)
-			} else {
+			} else if (!fromDraft) {
 				if (
 					flowModule.value.type == 'rawscript' ||
 					flowModule.value.type == 'script' ||
@@ -409,6 +445,7 @@
 				} else {
 					flowStateStore.val[flowModule.id].schema = schema
 				}
+				flowStateStore.val[flowModule.id].schemaFromDraft = fromDraft || undefined
 			}
 		} catch (e) {
 			validCode = false
@@ -909,6 +946,7 @@
 			bind:description={toolDescription}
 			{isAgentTool}
 			{siblingToolNames}
+			{usesDraft}
 		>
 			{#snippet header()}
 				<FlowModuleHeader
@@ -1165,6 +1203,8 @@
 											showAllCode={false}
 											path={flowModule.value.path}
 											hash={flowModule.value.hash}
+											draft={usesDraft}
+											draftVersion={linkedDrafts?.version}
 										/>
 									{/key}
 								</div>
@@ -1374,6 +1414,7 @@
 														pickableProperties={stepPropPicker.pickableProperties}
 														schema={flowStateStore.val[flowModule.id]?.schema ?? {}}
 														previousModuleId={previousModule?.id}
+														keepExtraKeys={!!draftableScriptPath(flowModule)}
 														bind:args={
 															() => {
 																// @ts-ignore

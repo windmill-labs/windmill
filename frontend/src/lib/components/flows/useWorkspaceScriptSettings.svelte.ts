@@ -8,11 +8,15 @@ import type { ScriptAdvancedSettingsFields } from '$lib/components/scriptSetting
 export function useWorkspaceScriptSettings(
 	pathGetter: () => string | undefined,
 	hashGetter: () => string | undefined,
-	workspaceGetter: () => string | undefined
+	workspaceGetter: () => string | undefined,
+	/** Whether the user has a draft of the script: deploying or discarding one that was never
+	 *  deployed changes the answer. */
+	draftGetter?: () => boolean
 ) {
 	let settings = $state<ScriptAdvancedSettingsFields | undefined>(undefined)
 	let loading = $state(false)
 	let error = $state<string | undefined>(undefined)
+	let draftOnly = $state(false)
 	// Guards against an older in-flight load resolving after a newer one and
 	// clobbering the displayed settings when path/hash change quickly.
 	let loadSeq = 0
@@ -26,6 +30,7 @@ export function useWorkspaceScriptSettings(
 		if (!path || !workspace || path.startsWith('hub/')) {
 			settings = undefined
 			error = undefined
+			draftOnly = false
 			// Clear here too: this supersedes any in-flight load, whose guarded
 			// finally can no longer reset loading, else the card spins forever.
 			loading = false
@@ -36,8 +41,10 @@ export function useWorkspaceScriptSettings(
 		try {
 			const script = hash
 				? await ScriptService.getScriptByHash({ workspace, hash })
-				: await ScriptService.getScriptByPath({ workspace, path })
+				: // The deployed settings, or the user's draft's when nothing is deployed.
+					await ScriptService.getScriptByPath({ workspace, path, getDraft: true })
 			if (seq !== loadSeq) return
+			draftOnly = 'no_deployed' in script && script.no_deployed === true
 			settings = script as ScriptAdvancedSettingsFields
 		} catch (e) {
 			console.error('Could not load referenced script settings', e)
@@ -52,6 +59,7 @@ export function useWorkspaceScriptSettings(
 	}
 
 	$effect(() => {
+		draftGetter?.()
 		load(pathGetter(), hashGetter(), workspaceGetter())
 	})
 
@@ -64,6 +72,10 @@ export function useWorkspaceScriptSettings(
 		},
 		get error() {
 			return error
+		},
+		/** Nothing is deployed at the path: the settings are the user's draft's. */
+		get draftOnly() {
+			return draftOnly
 		},
 		reload() {
 			return load(pathGetter(), hashGetter(), workspaceGetter())

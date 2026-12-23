@@ -1,4 +1,5 @@
 import { DEFAULT_AGENT_MEMORY } from './agentFormFields'
+import { draftableScriptPath, ownScriptDraft } from './linkedDrafts.svelte'
 import type { Schema } from '$lib/common'
 import {
 	ScriptService,
@@ -44,23 +45,35 @@ import {
 export async function loadFlowModuleState(
 	flowModule: FlowModule,
 	// The acting workspace when the flow editor runs in an AI session; else the nav workspace.
-	workspace?: string
+	workspace?: string,
+	/** Scripts a test of this flow runs from the user's draft (`draftedScriptPaths`). */
+	drafted?: Set<string>
 ): Promise<FlowModuleState> {
 	try {
-		const { input_transforms, schema } = await loadSchemaFromModule(flowModule, workspace)
+		const draftPath = draftableScriptPath(flowModule)
+		const fromDraft = !!draftPath && !!drafted?.has(draftPath)
+		const { input_transforms, schema } = await loadSchemaFromModule(
+			flowModule,
+			workspace,
+			fromDraft
+		)
 
+		// A step on a draft shows the draft's inputs but keeps its own: opening the flow must not
+		// change it, and an input the draft drops still holds its value for the deployed script.
 		if (
-			flowModule.value.type == 'script' ||
-			flowModule.value.type == 'rawscript' ||
-			flowModule.value.type == 'flow' ||
-			flowModule.value.type == 'aiagent' ||
-			flowModule.value.type == 'aidecision'
+			!fromDraft &&
+			(flowModule.value.type == 'script' ||
+				flowModule.value.type == 'rawscript' ||
+				flowModule.value.type == 'flow' ||
+				flowModule.value.type == 'aiagent' ||
+				flowModule.value.type == 'aidecision')
 		) {
 			flowModule.value.input_transforms = input_transforms
 		}
 
 		return {
 			schema,
+			schemaFromDraft: fromDraft || undefined,
 			previewResult: NEVER_TESTED_THIS_FAR
 		}
 	} catch (e) {
@@ -286,10 +299,15 @@ export async function fork(
 		throw new Error('Can only fork a script module')
 	}
 	const { path, hash, input_transforms, is_trigger, tag_override } = flowModule.value
+	const ws = workspace ?? get(workspaceStore)!
+	// The code the step shows and its test runs use: the user's draft, when there is one.
+	const draftPath = draftableScriptPath(flowModule)
+	const draft = draftPath ? await ownScriptDraft(draftPath, ws) : undefined
 	const { content, language } =
-		hash && !path.startsWith('hub/')
-			? await ScriptService.getScriptByHash({ workspace: workspace ?? get(workspaceStore)!, hash })
-			: await getScriptByPath(path, workspace)
+		draft ??
+		(hash && !path.startsWith('hub/')
+			? await ScriptService.getScriptByHash({ workspace: ws, hash })
+			: await getScriptByPath(path, workspace))
 	const forked: FlowModule & { value: RawScript } = {
 		...flowModule,
 		value: {

@@ -108,9 +108,13 @@
 	import { deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
 	import {
 		LinkedDrafts,
+		draftableScriptPath,
+		draftedScriptPaths,
 		linkedDraftCandidates,
 		setLinkedDraftsContext
 	} from './flows/linkedDrafts.svelte'
+	import { loadSchemaFromModule } from './flows/flowInfers'
+	import { computeMissingInputWarnings } from './flows/missingInputWarnings'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import {
 		agentDraftCanWrite,
@@ -1124,6 +1128,53 @@
 	let destroyed = false
 	onDestroy(() => (destroyed = true))
 
+	// A step whose test runs the user's draft shows the draft's inputs, and its missing-input
+	// warning checks them; only the schema follows, the step's own inputs are never rewritten.
+	// Read again on each answer, for a draft edited elsewhere.
+	// Per step, so a load that answers after a newer one (a draft discarded meanwhile) is dropped.
+	const draftLoadSeq = new Map<string, number>()
+	const flowInputsStore = writable<FlowInput>({})
+	$effect(() => {
+		linkedDrafts.version
+		untrack(() => {
+			const ws = opWorkspace
+			const value = flowStore.val.value
+			const mods = [
+				...dfsApply(value.modules, (m) => m),
+				...(value.failure_module ? [value.failure_module] : [])
+			]
+			const loads: Promise<void>[] = []
+			for (const mod of mods) {
+				const state = flowStateStore.val[mod.id]
+				if (!state) continue
+				const draft = linkedDrafts.has('script', draftableScriptPath(mod))
+				// Supersedes a pending load even when none starts, as on a discard before it answered.
+				const seq = (draftLoadSeq.get(mod.id) ?? 0) + 1
+				draftLoadSeq.set(mod.id, seq)
+				if (!draft && !state.schemaFromDraft) continue
+				const load = loadSchemaFromModule(mod, ws, draft)
+					.then(({ schema }) => {
+						const current = flowStateStore.val[mod.id]
+						if (destroyed || draftLoadSeq.get(mod.id) !== seq || !current) return
+						// A new object: the missing-input warnings track it by reference.
+						flowStateStore.val[mod.id] = {
+							...current,
+							schema,
+							schemaFromDraft: draft || undefined
+						}
+					})
+					.catch(() => {})
+				loads.push(load)
+			}
+			// The editor panel computes the warnings only while it is open.
+			if (loads.length) {
+				void Promise.all(loads).then(() => {
+					if (!destroyed) computeMissingInputWarnings(flowStore, flowStateStore.val, flowInputsStore)
+				})
+			}
+		})
+	})
+
 	setContext<FlowEditorContext>('FlowEditorContext', {
 		selectionManager,
 		previewArgs: previewArgsStore,
@@ -1139,7 +1190,7 @@
 		saveDraft,
 		initialPathStore,
 		fakeInitialPath,
-		flowInputsStore: writable<FlowInput>({}),
+		flowInputsStore,
 		customUi: untrack(() => customUi),
 		insertButtonOpen,
 		executionCount: writable(0),
@@ -1219,17 +1270,18 @@
 		const restoredModules = newModules?.filter(
 			(node) => !currentModules?.some((currentNode) => currentNode?.id === node?.id)
 		)
-		for (const mod of restoredModules) {
-			if (mod) {
-				try {
-					loadFlowModuleState(mod, opWorkspace).then(
-						(state) => (flowStateStore.val[mod.id] = state)
-					)
-				} catch (e) {
-					console.error('Error loading state for restored node', e)
-				}
+		// Asked again: the restored steps' drafts left the badges' answer when they were deleted.
+		const ws = opWorkspace
+		void draftedScriptPaths(flowStore.val.value, ws).then((drafted) => {
+			for (const mod of restoredModules) {
+				if (!mod || destroyed) continue
+				loadFlowModuleState(mod, ws, drafted)
+					.then((state) => {
+						if (!destroyed) flowStateStore.val[mod.id] = state
+					})
+					.catch((e) => console.error('Error loading state for restored node', e))
 			}
-		}
+		})
 		// Undo restores a selection as a side effect; it is not a request to see Input.
 		selectionManager.selectId('Input', { openPanel: false })
 	}

@@ -13,6 +13,8 @@ const CONTEXT_KEY = 'LinkedDrafts'
  */
 export class LinkedDrafts {
 	#keys = $state(new Set<string>())
+	/** Bumped on each answer, for what reads a draft's content to read it again. */
+	version = $state(0)
 	#seq = 0
 
 	constructor(
@@ -55,10 +57,31 @@ export class LinkedDrafts {
 				workspace,
 				requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
 			})
-			if (seq === this.#seq) this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+			if (seq === this.#seq) {
+				this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+				this.version++
+			}
 		} catch {
 			// A badge is a hint: an outage leaves the last answer rather than failing the editor.
 		}
+	}
+}
+
+/** The workspace scripts a test of this flow runs from the user's draft. Asked only when a step
+ *  could take one; a failure reads as none, as the badges do. */
+export async function draftedScriptPaths(
+	value: FlowValue,
+	workspace: string | undefined
+): Promise<Set<string>> {
+	if (!workspace || !/^script:./m.test(linkedDraftCandidates(value))) return new Set()
+	try {
+		const linked = await DraftService.listLinkedDrafts({
+			workspace,
+			requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
+		})
+		return new Set(linked.filter((d) => d.kind === 'script').map((d) => d.path))
+	} catch {
+		return new Set()
 	}
 }
 
