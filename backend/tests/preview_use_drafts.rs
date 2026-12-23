@@ -160,6 +160,31 @@ async fn test_flow_preview_uses_own_drafts(db: Pool<Postgres>) -> anyhow::Result
                { "kind": "script", "path": step }])
     );
 
+    // The AI chat's and MCP's flow test asks for the drafts too.
+    set_jwt_secret().await;
+    let started: Value = reqwest::Client::new()
+        .post(format!(
+            "http://localhost:{port}/api/w/test-workspace/ai_session_tools/test_run_flow"
+        ))
+        .bearer_auth("SECRET_TOKEN_2")
+        .json(
+            &json!({ "args": { "path": "u/test-user-2/flow" }, "context": { "run": { "phase": "start", "args": {},
+            "target": { "kind": "flow_preview", "path": "u/test-user-2/flow", "value": flow,
+                "memory_id": null, "fresh_conversation": true } } } }),
+        )
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(started["is_error"], false, "{started}");
+    let content: Option<String> = sqlx::query_scalar(
+        "SELECT raw_flow->'modules'->0->'value'->>'content' FROM v2_job WHERE id::text = $1",
+    )
+    .bind(started["text"].as_str())
+    .fetch_one(&db)
+    .await?;
+    assert!(content.is_some_and(|c| c.contains("mine")), "{started}");
+
     let raw_flow = preview(false, Value::Null).await;
     assert_eq!(raw_flow["modules"][0]["value"]["type"], "script");
     assert_eq!(raw_flow["modules"][3]["value"]["agent"], agent);
