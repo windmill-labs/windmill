@@ -1,4 +1,4 @@
-import { getContext, setContext } from 'svelte'
+import { getContext, setContext, tick } from 'svelte'
 import {
 	AppService,
 	DraftService,
@@ -11,13 +11,17 @@ import {
 } from '$lib/gen'
 import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
 import {
+	fetchAgentWithDraft,
 	isExpectedLinkFailure,
 	linkedAgentPaths,
+	settleAgentDraft,
 	settleDraft,
 	type LinkedAgentDraft
 } from './linkedAgentDrafts'
 import { forEachFlowModule } from './dfs'
+import { markAgentWritten } from './agentEditorStore.svelte'
 import { UserDraft } from '$lib/userDraft.svelte'
+import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
 
@@ -114,10 +118,21 @@ export interface LinkedScriptDraft {
 	extraPerms: Record<string, boolean>
 	/** The path the draft gives it, when not the one it is at. Deploying moves the script there. */
 	renamedTo?: string
-	/** What else runs it at the path a rename takes away. */
+	/** What else runs it at the path a rename takes away, but for what the deploy updates. */
 	usedElsewhere: string[]
-	/** Why it cannot be deployed from the flow. */
-	refusal: string | undefined
+	/** The saved agents of the flow that have it as a tool, which a rename updates. */
+	toolOf: ToolAgent[]
+}
+
+/** A saved agent whose tools a renamed script moves. */
+export interface ToolAgent {
+	path: string
+	/** What is deployed of it has the script too, so the rename writes it. */
+	deployed?: {
+		extraPerms: Record<string, boolean>
+		/** The identity it is set to run as. */
+		runsAs?: string
+	}
 }
 
 /** The flows, apps, scripts and saved agents that name the script at `path`, but for the flow at
@@ -145,15 +160,80 @@ async function otherUsers(path: string, workspace: string, flowPath?: string): P
 	]
 }
 
-/** Point every step and inline agent tool that runs the latest version of `from` at `to`. */
-export function repointScript(value: FlowValue, from: string, to: string): void {
+/** Point every step and inline agent tool that runs the latest version of `from` at `to`.
+ *  Returns whether there was any. */
+export function repointScript(value: FlowValue, from: string, to: string): boolean {
 	const roots = [...(value.modules ?? []), value.failure_module, value.preprocessor_module]
+	let moved = false
 	forEachFlowModule(
 		roots.filter((m) => m !== undefined && m !== null),
 		({ value: v }) => {
-			if (v.type === 'script' && v.path === from && !v.hash) v.path = to
+			if (v.type === 'script' && v.path === from && !v.hash) {
+				v.path = to
+				moved = true
+			}
 		}
 	)
+	return moved
+}
+
+/** A copy of an agent's value with its tools moved from `from` to `to`, if it has any there. */
+function repointedAgent<T>(agent: T, from: string, to: string): T | undefined {
+	const next = $state.snapshot(agent) as T
+	const modules = (next as { tools?: FlowModule[] } | undefined)?.tools ?? []
+	return repointScript({ modules }, from, to) ? next : undefined
+}
+
+/**
+ * Point the tools of the flow's saved agents at the new path of a script just moved: the user's
+ * draft of each, and what is deployed, of which nothing else changes.
+ */
+export async function repointLinkedAgentTools(
+	value: FlowValue,
+	from: string,
+	to: string,
+	workspace: string
+): Promise<void> {
+	for (const path of linkedAgentPaths(value)) {
+		try {
+			// One the user cannot read is none of theirs to update.
+			const agent = await fetchAgentWithDraft(path, workspace).catch((e) => {
+				if (!isExpectedLinkFailure(e)) throw e
+			})
+			if (!agent) continue
+			const { response, draft } = agent
+			const { no_deployed, draft_saved_at } = response as {
+				no_deployed?: boolean
+				draft_saved_at?: string
+			}
+			const args = repointedAgent(draft?.args, from, to)
+			if (draft && args) {
+				const query = { workspace, itemKind: 'resource' as const, path }
+				// Else the save has no baseline, and overwrites a newer draft.
+				if (draft_saved_at) UserDraftDbSyncer.recordRemoteSync(query, draft_saved_at)
+				UserDraft.save('resource', path, { ...draft, args }, { workspace })
+				// An open editor saves from an effect.
+				await tick()
+				await settleAgentDraft(path, workspace)
+			}
+			const deployed = no_deployed ? undefined : repointedAgent(response.value as any, from, to)
+			if (deployed) {
+				await ResourceService.updateResource({
+					workspace,
+					path,
+					requestBody: {
+						value: deployed,
+						preserve_on_behalf_of: deployed.on_behalf_of ? true : undefined
+					}
+				})
+				markAgentWritten(workspace, path)
+			}
+		} catch (e: any) {
+			throw new Error(
+				`The script moved to ${to}, but the agent ${path} still uses ${from}: ${e?.body ?? e?.message ?? e}`
+			)
+		}
+	}
 }
 
 /**
@@ -178,22 +258,27 @@ export async function loadLinkedScriptDrafts(
 		workspace,
 		requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
 	})
-	/** The saved agents of the flow that have this script as a tool, deployed or in their draft. */
-	const agentsRunning = async (path: string) => {
-		const deployed = await Promise.all(
-			linkedAgentPaths(value).map((agent) =>
-				ResourceService.getResource({ workspace, path: agent }).catch((e) => {
-					if (isExpectedLinkFailure(e)) return undefined
-					throw e
-				})
-			)
+	const linkedAgents = async (path: string): Promise<ToolAgent[]> => {
+		const found = new Map<string, ToolAgent>()
+		for (const { path: agent, args } of agents) {
+			if (repointedAgent(args, path, '')) found.set(agent, { path: agent })
+		}
+		await Promise.all(
+			linkedAgentPaths(value).map(async (agent) => {
+				try {
+					const a = await ResourceService.getResource({ workspace, path: agent })
+					const v = a.value as any
+					if (!repointedAgent(v, path, '')) return
+					found.set(agent, {
+						path: agent,
+						deployed: { extraPerms: a.extra_perms ?? {}, runsAs: v.on_behalf_of }
+					})
+				} catch (e) {
+					if (!isExpectedLinkFailure(e)) throw e
+				}
+			})
 		)
-		return [
-			...new Set([
-				...agents.filter((a) => names(a.args, path)).map((a) => a.path),
-				...deployed.filter((a) => a !== undefined && names(a.value, path)).map((a) => a!.path)
-			])
-		]
+		return [...found.values()]
 	}
 	const drafts = await Promise.all(
 		linked
@@ -210,7 +295,8 @@ export async function loadLinkedScriptDrafts(
 				if (!r.draft) return undefined
 				const to = r.draft.path
 				const renamedTo = to && to !== path ? to : undefined
-				const running = renamedTo ? await agentsRunning(path) : []
+				const toolOf = renamedTo ? await linkedAgents(path) : []
+				const users = renamedTo ? await otherUsers(path, workspace, flowPath) : []
 				return {
 					path,
 					noDeployed: r.no_deployed === true,
@@ -220,11 +306,8 @@ export async function loadLinkedScriptDrafts(
 					stale: draftBaseIsStale('script', r),
 					extraPerms: r.extra_perms ?? {},
 					renamedTo,
-					usedElsewhere: renamedTo ? await otherUsers(path, workspace, flowPath) : [],
-					// Only the flow's own steps can follow it.
-					refusal: running.length
-						? `This draft renames the script to ${renamedTo}, but it is a tool of ${running.join(', ')}, which would keep the old path. Deploy the script from its own editor, then update the agent.`
-						: undefined
+					usedElsewhere: users.filter((u) => !toolOf.some((a) => a.path === u)),
+					toolOf
 				}
 			})
 	)
