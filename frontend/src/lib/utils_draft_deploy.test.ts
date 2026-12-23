@@ -86,16 +86,27 @@ describe('deployDraft preserves on_behalf_of', () => {
 			draft: { path: 'f/admin/send_email', on_behalf_of_email: 'alice@windmill.dev' }
 		} as any)
 
-		expect(await deployDraft('script', 'f/admin/send_email', 'ws')).toEqual({
-			success: true,
-			path: 'f/admin/send_email'
-		})
+		expect(await deployDraft('script', 'f/admin/send_email', 'ws')).toEqual({ success: true })
 		expect(ScriptService.createScript).toHaveBeenCalledWith(
 			expect.objectContaining({
 				requestBody: expect.objectContaining({
 					on_behalf_of_email: 'alice@windmill.dev',
 					preserve_on_behalf_of: true
 				})
+			})
+		)
+	})
+
+	it('script: stays at the path asked for when its draft renames it', async () => {
+		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
+			hash: 'v1',
+			draft: { path: 'f/admin/new_name' }
+		} as any)
+
+		await deployDraft('script', 'f/admin/old_name', 'ws', { deployPath: 'f/admin/old_name' })
+		expect(ScriptService.createScript).toHaveBeenCalledWith(
+			expect.objectContaining({
+				requestBody: expect.objectContaining({ path: 'f/admin/old_name', parent_hash: 'v1' })
 			})
 		)
 	})

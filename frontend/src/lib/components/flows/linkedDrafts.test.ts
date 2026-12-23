@@ -1,19 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import {
-	AppService,
-	DraftService,
-	FlowService,
-	ResourceService,
-	ScriptService,
-	type FlowModule,
-	type FlowValue
-} from '$lib/gen'
+import { DraftService, ScriptService, type FlowModule, type FlowValue } from '$lib/gen'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 import {
 	draftableScriptPath,
 	linkedDraftCandidates,
-	loadLinkedScriptDrafts,
-	repointScript
+	loadLinkedScriptDrafts
 } from './linkedDrafts.svelte'
 
 const step = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
@@ -105,59 +96,6 @@ describe('loadLinkedScriptDrafts', () => {
 			['u/a/step', []],
 			['u/a/tool', ['u/a/agent']],
 			['u/a/both', []]
-		])
-	})
-})
-
-describe('a renamed script that a drafted agent has as a tool', () => {
-	const load = async (noDeployed: boolean) => {
-		vi.spyOn(UserDraftDbSyncer, 'flush').mockResolvedValue(undefined)
-		vi.spyOn(DraftService, 'listLinkedDrafts').mockResolvedValue([
-			{ kind: 'script', path: 'u/a/old' }
-		] as any)
-		vi.spyOn(ScriptService, 'getScriptByPath').mockResolvedValue({
-			no_deployed: noDeployed,
-			draft: { path: 'u/a/new' }
-		} as any)
-		vi.spyOn(FlowService, 'listFlowPathsFromWorkspaceRunnable').mockResolvedValue(['u/a/f'])
-		vi.spyOn(AppService, 'listAppPathsFromWorkspaceRunnable').mockResolvedValue([])
-		vi.spyOn(ScriptService, 'listScriptPathsFromWorkspaceRunnable').mockResolvedValue([])
-		vi.spyOn(ResourceService, 'listResource').mockResolvedValue([])
-		const script = step({ type: 'script', path: 'u/a/old' })
-		const args = { tools: [script] } as any
-		const flow = { modules: [script] } as any
-		return (await loadLinkedScriptDrafts(flow, [{ path: 'u/a/agent', args }], 'ws', 'u/a/f'))[0]
-	}
-
-	it('leaves the agent on the version deployed at the old path, and refuses when there is none', async () => {
-		expect(await load(false)).toMatchObject({ usedElsewhere: ['u/a/agent'], refusal: undefined })
-		expect((await load(true)).refusal).toContain('u/a/agent')
-	})
-})
-
-describe('repointScript', () => {
-	it('moves the steps and inline tools that run the latest version, not a pinned one or data', () => {
-		const script = (extra = {}) => step({ type: 'script', path: 'u/a/old', ...extra })
-		const data = { type: 'static', value: script() }
-		const value = {
-			modules: [
-				step({ type: 'forloopflow', modules: [script()] }),
-				step({ type: 'aiagent', tools: [script({ tool_type: 'flowmodule' })] }),
-				script({ hash: 'h' }),
-				step({ type: 'script', path: 'u/a/other', input_transforms: { x: data } })
-			],
-			failure_module: script(),
-			preprocessor_module: script()
-		} as any
-		repointScript(value, 'u/a/old', 'u/a/new')
-		expect(JSON.stringify(value).match(/u\/a\/\w+/g)).toEqual([
-			'u/a/new',
-			'u/a/new',
-			'u/a/old',
-			'u/a/old',
-			'u/a/other',
-			'u/a/new',
-			'u/a/new'
 		])
 	})
 })

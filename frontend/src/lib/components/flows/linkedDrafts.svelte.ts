@@ -1,17 +1,7 @@
 import { getContext, setContext } from 'svelte'
-import {
-	AppService,
-	DraftService,
-	FlowService,
-	ResourceService,
-	ScriptService,
-	type FlowModule,
-	type FlowValue,
-	type Script
-} from '$lib/gen'
+import { DraftService, ScriptService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
 import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
 import { settleDraft, type LinkedAgentDraft } from './linkedAgentDrafts'
-import { forEachFlowModule } from './dfs'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -107,48 +97,8 @@ export interface LinkedScriptDraft {
 	stale: boolean
 	/** Of the deployed script, to tell whether the user may write it. */
 	extraPerms: Record<string, boolean>
-	/** The path the draft gives it, when not the one it is at. Deploying moves the script there. */
+	/** The path the draft gives it, when not the one it is at. Deploying it from here leaves it. */
 	renamedTo?: string
-	/** What else runs it at the path it is renamed from, which keeps the version last deployed. */
-	usedElsewhere: string[]
-	/** Why it cannot be deployed from the flow. */
-	refusal: string | undefined
-}
-
-/** The flows, apps, scripts and saved agents that name the script at `path`, but for the flow at
- *  `flowPath`. */
-async function otherUsers(path: string, workspace: string, flowPath?: string): Promise<string[]> {
-	const query = { workspace, path, runnableKind: 'script' as const }
-	const [flows, apps, scripts, agents] = await Promise.all([
-		FlowService.listFlowPathsFromWorkspaceRunnable(query),
-		AppService.listAppPathsFromWorkspaceRunnable(query),
-		ScriptService.listScriptPathsFromWorkspaceRunnable({ workspace, path }),
-		ResourceService.listResource({
-			workspace,
-			resourceType: 'ai_agent',
-			perPage: 1000,
-			value: JSON.stringify({ tools: [{ value: { type: 'script', path } }] })
-		})
-	])
-	return [
-		...new Set([
-			...flows.filter((f) => f !== flowPath),
-			...apps,
-			...scripts,
-			...agents.map((a) => a.path)
-		])
-	]
-}
-
-/** Point every step and inline agent tool that runs the latest version of `from` at `to`. */
-export function repointScript(value: FlowValue, from: string, to: string): void {
-	const roots = [...(value.modules ?? []), value.failure_module, value.preprocessor_module]
-	forEachFlowModule(
-		roots.filter((m) => m !== undefined && m !== null),
-		({ value: v }) => {
-			if (v.type === 'script' && v.path === from && !v.hash) v.path = to
-		}
-	)
 }
 
 /**
@@ -159,8 +109,7 @@ export function repointScript(value: FlowValue, from: string, to: string): void 
 export async function loadLinkedScriptDrafts(
 	value: FlowValue,
 	agents: Pick<LinkedAgentDraft, 'path' | 'args'>[],
-	workspace: string | undefined,
-	flowPath?: string
+	workspace: string | undefined
 ): Promise<LinkedScriptDraft[]> {
 	const candidates = linkedDraftCandidates([value, agents.map((a) => a.args)]).split('\n')
 	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
@@ -187,24 +136,15 @@ export async function loadLinkedScriptDrafts(
 				})) as Script & { draft?: { path?: string }; no_deployed?: boolean }
 				if (!r.draft) return undefined
 				const to = r.draft.path
-				const renamedTo = to && to !== path ? to : undefined
-				const noDeployed = r.no_deployed === true
-				const tools = agents.filter((a) => names(a.args, path)).map((a) => a.path)
-				const users = renamedTo && !noDeployed ? await otherUsers(path, workspace, flowPath) : []
 				return {
 					path,
-					noDeployed,
-					viaAgents: names(value, path) ? [] : tools,
+					noDeployed: r.no_deployed === true,
+					viaAgents: names(value, path)
+						? []
+						: agents.filter((a) => names(a.args, path)).map((a) => a.path),
 					stale: draftBaseIsStale('script', r),
 					extraPerms: r.extra_perms ?? {},
-					renamedTo,
-					usedElsewhere: renamedTo && !noDeployed ? [...new Set([...users, ...tools])] : [],
-					// The flow's steps follow a rename, not an agent. On the old path the agent runs the
-					// version last deployed there, and here there is none.
-					refusal:
-						renamedTo && noDeployed && tools.length
-							? `This draft renames the script to ${renamedTo}, but the agent ${tools.join(', ')} still uses its old path, where nothing is deployed. Point the agent to the new path first.`
-							: undefined
+					renamedTo: to && to !== path ? to : undefined
 				}
 			})
 	)
