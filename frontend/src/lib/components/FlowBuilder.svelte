@@ -114,7 +114,9 @@
 		draftedScriptPaths,
 		linkedDraftCandidates,
 		loadLinkedScriptDrafts,
+		repointLinkedAgentTools,
 		repointScript,
+		type ToolAgent,
 		setLinkedDraftsContext,
 		type LinkedScriptDraft
 	} from './flows/linkedDrafts.svelte'
@@ -268,6 +270,7 @@
 	let agentCanWrite = $state<Record<string, boolean>>({})
 	let scriptCanWrite = $state<Record<string, boolean>>({})
 	let agentRefusal = $state<Record<string, string | undefined>>({})
+	let scriptRefusal = $state<Record<string, string | undefined>>({})
 
 	/** What the dialog's confirm hands back to `saveFlow`. */
 	type DraftChangesToDeploy = {
@@ -335,7 +338,8 @@
 	}
 
 	/** Deploy each selected script's draft, as `deployAgentDrafts` does an agent's. The steps of a
-	 *  renamed one follow it, in the editor and in the value being deployed. */
+	 *  renamed one follow it, in the editor and in the value being deployed, and so do the tools of
+	 *  the flow's saved agents. */
 	async function deployScriptDrafts(scripts: LinkedScriptDraft[], deploying: FlowValue) {
 		const ws = opWorkspace
 		if (!ws || scripts.length === 0) return
@@ -355,6 +359,7 @@
 				if (deployed.path && deployed.path !== path) {
 					repointScript(flowStore.val.value, path, deployed.path)
 					repointScript(deploying, path, deployed.path)
+					await repointLinkedAgentTools(deploying, path, deployed.path, ws)
 				}
 			}
 		} finally {
@@ -709,6 +714,7 @@
 			agentCanWrite = {}
 			agentRefusal = {}
 			scriptCanWrite = {}
+			scriptRefusal = {}
 			if (draftAgents.length > 0 || draftScripts.length > 0) {
 				// One lookup for the whole list: an agent lives in a folder, and the groups and admin
 				// flag that answer for it are per workspace, so the nav user would answer for the wrong
@@ -723,6 +729,27 @@
 				)
 				scriptCanWrite = Object.fromEntries(
 					draftScripts.map((s) => [s.path, canEditItem('script', s.path, s.extraPerms, user, caps)])
+				)
+				// A rename writes the agents that have the script as a tool. The server resets the
+				// identity one runs as to the writer's own, unless they may keep another's.
+				const keepsIdentity =
+					user?.is_admin || user?.is_super_admin || user?.groups?.includes('wm_deployers')
+				const agentRefuses = ({ path, deployed }: ToolAgent) =>
+					deployed &&
+					(!canEditItem('agent', path, deployed.extraPerms, user, caps)
+						? 'which you cannot edit'
+						: deployed.runsAs && deployed.runsAs !== `u/${user?.username}` && !keepsIdentity
+							? 'which runs as another user, and only an admin can update it without changing that'
+							: undefined)
+				scriptRefusal = Object.fromEntries(
+					draftScripts.map((s) => {
+						const agent = s.toolOf.find(agentRefuses)
+						return [
+							s.path,
+							agent &&
+								`This draft renames the script to ${s.renamedTo}. It is a tool of the agent ${agent.path}, ${agentRefuses(agent)}. Ask someone who can to deploy the rename.`
+						]
+					})
 				)
 				// The path is passed, so a draft that renames the agent is refused here too: a rename is
 				// the agent editor's to deploy, and this dialog lists the agent under the path the flow
@@ -1927,6 +1954,7 @@
 	{agentRefusal}
 	{draftScripts}
 	{scriptCanWrite}
+	{scriptRefusal}
 	isFlow={true}
 	on:canceled={() => {
 		draftChangesModalOpen = false

@@ -6,16 +6,20 @@
 	import { twMerge } from 'tailwind-merge'
 	import TriggerLabel from '$lib/components/triggers/TriggerLabel.svelte'
 	import { triggerIconMap } from '$lib/components/triggers/utils'
-	import { AlertTriangle, Bot, Code2, Star } from 'lucide-svelte'
+	import { AlertTriangle, Bot, Code2, ExternalLink, Star } from 'lucide-svelte'
 	import ToggleButtonGroup from '../toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../toggleButton-v2/ToggleButton.svelte'
 	import Badge from '../badge/Badge.svelte'
 	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import type { LinkedAgentDraft } from '$lib/components/flows/linkedAgentDrafts'
 	import type { LinkedScriptDraft } from '$lib/components/flows/linkedDrafts.svelte'
-	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
+	import {
+		useOperatingUser,
+		useOperatingWorkspaceHref
+	} from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingUser = useOperatingUser()
+	const operatingHref = useOperatingWorkspaceHref()
 	const actingUser = $derived(operatingUser.current)
 
 	interface Props {
@@ -35,6 +39,8 @@
 		draftScripts?: LinkedScriptDraft[]
 		/** Whether this user may write each listed script, keyed by path. */
 		scriptCanWrite?: Record<string, boolean>
+		/** Why a script cannot be deployed, keyed by path. */
+		scriptRefusal?: Record<string, string | undefined>
 		isFlow?: boolean
 	}
 
@@ -44,6 +50,7 @@
 		stale?: boolean
 		renamedTo?: string
 		usedElsewhere?: string[]
+		toolOf?: { path: string }[]
 	}
 	type Permission = { state: 'deploy' | 'read-only' | 'invalid-config'; reason?: string }
 
@@ -55,6 +62,7 @@
 		agentRefusal = {},
 		draftScripts = [],
 		scriptCanWrite = {},
+		scriptRefusal = {},
 		isFlow = false
 	}: Props = $props()
 
@@ -118,7 +126,8 @@
 
 	const agentPermission = (a: LinkedAgentDraft) =>
 		permissionOf(agentCanWrite[a.path], agentRefusal[a.path])
-	const scriptPermission = (s: LinkedScriptDraft) => permissionOf(scriptCanWrite[s.path], s.refusal)
+	const scriptPermission = (s: LinkedScriptDraft) =>
+		permissionOf(scriptCanWrite[s.path], scriptRefusal[s.path])
 
 	/** Whether the flow, once deployed, runs this script: one that only an agent's draft brings in
 	 *  is left out with that draft. */
@@ -269,7 +278,11 @@
 												{#snippet renamedText()}
 													Deploying moves the script to
 													<span class="font-mono text-2xs break-all">{draft.renamedTo}</span>
-													and updates the steps of this flow.
+													and updates the steps of this flow{#if draft.toolOf?.length}, and the
+														tools of
+														<span class="font-mono text-2xs break-all"
+															>{draft.toolOf.map((a) => a.path).join(', ')}</span
+														>{/if}.
 													{#if !draft.noDeployed}
 														Calls to the old path from outside Windmill will fail.
 													{/if}
@@ -288,6 +301,40 @@
 													{/if}
 												{/snippet}
 												{@render hint(renamed, renamedText)}
+											{/if}
+											{#if allowed.state !== 'deploy'}
+												{#snippet blocked()}
+													<Badge small>
+														{allowed.state === 'read-only'
+															? 'No write access'
+															: kind === 'script'
+																? 'Renamed'
+																: 'Invalid config'}
+													</Badge>
+												{/snippet}
+												{#snippet blockedText()}
+													<div class="flex flex-col gap-2">
+														<div>
+															{#if allowed.state === 'read-only'}
+																You cannot edit this {kind}. The flow will run the deployed version,
+																not your draft. Ask someone with write access to make the change.
+															{:else}
+																{allowed.reason}
+															{/if}
+														</div>
+														<a
+															class="inline-flex items-center gap-1 text-accent"
+															target="_blank"
+															href={operatingHref(
+																`/${kind === 'script' ? 'scripts' : 'agents'}/edit/${draft.path}`
+															)}
+														>
+															Open {kind}
+															<ExternalLink size={12} />
+														</a>
+													</div>
+												{/snippet}
+												{@render hint(blocked, blockedText)}
 											{/if}
 											{#if draft.stale}
 												{@render hint(outdatedIcon, outdatedText)}
@@ -336,16 +383,8 @@
 											{/snippet}
 										</ToggleButtonGroup>
 									</div>
-								{:else if allowed.state === 'read-only'}
-									{#snippet readOnly()}<Badge color="red">Read-only</Badge>{/snippet}
-									{#snippet readOnlyText()}You do not have write access to this {kind}.{/snippet}
-									{@render hint(readOnly, readOnlyText)}
 								{:else}
-									{#snippet refused()}
-										<Badge color="red">{kind === 'script' ? 'Renamed' : 'Invalid config'}</Badge>
-									{/snippet}
-									{#snippet refusedText()}{allowed.reason}{/snippet}
-									{@render hint(refused, refusedText)}
+									<span class="text-2xs text-secondary pr-2">Kept as draft</span>
 								{/if}
 							</td>
 						</tr>
