@@ -39,11 +39,8 @@ import type {
 } from '$lib/gen/types.gen'
 import { loadSchemaFromModule, memoryPropertyFor } from '$lib/components/flows/flowInfers'
 import { linkedAgentStepSchema } from '$lib/components/flows/agentResourceUtils'
-import {
-	linkedAgentPaths,
-	loadLinkedAgentDrafts,
-	settleAgentDraft
-} from '$lib/components/flows/linkedAgentDrafts'
+import { settleAgentDraft } from '$lib/components/flows/linkedAgentDrafts'
+import { settleLinkedDrafts } from '$lib/components/flows/linkedDrafts.svelte'
 import { AGENT_FIELDS, initialVisibleAgentFields } from '$lib/components/flows/agentFormFields'
 import { resolveLinkedAgentTools } from '$lib/components/flows/flowState'
 import { enabledToolNames, type AgentTool } from '$lib/components/flows/agentToolUtils'
@@ -1120,7 +1117,7 @@ const testRunFlowSchema = z.object({
 const testRunFlowToolDef = createToolDef(
 	testRunFlowSchema,
 	'test_run_flow',
-	'Execute a preview-style test run of a flow by path, preferring draft content when it exists. The user gets an argument form prefilled with `args` and may edit or dismiss it before it runs, so fill in every argument you can infer. For a secret argument prefer `$var:<path>` naming an existing workspace variable; a literal also works, but stays in this conversation.',
+	'Execute a preview-style test run of a flow by path, preferring draft content when it exists. A step that names a workspace script or links an agent runs your draft of it when there is one, and the result says which. The user gets an argument form prefilled with `args` and may edit or dismiss it before it runs, so fill in every argument you can infer. For a secret argument prefer `$var:<path>` naming an existing workspace variable; a literal also works, but stays in this conversation.',
 	{ strict: false }
 )
 
@@ -1188,7 +1185,7 @@ const testRunStepSchema = z.object({
 const testRunStepToolDef = createToolDef(
 	testRunStepSchema,
 	'test_run_step',
-	"Execute a test run of one step in a flow by path, preferring draft flow/script content when it exists. `args` are the step's OWN inputs, not the flow's: a step is normally fed by its input transforms, so send what that step's code takes, not what the flow takes. An AI agent step takes the inputs a run supplies rather than code arguments, `user_message` above all; its form opens on the step's own configuration, so send only what this run should change. An AI decision step takes `state`, what its questions are asked about; its provider and questions are the step's own. The user gets an argument form prefilled with `args` and may edit or dismiss it before it runs, so fill in every argument you can infer. For a secret argument prefer `$var:<path>` naming an existing workspace variable; a literal also works, but stays in this conversation.",
+	"Execute a test run of one step in a flow by path, preferring draft flow, script and agent content when it exists. `args` are the step's OWN inputs, not the flow's: a step is normally fed by its input transforms, so send what that step's code takes, not what the flow takes. An AI agent step takes the inputs a run supplies rather than code arguments, `user_message` above all; its form opens on the step's own configuration, so send only what this run should change. An AI decision step takes `state`, what its questions are asked about; its provider and questions are the step's own. The user gets an argument form prefilled with `args` and may edit or dismiss it before it runs, so fill in every argument you can infer. For a secret argument prefer `$var:<path>` naming an existing workspace variable; a literal also works, but stays in this conversation.",
 	{ strict: false }
 )
 
@@ -6119,6 +6116,8 @@ type FormRunSpec = {
 	background?: boolean
 	detachAfterMs?: number
 	startJob: (submitted: Record<string, any>) => Promise<string>
+	/** Read once the run has started: a line for the model on what it ran. */
+	ranNote?: () => string
 }
 
 async function runThroughForm(spec: FormRunSpec, ctx: WriteDraftCtx): Promise<string> {
@@ -6378,7 +6377,7 @@ async function runThroughForm(spec: FormRunSpec, ctx: WriteDraftCtx): Promise<st
 	if (adopted) {
 		return `The user ran it on the ${spec.contextName}'s own page, at the version that page showed. ${ran}\n${outcome}`
 	}
-	return `${ran}${cleared}${reset}${stripped}${undeclared}\n${outcome}`
+	return `${ran}${cleared}${reset}${stripped}${undeclared}${spec.ranNote?.() ?? ''}\n${outcome}`
 }
 
 async function runDeployedScript(
@@ -6539,6 +6538,21 @@ async function runDeployedFlow(
 	)
 }
 
+/** Lands the drafts a test of `value` takes, and words which they are for the model, as the
+ *  server does for MCP (`used_drafts_note`). */
+async function usedDraftsNote(value: unknown, workspace: string): Promise<string> {
+	const drafts = await settleLinkedDrafts(value as FlowValue, workspace)
+	if (drafts.length === 0) return ''
+	const names = drafts.map((d) => `${d.kind} "${d.path}"`).join(', ')
+	return `\nThis run used the user's drafts of ${names} instead of their deployed versions. Each needs its own deploy.`
+}
+
+/** The flow a prepared test previews, or its one step as a flow. */
+function testedFlow({ target, module }: PreparedRun): unknown {
+	const t = target as { kind?: string; value?: unknown }
+	return t.kind === 'flow_preview' ? t.value : { modules: module ? [module] : [] }
+}
+
 async function testRunFlowByPath(
 	args: z.infer<typeof testRunFlowSchema>,
 	ctx: WriteDraftCtx & { args: unknown }
@@ -6547,6 +6561,7 @@ async function testRunFlowByPath(
 	// target so the fields and the previewed flow are one version.
 	const prepared = await prepareRun('test_run_flow', ctx)
 	const schema = prepared.schema ?? {}
+	let ranNote = ''
 
 	return runThroughForm(
 		{
@@ -6569,7 +6584,9 @@ async function testRunFlowByPath(
 			autoAcceptable: true,
 			background: args.background,
 			detachAfterMs: waitSecondsToDetachMs(args.wait_seconds),
+			ranNote: () => ranNote,
 			startJob: async (submitted) => {
+				ranNote = await usedDraftsNote(testedFlow(prepared), ctx.workspace)
 				// An open editor runs its own in-memory flow and paints the run in its graph.
 				// Resolved here rather than before the form: the form waits as long as the user
 				// does, and the editor on screen when they press Run is the one it belongs in.
@@ -6592,6 +6609,7 @@ async function testRunAgentByPath(
 	// older configuration than the one on screen.
 	await settleAgentDraft(args.path, ctx.workspace)
 	const prepared = await prepareRun('test_run_agent', ctx)
+	let ranNote = ''
 	return runThroughForm(
 		{
 			path: args.path,
@@ -6608,7 +6626,11 @@ async function testRunAgentByPath(
 			autoAcceptable: true,
 			background: args.background,
 			detachAfterMs: waitSecondsToDetachMs(args.wait_seconds),
-			startJob: (submitted) => startPreparedRun('test_run_agent', ctx, prepared.target, submitted)
+			ranNote: () => ranNote,
+			startJob: async (submitted) => {
+				ranNote = await usedDraftsNote(testedFlow(prepared), ctx.workspace)
+				return startPreparedRun('test_run_agent', ctx, prepared.target, submitted)
+			}
 		},
 		ctx
 	)
@@ -6652,6 +6674,7 @@ async function testRunFlowStepByPath(
 	const { workspace } = ctx
 	const prepared = await prepareRun('test_run_step', ctx)
 	const module = prepared.module!
+	let ranNote = ''
 
 	// The module resolution landed on, not the id that was asked for: the job's entrypoint
 	// override reads the same value, and a form built for the other entrypoint offers fields
@@ -6701,11 +6724,9 @@ async function testRunFlowStepByPath(
 			autoAcceptable: true,
 			background: args.background,
 			detachAfterMs: waitSecondsToDetachMs(args.wait_seconds),
+			ranNote: () => ranNote,
 			startJob: async (submitted) => {
-				// The server merges each linked agent's stored draft into the step; an edit still
-				// parked in the browser, or one that failed to save, would leave it running the
-				// older configuration.
-				await loadLinkedAgentDrafts(linkedAgentPaths({ modules: [module] } as FlowValue), workspace)
+				ranNote = await usedDraftsNote(testedFlow(prepared), workspace)
 				return startPreparedRun(
 					'test_run_step',
 					ctx,
