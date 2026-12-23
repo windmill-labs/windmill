@@ -27,8 +27,8 @@
 		 * Either way, a value that has no timezone is shown as is and stays without one when edited
 		 */
 		timezone?: 'naive' | 'local'
-		/** Says under the inputs whether they hold local time or a time without a timezone */
-		showTimezone?: boolean
+		/** Marks a time that has no timezone, which otherwise reads as local time */
+		markNoTimezone?: boolean
 	}
 
 	let {
@@ -41,7 +41,7 @@
 		disabled = undefined,
 		inputClass = undefined,
 		timezone = 'local',
-		showTimezone = false
+		markNoTimezone = false
 	}: Props = $props()
 
 	let date: string | undefined = $state(undefined)
@@ -127,6 +127,14 @@
 		bind:value={time}
 		class={twMerge('!w-1/4 min-w-[100px] !max-h-full', inputClass)}
 	/>
+	{#if markNoTimezone && (timezone === 'naive' || zoneless)}
+		<span
+			class="text-2xs text-hint whitespace-nowrap"
+			title="No timezone: the time is used exactly as shown, not converted from your local time"
+		>
+			No TZ
+		</span>
+	{/if}
 	<Button
 		variant="default"
 		startIcon={{
@@ -190,14 +198,3 @@
 		</ToggleButtonGroup>
 	</div> -->
 </div>
-{#if showTimezone}
-	{@const noTimezone = timezone === 'naive' || zoneless}
-	<div
-		class="text-2xs text-hint mt-0.5 w-fit"
-		title={noTimezone
-			? 'Used exactly as shown, without converting between timezones'
-			: `Your browser's timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`}
-	>
-		{noTimezone ? 'No timezone' : 'Local time'}
-	</div>
-{/if}
