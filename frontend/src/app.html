@@ -117,6 +117,14 @@
 							if (ev.source === window.parent && ev.data && ev.data.type === 'wm_ls_hydrate') {
 								ls.__hydrate(ev.data.data)
 							}
+							// The viewer's Windmill theme, which this frame cannot read: kept for
+							// publicAppApi.ts, since it can arrive before any module has loaded.
+							if (ev.source === window.parent && ev.data && ev.data.type === 'wm_embed_theme') {
+								window.__wmEmbedDark = ev.data.dark === true
+								var html = document.documentElement
+								if (html.hasAttribute('data-wm-public-app'))
+									html.setAttribute('data-wm-public-app', window.__wmEmbedDark ? 'dark' : '')
+							}
 						})
 						try {
 							window.parent.postMessage({ type: 'wm_ls_req' }, '*')
@@ -274,7 +282,9 @@
 				var dark = false
 				try {
 					var mode = localStorage.getItem('dark-mode')
-					dark = mode ? mode === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches
+					dark =
+						window.__wmEmbedDark ??
+						(mode ? mode === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches)
 				} catch (_) {}
 				document.documentElement.setAttribute('data-wm-public-app', dark ? 'dark' : '')
 				if (new URLSearchParams(location.search).get('wm_embed') === '1') return

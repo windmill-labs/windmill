@@ -49,7 +49,8 @@
 	import { isOpaqueOrigin } from '../markupTrust'
 	import { hasStoredAppTrust, storeAppTrust } from '../appTrust'
 	import { loadAppPreview } from './loadAppPreview'
-	import { dropPrefetched, loadAppCss, type EmbedTokenOpts } from './publicAppApi'
+	import { dropPrefetched, loadAppCss, onEmbedTheme, type EmbedTokenOpts } from './publicAppApi'
+	import { useIsDarkMode } from '$lib/components/DarkModeObserver.svelte'
 	import {
 		hasStoredSdkConsent,
 		sdkConsentCovers,
@@ -203,6 +204,8 @@
 			viewerReady = true
 			viewerOrphaned = false
 			onViewerReady?.(token, requestTokenRefresh)
+		} else if (e.data?.type === 'wm_embed_theme') {
+			onEmbedTheme(e.data.dark === true)
 		}
 	}
 
@@ -709,6 +712,14 @@
 		iframeEl?.contentWindow?.postMessage({ type: 'wm_embed_token', token: embedToken }, '*')
 	}
 
+	// The opaque frame cannot read the viewer's Windmill theme. It asks for its storage from
+	// app.html's first script, so answering there gets the theme in before the app renders.
+	function postThemeToIframe() {
+		const dark = document.documentElement.classList.contains('dark')
+		iframeEl?.contentWindow?.postMessage({ type: 'wm_embed_theme', dark }, '*')
+	}
+	useIsDarkMode({ onChange: postThemeToIframe })
+
 	// Persistence authority (WIN-2006): opaque app frames (the viewer SPA) have no
 	// real Web Storage, so the embedder — on the real origin — backs their
 	// `localStorage` here. The store is scoped PER APP (keyed by workspace + app path)
@@ -742,6 +753,7 @@
 		} else if (e.data?.type === 'wm_embed_relay') {
 			serveRelay(e.ports[0])
 		} else if (e.data?.type === 'wm_ls_req') {
+			postThemeToIframe()
 			iframeEl?.contentWindow?.postMessage({ type: 'wm_ls_hydrate', data: readSharedLs() }, '*')
 		} else if (e.data?.type === 'wm_ls_op') {
 			applyRawAppStorageOp(lsKey(), e.data)
