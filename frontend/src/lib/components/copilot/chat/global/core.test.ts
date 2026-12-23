@@ -417,6 +417,7 @@ import { applySessionToolEffects } from './backendSessionTools'
 import {
 	AiService,
 	AppService,
+	DraftService,
 	FlowService,
 	HttpTriggerService,
 	ResourceService,
@@ -2655,6 +2656,36 @@ describe('global AI tools', () => {
 			expect(run?.args.enabled_tools).toEqual([])
 		}
 	)
+
+	// The step's code is captured when the run is prepared: naming a draft saved after that would
+	// report a test of code that never ran.
+	it("test_run_step captures a script step's code after its draft is saved", async () => {
+		stubRun({
+			runnable_kind: 'script',
+			module: { id: 'a', value: { type: 'script', path: 'f/s/x', input_transforms: {} } }
+		})
+		const calls: string[] = []
+		const answer = vi.mocked(AiService.callAiSessionTool).getMockImplementation()!
+		vi.mocked(AiService.callAiSessionTool).mockImplementation(((request: any) => {
+			calls.push(request.requestBody.context.run.phase)
+			return answer(request)
+		}) as any)
+		vi.spyOn(DraftService, 'listLinkedDrafts').mockImplementation((async () => {
+			calls.push('drafts')
+			return [{ kind: 'script', path: 'f/s/x' }]
+		}) as any)
+
+		const result = await withCompletedTestJob(() =>
+			callGlobalTool(
+				'test_run_step',
+				{ path: 'f/flows/x', stepId: 'a', args: {} },
+				{ ...toolCallbacks, shouldAutoAcceptToolConfirmations: () => true }
+			)
+		)
+
+		expect(calls).toEqual(['prepare', 'drafts', 'prepare', 'start'])
+		expect(result).toContain('drafts of script "f/s/x"')
+	})
 
 	// The memory picker resets a value whose kind it does not offer to its first option, so a
 	// step saved with a legacy kind would run with its history switched off. And a tool name typed

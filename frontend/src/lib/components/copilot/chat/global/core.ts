@@ -6672,9 +6672,13 @@ async function testRunFlowStepByPath(
 	ctx: WriteDraftCtx & { args: unknown }
 ): Promise<string> {
 	const { workspace } = ctx
-	const prepared = await prepareRun('test_run_step', ctx)
+	let prepared = await prepareRun('test_run_step', ctx)
+	// Preparing captures a script step's code, while the job of any other step takes the drafts
+	// when it starts. So a script's draft is saved, and named, for the code captured after it.
+	const capturesScript = prepared.module?.value.type === 'script'
+	let ranNote = capturesScript ? await usedDraftsNote(testedFlow(prepared), workspace) : ''
+	if (ranNote) prepared = await prepareRun('test_run_step', ctx)
 	const module = prepared.module!
-	let ranNote = ''
 
 	// The module resolution landed on, not the id that was asked for: the job's entrypoint
 	// override reads the same value, and a form built for the other entrypoint offers fields
@@ -6726,7 +6730,9 @@ async function testRunFlowStepByPath(
 			detachAfterMs: waitSecondsToDetachMs(args.wait_seconds),
 			ranNote: () => ranNote,
 			startJob: async (submitted) => {
-				ranNote = await usedDraftsNote(testedFlow(prepared), workspace)
+				if (!capturesScript) {
+					ranNote = await usedDraftsNote(testedFlow(prepared), workspace)
+				}
 				return startPreparedRun(
 					'test_run_step',
 					ctx,
