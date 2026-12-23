@@ -120,15 +120,29 @@ export interface LinkedScriptDraft {
 	refusal: string | undefined
 }
 
-/** The flows, apps and scripts that name the script at `path`, but for the flow at `flowPath`. */
+/** The flows, apps, scripts and saved agents that name the script at `path`, but for the flow at
+ *  `flowPath`. */
 async function otherUsers(path: string, workspace: string, flowPath?: string): Promise<string[]> {
 	const query = { workspace, path, runnableKind: 'script' as const }
-	const [flows, apps, scripts] = await Promise.all([
+	const [flows, apps, scripts, agents] = await Promise.all([
 		FlowService.listFlowPathsFromWorkspaceRunnable(query),
 		AppService.listAppPathsFromWorkspaceRunnable(query),
-		ScriptService.listScriptPathsFromWorkspaceRunnable({ workspace, path })
+		ScriptService.listScriptPathsFromWorkspaceRunnable({ workspace, path }),
+		ResourceService.listResource({
+			workspace,
+			resourceType: 'ai_agent',
+			perPage: 1000,
+			value: JSON.stringify({ tools: [{ value: { type: 'script', path } }] })
+		})
 	])
-	return [...new Set([...flows.filter((f) => f !== flowPath), ...apps, ...scripts])]
+	return [
+		...new Set([
+			...flows.filter((f) => f !== flowPath),
+			...apps,
+			...scripts,
+			...agents.map((a) => a.path)
+		])
+	]
 }
 
 /** Point every step and inline agent tool that runs the latest version of `from` at `to`. */
@@ -164,8 +178,8 @@ export async function loadLinkedScriptDrafts(
 		workspace,
 		requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
 	})
-	const agentRuns = async (path: string) => {
-		if (agents.some((a) => names(a.args, path))) return true
+	/** The saved agents of the flow that have this script as a tool, deployed or in their draft. */
+	const agentsRunning = async (path: string) => {
 		const deployed = await Promise.all(
 			linkedAgentPaths(value).map((agent) =>
 				ResourceService.getResource({ workspace, path: agent }).catch((e) => {
@@ -174,7 +188,12 @@ export async function loadLinkedScriptDrafts(
 				})
 			)
 		)
-		return deployed.some((a) => names(a?.value, path))
+		return [
+			...new Set([
+				...agents.filter((a) => names(a.args, path)).map((a) => a.path),
+				...deployed.filter((a) => a !== undefined && names(a.value, path)).map((a) => a!.path)
+			])
+		]
 	}
 	const drafts = await Promise.all(
 		linked
@@ -191,6 +210,7 @@ export async function loadLinkedScriptDrafts(
 				if (!r.draft) return undefined
 				const to = r.draft.path
 				const renamedTo = to && to !== path ? to : undefined
+				const running = renamedTo ? await agentsRunning(path) : []
 				return {
 					path,
 					noDeployed: r.no_deployed === true,
@@ -202,10 +222,9 @@ export async function loadLinkedScriptDrafts(
 					renamedTo,
 					usedElsewhere: renamedTo ? await otherUsers(path, workspace, flowPath) : [],
 					// Only the flow's own steps can follow it.
-					refusal:
-						renamedTo && (await agentRuns(path))
-							? `This draft renames the script to ${renamedTo}, and an agent of this flow has it as a tool. Deploy it from the script editor, then point the agent to the new path.`
-							: undefined
+					refusal: running.length
+						? `This draft renames the script to ${renamedTo}, but it is a tool of ${running.join(', ')}, which would keep the old path. Deploy the script from its own editor, then update the agent.`
+						: undefined
 				}
 			})
 	)
