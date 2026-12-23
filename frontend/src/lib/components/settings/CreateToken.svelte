@@ -656,7 +656,7 @@
 				{/if}
 
 				<p class="text-2xs text-secondary">
-					To offer specific scripts and flows as tools, use an
+					To expose specific scripts and flows as tools, use an
 					<a href="{base}/mcp" class="text-accent hover:underline">MCP server</a> instead.
 				</p>
 
