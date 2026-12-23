@@ -1407,10 +1407,10 @@ fn raw_app_wrapper_html(secret: &str) -> String {
           return wrapTrack(t.receiver.track, d.tracks.find(function (i) { return i.mid === t.mid; }));
         }));
         // Chromium feeds a received audio track to Web Audio and MediaRecorder only while a
-        // media element plays it.
+        // media element plays it: here a copy of its own, which the app cannot stop.
         if (stream.getAudioTracks().length) {
           sink.muted = true;
-          sink.srcObject = new MediaStream(stream.getAudioTracks());
+          sink.srcObject = new MediaStream(stream.getAudioTracks().map(function (t) { return MediaStreamTrack.prototype.clone.call(t); }));
         }
         return stream;
       }).catch(function (e) {
