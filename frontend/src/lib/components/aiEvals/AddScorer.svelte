@@ -39,7 +39,7 @@
 		kind: ScorerKind
 		mode: 'new' | 'existing'
 		onAdd: (scorer: Scorer) => Promise<void>
-		/** Opens the script editor on what was just created, by hash. */
+		/** Opens the script editor on what was just created, by path. */
 		onEditScript: (path: string) => void
 	} = $props()
 

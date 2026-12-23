@@ -6,7 +6,7 @@
 	import { twMerge } from 'tailwind-merge'
 	import TriggerLabel from '$lib/components/triggers/TriggerLabel.svelte'
 	import { triggerIconMap } from '$lib/components/triggers/utils'
-	import { AlertTriangle, Bot, Code2, Info, Star } from 'lucide-svelte'
+	import { AlertTriangle, Bot, Code2, Star } from 'lucide-svelte'
 	import ToggleButtonGroup from '../toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../toggleButton-v2/ToggleButton.svelte'
 	import Badge from '../badge/Badge.svelte'
@@ -247,35 +247,37 @@
 												{draft.path}
 											</span>
 											{#if draft.noDeployed}
-												<Badge small color="indigo">Draft only</Badge>
+												{#snippet draftOnly()}<Badge small color="indigo">Draft only</Badge
+													>{/snippet}
+												{#if usedBy?.(draft).length}
+													{#snippet toolOf()}
+														Tool of <span class="font-mono text-2xs break-all"
+															>{usedBy(draft).join(', ')}</span
+														>. It is deployed or kept as a draft along with it.
+													{/snippet}
+													{@render hint(draftOnly, toolOf)}
+												{:else}
+													{@render draftOnly()}
+												{/if}
 											{/if}
-											{#if draft.stale}
-												{@render hint(outdatedIcon, outdatedText)}
-											{/if}
-										</div>
-										{#if draft.noDeployed && usedBy?.(draft).length}
-											<span class="text-2xs text-hint truncate">
-												Tool of <span class="font-mono">{usedBy(draft).join(', ')}</span>
-											</span>
-										{/if}
-										{#if draft.renamedTo && allowed.state === 'deploy'}
-											<div class="flex items-center gap-2 text-2xs text-hint">
-												<span class="break-all">
-													Renamed to <span class="font-mono">{draft.renamedTo}</span>
-												</span>
-												{#snippet renameIcon()}
-													{#if draft.usedElsewhere?.length}
-														<AlertTriangle size={14} class="text-orange-500" />
-													{:else}
-														<Info size={12} />
-													{/if}
+											{#if draft.renamedTo && allowed.state === 'deploy'}
+												{#snippet renamed()}
+													<Badge small color={draft.usedElsewhere?.length ? 'orange' : 'gray'}>
+														Renamed
+													</Badge>
 												{/snippet}
-												{#snippet renameText()}
-													Deploying moves the script to its new path and updates the steps of this
-													flow.
+												{#snippet renamedText()}
+													Deploying moves the script to
+													<span class="font-mono text-2xs break-all">{draft.renamedTo}</span>
+													and updates the steps of this flow.
+													{#if !draft.noDeployed}
+														Calls to the old path from outside Windmill will fail.
+													{/if}
 													{#if draft.usedElsewhere?.length}
-														These also use it and will break until you update them:
-														<ul class="mt-2 text-2xs break-all">
+														<div class="mt-2"
+															>These also use it and will break until you update them:</div
+														>
+														<ul class="mt-1 text-2xs break-all">
 															{#each draft.usedElsewhere.slice(0, 5) as user (user)}
 																<li class="font-mono">{user}</li>
 															{/each}
@@ -285,9 +287,12 @@
 														</ul>
 													{/if}
 												{/snippet}
-												{@render hint(renameIcon, renameText)}
-											</div>
-										{/if}
+												{@render hint(renamed, renamedText)}
+											{/if}
+											{#if draft.stale}
+												{@render hint(outdatedIcon, outdatedText)}
+											{/if}
+										</div>
 										{#if draft.noDeployed && !selected && isUsed(draft)}
 											<span class="text-2xs text-red-500 whitespace-normal">
 												Never deployed, so any step or agent that uses it will fail.
