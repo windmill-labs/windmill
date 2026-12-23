@@ -150,6 +150,7 @@
 
 	const EMBED_PARAM = 'wm_embed'
 	const ORIGIN_PARAM = 'wm_embedder_origin'
+	const MOVED_PARAM = 'wm_moved'
 
 	const framed = BROWSER && window.parent !== window
 	// The viewer is only ever the embedder's sandboxed iframe; anywhere else the page
@@ -164,6 +165,15 @@
 	// the page carries `wm_embed` but isn't actually framed by a Windmill embedder.
 	let viewerOrphaned = $state(false)
 	const expectedEmbedderOrigin = BROWSER ? page.url.searchParams.get(ORIGIN_PARAM) : null
+
+	/** The URL an embed redirected from the app's old address should use instead. */
+	const movedEmbedUrl = (() => {
+		if (!BROWSER || !framed || page.url.searchParams.get(MOVED_PARAM) !== '1') return undefined
+		const url = new URL(page.url)
+		url.searchParams.delete(MOVED_PARAM)
+		return url.toString()
+	})()
+	let movedEmbedDismissed = $state(false)
 
 	// Components that embed the token in a URL (images, PDFs, downloads, SSE) read
 	// it from the `AuthToken` context. In viewer mode that must be the embed token;
@@ -303,9 +313,6 @@
 		| 'leftUnrun'
 		| 'moved'
 	let status = $state<FrameStatus>('loading')
-	/** The same page on the domain the app moved to: query and hash included, so `wm_coep` and
-	 *  the app's own state come along. */
-	let movedUrl = $state('')
 	/** Whether the visitor holds an account session, probed whenever the app denies
 	 * them. An account this app still refuses is not something signing in again can
 	 * fix — an identity with an account is never given a guest session — so the card
@@ -479,11 +486,15 @@
 		try {
 			const resp = await fetchEmbedToken({ isolate: isolated })
 			if (resp.moved_to) {
-				const { protocol, port, pathname, search, hash } = window.location
-				movedUrl = `${protocol}//${resp.moved_to}${port ? ':' + port : ''}${pathname}${search}${hash}`
-				// An embed keeps working; a visit gets a page to follow, never a redirect.
-				if (framed) window.location.replace(movedUrl)
-				else status = 'moved'
+				// An embed follows to the same page, query and hash included, so `wm_coep` and the
+				// app's own state come along. A visit gets no link, so that nothing on the main host
+				// leads to author-written content.
+				if (framed) {
+					const url = new URL(window.location.href)
+					url.hostname = resp.moved_to
+					url.searchParams.set(MOVED_PARAM, '1')
+					window.location.replace(url)
+				} else status = 'moved'
 				return
 			}
 			embedToken = resp.token ?? null
@@ -902,12 +913,30 @@
 			<AutoIsolatedAction deployedBy={autoIsolated.deployed_by} onOpen={openWithAccess} />
 		{/await}
 	{/if}
+	{#if movedEmbedUrl && !movedEmbedDismissed}
+		{#await loadFrameUi() then { Alert }}
+			<div
+				class="fixed bottom-3 left-3 right-3 z-50 max-w-xl mx-auto shadow-md rounded-md bg-surface"
+			>
+				<Alert
+					type="warning"
+					title="This embed uses an old address"
+					actions={[{ label: 'Dismiss', onClick: () => (movedEmbedDismissed = true) }]}
+				>
+					It will stop working soon. If you manage this page, change the embed's address to <code
+						class="break-all select-all">{movedEmbedUrl}</code
+					>
+				</Alert>
+			</div>
+		{/await}
+	{/if}
 {:else}
 	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt, AppRunApprovalPrompt }}
 		{#if status === 'moved'}
 			<div class="px-4 mt-20 max-w-xl mx-auto">
 				<Alert type="info" title="This app has moved">
-					It is now at <a href={movedUrl} rel="nofollow noopener">{movedUrl}</a>
+					This link no longer works. Ask the person who shared it with you for the new one. If you
+					own this app, open it in Windmill to copy its new link.
 				</Alert>
 			</div>
 		{:else if status === 'notExists' && !offerSignIn}

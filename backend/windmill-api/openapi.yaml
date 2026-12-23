@@ -2273,7 +2273,7 @@ paths:
                   public_app_domain:
                     type: string
                     nullable: true
-                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
+                    description: on Windmill Cloud, the domain anonymous apps and HTTP routes without authentication are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
