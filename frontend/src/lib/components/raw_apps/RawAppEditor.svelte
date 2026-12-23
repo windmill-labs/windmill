@@ -32,6 +32,7 @@
 		type RawAppRunsProvider,
 		type RawAppScreenshotRequester,
 		type LayoutFlag,
+		RAW_APP_ALLOW,
 		RAW_APP_SANDBOX_FLAGS,
 		RAW_APP_PREVIEW_RELAY,
 		rawAppStorageKey,
@@ -89,6 +90,7 @@
 		DEFAULT_DATA,
 		extractDataConfig
 	} from './dataTableRefUtils'
+	import { serveRawAppPageApi } from './rawAppPageApi'
 	import { randomSecret, randomUUID } from '$lib/utils/uuid'
 	import { editorFontSize } from '$lib/editorFontSize.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -417,7 +419,7 @@ addEventListener('message', function (e) {
     n.hidden = !e.data.text
   } else if (e.source === opener) frame.postMessage(e.data, '*')
 })
-<\/script></head><body><div id="n" hidden></div><iframe src="${window.location.origin}${sandboxedShellUrl}" sandbox="${RAW_APP_SANDBOX_FLAGS}" allow="clipboard-read; clipboard-write; fullscreen" referrerpolicy="no-referrer"></iframe></body></html>`
+<\/script></head><body><div id="n" hidden></div><iframe src="${window.location.origin}${sandboxedShellUrl}" sandbox="${RAW_APP_SANDBOX_FLAGS}" allow="${RAW_APP_ALLOW}" referrerpolicy="no-referrer"></iframe></body></html>`
 				],
 				{ type: 'text/html' }
 			)
@@ -437,6 +439,13 @@ addEventListener('message', function (e) {
 	// app code can read) replaces it, so it carries nothing the preview's app may not see.
 	let previewPort: MessagePort | undefined = undefined
 	let externalPreviewPort: MessagePort | undefined = undefined
+	// As in RawAppPreview: a `load` with no `windmill:ready` before it is not our shell.
+	let readyBeforeLoad = false
+	const stopPageApi: { inline?: () => void; popout?: () => void } = {}
+	onDestroy(() => {
+		stopPageApi.inline?.()
+		stopPageApi.popout?.()
+	})
 	let lastBuild: { css: string; js: string } | undefined = undefined
 	// Detached preview tab/window rendering the same app-preview bundle as the
 	// inline pane. Kept live-synced: every build is replayed into it until the
@@ -1073,14 +1082,27 @@ addEventListener('message', function (e) {
 		if (data?.type === 'windmill:ready') {
 			const port = e.ports?.[0]
 			if (!sandboxed || !port || data.nonce !== handshakeNonce) return
+			stopPageApi[relayed ? 'popout' : 'inline']?.()
 			if (e.source === previewIframe?.contentWindow) {
 				previewPort = port
+				readyBeforeLoad = true
 				onPreviewShellReady()
 			} else if (relayed) {
 				externalPreviewPort = port
 				externalPreviewReady = true
 				feedExternalPreview()
 			}
+			return
+		}
+		// A sandboxed app's file pickers and notifications. A popped-out one's pickers are refused:
+		// the click they need happened in the other window.
+		if (data?.type === 'windmill:pageApi') {
+			const port = e.ports?.[0]
+			if (!sandboxed || !port || data.nonce !== handshakeNonce) return
+			if (!relayed && e.source !== previewIframe?.contentWindow) return
+			const frame = relayed ? 'popout' : 'inline'
+			stopPageApi[frame]?.()
+			stopPageApi[frame] = serveRawAppPageApi(port, path)
 			return
 		}
 		// A sandboxed app's localStorage write, inline or popped out.
@@ -1450,7 +1472,8 @@ addEventListener('message', function (e) {
 				js: lastBuild.js,
 				ctx: previewCtx(),
 				sdk: previewSdk,
-				storage: previewStorage()
+				storage: previewStorage(),
+				notificationPermission: globalThis.Notification?.permission
 			})
 		}
 	}
@@ -1478,7 +1501,8 @@ addEventListener('message', function (e) {
 			js: build.js,
 			ctx: previewCtx(),
 			sdk: previewSdk,
-			storage: previewStorage()
+			storage: previewStorage(),
+			notificationPermission: globalThis.Notification?.permission
 		})
 	}
 
@@ -1983,6 +2007,8 @@ addEventListener('message', function (e) {
 		// A sandboxed shell is ready on its handshake, not on `load`.
 		el.addEventListener('load', () => {
 			if (!sandboxed) onPreviewShellReady()
+			if (!readyBeforeLoad) stopPageApi.inline?.()
+			readyBeforeLoad = false
 		})
 	})
 	$effect(() => {
@@ -2602,7 +2628,7 @@ addEventListener('message', function (e) {
 											title="App preview"
 											src={previewShellUrl}
 											sandbox={sandboxed ? RAW_APP_SANDBOX_FLAGS : undefined}
-											allow="clipboard-read; clipboard-write; fullscreen"
+											allow={RAW_APP_ALLOW}
 											referrerpolicy={sandboxed ? 'no-referrer' : undefined}
 											class="w-full flex-1 block"
 										></iframe>
