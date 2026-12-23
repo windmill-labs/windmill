@@ -1,4 +1,5 @@
 <script lang="ts">
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
@@ -84,9 +85,10 @@
 							: 'TBD')}
 				</div>
 				{#if draftPath && linkedDrafts?.has('script', draftPath)}
-					<span title="Test runs use your draft of {draftPath}" class="shrink-0">
+					<Tooltip class="shrink-0">
 						<Pencil size={12} class="text-indigo-500 dark:text-indigo-400" />
-					</span>
+						{#snippet text()}Test runs use your draft of {draftPath}{/snippet}
+					</Tooltip>
 				{/if}
 
 				<button
