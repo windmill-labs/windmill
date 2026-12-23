@@ -13,6 +13,7 @@
 		kind?: string
 		secondary?: boolean
 		path?: string
+		displayPath?: string
 		hint?: string | Snippet
 		selected?: boolean
 		page?: boolean
@@ -32,6 +33,7 @@
 		kind,
 		secondary,
 		path,
+		displayPath,
 		hint,
 		selected,
 		page,
@@ -52,6 +54,7 @@
 	data-step-kind={kind}
 	data-step-secondary={secondary ? '' : undefined}
 	data-step-path={path}
+	data-step-display-path={displayPath}
 	data-step-node={page ? 'page' : 'leaf'}
 	data-highlighted={selected ? '' : undefined}
 	onClick={onSelect}

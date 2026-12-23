@@ -658,7 +658,9 @@ export async function loadSchemaFromPath(
 	} else {
 		const script = await ScriptService.getScriptByPath({
 			workspace: workspace ?? get(workspaceStore)!,
-			path: path ?? ''
+			path: path ?? '',
+			// Leaves a deployed script as is, and answers a never-deployed one from the user's draft.
+			getDraft: true
 		})
 		return inferSchemaIfNecessary(script)
 	}
