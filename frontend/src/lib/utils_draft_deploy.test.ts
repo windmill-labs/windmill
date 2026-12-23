@@ -86,7 +86,10 @@ describe('deployDraft preserves on_behalf_of', () => {
 			draft: { path: 'f/admin/send_email', on_behalf_of_email: 'alice@windmill.dev' }
 		} as any)
 
-		expect(await deployDraft('script', 'f/admin/send_email', 'ws')).toEqual({ success: true })
+		expect(await deployDraft('script', 'f/admin/send_email', 'ws')).toEqual({
+			success: true,
+			path: 'f/admin/send_email'
+		})
 		expect(ScriptService.createScript).toHaveBeenCalledWith(
 			expect.objectContaining({
 				requestBody: expect.objectContaining({
