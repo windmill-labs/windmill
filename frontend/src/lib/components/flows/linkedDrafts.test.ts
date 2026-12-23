@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
-import { DraftService, ScriptService, type FlowModule, type FlowValue } from '$lib/gen'
+import {
+	DraftService,
+	ResourceService,
+	ScriptService,
+	type FlowModule,
+	type FlowValue
+} from '$lib/gen'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 import {
 	draftableScriptPath,
 	linkedDraftCandidates,
-	loadLinkedScriptDrafts
+	loadLinkedScriptDrafts,
+	settleLinkedDrafts
 } from './linkedDrafts.svelte'
 
 const step = (value: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
@@ -40,6 +47,32 @@ describe('linkedDraftCandidates', () => {
 		expect(linkedDraftCandidates(flow([step({ type: 'aiagent', agent: 'u/a/one' })]))).not.toBe(
 			linkedDraftCandidates(flow([step({ type: 'aiagent', agent: 'u/a/two' })]))
 		)
+	})
+})
+
+describe('settleLinkedDrafts', () => {
+	it("lands the save of a tool script that only an agent's draft names before listing", async () => {
+		const calls: string[] = []
+		vi.spyOn(UserDraftDbSyncer, 'flush').mockImplementation(async (q) => {
+			calls.push(`flush ${q.itemKind} ${q.path}`)
+		})
+		vi.spyOn(DraftService, 'listLinkedDrafts').mockImplementation((async () => {
+			calls.push('list')
+			return []
+		}) as any)
+		const tool = step({ tool_type: 'flowmodule', type: 'script', path: 'u/a/tool' })
+		vi.spyOn(ResourceService, 'getResource').mockResolvedValue({
+			path: 'u/a/agent',
+			resource_type: 'ai_agent',
+			draft: { path: 'u/a/agent', args: { tools: [tool] } }
+		} as any)
+
+		await settleLinkedDrafts(
+			{ modules: [step({ type: 'aiagent', agent: 'u/a/agent' })] } as FlowValue,
+			'ws'
+		)
+
+		expect(calls).toEqual(['flush resource u/a/agent', 'flush script u/a/tool', 'list'])
 	})
 })
 

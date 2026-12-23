@@ -914,7 +914,6 @@ async fn run_resolved(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Which of the user's drafts a test run of `resolved` takes for the scripts and agents its flow or
 /// step names. The chat says the same (`usedDraftsNote`).
 async fn used_drafts_note(ctx: &Ctx<'_>, resolved: &Resolved) -> Option<String> {
@@ -949,6 +948,7 @@ async fn used_drafts_note(ctx: &Ctx<'_>, resolved: &Resolved) -> Option<String> 
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_resolved_with(
     ctx: &Ctx<'_>,
     tool_args: &Value,
