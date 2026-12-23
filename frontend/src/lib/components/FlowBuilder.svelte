@@ -746,7 +746,7 @@
 						return [
 							s.path,
 							agent &&
-								`This draft renames the script to ${s.renamedTo}. It is a tool of the agent ${agent.path}, ${agentRefuses(agent)}. Ask someone who can to deploy the rename.`
+								`This draft renames the script to ${s.renamedTo}. It is a tool of the agent ${agent.path}, ${agentRefuses(agent)}. Ask someone who can update the agent to make this change.`
 						]
 					})
 				)
