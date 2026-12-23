@@ -345,7 +345,7 @@
 				</Alert>
 			{:else}
 				<span class="text-2xs text-secondary">
-					To give members only a chosen set of scripts and flows, share an {@render mcpServerLink()}
+					To offer members specific scripts and flows as tools, share an {@render mcpServerLink()}
 					with them.
 				</span>
 			{/if}
