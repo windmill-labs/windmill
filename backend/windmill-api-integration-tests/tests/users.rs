@@ -1933,11 +1933,22 @@ async fn test_password_reset_request_is_uniform_and_throttled(
         "http://localhost:{}/api/auth/request_password_reset",
         server.addr.port()
     );
+    // The server builds its routes after `start` returns, so the first request waits for that.
+    // An untimed one takes the wait: for an unknown account, so a delay specific to known ones
+    // still shows, and from an address of its own, so the per-address count below stays exact.
+    client()
+        .post(&url)
+        .header("X-Forwarded-For", "203.0.113.11")
+        .json(&json!({ "email": "warmup@example.com" }))
+        .send()
+        .await?
+        .error_for_status()?;
     let request = |email: &'static str| {
         let url = url.clone();
         async move {
+            let client = client();
             let started = std::time::Instant::now();
-            let resp = client()
+            let resp = client
                 .post(url)
                 .header("X-Forwarded-For", "203.0.113.10")
                 .json(&json!({ "email": email }))
