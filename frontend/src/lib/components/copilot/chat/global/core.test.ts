@@ -843,17 +843,19 @@ describe('global AI tools', () => {
 		)
 		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
 			hash: 1234,
-			path: 'f/scripts/full',
-			summary: 'Full script',
-			description: 'desc',
-			content: 'export async function main() {}',
-			schema: { foo: 'bar' },
-			language: 'bun',
-			kind: 'script',
-			tag: 'custom-tag',
-			priority: 7,
-			concurrent_limit: 3,
-			draft_only: true
+			draft: {
+				path: 'f/scripts/full',
+				summary: 'Full script',
+				description: 'desc',
+				content: 'export async function main() {}',
+				schema: { foo: 'bar' },
+				language: 'bun',
+				kind: 'script',
+				tag: 'custom-tag',
+				priority: 7,
+				concurrent_limit: 3,
+				draft_only: true
+			}
 		} as any)
 
 		await callGlobalTool('deploy_workspace_item', { type: 'script', path: 'f/scripts/full' })
@@ -944,6 +946,7 @@ describe('global AI tools', () => {
 			effectivePath: chosenPath
 		})
 		vi.mocked(ScriptService.getScriptByPath).mockResolvedValueOnce({
+			no_deployed: true,
 			path: chosenPath,
 			summary: 'New script',
 			description: '',
@@ -1281,7 +1284,8 @@ describe('global AI tools', () => {
 				hash,
 				content,
 				language: 'bun',
-				summary: 's'
+				summary: 's',
+				draft: { path, content: 'my draft', language: 'bun', summary: 's' }
 			} as any)
 		}
 
