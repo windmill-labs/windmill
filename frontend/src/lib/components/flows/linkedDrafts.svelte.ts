@@ -1,7 +1,21 @@
 import { getContext, setContext } from 'svelte'
-import { DraftService, ScriptService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
+import {
+	AppService,
+	DraftService,
+	FlowService,
+	ResourceService,
+	ScriptService,
+	type FlowModule,
+	type FlowValue,
+	type Script
+} from '$lib/gen'
 import { discardDraft, draftBaseIsStale } from '$lib/utils_draft_deploy'
-import { settleDraft, type LinkedAgentDraft } from './linkedAgentDrafts'
+import {
+	isExpectedLinkFailure,
+	linkedAgentPaths,
+	settleDraft,
+	type LinkedAgentDraft
+} from './linkedAgentDrafts'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -97,8 +111,32 @@ export interface LinkedScriptDraft {
 	stale: boolean
 	/** Of the deployed script, to tell whether the user may write it. */
 	extraPerms: Record<string, boolean>
+	/** The path the draft gives it, when not the one it is at. Deploying moves the script there. */
+	renamedTo?: string
+	/** What else runs it at the path a rename takes away. */
+	usedElsewhere: string[]
 	/** Why it cannot be deployed from the flow. */
 	refusal: string | undefined
+}
+
+/** The flows, apps and scripts that name the script at `path`, but for the flow at `flowPath`. */
+async function otherUsers(path: string, workspace: string, flowPath?: string): Promise<string[]> {
+	const query = { workspace, path, runnableKind: 'script' as const }
+	const [flows, apps, scripts] = await Promise.all([
+		FlowService.listFlowPathsFromWorkspaceRunnable(query),
+		AppService.listAppPathsFromWorkspaceRunnable(query),
+		ScriptService.listScriptPathsFromWorkspaceRunnable({ workspace, path })
+	])
+	return [...new Set([...flows.filter((f) => f !== flowPath), ...apps, ...scripts])]
+}
+
+/** Point every step and inline agent tool that runs the latest version of `from` at `to`. */
+export function repointScript(value: unknown, from: string, to: string): void {
+	if (Array.isArray(value)) return value.forEach((v) => repointScript(v, from, to))
+	if (!value || typeof value !== 'object') return
+	const { id, value: v } = value as { id?: unknown; value?: any }
+	if (typeof id === 'string' && v?.type === 'script' && v.path === from && !v.hash) v.path = to
+	for (const child of Object.values(value)) repointScript(child, from, to)
 }
 
 /**
@@ -109,7 +147,8 @@ export interface LinkedScriptDraft {
 export async function loadLinkedScriptDrafts(
 	value: FlowValue,
 	agents: Pick<LinkedAgentDraft, 'path' | 'args'>[],
-	workspace: string | undefined
+	workspace: string | undefined,
+	flowPath?: string
 ): Promise<LinkedScriptDraft[]> {
 	const candidates = linkedDraftCandidates([value, agents.map((a) => a.args)]).split('\n')
 	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
@@ -122,6 +161,18 @@ export async function loadLinkedScriptDrafts(
 		workspace,
 		requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
 	})
+	const agentRuns = async (path: string) => {
+		if (agents.some((a) => names(a.args, path))) return true
+		const deployed = await Promise.all(
+			linkedAgentPaths(value).map((agent) =>
+				ResourceService.getResource({ workspace, path: agent }).catch((e) => {
+					if (isExpectedLinkFailure(e)) return undefined
+					throw e
+				})
+			)
+		)
+		return deployed.some((a) => names(a?.value, path))
+	}
 	const drafts = await Promise.all(
 		linked
 			.filter((d) => d.kind === 'script')
@@ -136,6 +187,7 @@ export async function loadLinkedScriptDrafts(
 				})) as Script & { draft?: { path?: string }; no_deployed?: boolean }
 				if (!r.draft) return undefined
 				const to = r.draft.path
+				const renamedTo = to && to !== path ? to : undefined
 				return {
 					path,
 					noDeployed: r.no_deployed === true,
@@ -144,10 +196,12 @@ export async function loadLinkedScriptDrafts(
 						: agents.filter((a) => names(a.args, path)).map((a) => a.path),
 					stale: draftBaseIsStale('script', r),
 					extraPerms: r.extra_perms ?? {},
-					// It would move the script out from under the flow's step.
+					renamedTo,
+					usedElsewhere: renamedTo ? await otherUsers(path, workspace, flowPath) : [],
+					// Only the flow's own steps can follow it.
 					refusal:
-						to && to !== path
-							? `This draft renames the script to ${to}. Deploying it from here would leave the flow on a path that no longer exists. Deploy it from the script editor, then point the flow to the new path.`
+						renamedTo && (await agentRuns(path))
+							? `This draft renames the script to ${renamedTo}, and an agent of this flow has it as a tool. Deploy it from the script editor, then point the agent to the new path.`
 							: undefined
 				}
 			})

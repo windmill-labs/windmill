@@ -33,6 +33,7 @@
 	import { userStore, userWorkspaces } from '$lib/stores'
 	import { getUserExt } from '$lib/user'
 	import { settleDraft } from '../linkedAgentDrafts'
+	import { getLinkedDraftsContext } from '../linkedDrafts.svelte'
 
 	/** What the full script editor keeps in a script's draft, so either editor opens the other's. */
 	type EditedScript = NewScript & Partial<Omit<Script, keyof NewScript>> & { no_deployed?: boolean }
@@ -44,6 +45,8 @@
 	const dispatch = createEventDispatcher<{ save: { path: string } }>()
 
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
+	/** The flow's own deploy can follow a renamed script. */
+	const inFlow = !!getLinkedDraftsContext()
 	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 
 	/** Fixed at open: the workspace a session operates in can change under an open drawer. */
@@ -506,7 +509,11 @@
 						</Button>
 						{#snippet text()}
 							{renamedTo
-								? `This draft renames the script to ${renamedTo}. Deploying it from here would leave the step on a path that no longer exists. Deploy it from the full script editor, then point the step to the new path.`
+								? `This draft renames the script to ${renamedTo}. ${
+										inFlow
+											? 'Deploy it with the flow, which moves its steps to the new path.'
+											: 'Deploy it from the full script editor, then point what uses it to the new path.'
+									}`
 								: 'No changes to deploy'}
 						{/snippet}
 					</Tooltip>
