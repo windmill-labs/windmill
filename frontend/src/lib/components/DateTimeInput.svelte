@@ -4,10 +4,11 @@
 	const bubble = createBubbler()
 	import { createEventDispatcher, untrack } from 'svelte'
 	import { Button } from './common'
-	import { Clock, X } from 'lucide-svelte'
+	import { AlertTriangle, Clock, X } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { createDispatcherIfMounted } from '$lib/createDispatcherIfMounted'
 	import TextInput from './text_input/TextInput.svelte'
+	import Popover from './meltComponents/Popover.svelte'
 	import { formatDateTime, fromDateAndTime, isZoneless, toDateAndTime } from './dateTimeInput'
 	// import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 
@@ -128,12 +129,25 @@
 		class={twMerge('!w-1/4 min-w-[100px] !max-h-full', inputClass)}
 	/>
 	{#if markNoTimezone && (timezone === 'naive' || zoneless)}
-		<span
-			class="text-2xs text-hint whitespace-nowrap"
-			title="No timezone: the time is used exactly as shown, not converted from your local time"
+		<!-- Hovering must not take the focus from the input being typed in -->
+		<Popover
+			openOnHover
+			debounceDelay={50}
+			disableFocusTrap
+			openFocus={null}
+			closeFocus={null}
+			triggerAttrs={{ 'aria-label': 'No timezone' }}
 		>
-			No TZ
-		</span>
+			{#snippet trigger()}
+				<AlertTriangle size={14} class="text-hint" />
+			{/snippet}
+			{#snippet content()}
+				<div class="text-xs p-3 max-w-xs text-primary">
+					This time has no timezone. It is used exactly as shown, without being converted from your
+					local time ({Intl.DateTimeFormat().resolvedOptions().timeZone}).
+				</div>
+			{/snippet}
+		</Popover>
 	{/if}
 	<Button
 		variant="default"
