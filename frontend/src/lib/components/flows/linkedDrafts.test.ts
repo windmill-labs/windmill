@@ -56,16 +56,17 @@ describe('loadLinkedScriptDrafts', () => {
 		const flow = { modules: [step({ type: 'aiagent', agent: 'u/a/agent' })] } as FlowValue
 		const args = { tools: [step({ tool_type: 'flowmodule', type: 'script', path: 'u/a/tool' })] }
 
-		await loadLinkedScriptDrafts(flow, [{ args: args as any }], 'ws')
+		await loadLinkedScriptDrafts(flow, [{ path: 'u/a/agent', args: args as any }], 'ws')
 
 		expect(calls).toEqual(['flush script u/a/tool', 'list'])
 	})
 
-	it('requires a never-deployed script the flow names, not one only an agent tool does', async () => {
+	it('ties a script only an agent draft names to that agent, not one the flow names too', async () => {
 		vi.spyOn(UserDraftDbSyncer, 'flush').mockResolvedValue(undefined)
 		vi.spyOn(DraftService, 'listLinkedDrafts').mockResolvedValue([
 			{ kind: 'script', path: 'u/a/step' },
-			{ kind: 'script', path: 'u/a/tool' }
+			{ kind: 'script', path: 'u/a/tool' },
+			{ kind: 'script', path: 'u/a/both' }
 		] as any)
 		vi.spyOn(ScriptService, 'getScriptByPath').mockImplementation((async ({ path }: any) => ({
 			path,
@@ -75,16 +76,26 @@ describe('loadLinkedScriptDrafts', () => {
 		const flow = {
 			modules: [
 				step({ type: 'script', path: 'u/a/step' }),
+				step({ type: 'script', path: 'u/a/both' }),
 				step({ type: 'aiagent', agent: 'u/a/agent' })
 			]
 		} as FlowValue
-		const args = { tools: [step({ tool_type: 'flowmodule', type: 'script', path: 'u/a/tool' })] }
+		const args = {
+			tools: ['u/a/tool', 'u/a/both'].map((path) =>
+				step({ tool_type: 'flowmodule', type: 'script', path })
+			)
+		}
 
-		const drafts = await loadLinkedScriptDrafts(flow, [{ args: args as any }], 'ws')
+		const drafts = await loadLinkedScriptDrafts(
+			flow,
+			[{ path: 'u/a/agent', args: args as any }],
+			'ws'
+		)
 
-		expect(drafts.map((d) => [d.path, d.required])).toEqual([
-			['u/a/step', true],
-			['u/a/tool', false]
+		expect(drafts.map((d) => [d.path, d.viaAgents])).toEqual([
+			['u/a/step', []],
+			['u/a/tool', ['u/a/agent']],
+			['u/a/both', []]
 		])
 	})
 })
