@@ -39,8 +39,6 @@
 		draftScripts?: LinkedScriptDraft[]
 		/** Whether this user may write each listed script, keyed by path. */
 		scriptCanWrite?: Record<string, boolean>
-		/** Why a script cannot be deployed, keyed by path. */
-		scriptRefusal?: Record<string, string | undefined>
 		isFlow?: boolean
 	}
 
@@ -50,7 +48,6 @@
 		stale?: boolean
 		renamedTo?: string
 		usedElsewhere?: string[]
-		toolOf?: { path: string }[]
 	}
 	type Permission = { state: 'deploy' | 'read-only' | 'invalid-config'; reason?: string }
 
@@ -62,7 +59,6 @@
 		agentRefusal = {},
 		draftScripts = [],
 		scriptCanWrite = {},
-		scriptRefusal = {},
 		isFlow = false
 	}: Props = $props()
 
@@ -126,8 +122,7 @@
 
 	const agentPermission = (a: LinkedAgentDraft) =>
 		permissionOf(agentCanWrite[a.path], agentRefusal[a.path])
-	const scriptPermission = (s: LinkedScriptDraft) =>
-		permissionOf(scriptCanWrite[s.path], scriptRefusal[s.path])
+	const scriptPermission = (s: LinkedScriptDraft) => permissionOf(scriptCanWrite[s.path], s.refusal)
 
 	/** Whether the flow, once deployed, runs this script: one that only an agent's draft brings in
 	 *  is left out with that draft. */
@@ -147,7 +142,7 @@
 		if (!open) return
 		selectedTriggers = [...draftTriggers].filter((t) => checkSavePermissions(t) === 'deploy')
 		selectedAgents = draftAgents.filter((a) => agentPermission(a).state === 'deploy')
-		// A rename that breaks something else is not a default.
+		// A rename that leaves something else on the old version is not a default.
 		selectedScripts = draftScripts.filter(
 			(s) => scriptPermission(s).state === 'deploy' && s.usedElsewhere.length === 0
 		)
@@ -278,17 +273,10 @@
 												{#snippet renamedText()}
 													Deploying moves the script to
 													<span class="font-mono text-2xs break-all">{draft.renamedTo}</span>
-													and updates the steps of this flow{#if draft.toolOf?.length}, and the
-														tools of
-														<span class="font-mono text-2xs break-all"
-															>{draft.toolOf.map((a) => a.path).join(', ')}</span
-														>{/if}.
-													{#if !draft.noDeployed}
-														Calls to the old path from outside Windmill will fail.
-													{/if}
+													and updates the steps of this flow.
 													{#if draft.usedElsewhere?.length}
 														<div class="mt-2"
-															>These also use it and will break until you update them:</div
+															>These will keep running the old version until you update them:</div
 														>
 														<ul class="mt-1 text-2xs break-all">
 															{#each draft.usedElsewhere.slice(0, 5) as user (user)}

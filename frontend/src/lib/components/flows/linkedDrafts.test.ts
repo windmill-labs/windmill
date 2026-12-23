@@ -1,18 +1,18 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+	AppService,
 	DraftService,
+	FlowService,
 	ResourceService,
 	ScriptService,
 	type FlowModule,
 	type FlowValue
 } from '$lib/gen'
-import { UserDraft } from '$lib/userDraft.svelte'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 import {
 	draftableScriptPath,
 	linkedDraftCandidates,
 	loadLinkedScriptDrafts,
-	repointLinkedAgentTools,
 	repointScript
 } from './linkedDrafts.svelte'
 
@@ -109,6 +109,32 @@ describe('loadLinkedScriptDrafts', () => {
 	})
 })
 
+describe('a renamed script that a drafted agent has as a tool', () => {
+	const load = async (noDeployed: boolean) => {
+		vi.spyOn(UserDraftDbSyncer, 'flush').mockResolvedValue(undefined)
+		vi.spyOn(DraftService, 'listLinkedDrafts').mockResolvedValue([
+			{ kind: 'script', path: 'u/a/old' }
+		] as any)
+		vi.spyOn(ScriptService, 'getScriptByPath').mockResolvedValue({
+			no_deployed: noDeployed,
+			draft: { path: 'u/a/new' }
+		} as any)
+		vi.spyOn(FlowService, 'listFlowPathsFromWorkspaceRunnable').mockResolvedValue(['u/a/f'])
+		vi.spyOn(AppService, 'listAppPathsFromWorkspaceRunnable').mockResolvedValue([])
+		vi.spyOn(ScriptService, 'listScriptPathsFromWorkspaceRunnable').mockResolvedValue([])
+		vi.spyOn(ResourceService, 'listResource').mockResolvedValue([])
+		const script = step({ type: 'script', path: 'u/a/old' })
+		const args = { tools: [script] } as any
+		const flow = { modules: [script] } as any
+		return (await loadLinkedScriptDrafts(flow, [{ path: 'u/a/agent', args }], 'ws', 'u/a/f'))[0]
+	}
+
+	it('leaves the agent on the version deployed at the old path, and refuses when there is none', async () => {
+		expect(await load(false)).toMatchObject({ usedElsewhere: ['u/a/agent'], refusal: undefined })
+		expect((await load(true)).refusal).toContain('u/a/agent')
+	})
+})
+
 describe('repointScript', () => {
 	it('moves the steps and inline tools that run the latest version, not a pinned one or data', () => {
 		const script = (extra = {}) => step({ type: 'script', path: 'u/a/old', ...extra })
@@ -133,31 +159,5 @@ describe('repointScript', () => {
 			'u/a/new',
 			'u/a/new'
 		])
-	})
-})
-
-describe('repointLinkedAgentTools', () => {
-	it("moves the tools of an agent and of the user's draft of it, and nothing else", async () => {
-		const tool = (path: string) => ({ id: 't', value: { type: 'script', path } })
-		const draft = { path: 'u/a/agent', args: { model: 'mine', tools: [tool('u/a/old')] } }
-		vi.spyOn(UserDraftDbSyncer, 'flush').mockResolvedValue(undefined)
-		vi.spyOn(ResourceService, 'getResource').mockResolvedValue({
-			value: { model: 'live', on_behalf_of: 'u/bob', tools: [tool('u/a/old'), tool('u/a/x')] },
-			draft
-		} as any)
-		const save = vi.spyOn(UserDraft, 'save').mockReturnValue(undefined)
-		const update = vi.spyOn(ResourceService, 'updateResource').mockResolvedValue('' as any)
-		const flow = { modules: [step({ type: 'aiagent', agent: 'u/a/agent' })] } as any
-
-		await repointLinkedAgentTools(flow, 'u/a/old', 'u/a/new', 'ws')
-
-		expect(save.mock.calls[0][2]).toEqual({
-			...draft,
-			args: { model: 'mine', tools: [tool('u/a/new')] }
-		})
-		expect(update.mock.calls[0][0].requestBody).toEqual({
-			value: { model: 'live', on_behalf_of: 'u/bob', tools: [tool('u/a/new'), tool('u/a/x')] },
-			preserve_on_behalf_of: true
-		})
 	})
 })
