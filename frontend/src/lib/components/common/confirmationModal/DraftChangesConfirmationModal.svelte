@@ -10,6 +10,7 @@
 	import ToggleButtonGroup from '../toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '../toggleButton-v2/ToggleButton.svelte'
 	import Badge from '../badge/Badge.svelte'
+	import Popover from '$lib/components/meltComponents/Popover.svelte'
 	import type { LinkedAgentDraft } from '$lib/components/flows/linkedAgentDrafts'
 	import type { LinkedScriptDraft } from '$lib/components/flows/linkedDrafts.svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
@@ -113,6 +114,20 @@
 		permissionOf(agentCanWrite[a.path], agentRefusal[a.path])
 	const scriptPermission = (s: LinkedScriptDraft) => permissionOf(scriptCanWrite[s.path], s.refusal)
 
+	/** Whether the flow, once deployed, runs this script: one that only an agent's draft brings in
+	 *  is left out with that draft. */
+	const scriptUsed = (s: LinkedScriptDraft) =>
+		s.viaAgents.length === 0 || selectedAgents.some((a) => s.viaAgents.includes(a.path))
+
+	// A script never deployed is not a choice of its own: what uses it cannot run without it.
+	const scriptsToDeploy = $derived(
+		draftScripts.filter((s) =>
+			s.noDeployed
+				? scriptPermission(s).state === 'deploy' && scriptUsed(s)
+				: selectedScripts.some((d) => d.path === s.path)
+		)
+	)
+
 	$effect(() => {
 		if (!open) return
 		selectedTriggers = [...draftTriggers].filter((t) => checkSavePermissions(t) === 'deploy')
@@ -141,7 +156,8 @@
 	intro,
 	drafts,
 	permission,
-	isRequired,
+	isUsed,
+	usedBy,
 	isSelected,
 	toggle
 }: {
@@ -149,7 +165,10 @@
 	intro: string
 	drafts: T[]
 	permission: (draft: T) => Permission
-	isRequired: (draft: T) => boolean
+	/** Whether what gets deployed uses it. */
+	isUsed: (draft: T) => boolean
+	/** Named under a draft that is deployed or kept along with another one. */
+	usedBy?: (draft: T) => string[]
 	isSelected: (draft: T) => boolean
 	toggle: (draft: T, deploy: boolean) => void
 })}
@@ -207,14 +226,25 @@
 												>
 											{/if}
 											{#if draft.stale}
-												<span
-													title="Started from an older deployed version. A newer version was deployed after this draft began. Review the latest deploy before deploying."
-												>
-													<AlertTriangle size={14} class="text-orange-500" />
-												</span>
+												<Popover openOnHover debounceDelay={50}>
+													{#snippet trigger()}
+														<AlertTriangle size={14} class="text-orange-500" />
+													{/snippet}
+													{#snippet content()}
+														<div class="text-xs p-3 max-w-xs text-primary">
+															Started from an older deployed version. A newer version was deployed
+															after this draft began. Review the latest deploy before deploying.
+														</div>
+													{/snippet}
+												</Popover>
 											{/if}
 										</div>
-										{#if draft.noDeployed && !selected}
+										{#if draft.noDeployed && usedBy?.(draft).length}
+											<span class="text-2xs text-hint truncate">
+												Tool of {usedBy(draft).join(', ')}
+											</span>
+										{/if}
+										{#if draft.noDeployed && !selected && isUsed(draft)}
 											<span class="text-2xs text-red-500 whitespace-normal">
 												Never deployed, so any step or agent that uses it will fail.
 											</span>
@@ -227,11 +257,11 @@
 								     draft", so left-aligned content would float in the slack instead of lining up
 								     with the trigger rows above it. -->
 							<td class="text-right py-1 pr-2">
-								{#if allowed.state === 'deploy' && isRequired(draft)}
-									<!-- No choice: the flow would name a path that does not resolve. -->
-									<Badge color="blue" title="Never deployed, so the flow cannot run without it">
-										Required
-									</Badge>
+								{#if allowed.state === 'deploy' && draft.noDeployed}
+									<!-- No choice: what uses it would name a path that does not resolve. -->
+									<span class="text-2xs text-secondary pr-2">
+										{selected ? 'Will deploy' : 'Kept as draft'}
+									</span>
 								{:else if allowed.state === 'deploy'}
 									<div class="flex justify-end">
 										<ToggleButtonGroup
@@ -248,7 +278,7 @@
 													class="justify-center"
 												/>
 												<ToggleButton
-													label={draft.noDeployed ? 'Deploy' : 'Update'}
+													label="Update"
 													value={'deploy'}
 													{item}
 													small
@@ -282,7 +312,12 @@
 	type="reload"
 	showIcon={false}
 	on:canceled={() => dispatch('canceled')}
-	on:confirmed={() => dispatch('confirmed', { selectedTriggers, selectedAgents, selectedScripts })}
+	on:confirmed={() =>
+		dispatch('confirmed', {
+			selectedTriggers,
+			selectedAgents,
+			selectedScripts: scriptsToDeploy
+		})}
 >
 	<div class="flex flex-col w-full gap-8 pb-4">
 		{#if draftTriggers.length > 0}
@@ -376,8 +411,9 @@
 					'Deploying a script updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
 				drafts: draftScripts,
 				permission: scriptPermission,
-				isRequired: (s) => s.required,
-				isSelected: (s) => selectedScripts.some((d) => d.path === s.path),
+				isUsed: scriptUsed,
+				usedBy: (s) => s.viaAgents,
+				isSelected: (s) => scriptsToDeploy.some((d) => d.path === s.path),
 				toggle: (s, deploy) => (selectedScripts = toggled(selectedScripts, s, deploy))
 			})}
 		{/if}
@@ -389,7 +425,7 @@
 					'Deploying an agent updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
 				drafts: draftAgents,
 				permission: agentPermission,
-				isRequired: (a) => a.noDeployed,
+				isUsed: () => true,
 				isSelected: (a) => selectedAgents.some((d) => d.path === a.path),
 				toggle: (a, deploy) => (selectedAgents = toggled(selectedAgents, a, deploy))
 			})}

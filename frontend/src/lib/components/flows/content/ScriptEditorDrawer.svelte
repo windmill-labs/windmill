@@ -2,6 +2,7 @@
 	import { Alert, Badge, Button, Drawer, DrawerContent } from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import DraftSyncConflictModal from '$lib/components/common/confirmationModal/DraftSyncConflictModal.svelte'
+	import StaleDraftModal from '$lib/components/common/confirmationModal/StaleDraftModal.svelte'
 	import AutosaveIndicator from '$lib/components/AutosaveIndicator.svelte'
 	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
 	import type Editor from '$lib/components/Editor.svelte'
@@ -24,8 +25,9 @@
 	import { useTriggerDraftSync } from '$lib/components/triggers/useTriggerDraftSync.svelte'
 	import { schemaAsEditorMounts } from '$lib/scriptEditorSchema'
 	import { UserDraft, draftValuesEqual } from '$lib/userDraft.svelte'
+	import { runResetToDeployed } from '$lib/userDraftToast'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
-	import { deployDraft, fetchDraftBaseStale } from '$lib/utils_draft_deploy'
+	import { deployDraft, draftBaseIsStale, fetchDraftBaseStale } from '$lib/utils_draft_deploy'
 	import { canEditItem } from '$lib/editRights'
 	import { capabilitiesIn } from '$lib/roleCapabilities'
 	import { userStore, userWorkspaces } from '$lib/stores'
@@ -54,6 +56,8 @@
 	let canWrite = $state(true)
 	let deploying = $state(false)
 	let confirmStaleOpen = $state(false)
+	/** Set when the drawer opens on a draft older than the deployed version, as the full editor says. */
+	let outdated = $state<{ savedAt?: string; base?: string } | undefined>(undefined)
 	let onDeployed: (() => void) | undefined = undefined
 	/** Remounts the editor on a script it did not write itself: it only follows its own edits. */
 	let mount = $state(0)
@@ -99,6 +103,7 @@
 		deployed = undefined
 		deploying = false
 		confirmStaleOpen = false
+		outdated = undefined
 		target = { path, workspace }
 		onDeployed = cb
 		drawer?.openDrawer?.()
@@ -145,6 +150,10 @@
 			if (!unsaved) {
 				UserDraftDbSyncer.recordRemoteSync(key, base.draft_saved_at as string | undefined)
 			}
+			// A refused edit already asks which version to go on with.
+			if (canWrite && !unsaved && draftBaseIsStale('script', response)) {
+				outdated = { savedAt: base.draft_saved_at, base: base.draft_base }
+			}
 			mount++
 			loading = false
 			await sync.maybeRestore()
@@ -185,6 +194,7 @@
 		if (!closed) return
 		const seq = ++openSeq
 		confirmStaleOpen = false
+		outdated = undefined
 		if (deploying) {
 			// The deploy goes on by itself. It has the last edits, and saving them again would bring
 			// back the draft it deletes.
@@ -337,6 +347,20 @@
 			Your draft started from an older version of this script. Deploying it replaces the newer one.
 		</span>
 	</ConfirmationModal>
+	{#if query && deployed && !loading}
+		<StaleDraftModal
+			bind:isOpen={() => !!outdated, (open) => !open && (outdated = undefined)}
+			itemKind="script"
+			draftSavedAt={outdated?.savedAt}
+			draftBaseVersion={outdated?.base}
+			deployedAt={deployed.created_at}
+			deployedHeadVersion={deployed.hash}
+			deployedBy={deployed.created_by}
+			onLoadLatestDeploy={() =>
+				runResetToDeployed({ ...query, onResetToDeployed: resetToDeployed })}
+			onViewDiff={openDiff}
+		/>
+	{/if}
 	{#if query}
 		<DraftSyncConflictModal
 			{query}

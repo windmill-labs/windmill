@@ -90,9 +90,9 @@ export interface LinkedScriptDraft {
 	path: string
 	/** Nothing is deployed at this path. */
 	noDeployed: boolean
-	/** Never deployed and named by the flow itself. One only an agent's tool names is not: that
-	 *  agent's draft may be kept, and the flow then does not use the script. */
-	required: boolean
+	/** The agents whose drafts are all that brings this script in, by a tool. Empty when the flow
+	 *  uses it whatever happens to those drafts. */
+	viaAgents: string[]
 	/** A newer version was deployed after the draft began, which deploying it would revert. */
 	stale: boolean
 	/** Of the deployed script, to tell whether the user may write it. */
@@ -108,12 +108,13 @@ export interface LinkedScriptDraft {
  */
 export async function loadLinkedScriptDrafts(
 	value: FlowValue,
-	agents: Pick<LinkedAgentDraft, 'args'>[],
+	agents: Pick<LinkedAgentDraft, 'path' | 'args'>[],
 	workspace: string | undefined
 ): Promise<LinkedScriptDraft[]> {
 	const candidates = linkedDraftCandidates([value, agents.map((a) => a.args)]).split('\n')
 	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
-	const inFlow = new Set(linkedDraftCandidates(value).split('\n'))
+	const names = (v: unknown, path: string) =>
+		linkedDraftCandidates(v).split('\n').includes(`script:${path}`)
 	const named = linkedScriptPaths([value, agents.map((a) => a.args)])
 	// Before the listing, which only sees stored drafts.
 	await Promise.all(named.map((path) => settleDraft('script', path, workspace)))
@@ -138,7 +139,9 @@ export async function loadLinkedScriptDrafts(
 				return {
 					path,
 					noDeployed: r.no_deployed === true,
-					required: r.no_deployed === true && inFlow.has(`script:${path}`),
+					viaAgents: names(value, path)
+						? []
+						: agents.filter((a) => names(a.args, path)).map((a) => a.path),
 					stale: draftBaseIsStale('script', r),
 					extraPerms: r.extra_perms ?? {},
 					// It would move the script out from under the flow's step.
