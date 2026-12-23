@@ -6586,14 +6586,20 @@ async function testRunFlowByPath(
 			detachAfterMs: waitSecondsToDetachMs(args.wait_seconds),
 			ranNote: () => ranNote,
 			startJob: async (submitted) => {
-				ranNote = await usedDraftsNote(testedFlow(prepared), ctx.workspace)
 				// An open editor runs its own in-memory flow and paints the run in its graph.
 				// Resolved here rather than before the form: the form waits as long as the user
 				// does, and the editor on screen when they press Run is the one it belongs in.
-				const jobId = await liveFlowTestHookFromCtx(ctx, args.path)?.(submitted, args.memory_id)
-				if (jobId) {
-					return jobId
+				const testInEditor = liveFlowTestHookFromCtx(ctx, args.path)
+				if (testInEditor) {
+					// The flow may have changed since the form opened, so its drafts are read again.
+					const current = await prepareRun('test_run_flow', ctx)
+					ranNote = await usedDraftsNote(testedFlow(current), ctx.workspace)
+					const jobId = await testInEditor(submitted, args.memory_id)
+					if (jobId) {
+						return jobId
+					}
 				}
+				ranNote = await usedDraftsNote(testedFlow(prepared), ctx.workspace)
 				return startPreparedRun('test_run_flow', ctx, prepared.target, submitted)
 			}
 		},

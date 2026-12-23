@@ -2327,6 +2327,48 @@ describe('global AI tools', () => {
 		expect(result).toContain('Result (SUCCESS)')
 	})
 
+	// The editor runs the flow as it stands on Run, not the one the form opened on.
+	it('test_run_flow names the drafts of the flow the open editor runs', async () => {
+		let path = 'f/s/before'
+		stubSessionTools(() =>
+			JSON.stringify({
+				target: {
+					kind: 'flow_preview',
+					value: { modules: [{ id: 'a', value: { type: 'script', path, input_transforms: {} } }] }
+				},
+				schema: FLOW_NAME_SCHEMA,
+				runnable_kind: 'flow'
+			})
+		)
+		vi.spyOn(DraftService, 'listLinkedDrafts').mockImplementation((async ({ requestBody }: any) => [
+			{ kind: 'script', path: requestBody.flow.value.modules[0].value.path }
+		]) as any)
+		UserDraft.setLiveEditorDraft({
+			workspace: WORKSPACE,
+			itemKind: 'flow',
+			storagePath: 'u/admin/edited_flow',
+			effectivePath: 'u/admin/edited_flow'
+		})
+
+		const result = await withCompletedTestJob(() =>
+			callGlobalTool(
+				'test_run_flow',
+				{ path: 'u/admin/edited_flow', args: {} },
+				{
+					...toolCallbacks,
+					requestRunArgs: async (_toolId, form) => {
+						path = 'f/s/after'
+						return { kind: 'args', args: form.args }
+					}
+				},
+				{ testActiveFlow: vi.fn(async () => 'job-live-flow') }
+			)
+		)
+
+		expect(result).toContain('drafts of script "f/s/after"')
+		expect(result).not.toContain('f/s/before')
+	})
+
 	it('test_run_flow falls back to preview when the live flow editor test hook returns undefined', async () => {
 		stubRun({ schema: FLOW_NAME_SCHEMA, runnable_kind: 'flow' })
 		UserDraft.setLiveEditorDraft({
