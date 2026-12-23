@@ -270,9 +270,9 @@
 					kind={scorerKind}
 					mode={scorerMode}
 					onAdd={addScorer}
-					onEditScript={(hash) =>
+					onEditScript={(path) =>
 						scriptEditorDrawer
-							?.openDrawer(hash, onChanged)
+							?.openDrawer(path, onChanged)
 							.catch((e) => sendUserToast(`Failed to open the scorer: ${e}`, true))}
 				/>
 			{/key}
