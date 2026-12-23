@@ -412,8 +412,7 @@ mod suspend_resume {
         JobPayload::RawFlow { value, path: None, restarted_from: None }
     }
 
-    /// Answer through the signed link of `job`, which is a step's job or the flow itself. Each
-    /// link names its own approver.
+    /// Answer through the signed link of `job`, which is a step's job or the flow itself.
     #[cfg(feature = "deno_core")]
     async fn answer_link(
         port: u16,
@@ -421,9 +420,10 @@ mod suspend_resume {
         job: Uuid,
         resume_id: u32,
         token: Option<&str>,
+        approver: Option<&str>,
     ) -> reqwest::StatusCode {
         let base = format!("http://localhost:{port}/api/w/test-workspace");
-        let approver = [("approver", format!("approver-{resume_id}"))];
+        let approver: Vec<_> = approver.map(|a| ("approver", a)).into_iter().collect();
         let client = reqwest::Client::new();
         let secret = client
             .get(format!("{base}/jobs/job_signature/{job}/{resume_id}"))
@@ -493,18 +493,18 @@ mod suspend_resume {
                 let db = db_;
                 wait_until_flow_suspends(flow, queue, &db).await;
                 let a = completed.next().await.unwrap();
-                assert_eq!(201, answer_link(port, "resume", a, 1, None).await);
+                assert_eq!(201, answer_link(port, "resume", a, 1, None, None).await);
 
                 let b = completed.next().await.unwrap();
                 let waiting_on_b = (1, Some(b.to_string()));
                 while pending_approval(&db, flow).await != waiting_on_b {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
-                assert_eq!(400, answer_link(port, "cancel", a, 2, None).await);
-                assert_eq!(400, answer_link(port, "resume", a, 3, None).await);
+                assert_eq!(400, answer_link(port, "cancel", a, 2, None, None).await);
+                assert_eq!(400, answer_link(port, "resume", a, 3, None, None).await);
                 assert_eq!(waiting_on_b, pending_approval(&db, flow).await);
 
-                assert_eq!(201, answer_link(port, "cancel", b, 1, None).await);
+                assert_eq!(201, answer_link(port, "cancel", b, 1, None, None).await);
                 completed.find(&flow).await.unwrap();
             },
             port,
@@ -528,7 +528,7 @@ mod suspend_resume {
         let port = server.addr.port();
 
         let flow = RunJob::from(two_approvals_flow(1)).push(&db).await;
-        assert_eq!(201, answer_link(port, "resume", flow, 1, None).await);
+        assert_eq!(201, answer_link(port, "resume", flow, 1, None, None).await);
         let completed = listen_for_completed_jobs(&db).await;
         in_test_worker(
             &db,
@@ -580,10 +580,16 @@ mod suspend_resume {
                 assert_eq!(201, approve().await);
                 assert_eq!(409, approve().await);
                 for job in [a, flow] {
-                    let status = answer_link(port, "resume", job, 1, Some("SECRET_TOKEN")).await;
+                    let status =
+                        answer_link(port, "resume", job, 1, Some("SECRET_TOKEN"), None).await;
                     assert_eq!(409, status);
                 }
                 assert_eq!((2, Some(a.to_string())), pending_approval(&db, flow).await);
+                // A link naming its approver counts for that person, whoever relays it.
+                let status =
+                    answer_link(port, "resume", a, 2, Some("SECRET_TOKEN"), Some("bob")).await;
+                assert_eq!(201, status);
+                assert_eq!((1, Some(a.to_string())), pending_approval(&db, flow).await);
             },
             port,
         )

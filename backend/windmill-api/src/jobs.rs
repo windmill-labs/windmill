@@ -6960,6 +6960,12 @@ async fn resume_suspended_job_internal(
         ));
     }
 
+    // A link naming its approver answers for that person, whoever opens it: one service may
+    // relay several people's answers with its own token, so the account is not the approver.
+    let answered_by = authed
+        .as_ref()
+        .filter(|_| approver.approver.as_deref().is_none_or(str::is_empty))
+        .map(|a| a.email.as_str());
     let approver_value = if authed.as_ref().is_none()
         || (approver
             .approver
@@ -6991,7 +6997,7 @@ async fn resume_suspended_job_internal(
         &flow_info,
         value,
         approver_value.clone(),
-        authed.as_ref().map(|a| a.email.as_str()),
+        answered_by,
         approved,
         &mut tx,
     )
