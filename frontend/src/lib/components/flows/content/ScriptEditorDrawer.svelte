@@ -13,7 +13,7 @@
 	import ScriptRuntimeSettings from '$lib/components/itemSettings/ScriptRuntimeSettings.svelte'
 	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
-	import Popover from '$lib/components/Popover.svelte'
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import { emptySchema, sendUserToast } from '$lib/utils'
 	import { beforeNavigate } from '$app/navigation'
 	import { createEventDispatcher, getContext, tick } from 'svelte'
@@ -443,7 +443,7 @@
 					/>
 				{/if}
 				<ScriptSettingsBadges settings={script} onclick={() => settingsDrawer?.openDrawer()} />
-				<Popover notClickable placement="bottom">
+				<Tooltip>
 					<Button
 						variant="default"
 						unifiedSize="sm"
@@ -453,8 +453,8 @@
 						onClick={() => settingsDrawer?.openDrawer()}
 					/>
 					{#snippet text()}Runtime settings (concurrency, cache, timeout, ...){/snippet}
-				</Popover>
-				<Popover notClickable placement="bottom">
+				</Tooltip>
+				<Tooltip>
 					<Button
 						variant="default"
 						unifiedSize="sm"
@@ -465,12 +465,8 @@
 						target="_blank"
 					/>
 					{#snippet text()}Open in the full script editor{/snippet}
-				</Popover>
-				<div
-					title={draftOnly
-						? 'Deploy this script once to compare against the deployed version'
-						: undefined}
-				>
+				</Tooltip>
+				<Tooltip disablePopup={!draftOnly && hasDraft}>
 					<Button
 						variant="default"
 						unifiedSize="sm"
@@ -480,15 +476,14 @@
 					>
 						Diff
 					</Button>
-				</div>
+					{#snippet text()}
+						{draftOnly
+							? 'Deploy this script once to compare against the deployed version'
+							: 'No changes to compare'}
+					{/snippet}
+				</Tooltip>
 				{#if canWrite}
-					<div
-						title={renamedTo
-							? `This draft renames the script to ${renamedTo}. Deploy it from the full script editor instead.`
-							: hasDraft
-								? undefined
-								: 'No changes to deploy'}
-					>
+					<Tooltip disablePopup={hasDraft && !renamedTo}>
 						<Button
 							variant="accent"
 							unifiedSize="sm"
@@ -499,7 +494,12 @@
 						>
 							Deploy
 						</Button>
-					</div>
+						{#snippet text()}
+							{renamedTo
+								? `This draft renames the script to ${renamedTo}. Deploying it from here would leave the step on a path that no longer exists. Deploy it from the full script editor, then point the step to the new path.`
+								: 'No changes to deploy'}
+						{/snippet}
+					</Tooltip>
 				{:else}
 					<Badge color="gray">Read-only</Badge>
 				{/if}
