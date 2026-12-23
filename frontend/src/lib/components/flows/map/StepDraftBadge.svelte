@@ -7,6 +7,7 @@
 	import { getContext } from 'svelte'
 	import { get } from 'svelte/store'
 	import type { FlowEditorContext } from '../types'
+	import { ResourceService, ScriptService } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
 	import type { Item } from '$lib/utils'
 	import { getLinkedDraftsContext, type LinkedDraftKind } from '../linkedDrafts.svelte'
@@ -22,19 +23,24 @@
 
 	let { kind, path, moduleId, tab = false }: Props = $props()
 
-	const pathStore = getContext<FlowEditorContext | undefined>('FlowEditorContext')?.pathStore
+	const flowEditorContext = getContext<FlowEditorContext | undefined>('FlowEditorContext')
+	const pathStore = flowEditorContext?.pathStore
+	const scriptEditorDrawer = flowEditorContext?.scriptEditorDrawer
 
 	const linkedDrafts = getLinkedDraftsContext()
 	const label = $derived(kind === 'agent' ? 'agent' : 'script')
+	const scriptDrawer = $derived(scriptEditorDrawer ? $scriptEditorDrawer : undefined)
 	let confirmOpen = $state(false)
 	let discarding = $state(false)
+	let neverDeployed = $state(false)
 
 	const items: Item[] = $derived([
 		{
 			sectionTitle: 'Test runs use your draft',
 			displayName: 'Open draft',
-			icon: kind === 'agent' ? Pencil : ExternalLink,
-			// The agent editor autosaves and deploys in place; a script opens its full editor.
+			icon: kind === 'agent' || scriptDrawer ? Pencil : ExternalLink,
+			// In place, in the editors this flow editor holds. A host that renders no script drawer opens
+			// the full editor instead.
 			...(kind === 'agent'
 				? {
 						action: () =>
@@ -45,22 +51,34 @@
 								host: pathStore && moduleId ? { flowPath: get(pathStore), moduleId } : undefined
 							})
 					}
-				: {
-						href: `/scripts/edit/${path}${
-							linkedDrafts?.workspaceId
-								? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
-								: ''
-						}`,
-						hrefTarget: '_blank'
-					})
+				: scriptDrawer
+					? { action: () => void scriptDrawer.openDrawer(path) }
+					: {
+							href: `/scripts/edit/${path}${
+								linkedDrafts?.workspaceId
+									? `?workspace=${encodeURIComponent(linkedDrafts.workspaceId)}`
+									: ''
+							}`,
+							hrefTarget: '_blank'
+						})
 		},
 		{
 			displayName: 'Discard draft',
 			icon: Trash2,
 			type: 'delete',
-			action: () => (confirmOpen = true)
+			action: () => void askDiscard()
 		}
 	])
+
+	async function askDiscard() {
+		const at = { workspace: linkedDrafts?.workspaceId ?? '', path, getDraft: true }
+		// A failed lookup leaves the general warning, which is true of any draft.
+		const item = await (
+			kind === 'agent' ? ResourceService.getResource(at) : ScriptService.getScriptByPath(at)
+		).catch(() => undefined)
+		neverDeployed = item?.no_deployed === true
+		confirmOpen = true
+	}
 
 	async function discard() {
 		// Discarding drops the badge, and an unmounted component's props read as undefined.
@@ -106,7 +124,11 @@
 	onCanceled={() => (confirmOpen = false)}
 >
 	<p class="text-sm">
-		Your unsaved changes to this {label} are lost, and test runs of this flow use its deployed version
-		again.
+		{#if neverDeployed}
+			This {label} was never deployed, so discarding your draft deletes it. Steps that use it will fail.
+		{:else}
+			Your draft changes to this {label} are lost, and test runs of this flow use its deployed version
+			again.
+		{/if}
 	</p>
 </ConfirmationModal>

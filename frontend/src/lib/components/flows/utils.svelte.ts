@@ -17,7 +17,8 @@ import { get } from 'svelte/store'
 import type { FlowModuleState } from './flowState'
 import { type PickableProperties, dfs } from './previousResults'
 import { forEachFlowModule } from './dfs'
-import { linkedAgentPaths, settleAgentDraft } from './linkedAgentDrafts'
+import { linkedAgentPaths, settleAgentDraft, settleDraft } from './linkedAgentDrafts'
+import { linkedScriptPaths } from './linkedDrafts.svelte'
 import { NEVER_TESTED_THIS_FAR } from './models'
 import { sendUserToast } from '$lib/toast'
 import type { ExtendedOpenFlow } from './types'
@@ -211,7 +212,10 @@ export async function runFlowPreview(
 	onBehalfOf?: string
 ) {
 	const ws = workspace ?? get(workspaceStore) ?? ''
-	await Promise.all(linkedAgentPaths(flow.value).map((p) => settleAgentDraft(p, ws)))
+	await Promise.all([
+		...linkedAgentPaths(flow.value).map((p) => settleAgentDraft(p, ws)),
+		...linkedScriptPaths(flow.value).map((p) => settleDraft('script', p, ws))
+	])
 	const value = flow.value
 	return await JobService.runFlowPreview({
 		workspace: ws,

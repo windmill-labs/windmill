@@ -15,7 +15,6 @@
 	import { hubBaseUrlStore } from '$lib/stores'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { DEFAULT_HUB_BASE_URL, PRIVATE_HUB_MIN_VERSION } from '$lib/hub'
-	import { getLatestHashForScript } from '$lib/scripts'
 	import { sendUserToast, type Item } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import { getToolNameError } from '$lib/components/flows/agentToolUtils'
@@ -69,7 +68,7 @@
 	const dispatch = createEventDispatcher()
 	const customUi: FlowBuilderWhitelabelCustomUi | undefined = getContext('customUi')
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
-	const { scriptEditorDrawer, workspaceScriptSettingsDrawer } = flowEditorContext
+	const { scriptEditorDrawer } = flowEditorContext
 
 	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 	const scriptPath = $derived(flowModuleValue?.type === 'script' ? flowModuleValue.path : undefined)
@@ -79,7 +78,7 @@
 	const hubVersionId = $derived(isHub ? scriptPath?.split('/')[1] : undefined)
 
 	let latestHash: string | undefined = $state(undefined)
-	/** The script is only the user's draft: there is no version to edit in place, or to lock to. */
+	/** The script is only the user's draft: there is no version to lock to. */
 	let draftOnly = $state(false)
 	$effect(() => {
 		const path = scriptPath
@@ -103,61 +102,55 @@
 		return `${targetHubBaseUrl}/from_version/${hubVersionId}?report_issue=${hubVersionId}`
 	}
 
+	function openScriptDrawer(settings: boolean, deployed?: () => void) {
+		if (flowModuleValue?.type !== 'script') return
+		void $scriptEditorDrawer?.openDrawer(
+			flowModuleValue.path,
+			() => {
+				deployed?.()
+				dispatch('reload')
+				sendUserToast('Script has been updated')
+			},
+			{ settings }
+		)
+	}
+
 	// Every one of these acts on the referenced script rather than the step, so they share
 	// a single menu instead of a row of icon buttons.
 	const scriptItems: Item[] = $derived.by(() => {
 		if (flowModuleValue?.type !== 'script') return []
 		const items: Item[] = []
-		// Editing deploys a new version of the workspace script, which the server allows to any
-		// role with code, whatever its flows level.
+		// Editing drafts, then deploys, a new version of the workspace script, which the server allows
+		// to any role with code, whatever its flows level.
 		if (!isHub && customUi?.scriptEdit != false && $roleCaps.code) {
 			items.push({
 				displayName: "Edit the script's code",
 				icon: Pen,
-				disabled: pinnedHash != undefined || draftOnly,
-				tooltip:
-					pinnedHash != undefined
-						? 'Unlock the hash to edit'
-						: draftOnly
-							? 'Not deployed yet: open the draft from its badge'
-							: undefined,
-				action: async () => {
-					if (flowModuleValue?.type !== 'script') return
-					const hash =
-						flowModuleValue.hash ?? (await getLatestHashForScript(flowModuleValue.path, opWs))
-					// Same reason the settings item below is gated: the local-dev editors publish
-					// the context store but never render the drawer, so an unmounted one makes
-					// this a no-op — and a no-op must not be counted as an editor open.
-					const drawer = $scriptEditorDrawer
-					if (!drawer) return
+				disabled: pinnedHash != undefined,
+				tooltip: pinnedHash != undefined ? 'Unlock the hash to edit' : undefined,
+				action: () => {
+					// The local-dev editors never render the drawer: opening nothing is not counted.
+					if (!$scriptEditorDrawer) return
 					logFeatureUsage('flow_step', 'script_edit', { key: 'opened' })
 					// The drawer only runs this callback once a new version is deployed, so it is
 					// what separates opening the editor from actually editing the script here.
-					drawer.openDrawer(hash, () => {
+					openScriptDrawer(false, () =>
 						logFeatureUsage('flow_step', 'script_edit', { key: 'saved' })
-						dispatch('reload')
-						sendUserToast('Script has been updated')
-					})
+					)
 				}
 			})
-			// Only when the settings drawer is actually mounted (not in the local-dev
-			// editors, which provide the context store but never render it).
-			if ($workspaceScriptSettingsDrawer) {
+			// Only when the drawer is actually mounted (not in the local-dev editors, which
+			// provide the context store but never render it).
+			if ($scriptEditorDrawer) {
 				items.push({
-					displayName: 'Runtime settings',
+					displayName: "Edit the script's runtime settings",
 					icon: Settings,
-					disabled: pinnedHash != undefined || draftOnly,
-					tooltip: draftOnly
-						? 'Not deployed yet: set them in the draft'
-						: 'Concurrency, cache, timeout, …',
-					action: () => {
-						if (flowModuleValue?.type !== 'script') return
-						$workspaceScriptSettingsDrawer?.openDrawer(
-							flowModuleValue.path,
-							flowModuleValue.hash,
-							() => dispatch('reload')
-						)
-					}
+					disabled: pinnedHash != undefined,
+					tooltip:
+						pinnedHash != undefined
+							? 'Unlock the hash to edit'
+							: 'Concurrency, cache, timeout, … of the workspace script, saved to your draft',
+					action: () => openScriptDrawer(true)
 				})
 			}
 		}

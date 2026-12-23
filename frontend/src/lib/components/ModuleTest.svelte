@@ -18,7 +18,8 @@
 	import {
 		loadLinkedAgentDrafts,
 		normalizeAgentRef,
-		type LinkedAgentDraft
+		type LinkedAgentDraft,
+		settleDraft
 	} from './flows/linkedAgentDrafts'
 	import { AGENT_LINKED_STEP_KEYS } from './flows/agentResourceUtils'
 	import { AGENT_OVERRIDE_KEYS, agentTestInputTransforms } from './flows/agentFormFields'
@@ -106,6 +107,15 @@
 		return undefined
 	}
 
+	/** Report a draft that could not be saved or read. `runTest`'s caller neither awaits nor catches:
+	 *  left to it, the rejection is unhandled and the button appears to do nothing, with the test
+	 *  already marked as started. */
+	function refuseTest(err: any) {
+		sendUserToast(`Could not run test: ${err?.body ?? err?.message ?? err}`, true)
+		// The entry is only created for steps the panel is tracking.
+		if (modulesTestStates.states[mod.id]) modulesTestStates.states[mod.id].loading = false
+	}
+
 	export async function runTest(args: any) {
 		// Not defined if JobProgressBar not loaded
 		if (jobProgressReset) jobProgressReset()
@@ -148,7 +158,17 @@
 			// As a flow test does (`use_drafts`), whether or not the badges have loaded yet. A codebase or
 			// multi-file draft runs the deployed version there too (`script_code`).
 			const draftPath = draftableScriptPath(mod)
-			const draft = draftPath ? await ownScriptDraft(draftPath, opWs!) : undefined
+			// The script drawer may have closed on an edit still on its way.
+			let draft: Awaited<ReturnType<typeof ownScriptDraft>>
+			try {
+				if (draftPath) {
+					await settleDraft('script', draftPath, opWs!)
+					draft = await ownScriptDraft(draftPath, opWs!)
+				}
+			} catch (err: any) {
+				refuseTest(err)
+				return
+			}
 			// Read for its run-as identity only when a draft stands in, and a draft may have nothing deployed.
 			const script = val.hash
 				? await ScriptService.getScriptByHash({ workspace: opWs!, hash: val.hash })
@@ -160,7 +180,8 @@
 				draft?.content ?? script?.content ?? '',
 				(draft?.language ?? script?.language)!,
 				mod.id === 'preprocessor' ? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args } : args,
-				flowStore?.val?.tag ?? (val.tag_override ? val.tag_override : draft ? draft.tag || undefined : script?.tag),
+				flowStore?.val?.tag ??
+					(val.tag_override ? val.tag_override : draft ? draft.tag || undefined : script?.tag),
 				draft ? undefined : script?.lock,
 				draft ? undefined : (val.hash ?? script?.hash),
 				callbacks,
@@ -205,15 +226,7 @@
 				try {
 					draft = (await loadLinkedAgentDrafts([linked], opWs)).get(linked)
 				} catch (err: any) {
-					// The load refuses when the agent's unsaved changes cannot be read, and this function's
-					// caller neither awaits nor catches: without this the rejection is unhandled and the
-					// button appears to do nothing, with the test already marked as started.
-					sendUserToast(`Could not run test: ${err?.body ?? err}`, true)
-					// Guarded like every other access to it here: the entry is only created for steps the
-					// panel is tracking, and this runs on a path where it may never have been.
-					if (modulesTestStates.states[mod.id]) {
-						modulesTestStates.states[mod.id].loading = false
-					}
+					refuseTest(err)
 					return
 				}
 			}

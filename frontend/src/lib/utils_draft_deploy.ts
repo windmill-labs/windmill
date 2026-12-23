@@ -556,6 +556,9 @@ export async function deployDraft(
 					requestBody: {
 						...rest,
 						...identityOf(rest),
+						// As the script editor: an empty key is one key shared by every script holding it.
+						concurrency_key: rest.concurrency_key || undefined,
+						debounce_key: rest.debounce_key || undefined,
 						path: scriptPath,
 						parent_hash: r.hash,
 						// The deployed script's: muting applies to it at once, so a draft's copy is stale.

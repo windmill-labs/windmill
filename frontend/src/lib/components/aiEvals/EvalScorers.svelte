@@ -8,7 +8,7 @@
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import ScriptEditorDrawer from '$lib/components/flows/content/ScriptEditorDrawer.svelte'
 	import ResourceEditorDrawer from '$lib/components/ResourceEditorDrawer.svelte'
-	import { AiEvalsService, ScriptService, type EvalDataset, type Scorer } from '$lib/gen'
+	import { AiEvalsService, type EvalDataset, type Scorer } from '$lib/gen'
 	import { randomUUID } from '$lib/utils/uuid'
 	import { sendUserToast } from '$lib/toast'
 	import {
@@ -118,9 +118,7 @@
 			return
 		}
 		try {
-			// The editor opens a script by hash, so the latest one is resolved here.
-			const script = await ScriptService.getScriptByPath({ workspace, path: scorer.path })
-			await scriptEditorDrawer?.openDrawer(script.hash, onChanged)
+			await scriptEditorDrawer?.openDrawer(scorer.path, onChanged)
 		} catch (e) {
 			sendUserToast(`Failed to open ${scorer.path}: ${e}`, true)
 		}
@@ -272,9 +270,9 @@
 					kind={scorerKind}
 					mode={scorerMode}
 					onAdd={addScorer}
-					onEditScript={(hash) =>
+					onEditScript={(path) =>
 						scriptEditorDrawer
-							?.openDrawer(hash, onChanged)
+							?.openDrawer(path, onChanged)
 							.catch((e) => sendUserToast(`Failed to open the scorer: ${e}`, true))}
 				/>
 			{/key}

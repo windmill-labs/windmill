@@ -115,9 +115,9 @@ export async function loadLinkedScriptDrafts(
 	if (!workspace || !candidates.some((c) => /^(script|agent):./.test(c))) return []
 	const names = (v: unknown, path: string) =>
 		linkedDraftCandidates(v).split('\n').includes(`script:${path}`)
-	const named = candidates.filter((c) => /^script:./.test(c)).map((c) => c.slice('script:'.length))
+	const named = linkedScriptPaths([value, agents.map((a) => a.args)])
 	// Before the listing, which only sees stored drafts.
-	await Promise.all([...new Set(named)].map((path) => settleDraft('script', path, workspace)))
+	await Promise.all(named.map((path) => settleDraft('script', path, workspace)))
 	const linked = await DraftService.listLinkedDrafts({
 		workspace,
 		requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
@@ -200,6 +200,14 @@ export async function ownScriptDraft(
 		return undefined
 	}
 	return value as OwnScriptDraft
+}
+
+/** The workspace scripts named here that a test run would take from a draft, each once. */
+export function linkedScriptPaths(value: unknown): string[] {
+	const named = linkedDraftCandidates(value)
+		.split('\n')
+		.filter((c) => /^script:./.test(c))
+	return [...new Set(named.map((c) => c.slice('script:'.length)))]
 }
 
 /** Every path a step of this flow names that could have a draft, with what decides whether it is

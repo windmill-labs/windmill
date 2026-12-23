@@ -57,7 +57,6 @@
 	import CenteredPage from './CenteredPage.svelte'
 	import FlowEditor from './flows/FlowEditor.svelte'
 	import ScriptEditorDrawer from './flows/content/ScriptEditorDrawer.svelte'
-	import WorkspaceScriptSettingsDrawer from './flows/content/WorkspaceScriptSettingsDrawer.svelte'
 	import FlowEditorDrawer from './flows/content/FlowEditorDrawer.svelte'
 	import { dfs as dfsApply } from './flows/dfs'
 	import { dropStaleStepLocks } from './flows/staleStepLocks'
@@ -923,9 +922,6 @@
 
 	const previewArgsStore = $state({ val: untrack(() => initialArgs) })
 	const scriptEditorDrawer = writable<ScriptEditorDrawer | undefined>(undefined)
-	const workspaceScriptSettingsDrawer = writable<WorkspaceScriptSettingsDrawer | undefined>(
-		undefined
-	)
 	const flowEditorDrawer = writable<FlowEditorDrawer | undefined>(undefined)
 	const history = initHistory(untrack(() => flowStore).val)
 	const pathStore = writable<string>(untrack(() => pathStoreInit) ?? initialPath)
@@ -1158,6 +1154,18 @@
 		agentDraftSaveCount(opWorkspace, open)
 		untrack(() => void linkedDrafts.refresh())
 	})
+	// The script drawer, and an editor of the same script elsewhere on the page, only write its draft.
+	onDestroy(
+		UserDraftDbSyncer.onAnySaved(({ workspace, itemKind, path }) => {
+			if (
+				itemKind === 'script' &&
+				workspace === opWorkspace &&
+				linkedDraftKey.split('\n').includes(`script:${path}`)
+			) {
+				void linkedDrafts.refresh()
+			}
+		})
+	)
 	let editedAgent: string | undefined
 	$effect(() => {
 		const open = agentEditorTarget()?.path
@@ -1228,7 +1236,6 @@
 		selectionManager,
 		previewArgs: previewArgsStore,
 		scriptEditorDrawer,
-		workspaceScriptSettingsDrawer,
 		flowEditorDrawer,
 		history,
 		flowStateStore: untrack(() => flowStateStore),
@@ -1929,8 +1936,10 @@
 		{/if}
 		<FlowYamlEditor bind:drawer={yamlEditorDrawer} />
 		<FlowImportExportMenu bind:drawer={jsonViewerDrawer} />
-		<ScriptEditorDrawer bind:this={$scriptEditorDrawer} />
-		<WorkspaceScriptSettingsDrawer bind:this={$workspaceScriptSettingsDrawer} />
+		<ScriptEditorDrawer
+			bind:this={$scriptEditorDrawer}
+			on:save={() => void linkedDrafts.refresh()}
+		/>
 		<FlowEditorDrawer bind:this={$flowEditorDrawer} />
 
 		<div bind:this={flowBuilderRoot} class="flex flex-col h-full">
