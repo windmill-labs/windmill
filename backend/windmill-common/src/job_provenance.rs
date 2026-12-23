@@ -126,7 +126,7 @@ pub async fn job_provenance(db: &DB, job_id: &Uuid, w_id: &str) -> Result<Option
         )
         SELECT id AS "id!", parent_job, kind AS "kind!: JobKind", runnable_path, runnable_id,
             trigger_kind::text AS trigger_kind, trigger, tag AS "tag!",
-            permissioned_as AS "permissioned_as!",
+            permissioned_as::text AS "permissioned_as!",
             -- A restart takes its flow version from the request, so a trusted flow path
             -- can carry another flow's code: the version must belong to that path.
             CASE kind

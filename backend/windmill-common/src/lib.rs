@@ -485,14 +485,13 @@ pub async fn resolve_on_behalf_of(
     reject_unenqueueable(permissioned_as)
 }
 
-/// Every principal ends up on `v2_job.permissioned_as`, which is narrower than the columns it is
-/// stored in, so an identity that cannot be enqueued is refused at the deploy that records it
-/// rather than at the first run of a runnable that looks fine.
+/// Every principal ends up on a job row, so an identity that cannot be enqueued is refused at
+/// the deploy that records it rather than at the first run of a runnable that looks fine.
 fn reject_unenqueueable(permissioned_as: String) -> error::Result<Option<String>> {
-    if permissioned_as.chars().count() > users::PERMISSIONED_AS_MAX_LEN {
+    let max_len = users::permissioned_as_max_len();
+    if permissioned_as.chars().count() > max_len {
         return Err(Error::BadRequest(format!(
-            "the identity '{permissioned_as}' is longer than the {} characters a job can carry",
-            users::PERMISSIONED_AS_MAX_LEN
+            "the identity '{permissioned_as}' is longer than the {max_len} characters a job can carry"
         )));
     }
     Ok(Some(permissioned_as))

@@ -1,12 +1,12 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT permissioned_as, permissioned_as_email FROM v2_job\n                 WHERE id = $1 AND workspace_id = $2",
+  "query": "SELECT permissioned_as::text AS \"permissioned_as!\", permissioned_as_email FROM v2_job\n                 WHERE id = $1 AND workspace_id = $2",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "permissioned_as",
-        "type_info": "Varchar"
+        "name": "permissioned_as!",
+        "type_info": "Text"
       },
       {
         "ordinal": 1,
@@ -21,9 +21,9 @@
       ]
     },
     "nullable": [
-      false,
+      null,
       false
     ]
   },
-  "hash": "0d10e0fa5cf4033c7d93c9ed56be8209046007917f44da954eccf2188e5bff1f"
+  "hash": "e5c99aec110e5d93be36c592ceb097790bdf36e153ca7948ecb17afe318cc2eb"
 }

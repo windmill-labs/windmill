@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,\n            job_token_scopes, viewer_data_access, mcp_client\n        FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
+  "query": "SELECT email, username::text AS \"username!\", is_admin, is_operator, groups, folders, end_user_email,\n            job_token_scopes, viewer_data_access, mcp_client\n        FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
   "describe": {
     "columns": [
       {
@@ -10,8 +10,8 @@
       },
       {
         "ordinal": 1,
-        "name": "username",
-        "type_info": "Varchar"
+        "name": "username!",
+        "type_info": "Text"
       },
       {
         "ordinal": 2,
@@ -62,7 +62,7 @@
     },
     "nullable": [
       false,
-      false,
+      null,
       false,
       false,
       false,
@@ -73,5 +73,5 @@
       true
     ]
   },
-  "hash": "dd548c53f2498d0554584d4fb94183c6826279e1f35dbc3b389f7e3a274ec50f"
+  "hash": "728d9df42388d8187a3003c36a8c2e85f859e3e042bccf8529c0c83391b5013f"
 }

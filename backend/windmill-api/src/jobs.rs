@@ -2903,7 +2903,7 @@ macro_rules! get_job_query {
                 END
             ELSE '{{\"reason\": \"WINDMILL_TOO_BIG\"}}'::jsonb END as args, flow_status, workflow_as_code_status, \
             {logs} as logs, {code} as raw_code, canceled_by is not null as canceled, canceled_by, canceled_reason, kind as job_kind, \
-            CASE WHEN trigger_kind = 'schedule'::job_trigger_kind THEN trigger END AS schedule_path, v2_job.trigger_kind, v2_job.trigger AS trigger_path, permissioned_as, \
+            CASE WHEN trigger_kind = 'schedule'::job_trigger_kind THEN trigger END AS schedule_path, v2_job.trigger_kind, v2_job.trigger AS trigger_path, permissioned_as::text, \
             {flow} as raw_flow, flow_step_id IS NOT NULL AS is_flow_step, script_lang as language, \
             {lock} as raw_lock, permissioned_as_email as email, visible_to_owner, memory_peak as mem_peak, v2_job.tag, v2_job.priority, preprocessed, worker,\
             {additional_fields} \
@@ -4898,7 +4898,7 @@ async fn list_queue_jobs(
             args_field,
             "v2_job.kind as job_kind",
             "CASE WHEN v2_job.trigger_kind = 'schedule' THEN v2_job.trigger END as schedule_path",
-            "v2_job.permissioned_as",
+            "v2_job.permissioned_as::text",
             "v2_job.flow_step_id IS NOT NULL as is_flow_step",
             "v2_job.script_lang as language",
             "v2_job.permissioned_as_email as email",
@@ -13786,7 +13786,7 @@ async fn list_completed_jobs(
             "v2_job_completed.canceled_reason",
             "v2_job.kind as job_kind",
             "CASE WHEN v2_job.trigger_kind = 'schedule' THEN v2_job.trigger END as schedule_path",
-            "v2_job.permissioned_as",
+            "v2_job.permissioned_as::text",
             "null as raw_code",
             "null as flow_status",
             "null as raw_flow",

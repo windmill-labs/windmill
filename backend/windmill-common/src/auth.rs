@@ -764,7 +764,7 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
 ) -> sqlx::Result<Option<JobPerms>> {
     sqlx::query_as!(
         JobPerms,
-        "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,
+        "SELECT email, username::text AS \"username!\", is_admin, is_operator, groups, folders, end_user_email,
             job_token_scopes, viewer_data_access, mcp_client
         FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
         job_id,

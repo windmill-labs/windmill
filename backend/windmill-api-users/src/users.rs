@@ -59,8 +59,8 @@ use windmill_common::per_minute_counter::PerMinuteCounter;
 use windmill_common::users::truncate_token;
 use windmill_common::users::COOKIE_NAME;
 use windmill_common::users::{
-    username_to_permissioned_as, EMAIL_COLUMN_MAX_LEN, PERMISSIONED_AS_MAX_LEN,
-    SUPERADMIN_NOTIFICATION_EMAIL, SUPERADMIN_SECRET_EMAIL, SUPERADMIN_SYNC_EMAIL, VALID_EMAIL,
+    username_to_permissioned_as, EMAIL_COLUMN_MAX_LEN, SUPERADMIN_NOTIFICATION_EMAIL,
+    SUPERADMIN_SECRET_EMAIL, SUPERADMIN_SYNC_EMAIL, VALID_EMAIL,
 };
 use windmill_common::utils::paginate;
 use windmill_common::worker::CLOUD_HOSTED;
@@ -2042,7 +2042,8 @@ async fn change_user_email(
     // `v2_job.permissioned_as` is narrower than all of them: the move would leave runnables that
     // look configured but cannot enqueue. Same limit the deploy path applies.
     let old_principal_probe = username_to_permissioned_as(&old_email);
-    if username_to_permissioned_as(&new_email).chars().count() > PERMISSIONED_AS_MAX_LEN {
+    let permissioned_as_max_len = windmill_common::users::permissioned_as_max_len();
+    if username_to_permissioned_as(&new_email).chars().count() > permissioned_as_max_len {
         let names_a_runnable = sqlx::query_scalar!(
             "SELECT EXISTS(
                 SELECT 1 FROM script WHERE on_behalf_of = $1
@@ -2070,7 +2071,7 @@ async fn change_user_email(
         .unwrap_or(false);
         if names_a_runnable {
             return Err(Error::BadRequest(format!(
-                "{new_email} is longer than the {PERMISSIONED_AS_MAX_LEN} characters a job can \
+                "{new_email} is longer than the {permissioned_as_max_len} characters a job can \
                  carry, and runnables or triggers run on behalf of this account by its address"
             )));
         }
@@ -2088,7 +2089,7 @@ async fn change_user_email(
     }
     // The queued jobs' `permissioned_as` is not rewritten to a principal too long for it (see
     // below), so none may carry the old one.
-    if username_to_permissioned_as(&new_email).chars().count() > PERMISSIONED_AS_MAX_LEN {
+    if username_to_permissioned_as(&new_email).chars().count() > permissioned_as_max_len {
         let queued = sqlx::query_scalar!(
             "SELECT EXISTS(SELECT 1 FROM v2_job WHERE permissioned_as = $1 AND id IN (SELECT id FROM v2_job_queue))",
             username_to_permissioned_as(&old_email)
@@ -2098,7 +2099,7 @@ async fn change_user_email(
         .unwrap_or(false);
         if queued {
             return Err(Error::BadRequest(format!(
-                "{new_email} is longer than the {PERMISSIONED_AS_MAX_LEN} characters a job can \
+                "{new_email} is longer than the {permissioned_as_max_len} characters a job can \
                  carry, and a job queued on behalf of this account carries its address"
             )));
         }
@@ -2532,7 +2533,7 @@ async fn change_user_email(
 
     // Too long a principal fails this statement even with no row to update (Postgres checks the
     // width when planning), and no queued job carries the old one then: that was refused above.
-    if new_principal.chars().count() <= PERMISSIONED_AS_MAX_LEN {
+    if new_principal.chars().count() <= windmill_common::users::permissioned_as_max_len() {
         sqlx::query!(
             "UPDATE v2_job SET permissioned_as = $1 WHERE permissioned_as = $2 AND id IN (SELECT id FROM v2_job_queue)",
             &new_principal,
