@@ -16,6 +16,7 @@ import {
 	settleDraft,
 	type LinkedAgentDraft
 } from './linkedAgentDrafts'
+import { forEachFlowModule } from './dfs'
 import { UserDraft } from '$lib/userDraft.svelte'
 
 export type LinkedDraftKind = 'script' | 'agent'
@@ -131,12 +132,14 @@ async function otherUsers(path: string, workspace: string, flowPath?: string): P
 }
 
 /** Point every step and inline agent tool that runs the latest version of `from` at `to`. */
-export function repointScript(value: unknown, from: string, to: string): void {
-	if (Array.isArray(value)) return value.forEach((v) => repointScript(v, from, to))
-	if (!value || typeof value !== 'object') return
-	const { id, value: v } = value as { id?: unknown; value?: any }
-	if (typeof id === 'string' && v?.type === 'script' && v.path === from && !v.hash) v.path = to
-	for (const child of Object.values(value)) repointScript(child, from, to)
+export function repointScript(value: FlowValue, from: string, to: string): void {
+	const roots = [...(value.modules ?? []), value.failure_module, value.preprocessor_module]
+	forEachFlowModule(
+		roots.filter((m) => m !== undefined && m !== null),
+		({ value: v }) => {
+			if (v.type === 'script' && v.path === from && !v.hash) v.path = to
+		}
+	)
 }
 
 /**

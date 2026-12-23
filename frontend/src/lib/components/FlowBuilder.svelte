@@ -340,7 +340,7 @@
 		const ws = opWorkspace
 		if (!ws || scripts.length === 0) return
 		try {
-			for (const { path, renamedTo } of scripts) {
+			for (const { path } of scripts) {
 				const deployed = await deployDraft('script', path, ws)
 				if (!deployed.success) {
 					throw new Error(`Could not deploy script ${path}: ${deployed.error}`)
@@ -351,9 +351,10 @@
 					)
 				}
 				UserDraft.forgetLocal('script', path, { workspace: ws })
-				if (renamedTo) {
-					repointScript(flowStore.val.value, path, renamedTo)
-					repointScript(deploying, path, renamedTo)
+				// Not the path the dialog listed: the draft can have been renamed again since.
+				if (deployed.path && deployed.path !== path) {
+					repointScript(flowStore.val.value, path, deployed.path)
+					repointScript(deploying, path, deployed.path)
 				}
 			}
 		} finally {

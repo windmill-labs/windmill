@@ -102,21 +102,25 @@ describe('loadLinkedScriptDrafts', () => {
 })
 
 describe('repointScript', () => {
-	it('moves the steps and inline tools that run the latest version, and no pinned one', () => {
+	it('moves the steps and inline tools that run the latest version, not a pinned one or data', () => {
 		const script = (extra = {}) => step({ type: 'script', path: 'u/a/old', ...extra })
+		const data = { type: 'static', value: script() }
 		const value = {
 			modules: [
 				step({ type: 'forloopflow', modules: [script()] }),
 				step({ type: 'aiagent', tools: [script({ tool_type: 'flowmodule' })] }),
-				script({ hash: 'h' })
+				script({ hash: 'h' }),
+				step({ type: 'script', path: 'u/a/other', input_transforms: { x: data } })
 			],
 			failure_module: script(),
 			preprocessor_module: script()
-		}
+		} as any
 		repointScript(value, 'u/a/old', 'u/a/new')
 		expect(JSON.stringify(value).match(/u\/a\/\w+/g)).toEqual([
 			'u/a/new',
 			'u/a/new',
+			'u/a/old',
+			'u/a/other',
 			'u/a/old',
 			'u/a/new',
 			'u/a/new'
