@@ -47,7 +47,18 @@
 		noDeployed: boolean
 		stale?: boolean
 		renamedTo?: string
-		usedElsewhere?: string[]
+	}
+	/** One line of the scripts and agents tables. */
+	type Row = {
+		kind: 'script' | 'agent'
+		draft: LinkedDraft
+		/** A tool of the agent above it. */
+		nested?: boolean
+		allowed: Permission
+		selected: boolean
+		/** Whether what gets deployed uses it. */
+		used: boolean
+		toggle: (deploy: boolean) => void
 	}
 	type Permission = { state: 'deploy' | 'read-only' | 'invalid-config'; reason?: string }
 
@@ -122,7 +133,7 @@
 
 	const agentPermission = (a: LinkedAgentDraft) =>
 		permissionOf(agentCanWrite[a.path], agentRefusal[a.path])
-	const scriptPermission = (s: LinkedScriptDraft) => permissionOf(scriptCanWrite[s.path], s.refusal)
+	const scriptPermission = (s: LinkedScriptDraft) => permissionOf(scriptCanWrite[s.path], undefined)
 
 	/** Whether the flow, once deployed, runs this script: one that only an agent's draft brings in
 	 *  is left out with that draft. */
@@ -138,14 +149,37 @@
 		)
 	)
 
+	const scriptRow = (s: LinkedScriptDraft, nested = false): Row => ({
+		kind: 'script',
+		draft: s,
+		nested,
+		allowed: scriptPermission(s),
+		selected: scriptsToDeploy.some((d) => d.path === s.path),
+		used: scriptUsed(s),
+		toggle: (deploy) => (selectedScripts = toggled(selectedScripts, s, deploy))
+	})
+	const scriptRows = $derived(
+		draftScripts.filter((s) => s.viaAgents.length === 0).map((s) => scriptRow(s))
+	)
+	const agentRows = $derived(
+		draftAgents.flatMap((a): Row[] => [
+			{
+				kind: 'agent',
+				draft: a,
+				allowed: agentPermission(a),
+				selected: selectedAgents.some((d) => d.path === a.path),
+				used: true,
+				toggle: (deploy) => (selectedAgents = toggled(selectedAgents, a, deploy))
+			},
+			...draftScripts.filter((s) => s.viaAgents.includes(a.path)).map((s) => scriptRow(s, true))
+		])
+	)
+
 	$effect(() => {
 		if (!open) return
 		selectedTriggers = [...draftTriggers].filter((t) => checkSavePermissions(t) === 'deploy')
 		selectedAgents = draftAgents.filter((a) => agentPermission(a).state === 'deploy')
-		// A rename that leaves something else on the old version is not a default.
-		selectedScripts = draftScripts.filter(
-			(s) => scriptPermission(s).state === 'deploy' && s.usedElsewhere.length === 0
-		)
+		selectedScripts = draftScripts.filter((s) => scriptPermission(s).state === 'deploy')
 	})
 
 	const runnable = $derived(isFlow ? 'flow' : 'script')
@@ -156,7 +190,7 @@
 	const title = $derived.by(() => {
 		const kinds = [
 			draftTriggers.length > 0 && 'triggers',
-			draftScripts.length > 0 && 'scripts',
+			scriptRows.length > 0 && 'scripts',
 			draftAgents.length > 0 && 'agents'
 		].filter((k) => k !== false)
 		const last = kinds.pop() ?? 'triggers'
@@ -182,48 +216,24 @@
 	Review the latest deploy before deploying.
 {/snippet}
 
-{#snippet linkedDrafts<T extends LinkedDraft>({
-	kind,
-	intro,
-	drafts,
-	permission,
-	isUsed,
-	usedBy,
-	isSelected,
-	toggle
-}: {
-	kind: 'script' | 'agent'
-	intro: string
-	drafts: T[]
-	permission: (draft: T) => Permission
-	/** Whether what gets deployed uses it. */
-	isUsed: (draft: T) => boolean
-	/** Named under a draft that is deployed or kept along with another one. */
-	usedBy?: (draft: T) => string[]
-	isSelected: (draft: T) => boolean
-	toggle: (draft: T, deploy: boolean) => void
-})}
-	{@const Icon = kind === 'script' ? Code2 : Bot}
+{#snippet linkedDrafts(heading: string, intro: string, rows: Row[])}
 	<div class="flex flex-col gap-2">
 		<div class="text-secondary text-xs">
 			{intro}
 		</div>
 
-		<div class={drafts.length > 5 ? 'h-72' : ''}>
+		<div class={rows.length > 5 ? 'h-72' : ''}>
 			<DataTable size="sm" tableFixed={true}>
 				<thead>
 					<tr class="bg-surface-secondary text-secondary text-2xs">
-						<th class="text-left font-normal py-2 px-4"
-							>{kind === 'script' ? 'Scripts' : 'Agents'} to deploy</th
-						>
+						<th class="text-left font-normal py-2 px-4">{heading}</th>
 						<!-- Wider than the trigger table's: "Keep as draft" does not fit its w-32. -->
 						<th class="w-48 text-center py-2 px-1 justify-center"> </th>
 					</tr>
 				</thead>
 				<tbody>
-					{#each drafts as draft (draft.path)}
-						{@const allowed = permission(draft)}
-						{@const selected = isSelected(draft)}
+					{#each rows as { kind, draft, nested, allowed, selected, used, toggle }, i (i)}
+						{@const Icon = kind === 'script' ? Code2 : Bot}
 						<tr
 							class={twMerge(
 								'transition-colors border-t border-border-light',
@@ -232,7 +242,7 @@
 						>
 							<!-- No fixed height, unlike the trigger table's `h-12` row: a never-deployed one
 								     carries a second line of warning under the path, so the row grows with it. -->
-							<td class="py-2 px-4">
+							<td class={twMerge('py-2 px-4', nested && 'pl-10')}>
 								<div class="flex flex-row items-center gap-2">
 									<Icon
 										size={14}
@@ -251,53 +261,21 @@
 												{draft.path}
 											</span>
 											{#if draft.noDeployed}
-												{#snippet draftOnly()}<Badge small color="indigo">Draft only</Badge
-													>{/snippet}
-												{#if usedBy?.(draft).length}
-													{#snippet toolOf()}
-														Tool of <span class="font-mono text-2xs break-all"
-															>{usedBy(draft).join(', ')}</span
-														>. It is deployed or kept as a draft along with it.
-													{/snippet}
-													{@render hint(draftOnly, toolOf)}
-												{:else}
-													{@render draftOnly()}
-												{/if}
+												<Badge small color="indigo">Draft only</Badge>
 											{/if}
 											{#if draft.renamedTo && allowed.state === 'deploy'}
-												{#snippet renamed()}
-													<Badge small color={draft.usedElsewhere?.length ? 'orange' : 'gray'}>
-														Renamed
-													</Badge>
-												{/snippet}
+												{#snippet renamed()}<Badge small>Rename not included</Badge>{/snippet}
 												{#snippet renamedText()}
-													Deploying moves the script to
-													<span class="font-mono text-2xs break-all">{draft.renamedTo}</span>
-													and updates the steps of this flow.
-													{#if draft.usedElsewhere?.length}
-														<div class="mt-2"
-															>These will keep running the old version until you update them:</div
-														>
-														<ul class="mt-1 text-2xs break-all">
-															{#each draft.usedElsewhere.slice(0, 5) as user (user)}
-																<li class="font-mono">{user}</li>
-															{/each}
-															{#if draft.usedElsewhere.length > 5}
-																<li>and {draft.usedElsewhere.length - 5} more</li>
-															{/if}
-														</ul>
-													{/if}
+													The changes are deployed at the current path. To rename it to
+													<span class="font-mono text-2xs break-all">{draft.renamedTo}</span>, use
+													the script editor afterwards.
 												{/snippet}
 												{@render hint(renamed, renamedText)}
 											{/if}
 											{#if allowed.state !== 'deploy'}
 												{#snippet blocked()}
 													<Badge small>
-														{allowed.state === 'read-only'
-															? 'No write access'
-															: kind === 'script'
-																? 'Renamed'
-																: 'Invalid config'}
+														{allowed.state === 'read-only' ? 'No write access' : 'Invalid config'}
 													</Badge>
 												{/snippet}
 												{#snippet blockedText()}
@@ -328,7 +306,7 @@
 												{@render hint(outdatedIcon, outdatedText)}
 											{/if}
 										</div>
-										{#if draft.noDeployed && !selected && isUsed(draft)}
+										{#if draft.noDeployed && !selected && used}
 											<span class="text-2xs text-red-500 whitespace-normal">
 												Never deployed, so any step or agent that uses it will fail.
 											</span>
@@ -351,7 +329,7 @@
 										<ToggleButtonGroup
 											class="w-fit h-fit"
 											selected={selected ? 'deploy' : 'discard'}
-											on:selected={(e) => toggle(draft, e.detail === 'deploy')}
+											on:selected={(e) => toggle(e.detail === 'deploy')}
 										>
 											{#snippet children({ item })}
 												<ToggleButton
@@ -483,31 +461,20 @@
 			</div>
 		{/if}
 
-		{#if draftScripts.length > 0}
-			{@render linkedDrafts({
-				kind: 'script',
-				intro:
-					'Deploying a script updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
-				drafts: draftScripts,
-				permission: scriptPermission,
-				isUsed: scriptUsed,
-				usedBy: (s) => s.viaAgents,
-				isSelected: (s) => scriptsToDeploy.some((d) => d.path === s.path),
-				toggle: (s, deploy) => (selectedScripts = toggled(selectedScripts, s, deploy))
-			})}
+		{#if scriptRows.length > 0}
+			{@render linkedDrafts(
+				'Scripts to deploy',
+				'Deploying a script updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
+				scriptRows
+			)}
 		{/if}
 
-		{#if draftAgents.length > 0}
-			{@render linkedDrafts({
-				kind: 'agent',
-				intro:
-					'Deploying an agent updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
-				drafts: draftAgents,
-				permission: agentPermission,
-				isUsed: () => true,
-				isSelected: (a) => selectedAgents.some((d) => d.path === a.path),
-				toggle: (a, deploy) => (selectedAgents = toggled(selectedAgents, a, deploy))
-			})}
+		{#if agentRows.length > 0}
+			{@render linkedDrafts(
+				'Agents to deploy',
+				'Deploying an agent updates it everywhere it is used. If you keep it as a draft, the flow runs its deployed version.',
+				agentRows
+			)}
 		{/if}
 	</div>
 </ConfirmationModal>

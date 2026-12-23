@@ -508,10 +508,11 @@ export async function deployDraft(
 		/** Scripts and flows: deploy with this user instead of the draft's; both unset runs the
 		 *  item as whoever starts each run. */
 		onBehalfOf?: { email: string | undefined; permissionedAs: string | undefined }
-		/** Scripts and flows never deployed: create at this path instead of the draft's. */
+		/** Scripts and flows never deployed: create at this path instead of the draft's. For a
+		 *  deployed script, its own path: a rename in the draft is then left out. */
 		deployPath?: string
 	} = {}
-): Promise<DeployResult & { noop?: boolean; path?: string }> {
+): Promise<DeployResult & { noop?: boolean }> {
 	const { draftOnly = false, rawApp = false, deploymentMessage, onBehalfOf, deployPath } = opts
 	const identityOf = (d: { on_behalf_of_email?: string; on_behalf_of?: string }) =>
 		onBehalfOf
@@ -522,8 +523,6 @@ export async function deployDraft(
 	// clearing — but a caller deploying one specific draft it showed the user has to be able to tell
 	// that apart from having deployed it.
 	let noop = false
-	// Where a script landed: a rename in the draft moves it.
-	let deployedPath: string | undefined
 	try {
 		if (kind === 'raw_app' || (kind === 'app' && rawApp)) {
 			// Raw apps bundle their source files and deploy via the raw-app
@@ -574,7 +573,6 @@ export async function deployDraft(
 				})
 				// Then deploy any draft trigger edits, so they aren't dropped with the draft.
 				await deployDraftTriggers(draftTriggers, workspace, scriptPath, true)
-				deployedPath = scriptPath
 			}
 		} else if (kind === 'flow') {
 			const r = (await FlowService.getFlowByPath({ workspace, path, getDraft: true })) as any
@@ -833,7 +831,7 @@ export async function deployDraft(
 		// so the syncer-owned hint won't auto-clear — clear it explicitly.
 		// (Idempotent: the drawer-kind delete above already cleared it.)
 		setLocalDraftHint(workspace, kind, path, false)
-		return noop ? { success: true, noop: true } : { success: true, path: deployedPath }
+		return noop ? { success: true, noop: true } : { success: true }
 	} catch (e: any) {
 		return { success: false, error: e?.body ?? e?.message ?? String(e) }
 	}
