@@ -909,7 +909,7 @@
 					title="This embed uses an old address"
 					actions={[{ label: 'Dismiss', onClick: () => (movedEmbedDismissed = true) }]}
 				>
-					It stops working in January 2027. If you manage this page, change the embed's address to <code
+					It will stop working soon. If you manage this page, change the embed's address to <code
 						class="break-all select-all">{movedEmbedUrl}</code
 					>
 				</Alert>
