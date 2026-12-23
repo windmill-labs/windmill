@@ -1355,7 +1355,7 @@ fn raw_app_wrapper_html(secret: &str) -> String {
       };
     }
     function receive(d) {
-      var pc = new RTCPeerConnection(), sources = {}, live = 0;
+      var pc = new RTCPeerConnection(), sources = {}, live = 0, sink = new Audio();
       function until(event, done) {
         return new Promise(function (resolve, reject) {
           function check() { var r = done(); if (r === true) resolve(); else if (r === false) reject(new Error('refused')); }
@@ -1386,7 +1386,7 @@ fn raw_app_wrapper_html(secret: &str) -> String {
           stopNative.call(track);
           if (!source.tracks.delete(track)) return;
           if (!source.tracks.size) call(d.wmMedia, 'stopTrack', [info.mid]).catch(function () {});
-          if (!--live) { pc.close(); media.delete(d.wmMedia); call(d.wmMedia, 'close', []).catch(function () {}); }
+          if (!--live) { pc.close(); sink.srcObject = null; media.delete(d.wmMedia); call(d.wmMedia, 'close', []).catch(function () {}); }
         });
         return track;
       }
@@ -1406,6 +1406,12 @@ fn raw_app_wrapper_html(secret: &str) -> String {
         var stream = new MediaStream(pc.getTransceivers().map(function (t) {
           return wrapTrack(t.receiver.track, d.tracks.find(function (i) { return i.mid === t.mid; }));
         }));
+        // Chromium feeds a received audio track to Web Audio and MediaRecorder only while a
+        // media element plays it.
+        if (stream.getAudioTracks().length) {
+          sink.muted = true;
+          sink.srcObject = new MediaStream(stream.getAudioTracks());
+        }
         return stream;
       }).catch(function (e) {
         pc.close();
