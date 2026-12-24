@@ -165,7 +165,6 @@ import {
   newPathAssigner,
   newRawAppPathAssigner,
   PathAssigner,
-  SupportedLanguage,
 } from "../../../windmill-utils-internal/src/path-utils/path-assigner.ts";
 import {
   extractInlineScripts as extractInlineScriptsForFlows,
@@ -1266,9 +1265,7 @@ export function ZipFSElement(
   // is named from the step summary, and a file the checkout names otherwise
   // reads as a delete + add on every push, and is renamed by every pull,
   // while the resolved flows are equal.
-  localFlowInlineMapping?: (
-    flowDir: string,
-  ) => Promise<Record<string, string>>,
+  localFlowInlineMapping?: (flowDir: string) => Promise<CheckoutInlineNames>,
 ): DynFSElement {
   // Pre-scan: find zip base paths of scripts that have modules.
   // These scripts use the folder layout: {basePath}__mod/script.{ext}
@@ -1422,36 +1419,18 @@ export function ZipFSElement(
                 }
                 return [f, scripts];
               };
-              const inlineMapping = localFlowInlineMapping
+              const checkout = localFlowInlineMapping
                 ? await localFlowInlineMapping(finalPath)
-                : {};
-              let rendered = render(flow, inlineMapping);
-              // A step whose language changed drops the checkout's name, so
-              // its file never keeps the old language's extension.
-              const extOf = newPathAssigner(defaultTs, {
-                skipInlineScriptSuffix: getNonDottedPaths(),
-              });
-              const mismatched = new Set(
-                (rendered[1] as (InlineScript & {
-                  language: SupportedLanguage;
-                  is_lock: boolean;
-                })[])
-                  .filter(
-                    (s) =>
-                      !s.is_lock &&
-                      path.extname(s.path) !==
-                        path.extname(extOf.assignPath("x", s.language).join("")),
-                  )
-                  .map((s) => s.path.replaceAll(SEP, "/")),
-              );
-              const kept = Object.fromEntries(
-                Object.entries(inlineMapping).filter(
-                  ([, ref]) => !mismatched.has(ref.replaceAll("\\", "/")),
+                : undefined;
+              // A step whose language changed takes its new language's name
+              // rather than keep a file named for the old one.
+              const remoteLanguages = inlineStepLanguages(flow.value);
+              const inlineMapping = Object.fromEntries(
+                Object.entries(checkout?.names ?? {}).filter(
+                  ([id]) => checkout!.languages[id] === remoteLanguages[id],
                 ),
               );
-              if (Object.keys(kept).length !== Object.keys(inlineMapping).length) {
-                rendered = render(flow, kept);
-              }
+              let rendered = render(flow, inlineMapping);
               // The assigner keeps the names it hands out unique, not the
               // checkout's: one of those equal to another step's
               // summary-derived name would leave two files at one path, so
@@ -5014,17 +4993,44 @@ async function checkServerLockJobs(
   }
 }
 
-// The checkout's `!inline` references of one flow (module id -> file), as
-// `ZipFSElement`'s `localFlowInlineMapping` names the remote render. Empty
-// when the flow has no local flow.yaml.
+export type CheckoutInlineNames = {
+  names: Record<string, string>;
+  languages: Record<string, string>;
+};
+
+// Inline-script step id -> language, at any depth (loops, branches,
+// try/catch, AI agent tools).
+export function inlineStepLanguages(
+  node: unknown,
+  out: Record<string, string> = {},
+): Record<string, string> {
+  if (Array.isArray(node)) {
+    for (const n of node) inlineStepLanguages(n, out);
+  } else if (node && typeof node === "object") {
+    const o = node as any;
+    if (
+      typeof o.id === "string" &&
+      o.value?.type === "rawscript" &&
+      typeof o.value.language === "string"
+    ) {
+      out[o.id] = o.value.language;
+    }
+    for (const v of Object.values(o)) inlineStepLanguages(v, out);
+  }
+  return out;
+}
+
+// The checkout's `!inline` references of one flow (module id -> file) and
+// its steps' languages, as `ZipFSElement`'s `localFlowInlineMapping` names
+// the remote render. Empty when the flow has no local flow.yaml.
 export async function checkoutInlineNames(
   flowYamlPath: string,
-): Promise<Record<string, string>> {
+): Promise<CheckoutInlineNames> {
   let flow: any;
   try {
     flow = await yamlParseFile(flowYamlPath);
   } catch {
-    return {};
+    return { names: {}, languages: {} };
   }
   const mapping = extractCurrentMapping(
     flow?.value?.modules,
@@ -5039,7 +5045,7 @@ export async function checkoutInlineNames(
       delete mapping[id];
     }
   }
-  return mapping;
+  return { names: mapping, languages: inlineStepLanguages(flow?.value) };
 }
 
 // For a path the parent also has, a fork's export writes the parent's
