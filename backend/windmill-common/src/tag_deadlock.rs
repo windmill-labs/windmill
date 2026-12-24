@@ -39,6 +39,10 @@ lazy_static::lazy_static! {
     static ref CACHE: Mutex<HashMap<String, (Instant, Vec<TagDeadlock>)>> =
         Mutex::new(HashMap::new());
 
+    /// Held while a deadlock is confirmed. Every waiter of a deadlocked tag gets there at once:
+    /// they queue here rather than on the advisory lock, where each would hold a connection.
+    static ref CONFIRMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::new(());
+
     /// The job each waited-on job is held up by ([`stuck_job`]). Reaching a flow's stuck step
     /// walks the flow's children, which a waiter would otherwise repeat on every poll.
     static ref STUCK_CACHE: Mutex<HashMap<Uuid, (Instant, Option<(Uuid, String)>)>> =
@@ -268,23 +272,32 @@ async fn deadlock_for_waiting_parent(
     .execute(db)
     .await?;
 
-    let cached = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&tag)
-        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
-        .map(|(_, d)| d.clone());
-    let deadlocks = match cached {
+    let deadlocks = match cached_deadlocks(&tag) {
         Some(d) => d,
         None => {
             let d = deadlocked_tags(db).await?;
-            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-            cache.insert(tag.clone(), (Instant::now(), d.clone()));
+            cache_deadlocks([&tag], &d);
             d
         }
     };
     Ok(holding(deadlocks, parent, &tag).map(|d| (d, parent, tag)))
+}
+
+fn cached_deadlocks(tag: &str) -> Option<Vec<TagDeadlock>> {
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(tag)
+        .filter(|(at, _)| at.elapsed() < CACHE_TTL)
+        .map(|(_, d)| d.clone())
+}
+
+fn cache_deadlocks<'a>(tags: impl IntoIterator<Item = &'a String>, deadlocks: &[TagDeadlock]) {
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+    for tag in tags {
+        cache.insert(tag.clone(), (Instant::now(), deadlocks.to_vec()));
+    }
 }
 
 /// The deadlock `parent` holds a worker of, that of the tag it waits on first.
@@ -315,6 +328,11 @@ pub async fn fail_fast_waiting_parent(
     let Some((_, parent, tag)) = deadlock_for_waiting_parent(db, child, waiter).await? else {
         return Ok(None);
     };
+    let confirming = CONFIRMING.lock().await;
+    // The check that held it before this one may have found or left no deadlock.
+    if cached_deadlocks(&tag).is_some_and(|d| holding(d, parent, &tag).is_none()) {
+        return Ok(None);
+    }
     let mut tx = db.begin().await?;
     // One lock for all tags, as one deadlock can span several.
     sqlx::query!("SELECT pg_advisory_xact_lock(hashtext('tag_deadlock'))")
@@ -327,7 +345,10 @@ pub async fn fail_fast_waiting_parent(
         .filter(|p| **p != parent)
         .copied()
         .collect();
-    let Some(d) = holding(deadlocks, parent, &tag) else {
+    let mut tags: Vec<String> = deadlocks.iter().map(|d| d.tag.clone()).collect();
+    tags.push(tag.clone());
+    let Some(d) = holding(deadlocks.clone(), parent, &tag) else {
+        cache_deadlocks(&tags, &deadlocks);
         return Ok(None);
     };
     sqlx::query!(
@@ -356,7 +377,10 @@ pub async fn fail_fast_waiting_parent(
     )
     .execute(&mut *tx)
     .await?;
+    let left = deadlocked_tags(&mut *tx).await?;
     tx.commit().await?;
+    cache_deadlocks(&tags, &left);
+    drop(confirming);
     alert_on_fail_fast(db, &d).await;
     Ok(Some(deadlock_error(child, &d)))
 }
