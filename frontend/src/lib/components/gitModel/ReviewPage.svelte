@@ -11,7 +11,11 @@
 		Loader2,
 		XCircle
 	} from 'lucide-svelte'
-	import { GitModelService, type GitModelReviewComment } from '$lib/gen'
+	import { GitModelService, type GitModelDeployItem, type GitModelReviewComment } from '$lib/gen'
+	import DiffDrawer from '$lib/components/DiffDrawer.svelte'
+	import { getItemValue } from '$lib/utils_workspace_deploy'
+	import type { Kind } from '$lib/utils_deployable'
+	import type { Value } from '$lib/utils'
 	import { sendUserToast } from '$lib/toast'
 	import { resource } from 'runed'
 	import GitBranchLabel from './GitBranchLabel.svelte'
@@ -133,6 +137,35 @@
 	function shortSha(sha: string) {
 		return sha.slice(0, 7)
 	}
+	/** The commit's page on the host, next to the pull request (`…/pull/12` → `…/commit/<sha>`). */
+	function commitUrl(sha: string): string | undefined {
+		return review?.url.match(/^(.*)\/pull\/\d+\/?$/)?.[1].concat(`/commit/${sha}`)
+	}
+
+	const DIFFABLE = ['script', 'flow', 'app', 'raw_app', 'resource']
+	let diffDrawer: DiffDrawer | undefined = $state()
+	let diffIsFlow = $state(false)
+	async function showDiff(item: GitModelDeployItem) {
+		if (!review || !diffDrawer) return
+		const live = review.live_workspace_id
+		diffIsFlow = item.kind === 'flow'
+		const token = diffDrawer.beginOpening()
+		diffDrawer.openDrawer(token)
+		const [original, current] = await Promise.all([
+			item.action === 'create' ? {} : getItemValue(item.kind as Kind, item.path, live),
+			item.action === 'delete' ? {} : getItemValue(item.kind as Kind, item.path, workspace)
+		])
+		if (!diffDrawer.ownsOpening(token)) return
+		diffDrawer.setDiff(
+			{
+				mode: 'simple',
+				original: original as Value,
+				current: current as Value,
+				title: `${item.name}: live → this review`
+			},
+			token
+		)
+	}
 	function firstLine(message: string) {
 		return message.split('\n')[0]
 	}
@@ -218,6 +251,7 @@
 				busy={busy === 'retry' || busy === 'revert' ? busy : undefined}
 				onRetry={() => deployAction('retry')}
 				onRevert={() => deployAction('revert')}
+				{commitUrl}
 			/>
 		{/if}
 		{#if review.state === 'closed'}
@@ -299,15 +333,56 @@
 							{review.commits.length === 1 ? 'deploy' : 'deploys'}</span
 						>
 					</h2>
+					{#if review.state === 'open' && toApply.length > 0}
+						<div class="rounded-md border divide-y" data-testid="review-changed-items">
+							{#each toApply as item (item.kind + item.path)}
+								<div class="flex items-center gap-2 px-3 py-1.5 text-xs">
+									<span class="text-secondary w-14 shrink-0"
+										>{item.action === 'create'
+											? 'New'
+											: item.action === 'delete'
+												? 'Deleted'
+												: 'Changed'}</span
+									>
+									<span class="text-primary font-medium truncate">{item.name}</span>
+									<span class="font-mono text-2xs text-secondary truncate" title={item.path}
+										>{item.path}</span
+									>
+									{#if DIFFABLE.includes(item.kind)}
+										<Button
+											variant="subtle"
+											unifiedSize="xs"
+											wrapperClasses="ml-auto"
+											onclick={() => showDiff(item)}
+											data-testid="review-item-diff"
+										>
+											Diff
+										</Button>
+									{/if}
+								</div>
+							{/each}
+						</div>
+					{/if}
 					<div class="rounded-md border divide-y" data-testid="review-commits">
 						{#each review.commits as c (c.sha)}
 							<div class="flex items-center gap-2 px-3 py-2 text-xs">
 								<GitCommitHorizontal size={14} class="text-secondary shrink-0" />
 								<span class="text-primary truncate">{firstLine(c.message)}</span>
 								<span class="text-secondary whitespace-nowrap">{c.author}</span>
-								<span class="ml-auto font-mono text-2xs text-secondary" title={c.sha}
-									>{shortSha(c.sha)}</span
-								>
+								{#if commitUrl(c.sha)}
+									<a
+										href={commitUrl(c.sha)}
+										target="_blank"
+										rel="noopener noreferrer"
+										class="ml-auto font-mono text-2xs"
+										title={c.sha}
+										data-testid="review-commit-link">{shortSha(c.sha)}</a
+									>
+								{:else}
+									<span class="ml-auto font-mono text-2xs text-secondary" title={c.sha}
+										>{shortSha(c.sha)}</span
+									>
+								{/if}
 							</div>
 						{/each}
 					</div>
@@ -467,3 +542,4 @@
 		</div>
 	{/if}
 </div>
+<DiffDrawer bind:this={diffDrawer} isFlow={diffIsFlow} />

@@ -147,6 +147,23 @@ export function unsavedPushOf(
 	return last?.state === 'failed' ? last : undefined
 }
 
+const DEPLOY_PUSH_WAIT_MS = 30000
+const deploysAwaitingPush: Record<string, { at: number; lastPushId: string | undefined }> = $state(
+	{}
+)
+
+/** Call when a deploy in the fork `workspace` succeeded: its push is written a few seconds later. */
+export function noteGitModelDeploy(workspace: string): void {
+	deploysAwaitingPush[workspace] = { at: Date.now(), lastPushId: pushes[workspace]?.[0]?.id }
+	setTimeout(() => loadPushes(workspace), 1500)
+}
+
+/** Whether a deploy noted by `noteGitModelDeploy` has no push in the list yet. */
+export function deployAwaitingPush(workspace: string, list: GitModelPush[] | undefined): boolean {
+	const d = deploysAwaitingPush[workspace]
+	return !!d && list?.[0]?.id === d.lastPushId && Date.now() - d.at < DEPLOY_PUSH_WAIT_MS
+}
+
 /** Pushes again the failed deploys `failed` (one request per push job they share). */
 export async function retryGitModelPushes(
 	workspace: string,

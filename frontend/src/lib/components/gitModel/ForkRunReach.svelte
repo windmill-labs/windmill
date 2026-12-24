@@ -52,9 +52,9 @@ what it got under live's "In forks" setting.
 
 	// Whether anything was sent depends on when the step asked; the step's error says which.
 	const outcomeText: Record<GitModelConnectionAccess['outcome'], string> = {
-		test: 'test value, not live',
-		live: 'live value, shared with forks by your admin',
-		none: 'not available in forks: nothing went through it'
+		test: 'test value: used a test copy, not live',
+		live: 'live value: used the real one, shared with forks by your admin',
+		none: 'not available here, so the step stopped without sending'
 	}
 	const readsLive = $derived(!!reads.current?.some((r) => r.outcome === 'live'))
 	const outcomeIcon = { test: FlaskConical, live: Share2, none: Ban }

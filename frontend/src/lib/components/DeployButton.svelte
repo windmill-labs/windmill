@@ -20,7 +20,7 @@
 	import { Save, CornerDownLeft, GitCommitHorizontal } from 'lucide-svelte'
 	import { createEventDispatcher } from 'svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { gitModelState, noteGitModelDeploy } from '$lib/components/gitModel/gitModel.svelte'
 
 	type DropdownItem = DeployDropdownItem
 
@@ -51,9 +51,11 @@
 	let deploymentMsg = $state('')
 	let dropdownOpen = $state(false)
 
-	/** Call after a successful deploy: the next deploy from the same editor would store it again. */
+	/** Call after a successful deploy: the next deploy from the same editor would store it again,
+	 *  and in a fork the bar waits for the deploy's push. */
 	export function clearMessage() {
 		deploymentMsg = ''
+		if (fork && $operatingWorkspace) noteGitModelDeploy($operatingWorkspace)
 	}
 
 	function withMessage(items: DropdownItem[]) {

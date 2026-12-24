@@ -13,6 +13,8 @@
 		workspaceStore
 	} from '$lib/stores'
 	import { getUserExt, recheckUserExt } from '$lib/user'
+	import { visitedWorkspaces } from '$lib/utils/recentWorkspaces'
+	import { missingWorkspaceId } from '$lib/missingWorkspace'
 	import { sendUserToast } from '$lib/toast'
 	import { loginErrorDetail, TOTP_SETUP_REQUIRED } from '$lib/loginError'
 	import { USER_SETTINGS_HASH } from '$lib/components/sidebar/settings'
@@ -75,6 +77,19 @@
 		}
 	}
 
+	// Requests a page sent before the recovery moved it reject with "workspace <id> not found";
+	// they are the deleted workspace's echo, not errors to show.
+	const goneChecks = new Map<string, Promise<boolean>>()
+	function workspaceGone(id: string): Promise<boolean> {
+		let check = goneChecks.get(id)
+		if (!check) {
+			check = WorkspaceService.existsWorkspace({ requestBody: { id } }).then((e) => !e)
+			check.catch(() => goneChecks.delete(id))
+			goneChecks.set(id, check)
+		}
+		return check
+	}
+
 	// A fork deleted remotely while the tab was open leaves the client pointing at a
 	// dead workspace id: every request 404s and members get logged out. The fork's
 	// parent linkage lived only in its own (now deleted) row, so we mirror it to
@@ -97,7 +112,7 @@
 		// path — including its genuine auth handling — untouched.
 		let exists: boolean
 		try {
-			exists = await WorkspaceService.existsWorkspace({ requestBody: { id: workspaceId } })
+			exists = !(await workspaceGone(workspaceId))
 		} catch {
 			return false
 		}
@@ -105,16 +120,22 @@
 
 		forgetForkParent(workspaceId)
 
-		// Send the user to the remembered parent when we have one; otherwise (unknown or
-		// inaccessible parent) fall back to the picker rather than the forced-logout path
-		// this recovery exists to avoid.
-		if (parentId != undefined) {
-			switchWorkspace(parentId)
-			const parentUser = await getUserExt(parentId)
+		// Send the user to the remembered parent, else to the last workspace they entered that is
+		// not a fork; the picker only when neither is reachable, rather than the forced-logout
+		// path this recovery exists to avoid.
+		const fallbacks = [
+			...(parentId != undefined ? [parentId] : []),
+			...$visitedWorkspaces.filter(
+				(id) => id !== workspaceId && id !== parentId && !id.startsWith('wm-fork-')
+			)
+		].slice(0, 3)
+		for (const target of fallbacks) {
+			switchWorkspace(target)
+			const targetUser = await getUserExt(target)
 			// Silent: a fork is deleted once its work is merged, so landing in its parent is the
 			// expected outcome, not an error.
-			if (parentUser) {
-				$userStore = parentUser
+			if (targetUser) {
+				$userStore = targetUser
 				await goto('/')
 				return true
 			}
@@ -287,7 +308,13 @@
 				} else if (status == '403') {
 					sendUserToast('An endpoint required a privilege which you do not have', true)
 				} else {
-					if (body) {
+					const missing = missingWorkspaceId(event.reason)
+					if (missing) {
+						workspaceGone(missing).then(
+							(gone) => gone || sendUserToast(`${body}`, true),
+							() => sendUserToast(`${body}`, true)
+						)
+					} else if (body) {
 						sendUserToast(`${body}`, true)
 					} else {
 						sendUserToast(`${message}`, true)

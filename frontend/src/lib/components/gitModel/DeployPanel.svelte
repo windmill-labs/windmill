@@ -9,9 +9,11 @@
 		busy: 'retry' | 'revert' | undefined
 		onRetry: () => void
 		onRevert: () => void
+		/** The commit's page on the host, when it has one. */
+		commitUrl?: (sha: string) => string | undefined
 	}
 
-	let { deploy, busy, onRetry, onRevert }: Props = $props()
+	let { deploy, busy, onRetry, onRevert, commitUrl }: Props = $props()
 
 	const short = (sha: string | null | undefined) => (sha ?? '').slice(0, 7)
 	const changed = $derived(deploy.items.filter((i) => i.action !== 'keep'))
@@ -76,9 +78,15 @@
 		</div>
 	{:else if deploy.state === 'deployed'}
 		<Alert type="success" title="Deployed to {deploy.live_name}">
-			Live is at <span class="font-mono" data-testid="review-live-sha"
-				>{short(deploy.merge_sha)}</span
-			>
+			Live is at {#if deploy.merge_sha && commitUrl?.(deploy.merge_sha)}<a
+					href={commitUrl(deploy.merge_sha)}
+					target="_blank"
+					rel="noopener noreferrer"
+					class="font-mono"
+					data-testid="review-live-sha">{short(deploy.merge_sha)}</a
+				>{:else}<span class="font-mono" data-testid="review-live-sha"
+					>{short(deploy.merge_sha)}</span
+				>{/if}
 			since <TimeAgo date={deploy.finished_at ?? deploy.started_at} />. This fork is archived.
 		</Alert>
 	{:else if deploy.state === 'failed'}

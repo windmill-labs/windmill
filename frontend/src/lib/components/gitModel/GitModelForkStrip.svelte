@@ -4,7 +4,7 @@
 	import { GitFork } from 'lucide-svelte'
 	import { userWorkspaces, workspaceStore } from '$lib/stores'
 	import GitSaveState from './GitSaveState.svelte'
-	import { gitModelPushes, gitModelState } from './gitModel.svelte'
+	import { deployAwaitingPush, gitModelPushes, gitModelState } from './gitModel.svelte'
 	import { gitModelReview, reviewStage } from './gitModelReview.svelte'
 	import AskForReviewDialog from './AskForReviewDialog.svelte'
 
@@ -22,6 +22,10 @@
 	const pushes = $derived(fork ? gitModelPushes($workspaceStore ?? undefined) : undefined)
 	// A pull request needs a commit on the branch: a deploy that changed nothing makes none.
 	const hasCommit = $derived(!!pushes?.some((p) => p.sha))
+	const saving = $derived(
+		!!pushes?.some((p) => p.state === 'pending') ||
+			deployAwaitingPush($workspaceStore ?? '', pushes)
+	)
 	// The editors carry their own accent (Deploy to fork); elsewhere asking is the next step.
 	const inEditor = $derived(/\/(flows|scripts|apps|apps_raw)\/(edit|add)\//.test(page.url.pathname))
 	let askDialog: AskForReviewDialog | undefined = $state()
@@ -53,7 +57,9 @@
 				>
 			{:else}
 				<span class="text-primary truncate" data-testid="git-model-strip-status"
-					>Your copy of {liveName}. Live does not change until your review is merged.</span
+					>{inEditor
+						? 'Your copy. Live changes only after review.'
+						: `Your copy of ${liveName}. Live does not change until your review is merged.`}</span
 				>
 			{/if}
 			{#if $workspaceStore}
@@ -79,11 +85,9 @@
 								Ask for review
 							</Button>
 						{:else if pushes}
-							{#if !pushes.some((p) => p.state === 'pending')}
-								<span class="text-secondary" data-testid="git-model-strip-ask-review-reason"
-									>Deploy a change to ask for review</span
-								>
-							{/if}
+							<span class="text-secondary" data-testid="git-model-strip-ask-review-reason"
+								>{saving ? 'Saving to Git…' : 'Deploy a change to ask for review'}</span
+							>
 							<Button
 								variant="default"
 								unifiedSize="sm"
