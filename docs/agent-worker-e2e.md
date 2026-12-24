@@ -66,9 +66,10 @@ reason only in the SERVER log:
 
 Pass the token **exactly as minted**. It looks like `jwt_agent_<jwt>` and the
 client appends its own hostname-derived suffix to form `jwt_agent_<suffix>_<jwt>`,
-which is what the server splits on. A suffix added by hand still gets past the server,
-but the agent can no longer decode its own token and starts in the `default` worker group
-with no worker tags, so its jobs never get picked up. To label a worker, set `WORKER_SUFFIX` instead.
+which is what the server splits on. Don't add a suffix by hand: the server accepts it and
+still serves jobs by the token's tags, but the agent can't decode its own token, so it
+reports no tags in `worker_ping` and, unless `WORKER_GROUP` is set, takes its group to be
+`default`. To label a worker, set `WORKER_SUFFIX` instead.
 
 ## 4. Start the agent
 
