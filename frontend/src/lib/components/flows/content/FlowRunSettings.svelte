@@ -143,9 +143,13 @@
 					<FlowModuleEarlyStop bind:flowModule blocks={earlyStopBlocks} />
 				</div>
 
-				<div data-setting="suspend">
-					<FlowModuleSuspend previousModuleId={previousModule?.id} bind:flowModule />
-				</div>
+				<!-- A denial of an approval on the try/catch step itself comes too late for its
+				     catch: the approval belongs on a step in try. -->
+				{#if !isTryCatch}
+					<div data-setting="suspend">
+						<FlowModuleSuspend previousModuleId={previousModule?.id} bind:flowModule />
+					</div>
+				{/if}
 
 				<div data-setting="sleep">
 					<FlowModuleSleep previousModuleId={previousModule?.id} bind:flowModule {isAgentTool} />
@@ -357,7 +361,10 @@
 				</div>
 			{/if}
 
-			<JobTokenScopesSetting bind:value={flowModule.job_token_scopes} kind="step" />
+			<!-- No badge shows this restriction, so one set outside the editor has to appear here. -->
+			{#if !isTryCatch || flowModule.job_token_scopes != null}
+				<JobTokenScopesSetting bind:value={flowModule.job_token_scopes} kind="step" />
+			{/if}
 		</div></SettingGroup
 	>
 
