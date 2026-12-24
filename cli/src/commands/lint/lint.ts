@@ -37,6 +37,7 @@ import {
 } from "../../utils/resource_folders.ts";
 import { isFilesetResource } from "../../utils/utils.ts";
 import { checkFlowSemantics } from "./flow_semantics.ts";
+import { yamlCommentWarnings } from "./yaml_comments.ts";
 import {
   exts,
   findContentFile,
@@ -827,6 +828,12 @@ export async function runLint(
       ...formatYamlDiagnostics(result.parsed),
       ...result.errors.map((error) => formatValidationError(error)),
     ];
+    warnings.push(
+      ...yamlCommentWarnings(content).map((message) => ({
+        path: normalizedPath,
+        message,
+      })),
+    );
     if (target.type === "flow") {
       const semantics = checkFlowSemantics(result.parsed?.data);
       fileErrors.push(...semantics.errors);
