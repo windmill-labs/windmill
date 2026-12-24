@@ -75,7 +75,7 @@
 	 * carries, so an unedited draft compares equal), the baseline the autosave
 	 * `discardIf` compares against. `undefined` for draft-only paths so they
 	 * never self-destruct. */
-	let deployedBaseline = $state<EditableScript | undefined>(undefined)
+	let deployedBaseline = $state<(EditableScript & Script) | undefined>(undefined)
 
 	const draftSync = usePageDraftSync<EditableScript>({
 		itemKind: 'script',
@@ -366,7 +366,7 @@
 				? undefined
 				: (backendScript.hash as string | undefined)
 			const effectiveScript: EditableScript = draftFromBackend
-				? { ...deployedScript, ...draftFromBackend }
+				? { ...deployedScript, ...draftFromBackend, no_deployed: backendScript.no_deployed }
 				: (deployedScript as EditableScript)
 			savedScript = structuredClone($state.snapshot(effectiveScript))
 			// The draft's base is the version it forked from and only the user moves it
@@ -402,6 +402,7 @@
 				const loadedValue = {
 					...deployedScript,
 					...(pendingLoad.value as object),
+					no_deployed: backendScript.no_deployed,
 					parent_hash: theirs
 				} as EditableScript
 				// Their draft's base, not ours: the prompt and the deploy guard read these,
@@ -554,6 +555,7 @@
 		ownsPageHeader
 		{initialPath}
 		userDraftPath={draftPath}
+		{deployedBaseline}
 		{draftBaseHash}
 		onTakeLatest={draftBaseHash
 			? async (shown?: string) => {

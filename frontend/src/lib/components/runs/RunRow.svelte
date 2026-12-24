@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$lib/navigation'
 	import type { Job } from '$lib/gen'
 	import {
 		displayDate,
@@ -11,8 +10,6 @@
 		getJobKindDisplayLabel,
 		getJobKindIcon
 	} from '$lib/utils'
-	import { Button } from '../common'
-	import ScheduleEditor from '$lib/components/triggers/schedules/ScheduleEditor.svelte'
 	import JobStatusIcon from '$lib/components/runs/JobStatusIcon.svelte'
 
 	import { Calendar, Clock, ExternalLink, ListFilterPlus } from 'lucide-svelte'
@@ -20,8 +17,6 @@
 	import TimeAgo from '../TimeAgo.svelte'
 	import { forLater } from '$lib/forLater'
 	import { twMerge } from 'tailwind-merge'
-	import Portal from '$lib/components/Portal.svelte'
-	import { useHostedPage } from '../hostedPage'
 
 	import WaitTimeWarning from '../common/waitTimeWarning/WaitTimeWarning.svelte'
 	import DropdownV2 from '../DropdownV2.svelte'
@@ -32,7 +27,6 @@
 	import { getTriggerHref, getTriggerKindLabel } from './JobDetailFieldConfig'
 
 	const dispatch = createEventDispatcher()
-	const hosted = useHostedPage()
 
 	interface Props {
 		job: Job
@@ -54,8 +48,6 @@
 		manualSelectionMode
 	}: Props = $props()
 
-	let scheduleEditor: ScheduleEditor | undefined = $state(undefined)
-
 	let isExternal = $derived(job && job.id === '-')
 
 	let labelWidth = $state(0)
@@ -65,12 +57,6 @@
 	let shown = $derived(new Set(columns))
 </script>
 
-<Portal name="run-row">
-	<ScheduleEditor
-		onUpdate={() => (hosted ? hosted.openLink('/schedules') : goto('/schedules'))}
-		bind:this={scheduleEditor}
-	/>
-</Portal>
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
@@ -248,39 +234,26 @@
 	{/if}
 	{#if shown.has('triggered_by')}
 	<div class="flex justify-start pr-4 text-primary">
-		{#if job && job.schedule_path}
-			<div class="flex flex-row items-center gap-1 w-full -ml-2">
-				<Button
-					size="xs2"
-					color="light"
-					btnClasses="font-normal bg-transparent hover:bg-surface hover:text-primary"
-					on:click={() => scheduleEditor?.openEdit(job.schedule_path ?? '', job.job_kind == 'flow')}
-				>
-					<Calendar size={14} />
-				</Button>
-				<div
-					class="text-xs text-primary font-normal truncate text-ellipsis text-left"
-					dir="rtl"
-					title={job.schedule_path}
-				>
-					{job.schedule_path}
-				</div>
-				<DropdownV2
-					items={[
-						{
-							displayName: `Filter by schedule: ${truncateRev(job.schedule_path, 20)}`,
-							action: () => dispatch('filterBySchedule', job.schedule_path)
-						}
-					]}
-					class="w-fit"
-				>
-					{#snippet buttonReplacement()}
-						{@render filterButton()}
-					{/snippet}
-				</DropdownV2>
+		{#if job.schedule_path}
+			<div class="flex flex-row items-center gap-1 w-full min-w-0">
+				{@render triggerLink(job.schedule_path, Calendar)}
+			</div>
+		{:else if job.trigger_path && job.trigger_kind && job.trigger_kind !== 'job' && job.trigger_kind in triggerIconMap}
+			{@const KindIcon = triggerIconMap[job.trigger_kind]}
+			<div class="flex flex-row items-center gap-1 w-full min-w-0">
+				{@render triggerLink(job.trigger_path, KindIcon)}
 			</div>
 		{:else}
 			<div class="flex flex-row gap-1 items-center w-full">
+				{#if job.trigger_kind && job.trigger_kind in triggerIconMap}
+					{@const KindIcon = triggerIconMap[job.trigger_kind]}
+					<span
+						class="flex-shrink-0"
+						title={getTriggerKindLabel(job)}
+					>
+						<KindIcon size={14} />
+					</span>
+				{/if}
 				<div
 					class="text-xs font-normal text-primary truncate text-ellipsis text-left"
 					dir="rtl"
@@ -340,42 +313,7 @@
 	{#if shown.has('trigger_path')}
 		<div class="flex flex-row gap-1 items-center min-w-0 pr-2">
 			{#if job.trigger_path}
-				{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
-				{#if href}
-					<a
-						{href}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal"
-						title={job.trigger_path}
-					>
-						<span class="truncate" dir="rtl">{job.trigger_path}</span>
-						<ExternalLink size={12} class="flex-shrink-0" />
-					</a>
-				{:else}
-					<div
-						class="text-xs text-primary font-normal truncate text-left"
-						dir="rtl"
-						title={job.trigger_path}
-					>
-						{job.trigger_path}
-					</div>
-				{/if}
-				{#if !isExternal}
-					<DropdownV2
-						items={[
-							{
-								displayName: `Filter by trigger: ${truncateRev(job.trigger_path, 20)}`,
-								action: () => dispatch('filterByTriggerPath', job)
-							}
-						]}
-						class="w-fit"
-					>
-						{#snippet buttonReplacement()}
-							{@render filterButton()}
-						{/snippet}
-					</DropdownV2>
-				{/if}
+				{@render triggerLink(job.trigger_path)}
 			{/if}
 		</div>
 	{/if}
@@ -447,6 +385,51 @@
 		</div>
 	{/if}
 </div>
+
+{#snippet triggerLink(path: string, KindIcon?: any)}
+	{@const href = isExternal ? null : getTriggerHref(job, job.workspace_id ?? '')}
+	{@const title = KindIcon
+		? `${job.schedule_path ? 'Schedule' : getTriggerKindLabel(job)}: ${path}${job.created_by ? ` (by ${job.created_by})` : ''}`
+		: path}
+	{#if href}
+		<a
+			{href}
+			target="_blank"
+			rel="noopener noreferrer"
+			class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal"
+			{title}
+		>
+			{#if KindIcon}<KindIcon size={14} class="flex-shrink-0" />{/if}
+			<span class="truncate" dir="rtl">{path}</span>
+			<ExternalLink size={12} class="flex-shrink-0" />
+		</a>
+	{:else}
+		<div class="flex items-center gap-1 min-w-0 text-xs text-primary font-normal" {title}>
+			{#if KindIcon}<KindIcon size={14} class="flex-shrink-0" />{/if}
+			<span class="truncate" dir="rtl">{path}</span>
+		</div>
+	{/if}
+	{#if !isExternal}
+		<DropdownV2
+			items={[
+				job.schedule_path
+					? {
+							displayName: `Filter by schedule: ${truncateRev(path, 20)}`,
+							action: () => dispatch('filterBySchedule', job.schedule_path)
+						}
+					: {
+							displayName: `Filter by trigger: ${truncateRev(path, 20)}`,
+							action: () => dispatch('filterByTriggerPath', job)
+						}
+			]}
+			class="w-fit"
+		>
+			{#snippet buttonReplacement()}
+				{@render filterButton()}
+			{/snippet}
+		</DropdownV2>
+	{/if}
+{/snippet}
 
 {#snippet filterButton()}
 	<div class="p-1 cursor-pointer rounded-md text-hint/50 hover:text-primary">

@@ -16,8 +16,8 @@ export const ACCESS_HINTS: Record<McpAccess, string> = {
 }
 
 const LABELS: Record<WorkspaceAccess, string> = {
-	build_and_run: 'Everything your role allows',
-	run_and_edit: 'Everything your role allows',
+	build_and_run: 'Build and run',
+	run_and_edit: 'Build and run',
 	read_and_run: 'Read and run',
 	read_only: 'Read only',
 	runnables: 'Scripts and flows as tools',

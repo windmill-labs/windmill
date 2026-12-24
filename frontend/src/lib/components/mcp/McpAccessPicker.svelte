@@ -30,8 +30,10 @@
 	import McpScopeSelector from './McpScopeSelector.svelte'
 	import Select from '$lib/components/select/Select.svelte'
 	import McpAccessSection from './McpAccessSection.svelte'
+	import McpLevelCards from './McpLevelCards.svelte'
 	import type { Snippet } from 'svelte'
-	import { ACCESS_HINTS, RANK, connectionLevel } from './workspaceAccess'
+	import McpAccessLine from './McpAccessLine.svelte'
+	import { ACCESS_HINTS, RANK, connectionLevel, givesAnything } from './workspaceAccess'
 	import type { McpWorkspaceAccess } from '$lib/gen'
 	import type { ToolsetLevel } from './toolsets.svelte'
 
@@ -52,6 +54,8 @@
 		served?: McpWorkspaceAccess[]
 		/** The highest level offered; scripts and flows as tools stay offered under it. */
 		max?: ToolsetLevel
+		/** Leaves out scripts and flows as tools, which MCP servers cover. */
+		levelsOnly?: boolean
 	}
 
 	let {
@@ -63,16 +67,19 @@
 		afterAccess,
 		showTools = false,
 		max,
+		levelsOnly = false,
 		served
 	}: Props = $props()
 
 	const LEVELS = $derived(
 		[
-			{ value: 'full', label: 'Everything your role allows' },
+			{ value: 'full', label: 'Build and run' },
 			{ value: 'read_run', label: 'Read and run' },
 			{ value: 'read', label: 'Read only' },
 			{ value: 'selected', label: 'Scripts and flows as tools' }
-		].filter((l) => !max || l.value === 'selected' || RANK[l.value as ToolsetLevel] <= RANK[max])
+		].filter((l) =>
+			l.value === 'selected' ? !levelsOnly : !max || RANK[l.value as ToolsetLevel] <= RANK[max]
+		)
 	)
 
 	const initialAccess = mcpAccessOf(initialScopes)
@@ -100,15 +107,43 @@
 				? connectionLevel(served, access).level
 				: access
 	)
+
+	// With `levelsOnly`, the cards stop at what the roles in the served workspaces give, as on the
+	// sign-in page. A level that leaves nothing of what a role offers keeps them all, to pick another.
+	const cards = $derived.by(() => {
+		const levels = LEVELS as { value: ToolsetLevel; label: string }[]
+		if (!served?.length || !access) return levels
+		const top = connectionLevel(served, 'full').level
+		if (top) return levels.filter((l) => RANK[l.value] <= RANK[top])
+		const picked = access
+		return served.some((w) => givesAnything(w, 'full')) &&
+			!served.some((w) => givesAnything(w, picked))
+			? levels
+			: []
+	})
 </script>
 
 <div class="flex flex-col gap-4">
-	<McpAccessSection tools={showTools && toolsetAccess ? { level: toolsetAccess } : undefined}>
-		<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
-		{#if access}
-			<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
+	<McpAccessSection
+		title={levelsOnly ? 'What it can do' : undefined}
+		tools={showTools && toolsetAccess ? { level: toolsetAccess } : undefined}
+	>
+		{#if levelsOnly && cards.length > 1}
+			<McpLevelCards
+				levels={cards}
+				selected={toolsetAccess ?? access}
+				onSelect={(v) => (access = v)}
+			/>
+			{@render belowAccess?.()}
+		{:else if levelsOnly && served && access}
+			<McpAccessLine labelled workspaces={served} {access} />
+		{:else}
+			<Select items={LEVELS} bind:value={() => access, (v) => v && (access = v as McpAccess)} />
+			{#if access}
+				<p class="text-2xs text-secondary">{ACCESS_HINTS[access]}</p>
+			{/if}
+			{@render belowAccess?.()}
 		{/if}
-		{@render belowAccess?.()}
 	</McpAccessSection>
 	{@render afterAccess?.()}
 	{#if access === 'selected'}

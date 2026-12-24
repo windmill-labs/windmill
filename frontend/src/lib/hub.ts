@@ -1,6 +1,7 @@
 import { AppService, FlowService, type Script } from './gen'
+import type { Schema } from './common'
 import hubPathsData from './hubPaths.json'
-import { encodeState } from './utils'
+import { emptySchema, encodeState } from './utils'
 import {
 	replacePlaceholderForSignatureScriptTemplate,
 	SIGNATURE_TEMPLATE_FLOW_HUB_ID,
@@ -51,6 +52,25 @@ export function replaceScriptPlaceholderWithItsValues(id: string, content: strin
 			return replacePlaceholderForSignatureScriptTemplate(content)
 		default:
 			return content
+	}
+}
+
+export async function loadHubFlowPreview(id: number) {
+	const { flow } = await FlowService.getHubFlowById({ id })
+	if (!flow) return
+	const preview = structuredClone(flow)
+	const preprocessor = preview.value.preprocessor_module?.value
+	if (preprocessor?.type === 'rawscript') {
+		preprocessor.content = replaceScriptPlaceholderWithItsValues(String(id), preprocessor.content)
+	}
+	const schema = preview.schema
+	return {
+		...preview,
+		path: `hub/flows/${id}`,
+		schema:
+			schema && typeof schema === 'object' && Object.keys(schema).length
+				? (schema as Schema)
+				: emptySchema()
 	}
 }
 

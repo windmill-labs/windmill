@@ -15,7 +15,7 @@ code is `windmill_common::roles`.
 
 | Capability | Values | Enforced |
 |---|---|---|
-| `code` | bool | yes: scripts, previews, dependency jobs, dynamic selects, resolving jobs, data table migrations, eval datasets |
+| `code` | bool | yes: scripts, previews, dependency jobs, dynamic selects, resolving jobs, data table migrations, eval datasets, loading secret values |
 | `flows` | `none` / `compose` / `full` | yes; also AI agents, whose tools are checked as composed steps |
 | `apps` | `none` / `compose` / `full` | yes; low-code apps and worker-built apps need `full` |
 | `manage_schedules`, `manage_triggers` | bool | yes, see `docs/operator-write-rights.md` |
@@ -23,6 +23,12 @@ code is `windmill_common::roles`.
 | `fork` | bool | yes, at both fork routes; unset by every layer, it is granted exactly to an unrestricted role |
 | `fork_data` | bool | yes, at the fork routes' data table copy (`authorize_copies`); see [Forks](#forks) |
 | `visibility.*` | bool per page | no, UI only |
+
+Without `code`, no variable, resource or export route returns a secret's plaintext to the member's
+own credential, and the AI proxy and MCP resource routes do not send one to an address they chose;
+their runs' job tokens still read it. It is not a guarantee that such a member never sees one: a
+role that composes flows can pass a secret to a script it picks, and the trigger routes (testing a
+connection, or a trigger the member saves) connect to the host its resource names.
 
 `compose` is the former operator builder right: the composition-only checks of
 `docs/operator-builder-rights.md` run for it and are skipped only at `full`. `full` flows or apps
@@ -96,7 +102,7 @@ until a pull brings the flags.
 
 The AI chat and the MCP server's `search_hub_scripts`, and the example scripts of
 `get_hub_integration`, also return only the scripts the role allows (with `HubAllowance::allows` on
-the server, `hubPicks` in the flow, app and script chat modes), and their instructions tell such a
+the server), and their instructions tell such a
 role it may add those: the MCP access profile carries one bit for "allowed some integration", never
 the list. The server's browse of one integration sends the Hub only that integration's entry, so it
 needs no inversion; its typed search sends the list as set to Windmill's copy of the index.
@@ -123,7 +129,9 @@ their handlers instead, after the exemption that lets a running job's SDK send a
 there, since jobs a view-only member owns still run as them. Callers that push
 without the router check `check_role_can_run` themselves: the MCP per-runnable tools (which
 `tools/list` also omits for such a role, along with the run endpoint tools), eval
-experiment runs and members-only Slack agent shares (which run as the asking member). An MCP session token and the in-app AI session hold such a member to read-only, so neither offers a run tool. Resuming or approving a suspended step is not a run. Schedules and triggers keep
+experiment runs, members-only Slack agent shares (which run as the asking member), app component
+previews, the websocket trigger test's URL runnable and email to a runnable's default address
+(which runs as the owner of the token in the address). An MCP session token and the in-app AI session hold such a member to read-only, so neither offers a run tool. Resuming or approving a suspended step is not a run. Schedules and triggers keep
 their own rights, apps run their runnables on the app's policy and are not gated, and a job
 started by a schedule or trigger acts as its owner, so from inside it a view-only owner cannot
 start further runs through the API either.
@@ -140,8 +148,9 @@ workspace-only roles too. A lapsed license freezes it where it freezes capabilit
 instance's role definitions and on workspace-only roles, while a workspace's override of an
 instance role stays editable. The setting is one of `follow_role`, `read_run`, `read_only`, `runnables` (listed
 scripts and flows as tools, nothing else) or `off`.
-`runnables` is refused on an instance role, since the paths are a workspace's. The setting
-is a maximum for every MCP connection of the role's members, whatever the token and whenever it was
+`runnables` is refused on an instance role, since the paths are a workspace's. The role editor lists it
+only where it is stored: a defined MCP server shared with the members, over `off`, gives the same. The setting
+is a maximum for every MCP connection of the role's members but those to a defined MCP server, whatever the token and whenever it was
 made, and never widens one; the in-app chat does not read it. Layers fall through as capabilities
 do, so `follow_role` is stored by a workspace lifting the instance's limit. It is not a capability:
 it must not restrict a role, cost a seat or reach an authoring gate.
@@ -157,6 +166,8 @@ it must not restrict a role, cost a seat or reach an authoring gate.
 - The connect page and the MCP tab of the home page read `workspace_access`, the same computation
   as `list_workspaces`, so a user is shown what they get rather than what they ask for.
 - A selection intersects with the token's own (`McpScopeConfig::limited_by`).
+- A defined MCP server (`/api/mcp/w/{workspace}/mcp/{path}`) is outside the setting, `off` included:
+  its sharing decides who may use it, and `check_role_can_run` still refuses a role that cannot run.
 - `runnables` may carry `instructions`, which the tools server appends to its own on `initialize`
   and `discover` for a connection bound to that workspace, whichever MCP URL it uses: only a
   connection spanning several workspaces gets none. Capped at 2000

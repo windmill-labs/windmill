@@ -13,6 +13,7 @@
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import { getResourceTypes } from './resourceTypesStore'
 	import ArgInput from './ArgInput.svelte'
+	import DynamicSelectApprovalPrompt from './DynamicSelectApprovalPrompt.svelte'
 	import { createEventDispatcher, untrack } from 'svelte'
 	import { deepEqual } from 'fast-equals'
 	import {
@@ -37,7 +38,10 @@
 		/** Per-field warning, shown on hover of a warning icon next to the field name. */
 		schemaFieldWarnings?: Record<string, string>
 		args?: Record<string, any>
-		disabledArgs?: string[]
+		/** A map also explains why each argument is read-only beside its label. */
+		disabledArgs?: string[] | ReadonlyMap<string, string>
+		/** Delay required messages until blur. Set to false on submit to reveal them all. */
+		deferRequiredErrors?: boolean
 		disabled?: boolean
 		isValid?: boolean
 		autofocus?: boolean
@@ -94,6 +98,7 @@
 		schemaFieldWarnings = {},
 		args = $bindable(undefined),
 		disabledArgs = [],
+		deferRequiredErrors = false,
 		disabled = false,
 		isValid = $bindable(true),
 		autofocus = false,
@@ -296,8 +301,23 @@
 		// A field that left the schema keeps its last check here; it must not block validity.
 		isValid = keys.every((k) => !(k in inputCheck) || !!inputCheck[k])
 	})
+
+	let dynamicSelects = $derived(
+		Object.values(schema?.properties ?? {}).map((p: any) =>
+			/^dyn(multi)?select-/.test(p?.format ?? '')
+		)
+	)
+	let hasDynamicSelect = $derived(dynamicSelects.some(Boolean))
 </script>
 
+{#if helperScript && hasDynamicSelect && !nestedParent}
+	<DynamicSelectApprovalPrompt
+		{helperScript}
+		{workspace}
+		banner
+		allOptions={dynamicSelects.every(Boolean)}
+	/>
+{/if}
 {#if showReset}
 	<div class="flex flex-row-reverse w-full">
 		<Button size="xs" color="light" on:click={() => setDefaults()}>
@@ -324,6 +344,9 @@
 		{#each fields as item, i (item.id)}
 			{@const argName = item.value}
 			{@const prop = schema?.properties?.[argName]}
+			{@const argDisabled =
+				disabled ||
+				(Array.isArray(disabledArgs) ? disabledArgs.includes(argName) : disabledArgs.has(argName))}
 			<ResizeTransitionWrapper
 				vertical
 				class={twMerge(
@@ -364,7 +387,7 @@
 								order={formerProperty?.order}
 								nestedRequired={formerProperty?.required}
 								itemsType={formerProperty?.items}
-								disabled={disabledArgs.includes(argName) || disabled || formerProperty?.disabled}
+								disabled={argDisabled || formerProperty?.disabled}
 								{compact}
 								{variableEditor}
 								{itemPicker}
@@ -445,7 +468,8 @@
 								}
 								nestedRequired={prop?.required}
 								itemsType={prop?.items}
-								disabled={disabledArgs.includes(argName) || disabled || prop?.disabled}
+								disabled={argDisabled || prop?.disabled}
+								{deferRequiredErrors}
 								{compact}
 								{variableEditor}
 								{itemPicker}
@@ -474,6 +498,11 @@
 								{css}
 								{displayType}
 							>
+								{#snippet fieldHeaderActions()}
+									{#if !Array.isArray(disabledArgs) && disabledArgs.has(argName)}
+										<span class="text-2xs text-secondary">{disabledArgs.get(argName)}</span>
+									{/if}
+								{/snippet}
 								{#snippet actions()}
 									{@render actions_render?.({ item })}
 									{#if linkedSecretCandidates?.includes(argName)}

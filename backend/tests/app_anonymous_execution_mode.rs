@@ -340,9 +340,14 @@ async fn create_anon_app(
 }
 
 /// Dispatch pending `notify_app_policy_change` events the way the server poller
-/// (`process_notify_event`) does, invalidating the affected app policy caches.
+/// (`process_notify_event`) does, invalidating the affected app policy caches, and
+/// consume them so the next call counts only what came after.
 async fn drain_policy_invalidations(db: &Pool<Postgres>) -> anyhow::Result<usize> {
     let events = windmill_common::notify_events::poll_notify_events(db, 0).await?;
+    sqlx::query("DELETE FROM notify_event WHERE id = ANY($1)")
+        .bind(events.iter().map(|e| e.id).collect::<Vec<_>>())
+        .execute(db)
+        .await?;
     let mut n = 0;
     for e in &events {
         if e.channel == "notify_app_policy_change" {
@@ -369,6 +374,8 @@ async fn test_policy_change_invalidates_cache(db: Pool<Postgres>) -> anyhow::Res
     const PATH: &str = "u/test-user/pub_app";
     seed_script(&db, "u/test-user/noop", "export function main() {}").await?;
     let version = create_anon_app(&ws, &db, PATH, "u/test-user/noop").await?;
+    // Writing the app's first version emits one too.
+    drain_policy_invalidations(&db).await?;
 
     // Prime the cache with the anonymous policy.
     let resp = execute_anon_versioned(&ws, PATH, version).await?;

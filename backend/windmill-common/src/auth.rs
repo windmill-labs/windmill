@@ -384,7 +384,7 @@ impl JWTAuthClaims {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct JobPerms {
     pub email: String,
     pub username: String,
@@ -439,6 +439,14 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
         .unwrap_or(false);
 
     Ok(is_admin)
+}
+
+/// Whether a job's run identity lifts its tag restrictions: only for the reserved internal
+/// identities. A workspace admin can make a flow, schedule or script run as a superadmin (and can
+/// add that superadmin to the workspace), so a superadmin run identity says nothing about who
+/// chose the tag. A superadmin starting a job directly is exempt at the API, from their session.
+pub fn run_identity_lifts_tag_restrictions(email: &str) -> bool {
+    email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL
 }
 
 /// The three reserved internal identities that grant instance-superadmin at
@@ -599,14 +607,34 @@ async fn fetch_authed_from_permissioned_as_inner(
         },
     };
 
-    let is_super_admin = permissioned_as == SUPERADMIN_SYNC_EMAIL
+    let is_super_admin = if permissioned_as == SUPERADMIN_SYNC_EMAIL
         || email == SUPERADMIN_SECRET_EMAIL
         || email == SUPERADMIN_NOTIFICATION_EMAIL
-        || sqlx::query_scalar!("SELECT super_admin FROM password WHERE email = $1", email)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| Error::internal_err(format!("fetching super admin: {e:#}")))?
-            .unwrap_or(false);
+    {
+        true
+    } else {
+        let account = sqlx::query!(
+            "SELECT super_admin, disabled FROM password WHERE email = $1",
+            email
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| Error::internal_err(format!("fetching super admin: {e:#}")))?;
+        // Disabling an account on the instance leaves its `usr` rows enabled, so this is what
+        // stops its background runs. Groups are exempt: theirs is a synthetic address, which an
+        // unrelated account may hold.
+        if account.as_ref().is_some_and(|a| a.disabled)
+            && !permissioned_as.starts_with(crate::users::PERMISSIONED_AS_GROUP_PREFIX)
+        {
+            return Err(Error::NotFound(format!(
+                "user {} is disabled on this instance",
+                permissioned_as
+                    .strip_prefix(crate::users::PERMISSIONED_AS_USER_PREFIX)
+                    .unwrap_or(permissioned_as)
+            )));
+        }
+        account.is_some_and(|a| a.super_admin)
+    };
 
     if let Some((prefix, name)) = permissioned_as.split_once('/') {
         if prefix == "u" {

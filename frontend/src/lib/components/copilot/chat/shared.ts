@@ -11,7 +11,6 @@ import type { UserDraftItemKind } from '$lib/gen'
 import { PLAN_MODE_MESSAGES } from './planModeMessages'
 import { USE_MODE_WITHDRAWN } from './workMode'
 import { NONE, type SessionTool } from './sessionCapabilities'
-import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 // Import-free leaf, so it satisfies the shallow-import rule below.
 import {
 	openItemPreviewAction,
@@ -19,7 +18,7 @@ import {
 	type PreviewCardKind
 } from './itemPreview'
 
-// The tool modules that import this one (workspaceTools, flow/core, global/core, ...)
+// The tool modules that import this one (global/core, ...)
 // call createToolDef and read SPECIAL_MODULE_IDS at *module scope*, so if a chunk cycle
 // ever reaches this file they evaluate against uninitialized bindings and the app dies
 // on load. Keep the import list here shallow. See docs/frontend-import-cycles.md.
@@ -41,32 +40,11 @@ import { dataUrlToImagePart, type AttachedImage } from './imageUtils'
 import type { AttachedTextFile } from './textFileUtils'
 import type { ContextElement } from './context'
 import type { ProviderErrorSummary } from '../providerError'
-import { isUserContextPath } from './context'
 import { workspaceStore } from '$lib/stores'
-import type { ExtendedOpenFlow } from '$lib/components/flows/types'
-import { findModuleInFlow } from '$lib/components/flows/flowTree'
-import { agentTestInputTransforms } from '$lib/components/flows/agentFormFields'
-import type { FunctionParameters } from 'openai/resources/shared.mjs'
 import { z } from 'zod'
-import {
-	ScriptService,
-	FlowService,
-	IntegrationService,
-	JobService,
-	type Job,
-	type CompletedJob,
-	type FlowValue,
-	type FlowModule,
-	type ScriptLang,
-	type ListableScript,
-	type Flow
-} from '$lib/gen'
-import uFuzzy from '@leeoniya/ufuzzy'
-import { emptyString } from '$lib/utils'
-import { logFeatureUsage, logHubScriptPick } from '$lib/utils/featureUsage'
+import { JobService, type Job, type CompletedJob, type ScriptLang } from '$lib/gen'
+import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { forLater } from '$lib/forLater'
-import { scriptLangToEditorLang } from '$lib/scripts'
-import { getCurrentModel } from '$lib/aiStore'
 import {
 	isRunTool,
 	ownerRoot,
@@ -77,45 +55,12 @@ import {
 	type ScopeDecision,
 	type WorkingScope
 } from './workingScope'
-import type { editor as meditor } from 'monaco-editor'
 import { pendingFolderInstructions, type FolderInstructionsContext } from './folderInstructions'
 import type { WebSearchSource } from './webSearchResult'
 import type { S3FileRef } from '$lib/components/sessions/previewRouter'
 import { runOnServer } from './global/backendSessionTools'
 import { mcpUnavailableMessage } from './global/mcpUnavailable'
 import { isAgentStream } from '../../aiAgentResult'
-import { hubPicksIn, sentAllowed, type HubPicks } from '$lib/hubPicks'
-
-// Prettify function for code arguments - extracts and formats code from JSON
-function prettifyCodeArguments(content: string): string {
-	let codeContent = content
-
-	// If it's a JSON string, try to extract the code property
-	if (typeof content === 'string' && content.trim().startsWith('{')) {
-		try {
-			const parsed = JSON.parse(content)
-			if (parsed.code) {
-				codeContent = parsed.code
-			}
-		} catch {
-			// If JSON is incomplete during streaming, try to extract manually
-			// Remove leading { "code": " or {"code":"
-			codeContent = content.replace(/^\{\s*"code"\s*:\s*"/, '')
-			// Remove trailing } if it exists
-			codeContent = codeContent.replace(/"\s*}\s*$/, '')
-		}
-	}
-
-	// Convert escaped newlines to actual newlines
-	codeContent = codeContent.replace(/\\n/g, '\n')
-
-	// Convert other common escape sequences
-	codeContent = codeContent.replace(/\\t/g, '\t')
-	codeContent = codeContent.replace(/\\"/g, '"')
-	codeContent = codeContent.replace(/\\\\/g, '\\')
-
-	return codeContent
-}
 
 function decodeEscapedToolString(content: string): string {
 	return content
@@ -168,27 +113,6 @@ function extractJsonStringProperty(content: string, property: string): string | 
 	return content.slice(start)
 }
 
-// Prettify function for set_module_code - extracts code from moduleId/code JSON
-function prettifySetModuleCode(content: string): string {
-	let codeContent = content
-
-	if (typeof content === 'string' && content.trim().startsWith('{')) {
-		try {
-			const parsed = JSON.parse(content)
-			if (parsed.code) {
-				codeContent = parsed.code
-			}
-		} catch {
-			const extractedCode = extractJsonStringProperty(content, 'code')
-			if (extractedCode !== undefined) {
-				codeContent = extractedCode
-			}
-		}
-	}
-
-	return decodeEscapedToolString(codeContent)
-}
-
 function prettifyPatchReplacement(content: string): string {
 	let newString: string | undefined
 
@@ -210,82 +134,9 @@ function prettifyPatchReplacement(content: string): string {
 	return decodeEscapedToolString(newString)
 }
 
-function prettifyPatchFlowJson(content: string): string {
-	return prettifyPatchReplacement(content)
-}
-
-function prettifyPatchFile(content: string): string {
-	return prettifyPatchReplacement(content)
-}
-
-// Prettify function for module value JSON - extracts the 'value' property and formats it
-function prettifyModuleValue(content: string): string {
-	try {
-		const parsed = JSON.parse(content)
-		// Extract just the 'value' property (the actual module definition)
-		if (parsed.value) {
-			return JSON.stringify(parsed.value, null, 2)
-		}
-		return JSON.stringify(parsed, null, 2)
-	} catch {
-		// If JSON is incomplete during streaming, try to extract the value property manually
-		const valueMatch = content.match(/"value"\s*:\s*(\{[\s\S]*)$/)
-		if (valueMatch) {
-			let valueContent = valueMatch[1]
-			// Try to parse and format the extracted value
-			try {
-				// Find the matching closing brace for the value object
-				let braceCount = 0
-				let endIndex = 0
-				for (let i = 0; i < valueContent.length; i++) {
-					if (valueContent[i] === '{') braceCount++
-					else if (valueContent[i] === '}') braceCount--
-					if (braceCount === 0) {
-						endIndex = i + 1
-						break
-					}
-				}
-				if (endIndex > 0) {
-					const valueJson = valueContent.substring(0, endIndex)
-					const parsed = JSON.parse(valueJson)
-					return JSON.stringify(parsed, null, 2)
-				}
-			} catch {
-				// If parsing fails, just unescape and return the extracted value content
-				valueContent = valueContent.replace(/\\n/g, '\n')
-				valueContent = valueContent.replace(/\\t/g, '\t')
-				valueContent = valueContent.replace(/\\"/g, '"')
-				valueContent = valueContent.replace(/\\\\/g, '\\')
-				return valueContent
-			}
-		}
-		// Fallback: just unescape and return
-		let result = content
-		result = result.replace(/\\n/g, '\n')
-		result = result.replace(/\\t/g, '\t')
-		result = result.replace(/\\"/g, '"')
-		result = result.replace(/\\\\/g, '\\')
-		return result
-	}
-}
-
 // Map of tool names to their prettify functions
 export const TOOL_PRETTIFY_MAP: Record<string, (content: string) => string> = {
-	edit_code: prettifyCodeArguments,
-	set_module_code: prettifySetModuleCode,
-	patch_flow_json: prettifyPatchFlowJson,
-	patch_file: prettifyPatchFile,
-	add_module: prettifyModuleValue,
-	modify_module: prettifyModuleValue
-}
-
-export interface ContextStringResult {
-	dbContext: string
-	diffContext: string
-	flowModuleContext: string
-	hasDb: boolean
-	hasDiff: boolean
-	hasFlowModule: boolean
+	patch_flow_json: prettifyPatchReplacement
 }
 
 /** Count exact occurrences of `search` in `content`. */
@@ -341,134 +192,9 @@ export function findAndReplace(
 	return applyExactReplace(content, oldString, newString, replaceAll)
 }
 
-export const extractAllModules = (modules: FlowModule[]): FlowModule[] => {
-	return modules.flatMap((m) => {
-		if (m.value.type === 'forloopflow' || m.value.type === 'whileloopflow') {
-			return [m, ...extractAllModules(m.value.modules)]
-		}
-		if (m.value.type === 'branchall') {
-			return [m, ...extractAllModules(m.value.branches.flatMap((b) => b.modules))]
-		}
-		if (m.value.type === 'branchone') {
-			return [
-				m,
-				...extractAllModules([...m.value.branches.flatMap((b) => b.modules), ...m.value.default])
-			]
-		}
-		return [m]
-	})
-}
-
-export function buildContextString(selectedContext: ContextElement[]): string {
-	const dbTemplate = `- {title}: SCHEMA: \n{schema}\n`
-	const codeTemplate = `
-	- {title}:
-	\`\`\`{language}
-	{code}
-	\`\`\`
-	`
-
-	let dbContext = 'DATABASES:\n'
-	let diffContext = 'DIFF:\n'
-	let flowModuleContext = 'FOCUSED FLOW MODULES IDS:\n'
-	let codeContext = 'CODE:\n'
-	let errorContext = `
-	ERROR:
-	{error}
-	`
-	let hasCode = false
-	let hasDb = false
-	let hasDiff = false
-	let hasFlowModule = false
-	let hasError = false
-	let workspaceItemsContext = ''
-
-	let result = '\n\n'
-	for (const context of selectedContext) {
-		if (context.type === 'code') {
-			hasCode = true
-			codeContext += codeTemplate
-				.replace('{title}', context.title)
-				.replace('{language}', scriptLangToEditorLang(context.lang))
-				.replace('{code}', context.content)
-		} else if (context.type === 'error') {
-			if (hasError) {
-				throw new Error('Multiple error contexts provided')
-			}
-			hasError = true
-			errorContext = errorContext.replace('{error}', context.content)
-		} else if (context.type === 'db') {
-			hasDb = true
-			dbContext += dbTemplate
-				.replace('{title}', context.title)
-				.replace('{schema}', context.schema?.stringified ?? 'to fetch with get_db_schema')
-			dbContext += '\n'
-		} else if (context.type === 'diff') {
-			hasDiff = true
-			const diff = JSON.stringify(context.diff)
-			diffContext += (diff.length > 3000 ? diff.slice(0, 3000) + '...' : diff) + '\n'
-		} else if (context.type === 'flow_module') {
-			hasFlowModule = true
-			flowModuleContext += `${context.id}\n`
-		} else if (context.type === 'workspace_script') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: script, path: ${context.path}\n`
-		} else if (context.type === 'workspace_flow') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: flow, path: ${context.path}\n`
-		} else if (context.type === 'workspace_app') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: raw_app, path: ${context.path}\n`
-		} else if (context.type === 'workspace_agent') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: agent, path: ${context.path}\n`
-		} else if (context.type === 'workspace_folder') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: ${isUserContextPath(context.path) ? 'user' : 'folder'}, path: ${context.path}\n`
-		} else if (context.type === 'workspace_run') {
-			if (!workspaceItemsContext) {
-				workspaceItemsContext = 'SELECTED WORKSPACE ITEMS:\n'
-			}
-			workspaceItemsContext += `- type: run, id: ${context.id}, of: ${context.path}\n`
-		}
-	}
-
-	if (hasCode) {
-		result += '\n' + codeContext
-	}
-	if (hasError) {
-		result += '\n' + errorContext
-	}
-	if (hasDb) {
-		result += '\n' + dbContext
-	}
-	if (hasDiff) {
-		result += '\n' + diffContext
-	}
-	if (hasFlowModule) {
-		result += '\n' + flowModuleContext
-	}
-	if (workspaceItemsContext) {
-		result += '\n' + workspaceItemsContext
-	}
-
-	return result
-}
-
 type BaseDisplayMessage = {
 	content: string
 	contextElements?: ContextElement[]
-	snapshot?: { type: 'flow'; value: ExtendedOpenFlow } | { type: 'app'; value: number }
 }
 
 export type UserDisplayMessage = BaseDisplayMessage & {
@@ -1019,22 +745,20 @@ async function callTool<T>({
 }): Promise<string> {
 	const tool = tools.find((t) => t.def.function.name === functionName)
 	if (!tool) {
-		// The pipeline tools exist only while a pipeline editor is mounted, and change_mode
-		// cannot mount one, so the generic hint would send the model probing.
+		// The pipeline tools exist only while a pipeline editor is mounted, so the generic
+		// hint would send the model probing.
 		if (/_pipeline_node$|^get_pipeline_graph$/.test(functionName)) {
 			throw new Error(
 				`${functionName} is not available yet: no pipeline editor is open for this chat. Call open_preview(kind="pipeline", path="<folder>") first and wait for its result; once it reports the editor open, the pipeline tools are callable. Do not fall back to write_script.`
 			)
 		}
-		// The MCP tools exist only in global mode and only while the user has a server
-		// turned on, a per-browser setting change_mode cannot reach.
+		// The MCP tools exist only while the user has a server turned on, a per-browser
+		// setting the model cannot reach.
 		if (/^(search_mcp_tools|call_mcp_(read|write)_tool)$/.test(functionName)) {
 			const server = typeof args?.server === 'string' ? args.server : undefined
 			throw new Error(await mcpUnavailableMessage(workspace, server))
 		}
-		throw new Error(
-			`Unknown tool call: ${functionName}. Probably not in the correct mode, use the change_mode tool to switch to the correct mode.`
-		)
+		throw new Error(`Unknown tool call: ${functionName}. It is not available in this chat.`)
 	}
 	const result = await tool.fn({ args, workspace, helpers, toolCallbacks, toolId })
 	toolCompletionListener?.(functionName, args, workspace)
@@ -1124,7 +848,7 @@ type ToolCallStatus =
 	| 'held_for_instructions'
 
 /** Re-reads the chat loop's current tools and helpers. A call earlier in the same
- * response can register tools (open_preview mounting the pipeline editor, change_mode),
+ * response can register tools (open_preview mounting the pipeline editor),
  * so a later call in that batch must resolve against the live set, not the snapshot the
  * response was requested with. */
 export type LiveToolSet = () => { tools: Tool<any>[]; helpers: any }
@@ -1757,6 +1481,23 @@ export function deriveChatJobStatus(job: Job): ChatJobStatus {
 	return 'queued'
 }
 
+export type ChatJobsAttention = 'suspended' | 'running' | 'queued' | 'failure' | 'success'
+
+/** What a chat's jobs most need said about them, as one status: a job waiting on the user
+ * first, then one in progress, then an outcome the user has not looked at. Undefined when
+ * every job is finished and seen, or canceled. */
+export function chatJobsAttention(
+	jobs: readonly Pick<ChatJob, 'status' | 'reviewed'>[]
+): ChatJobsAttention | undefined {
+	if (jobs.some((j) => j.status === 'suspended')) return 'suspended'
+	if (jobs.some((j) => j.status === 'running')) return 'running'
+	if (jobs.some((j) => j.status === 'queued' || j.status === 'scheduled')) return 'queued'
+	const unseen = jobs.filter((j) => !j.reviewed)
+	if (unseen.some((j) => j.status === 'failure')) return 'failure'
+	if (unseen.some((j) => j.status === 'success')) return 'success'
+	return undefined
+}
+
 /** Strip the heavy fields from a fetched Job before storing it on a ChatJob (the
  * tray only needs the status-discriminant scalars JobStatusIcon reads).
  *
@@ -1784,10 +1525,9 @@ export type ChatJobInit = Pick<
 export interface ToolCallbacks {
 	setToolStatus: (id: string, metadata?: Partial<ToolDisplayMessage>) => void
 	removeToolStatus: (id: string) => void
-	/** Job-tracking hooks, wired only by the global/sessions chat (mode === GLOBAL).
-	 * Their presence is what enables detach-into-background in executeTestRun; when
-	 * absent (in-editor script/flow/pipeline chats), test runs stay blocking with a
-	 * 60s cap. */
+	/** Job-tracking hooks, wired by the chat. Their presence is what enables
+	 * detach-into-background in executeTestRun; when absent (the ai_evals runner), test
+	 * runs stay blocking with a 60s cap. */
 	onJobStarted?: (job: ChatJobInit) => void
 	onJobStatus?: (jobId: string, update: Partial<ChatJob>) => void
 	onJobDetached?: (jobId: string) => void
@@ -1873,7 +1613,7 @@ export interface ToolCallbacks {
 	attachToolImage?: (toolId: string, image: ToolImage) => void
 	/** Drain every image buffered this batch (insertion order), clearing the buffer. */
 	takePendingToolImages?: () => ToolImage[]
-	/** Wired only by the global/sessions chat: delivers the folder instructions
+	/** Wired only by the chat: delivers the folder instructions
 	 * covering the paths a tool call names, once per conversation. */
 	folderInstructions?: FolderInstructionsContext
 }
@@ -1965,137 +1705,16 @@ export const searchHubScriptsSchema = z.object({
 		)
 })
 
-const searchHubScriptsToolDef = createToolDef(
+export const searchHubScriptsToolDef = createToolDef(
 	searchHubScriptsSchema,
 	'search_hub_scripts',
 	"Search the Windmill Hub for prebuilt integration scripts, or list one integration's scripts with `integration`."
 )
 
-/** The hub resolves a script by its version id alone; the app and summary
- * segments are descriptive only. Mirrors the paths the hub pickers build. */
-function hubScriptPath(s: { version_id: number; app: string; summary: string }): string {
-	return `hub/${s.version_id}/${s.app}/${s.summary.toLowerCase().replaceAll(/\s+/g, '_')}`
-}
-
 /** Hub scripts are hosted outside the workspace: their paths resolve through the
  * hub endpoints only, never through workspace lookups or drafts. */
 export function isHubPath(path: string): boolean {
 	return path.startsWith('hub/')
-}
-
-const MAX_BROWSED_HUB_SCRIPTS = 20
-const MAX_FETCHED_HUB_SCRIPTS = 3
-const MAX_SUGGESTED_INTEGRATIONS = 5
-
-/** Common shape of the two hub listings. Both carry a description, but the hub has
- * none for roughly a fifth of its scripts, and says so as a null rather than by
- * omitting the key. */
-type HubScriptHit = {
-	version_id: number
-	app: string
-	summary: string
-	description?: string | null
-	read_only?: boolean
-}
-
-type HubIntegration = { name: string; displayName?: string | null; documented: boolean }
-
-/** The integration slugs are a large but static list, so one fetch per session
- * is enough. Only matched slugs ever reach the model, never the whole list. */
-let hubIntegrationsCache: Promise<HubIntegration[]> | undefined
-
-async function fetchHubIntegrations(): Promise<HubIntegration[]> {
-	try {
-		const integrations = await IntegrationService.listHubIntegrations({ kind: 'script' })
-		return integrations.map((i) => ({
-			name: i.name,
-			// The hub names only the slugs its own titleisation gets wrong, so a slug it
-			// leaves null can still have a name here — `gcloud` is "Google Cloud" in the
-			// word table this resolves through.
-			displayName: i.display_name ?? integrationDisplayName(i.name),
-			// A hub predating the flag omits it, and so does one with no authored
-			// notes. Both mean the same thing: nothing to read beyond what the
-			// metadata call returns for every integration.
-			documented: i.documented === true
-		}))
-	} catch (err) {
-		console.error('Could not list hub integrations', err)
-		return []
-	}
-}
-
-/** Concurrent callers share one in-flight fetch. An unreachable hub must degrade to
- * "no suggestions" rather than turn the search into a tool error, so a failed or
- * empty response is left uncached and retried. */
-function loadHubIntegrations(): Promise<HubIntegration[]> {
-	return (hubIntegrationsCache ??= fetchHubIntegrations().then((integrations) => {
-		if (!integrations.length) hubIntegrationsCache = undefined
-		return integrations
-	}))
-}
-
-/** Which integrations carry provider knowledge checked against the live API,
- * lowercased because a hub slug is case-sensitive and both casings can exist. The
- * mark means there is more to read, never that the call is skippable elsewhere. */
-async function documentedIntegrations(): Promise<Set<string>> {
-	const available = await loadHubIntegrations()
-	return new Set(available.filter((i) => i.documented).map((i) => i.name.toLowerCase()))
-}
-
-async function suggestHubIntegrations(
-	query: string,
-	allows: HubPicks['allows'] = () => true
-): Promise<string[]> {
-	// An integration allowed at read may still hold read-only scripts.
-	const available = (await loadHubIntegrations()).filter(({ name }) => allows(name, true))
-	const tokens = query
-		.toLowerCase()
-		.split(/[^a-z0-9]+/)
-		.filter((t) => t.length >= 2)
-	// Ranked by how much of the query each name accounts for, because a vendor with
-	// several products shares one word across all of them: "google drive" matches
-	// every `g*` integration on "google", and only Google Drive on both words. The
-	// cap would otherwise cut the one the user named.
-	return available
-		.map(({ name, displayName }) => ({
-			name,
-			matched: tokens.filter((t) => tokenMatchesIntegration(t, name, displayName)).length
-		}))
-		.filter(({ matched }) => matched > 0)
-		.sort((a, b) => b.matched - a.matched)
-		.map(({ name }) => name)
-		.slice(0, MAX_SUGGESTED_INTEGRATIONS)
-}
-
-/** Matches a query word against an integration's slug and its name, which is what
- * reaches a slug compressing the vendor to a letter: "google drive" matches `gdrive`
- * only through its "Google Drive". A bare substring test
- * instead makes every three-letter English word a hit — `for` in sales*for*ce, `the`
- * in basis_*the*ory — so a token matches a whole word, or extends one from four
- * characters on. Short tokens must equal a word, which is also what reaches the
- * two-character slugs (`s3`, `wiz`) a length floor would hide. */
-function tokenMatchesIntegration(
-	token: string,
-	slug: string,
-	displayName?: string | null
-): boolean {
-	const words = [slug, displayName ?? '']
-		.join(' ')
-		.toLowerCase()
-		.split(/[^a-z0-9]+/)
-		.filter(Boolean)
-	if (words.includes(token)) {
-		return true
-	}
-	if (token.length < 4) {
-		return false
-	}
-	const extends_ = (a: string, b: string) => a.startsWith(b) || b.startsWith(a)
-	return words.some((w) => w.length >= 4 && extends_(w, token))
-}
-
-export const clearHubIntegrationsCache = () => {
-	hubIntegrationsCache = undefined
 }
 
 const getHubIntegrationSchema = z.object({
@@ -2137,103 +1756,6 @@ export const getHubIntegrationTool = {
 		return text
 	}
 } satisfies SessionTool<{}>
-
-/** Mirrors `NO_HUB_ALLOWED` in `ai_session_tools/misc.rs`. */
-const NO_HUB_ALLOWED =
-	"This user's role is allowed no Hub integrations, so it cannot add any Hub script."
-
-export const createSearchHubScriptsTool = (withContent: boolean = false) => ({
-	requires: NONE,
-	def: searchHubScriptsToolDef,
-	planModeSafe: true,
-	lookup: true,
-	fn: async ({ args, workspace, toolId, toolCallbacks }) => {
-		const parsedArgs = searchHubScriptsSchema.parse(args)
-		// The hub's own query param is `app`; the tool exposes it as `integration`,
-		// since `app` already means a Windmill app everywhere else in this surface.
-		const { query, integration: app } = parsedArgs
-		if (!query && !app) {
-			return 'Pass query (what the script should do), integration (a slug to list), or both.'
-		}
-		const picks = hubPicksIn(workspace)
-		if (!picks.hub) return JSON.stringify({ results: [], message: NO_HUB_ALLOWED })
-		const allowed = await sentAllowed(picks.allowed)
-		const subject = query ? `"${query}"` : `the ${app} integration`
-		toolCallbacks.setToolStatus(toolId, { content: `Searching hub scripts for ${subject}...` })
-		// Started alongside the search, not after it: this is where the model learns a
-		// slug exists, so it is where it has to learn how much get_hub_integration has
-		// to add for that slug. One cached fetch per session either way.
-		const documented = documentedIntegrations()
-
-		// Listing an integration goes through the hub's top-scripts endpoint rather
-		// than the semantic one: it takes no query, and it applies no similarity
-		// floor, so the near-misses worth reading as examples of how the integration
-		// is used survive instead of being cut.
-		const scripts: HubScriptHit[] = (
-			query
-				? await ScriptService.queryHubScripts({ text: query, kind: 'script', app, allowed })
-				: ((
-						await ScriptService.getTopHubScripts({
-							app,
-							kind: 'script',
-							limit: MAX_BROWSED_HUB_SCRIPTS,
-							allowed
-						})
-					).asks ?? [])
-		).filter((s: HubScriptHit) => picks.allows(s.app, s.read_only))
-
-		if (scripts.length === 0) {
-			// A whiffed search still leaves the integration browsable, which is what
-			// turns "no exact match" into a worked example to follow. Suggest against
-			// the slug too, so a browse for a misremembered one lands on the real name
-			// instead of dead-ending on an empty list.
-			const suggested = await suggestHubIntegrations(
-				[app, query].filter(Boolean).join(' '),
-				picks.allows
-			)
-			toolCallbacks.setToolStatus(toolId, { content: `No hub script found for ${subject}` })
-			return JSON.stringify({ results: [], suggested_integrations: suggested })
-		}
-
-		// Each result costs a content fetch, so cap the fan-out when content is wanted.
-		const matches = withContent ? scripts.slice(0, MAX_FETCHED_HUB_SCRIPTS) : scripts
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Found ${matches.length} hub script${matches.length === 1 ? '' : 's'} for ${subject}`
-		})
-		const documentedSlugs = await documented
-		const results = await Promise.all(
-			matches.map(async (s) => {
-				const path = hubScriptPath(s)
-				const base = {
-					path,
-					summary: s.summary,
-					integration: s.app,
-					...(documentedSlugs.has(s.app.toLowerCase()) ? { documented: true } : {}),
-					...(s.description ? { description: s.description } : {})
-				}
-				if (!withContent) {
-					return base
-				}
-				// The content fetch, not the listing above: these are the few candidates
-				// the AI pulled to choose between, which is the closest signal we have.
-				logHubScriptPick(s, 'ai')
-				try {
-					// get_full, not the raw content endpoint: callers are told to match the
-					// script's language, which raw content does not carry.
-					const hub = await ScriptService.getHubScriptByPath({ path })
-					return { ...base, language: hub.language, content: hub.content }
-				} catch (err) {
-					// One unreachable script must not sink the whole search.
-					return {
-						...base,
-						error: `Could not fetch content: ${err instanceof Error ? err.message : String(err)}`
-					}
-				}
-			})
-		)
-		return JSON.stringify({ results })
-	}
-})
 
 /**
  * Recursively normalizes JSON Schema quirks that specific providers reject.
@@ -2281,62 +1803,12 @@ function normalizeToolParameterSchema(schema: Record<string, any> | undefined): 
 	}
 }
 
-export async function buildSchemaForTool(
-	toolDef: ChatCompletionFunctionTool,
-	schemaBuilder: () => Promise<FunctionParameters>
-): Promise<boolean> {
-	try {
-		const schema = await schemaBuilder()
-
-		// if schema properties contains values different from '^[a-zA-Z0-9_.-]{1,64}$'
-		const invalidProperties = Object.keys(schema.properties ?? {}).filter(
-			(key) => !/^[a-zA-Z0-9_.-]{1,64}$/.test(key)
-		)
-		if (invalidProperties.length > 0) {
-			console.warn(`Invalid flow inputs schema: ${invalidProperties.join(', ')}`)
-			throw new Error(`Invalid flow inputs schema: ${invalidProperties.join(', ')}`)
-		}
-
-		// Anthropic requires input_schema.type to be present; flows with no inputs
-		// can produce a sparse schema (e.g. { order: [] }) lacking it.
-		toolDef.function.parameters = { type: 'object', ...schema, additionalProperties: false }
-
-		// recursively normalize provider-incompatible schema fragments
-		normalizeToolParameterSchema(toolDef.function.parameters)
-
-		// OPEN AI models don't support strict mode well with schema with complex properties, so we disable it
-		const model = getCurrentModel()
-		if (
-			model.provider === 'openai' ||
-			model.provider === 'azure_openai' ||
-			model.provider === 'azure_foundry'
-		) {
-			toolDef.function.strict = false
-		}
-		return true
-	} catch (error) {
-		console.error('Error building schema for tool', error)
-		// fallback to schema with args as a JSON string
-		toolDef.function.parameters = {
-			type: 'object',
-			properties: {
-				args: { type: 'string', description: 'JSON string containing the arguments for the tool' }
-			},
-			additionalProperties: false,
-			strict: false,
-			required: ['args']
-		}
-		return false
-	}
-}
-
 // Constants for result formatting
 const MAX_RESULT_LENGTH = 12000
 export const MAX_LOG_LENGTH = 4000
-export const MAX_RUNNABLE_CONTENT_LENGTH = 20000
 
 /** How long a test run is awaited inline before it detaches into the background
- * (global/sessions chat only). Quick runs finish well inside this; slow ones are
+ * (when the job hooks are wired). Quick runs finish well inside this; slow ones are
  * handed to the background poller so the chat loop is freed. */
 export const DETACH_AFTER_MS = 15000
 
@@ -2452,7 +1924,7 @@ export function createJobUpdateReader(jobId: string, workspace: string) {
 //
 // Two modes, selected by whether `detachAfterMs` is provided:
 //  - Blocking (undefined): poll up to 60×1s, then set a timeout error and throw.
-//    Used by in-editor chats, which have no jobs tray to hand off to.
+//    Used by hosts without the job hooks (the ai_evals runner), which have no jobs tray.
 //  - Detach (a number): poll only for that inline budget; if the job is still
 //    running when it elapses, resolve `'detached'` instead of throwing so the
 //    caller can background the job. `0` detaches without polling at all.
@@ -2540,36 +2012,6 @@ export async function pollJobCompletion(
 	return job
 }
 
-// Helper function to extract code blocks from markdown text
-export function extractCodeFromMarkdown(markdown: string): string[] {
-	const codeBlocks: string[] = []
-
-	// Matches: ```[language]\n[code]\n```
-	const codeBlockRegex = /```(?:[a-z]+)?\n([\s\S]*?)```/g
-
-	let match: RegExpExecArray | null = null
-	while ((match = codeBlockRegex.exec(markdown)) !== null) {
-		const code = match[1].trim()
-		if (code) {
-			codeBlocks.push(code)
-		}
-	}
-
-	return codeBlocks
-}
-
-// Helper function to get the latest assistant message from display messages
-export function getLatestAssistantMessage(displayMessages: DisplayMessage[]): string | undefined {
-	// Iterate from the end to find the most recent assistant message
-	for (let i = displayMessages.length - 1; i >= 0; i--) {
-		const message = displayMessages[i]
-		if (message.role === 'assistant' && message.content) {
-			return message.content
-		}
-	}
-	return undefined
-}
-
 // Helper function to extract error messages from job results
 function getErrorMessage(result: unknown): string {
 	if (typeof result === 'object' && result !== null && 'error' in result) {
@@ -2589,26 +2031,6 @@ function getErrorMessage(result: unknown): string {
 		return result
 	}
 	return 'Unknown error'
-}
-
-// Build test run args based on the tool definition, if it contains a fallback schema
-export async function buildTestRunArgs(
-	args: any,
-	toolDef: ChatCompletionFunctionTool
-): Promise<any> {
-	let parsedArgs = args
-	// if the schema is the fallback schema, parse the args as a JSON string
-	if (
-		(toolDef.function.parameters as any).properties?.args?.description ===
-		'JSON string containing the arguments for the tool'
-	) {
-		try {
-			parsedArgs = JSON.parse(args.args)
-		} catch (error) {
-			console.error('Error parsing arguments for tool', error)
-		}
-	}
-	return parsedArgs
 }
 
 // Said with the result rather than in the system prompt: there, models still copied a
@@ -2683,8 +2105,8 @@ export function backgroundJobCompletionNote(
 }
 
 export async function executeTestRun(config: TestRunConfig): Promise<string> {
-	// Detach-into-background is enabled only when the host wired the job hooks
-	// (global/sessions chat). Otherwise this stays a blocking call.
+	// Detach-into-background is enabled only when the host wired the job hooks.
+	// Otherwise this stays a blocking call.
 	const detachEnabled = !!config.toolCallbacks.onJobStarted
 	const label = config.label ?? config.contextName
 	const actionNoun = config.actionNoun ?? 'test'
@@ -2764,14 +2186,14 @@ export async function executeTestRun(config: TestRunConfig): Promise<string> {
 			...(job.success ? {} : { error: getErrorMessage(job.result) })
 		})
 
-		// detachEnabled marks the global/sessions chat; the in-editor chats read the summary
+		// detachEnabled marks the chat; a host without the job hooks reads the summary
 		// alone. The card opening on the result is up to each tool: a run card does, a
 		// generic one only with `autoCollapseDetails: false` at its registration.
 		const summary =
 			(detachEnabled && job.success ? `${RESULT_SHOWN_NOTE}\n` : '') +
 			formatResultSummary(job.result, job.logs, job.success)
-		// get_run only exists in the global/sessions chat (the same hosts that wire
-		// the job hooks) — don't advertise it to in-editor chats.
+		// get_run is advertised only where the job hooks are wired, the chat whose
+		// toolset carries it.
 		if (detachEnabled && config.contextName === 'flow' && !job.success) {
 			return (
 				summary +
@@ -2793,97 +2215,6 @@ export async function executeTestRun(config: TestRunConfig): Promise<string> {
 	}
 }
 
-type FlowStepScriptLoader = (
-	moduleValue: { path: string; hash?: string },
-	workspace: string
-) => Promise<{ content: string; language: ScriptLang; schema?: Record<string, any> }>
-
-/** A subflow step's target. `previewValue` is set only when a draft exists — that is what
- * decides between previewing the draft and running the deployed flow by path — while
- * `schema` describes whichever of the two is about to run. */
-type FlowStepSubflowLoader = (
-	path: string,
-	workspace: string
-) => Promise<{ previewValue?: FlowValue; schema?: Record<string, any> } | undefined>
-
-type FlowStepRunConfig = {
-	flowValue: FlowValue
-	stepId: string
-	workspace: string
-	toolCallbacks: ToolCallbacks
-	toolId: string
-	loadScript?: FlowStepScriptLoader
-	loadSubflow?: FlowStepSubflowLoader
-	/** The path of the flow the step belongs to. An agent step's preview carries it, as the flow
-	 * editor's own step test does: the run is filed under it, and a managed memory keyed on a
-	 * memory id someone named reads the flow's conversation rather than a stray one. */
-	flowPath?: string
-	/** The flow editor's substitution of a linked agent's unsaved draft, passed in because it
-	 * reaches the draft store, which this module's import list must not. */
-	withAgentDrafts?: (value: FlowValue) => Promise<FlowValue>
-}
-
-export type FlowStepTestRunConfig = FlowStepRunConfig & {
-	args?: Record<string, any> | null
-	background?: boolean
-	/** Inline wait budget (ms) before the step job detaches into the tray; forwarded
-	 * to executeTestRun. Ignored when `background` is set. */
-	detachAfterMs?: number
-}
-
-/** One step resolved to the job it would start, short of starting it, so a caller that
- * puts an argument form in front of the run can build the form's fields from the same
- * read the job uses. Schema inference lives with the caller: this module is kept on a
- * shallow import list (see the note at the top of the file). */
-export type ResolvedFlowStepRun = {
-	module: FlowModule
-	runnableKind: 'script' | 'flow'
-	/** A subflow step carries `schema` instead, having no code of its own to read. */
-	code?: string
-	lang?: ScriptLang
-	schema?: Record<string, any>
-	startMessage: string
-	/** Takes the arguments as submitted. The preprocessor's entrypoint override is added
-	 * here rather than by the caller: it is declared by no schema, so anything that
-	 * conforms arguments to one would drop it. An agent step also takes the run form's rows:
-	 * each runs from its submitted value, including one the submission leaves out. */
-	startJob: (args: Record<string, any>, formKeys?: readonly string[]) => Promise<string>
-}
-
-function normalizeFlowStepArgs(args: Record<string, any> | null | undefined): Record<string, any> {
-	return args ?? {}
-}
-
-function flowStepArgsForModule(moduleId: string, args: Record<string, any>): Record<string, any> {
-	return moduleId === SPECIAL_MODULE_IDS.PREPROCESSOR
-		? { _ENTRYPOINT_OVERRIDE: 'preprocessor', ...args }
-		: args
-}
-
-function getAvailableFlowStepIds(flowValue: FlowValue): string {
-	return Array.from(
-		new Set([
-			...extractAllModules(flowValue.modules ?? []).map((module: FlowModule) => module.id),
-			...(flowValue.preprocessor_module ? [flowValue.preprocessor_module.id] : []),
-			...(flowValue.failure_module ? [flowValue.failure_module.id] : [])
-		])
-	).join(', ')
-}
-
-async function loadDeployedScriptForFlowStep(
-	moduleValue: { path: string; hash?: string },
-	workspace: string
-): Promise<{ content: string; language: ScriptLang; schema?: Record<string, any> }> {
-	const script = moduleValue.hash
-		? await ScriptService.getScriptByHash({ workspace, hash: moduleValue.hash })
-		: await ScriptService.getScriptByPath({ workspace, path: moduleValue.path })
-	return {
-		content: script.content,
-		language: script.language,
-		schema: script.schema as Record<string, any> | undefined
-	}
-}
-
 /** What a test run of an AI decision step supplies: the state. The provider and questions
  * are the step's own. */
 export function decisionStepRunSchema(): Record<string, any> {
@@ -2894,208 +2225,6 @@ export function decisionStepRunSchema(): Record<string, any> {
 		required: ['state'],
 		order: ['state']
 	}
-}
-
-export async function resolveFlowStepRun({
-	flowValue,
-	stepId,
-	workspace,
-	toolCallbacks,
-	toolId,
-	loadScript = loadDeployedScriptForFlowStep,
-	loadSubflow,
-	flowPath,
-	withAgentDrafts
-}: FlowStepRunConfig): Promise<ResolvedFlowStepRun> {
-	const targetModule = findModuleInFlow(flowValue, stepId) ?? undefined
-
-	if (!targetModule) {
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Step "${stepId}" not found in flow`,
-			error: `Step with id "${stepId}" does not exist in the current flow`
-		})
-		throw new Error(
-			`Step with id "${stepId}" not found in flow. Available steps: ${getAvailableFlowStepIds(flowValue)}`
-		)
-	}
-
-	const moduleValue = targetModule.value
-	const withEntrypoint = (args: Record<string, any>) => flowStepArgsForModule(targetModule.id, args)
-
-	if (moduleValue.type === 'rawscript') {
-		return {
-			module: targetModule,
-			runnableKind: 'script',
-			code: moduleValue.content ?? '',
-			lang: moduleValue.language,
-			startMessage: `Starting test run of step "${stepId}"...`,
-			startJob: (args) =>
-				JobService.runScriptPreview({
-					workspace,
-					requestBody: {
-						content: moduleValue.content ?? '',
-						language: moduleValue.language,
-						args: withEntrypoint(args)
-					}
-				})
-		}
-	}
-
-	if (moduleValue.type === 'script') {
-		const script = await loadScript(moduleValue, workspace)
-		return {
-			module: targetModule,
-			runnableKind: 'script',
-			code: script.content,
-			lang: script.language,
-			schema: script.schema,
-			startMessage: `Starting test run of script step "${stepId}"...`,
-			startJob: (args) =>
-				JobService.runScriptPreview({
-					workspace,
-					requestBody: {
-						path: moduleValue.path,
-						content: script.content,
-						language: script.language,
-						args: withEntrypoint(args)
-					}
-				})
-		}
-	}
-
-	if (moduleValue.type === 'flow') {
-		const subflow = await loadSubflow?.(moduleValue.path, workspace)
-		const previewValue = subflow?.previewValue
-		return {
-			module: targetModule,
-			runnableKind: 'flow',
-			schema: subflow?.schema,
-			startMessage: previewValue
-				? `Starting test run of draft flow step "${stepId}"...`
-				: `Starting test run of flow step "${stepId}"...`,
-			startJob: (args) =>
-				previewValue
-					? JobService.runFlowPreview({
-							workspace,
-							requestBody: { path: moduleValue.path, value: previewValue, args }
-						})
-					: JobService.runFlowByPath({
-							workspace,
-							path: moduleValue.path,
-							requestBody: args,
-							// As the flow editor's own step test does: these are the subflow's main input
-							// schema's arguments, and a preprocessor would take them for a trigger event
-							// and hand the flow its own output instead. A parent flow runs a subflow step
-							// the same way (apply_preprocessor: false).
-							skipPreprocessor: true
-						})
-		}
-	}
-
-	if (moduleValue.type === 'aiagent') {
-		return {
-			module: targetModule,
-			// The job started is a flow preview: an agent step has none of its own, and the tool
-			// calls it makes are that flow's steps.
-			runnableKind: 'flow',
-			startMessage: `Starting test run of agent step "${stepId}"...`,
-			startJob: async (args, formKeys) => {
-				// The step alone, stripped of the settings around it: a mock would answer for it
-				// and a suspend would hold the run for an approval nobody is watching for.
-				const value: FlowValue = {
-					modules: [
-						{
-							id: targetModule.id,
-							value: {
-								...moduleValue,
-								input_transforms: agentTestInputTransforms(
-									moduleValue.input_transforms,
-									args,
-									formKeys
-								)
-							}
-						}
-					]
-				}
-				return JobService.runFlowPreview({
-					workspace,
-					requestBody: {
-						// After the inputs are wired, as the flow editor's step test does: a linked agent's
-						// draft brings its own brain and tools, and the step's run inputs stay on top.
-						value: withAgentDrafts ? await withAgentDrafts(value) : value,
-						args,
-						path: flowPath
-					}
-				})
-			}
-		}
-	}
-
-	if (moduleValue.type === 'aidecision') {
-		return {
-			module: targetModule,
-			// Run alone as a one-step flow preview, as the editor's step test does: the inputs given here
-			// override the step's own, so a state that reads an earlier step can be passed directly.
-			runnableKind: 'flow',
-			schema: decisionStepRunSchema(),
-			startMessage: `Starting test run of AI decision step "${stepId}"...`,
-			startJob: async (args) =>
-				JobService.runFlowPreview({
-					workspace,
-					requestBody: {
-						value: {
-							modules: [
-								{
-									id: targetModule.id,
-									value: {
-										...moduleValue,
-										input_transforms: {
-											...moduleValue.input_transforms,
-											...Object.fromEntries(
-												Object.keys(args).map((key) => [
-													key,
-													{ type: 'javascript' as const, expr: `flow_input.${key}` }
-												])
-											)
-										}
-									}
-								}
-							]
-						},
-						args,
-						path: flowPath
-					}
-				})
-		}
-	}
-
-	toolCallbacks.setToolStatus(toolId, {
-		content: `Step type "${moduleValue.type}" not supported for testing`,
-		error: `Cannot test step of type "${moduleValue.type}"`
-	})
-	throw new Error(
-		`Cannot test step of type "${moduleValue.type}". Supported types: rawscript, script, flow, aiagent, aidecision`
-	)
-}
-
-export async function executeFlowStepTestRun({
-	args,
-	background,
-	detachAfterMs,
-	...config
-}: FlowStepTestRunConfig): Promise<string> {
-	const resolved = await resolveFlowStepRun(config)
-	return executeTestRun({
-		jobStarter: () => resolved.startJob(normalizeFlowStepArgs(args)),
-		workspace: config.workspace,
-		toolCallbacks: config.toolCallbacks,
-		toolId: config.toolId,
-		startMessage: resolved.startMessage,
-		contextName: resolved.runnableKind,
-		label: `step ${config.stepId}`,
-		background,
-		detachAfterMs
-	})
 }
 
 function formatLogs(logs: string | undefined): undefined | string {
@@ -3124,307 +2253,3 @@ function formatResultSummary(result: unknown, logs: string | undefined, success:
 	resultSummary += formatLogs(logs) ?? 'No logs available'
 	return resultSummary
 }
-
-// ============= Script/Flow Lint Types =============
-
-/** Result of linting a script */
-export interface ScriptLintResult {
-	errorCount: number
-	warningCount: number
-	errors: meditor.IMarker[]
-	warnings: meditor.IMarker[]
-}
-
-/** Format script lint result for display */
-export function formatScriptLintResult(lintResult: ScriptLintResult): string {
-	let response = ''
-	const hasIssues = lintResult.errorCount > 0 || lintResult.warningCount > 0
-
-	if (hasIssues) {
-		if (lintResult.errorCount > 0) {
-			response += `❌ **${lintResult.errorCount} error(s)** found that must be fixed:\n`
-			for (const error of lintResult.errors) {
-				response += `- Line ${error.startLineNumber}: ${error.message}\n`
-			}
-		}
-
-		if (lintResult.warningCount > 0) {
-			response += `\n⚠️ **${lintResult.warningCount} warning(s)** found:\n`
-			for (const warning of lintResult.warnings) {
-				response += `- Line ${warning.startLineNumber}: ${warning.message}\n`
-			}
-		}
-	} else {
-		response = '✅ No lint issues found.'
-	}
-
-	return response
-}
-
-export class WorkspaceRunnablesSearch {
-	private uf: uFuzzy
-	private scriptsWorkspace: string | undefined = undefined
-	private flowsWorkspace: string | undefined = undefined
-	private scripts: ListableScript[] | undefined = undefined
-	private flows: Flow[] | undefined = undefined
-	private scriptCache: Map<string, Awaited<ReturnType<typeof ScriptService.getScriptByPath>>> =
-		new Map()
-	private flowCache: Map<string, Awaited<ReturnType<typeof FlowService.getFlowByPath>>> = new Map()
-
-	constructor() {
-		this.uf = new uFuzzy()
-	}
-
-	private async initScripts(workspace: string) {
-		if (this.scripts === undefined || this.scriptsWorkspace !== workspace) {
-			this.scripts = await ScriptService.listScripts({ workspace })
-			this.scriptsWorkspace = workspace
-		}
-	}
-
-	private async initFlows(workspace: string) {
-		if (this.flows === undefined || this.flowsWorkspace !== workspace) {
-			this.flows = await FlowService.listFlows({ workspace })
-			this.flowsWorkspace = workspace
-		}
-	}
-
-	async searchScripts(query: string, workspace: string) {
-		await this.initScripts(workspace)
-		const scripts = this.scripts
-		if (!scripts) return []
-
-		const trimmed = query.trim()
-		if (!trimmed) {
-			return scripts.map((s) => ({
-				type: 'script' as const,
-				path: s.path,
-				summary: s.summary
-			}))
-		}
-
-		const haystack = scripts.map((s) =>
-			emptyString(s.summary) ? s.path : s.summary + ' (' + s.path + ')'
-		)
-		const [idxs, , order] = this.uf.search(haystack, trimmed)
-		if (!idxs || !order) return []
-		return order.map((orderIdx) => {
-			const haystackIdx = idxs[orderIdx]
-			return {
-				type: 'script' as const,
-				path: scripts[haystackIdx].path,
-				summary: scripts[haystackIdx].summary
-			}
-		})
-	}
-
-	async searchFlows(query: string, workspace: string) {
-		await this.initFlows(workspace)
-		const flows = this.flows
-		if (!flows) return []
-
-		const trimmed = query.trim()
-		if (!trimmed) {
-			return flows.map((f) => ({
-				type: 'flow' as const,
-				path: f.path,
-				summary: f.summary
-			}))
-		}
-
-		const haystack = flows.map((f) =>
-			emptyString(f.summary) ? f.path : f.summary + ' (' + f.path + ')'
-		)
-		const [idxs, , order] = this.uf.search(haystack, trimmed)
-		if (!idxs || !order) return []
-		return order.map((orderIdx) => {
-			const haystackIdx = idxs[orderIdx]
-			return {
-				type: 'flow' as const,
-				path: flows[haystackIdx].path,
-				summary: flows[haystackIdx].summary
-			}
-		})
-	}
-
-	async search(query: string, workspace: string, type: 'all' | 'scripts' | 'flows' = 'all') {
-		const results: { type: 'script' | 'flow'; path: string; summary: string }[] = []
-
-		if (type === 'all' || type === 'scripts') {
-			results.push(...(await this.searchScripts(query, workspace)))
-		}
-		if (type === 'all' || type === 'flows') {
-			results.push(...(await this.searchFlows(query, workspace)))
-		}
-
-		return results
-	}
-
-	async getScript(path: string, workspace: string) {
-		const key = `${workspace}:${path}`
-		let cached = this.scriptCache.get(key)
-		if (!cached) {
-			cached = await ScriptService.getScriptByPath({ workspace, path })
-			this.scriptCache.set(key, cached)
-		}
-		return cached
-	}
-
-	async getFlow(path: string, workspace: string) {
-		const key = `${workspace}:${path}`
-		let cached = this.flowCache.get(key)
-		if (!cached) {
-			cached = await FlowService.getFlowByPath({ workspace, path })
-			this.flowCache.set(key, cached)
-		}
-		return cached
-	}
-}
-
-const searchWorkspaceSchema = z.object({
-	query: z
-		.string()
-		.describe('Comma separated list of keywords to search for (e.g. "stripe, send email, ETL")'),
-	type: z
-		.enum(['all', 'scripts', 'flows'])
-		.describe(
-			'Filter by type: "all" for both scripts and flows, "scripts" for scripts only, "flows" for flows only.'
-		)
-})
-
-const searchWorkspaceToolDef = createToolDef(
-	searchWorkspaceSchema,
-	'search_workspace',
-	'Search for scripts and flows in the workspace. Use this when a user asks about existing building blocks, wants to find a script/flow, or asks "what do I have for X". ALWAYS search really broadly.'
-)
-
-export const workspaceRunnablesSearch = new WorkspaceRunnablesSearch()
-
-export const createSearchWorkspaceTool = () => ({
-	def: searchWorkspaceToolDef,
-	planModeSafe: true,
-	lookup: true,
-	fn: async ({
-		args,
-		workspace,
-		toolId,
-		toolCallbacks
-	}: {
-		args: any
-		workspace: string
-		toolId: string
-		toolCallbacks: ToolCallbacks
-	}) => {
-		const parsedArgs = searchWorkspaceSchema.parse(args)
-		const type = parsedArgs.type
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Searching workspace...`
-		})
-
-		const results: { type: 'script' | 'flow'; path: string; summary: string }[] = []
-		const keywords = parsedArgs.query.split(',').map((keyword) => keyword.trim())
-		const seenPaths = new Set<string>()
-		for (const keyword of keywords) {
-			const keywordResults = await workspaceRunnablesSearch.search(keyword, workspace, type)
-			for (const result of keywordResults) {
-				if (!seenPaths.has(result.path)) {
-					results.push(result)
-					seenPaths.add(result.path)
-				}
-			}
-		}
-
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Found ${results.length} result(s)`
-		})
-		return JSON.stringify(results, null, 2)
-	}
-})
-
-const getRunnableDetailsSchema = z.object({
-	path: z.string().describe('The path of the script or flow (e.g. "f/marketing/send_email")'),
-	type: z.enum(['script', 'flow']).describe('Whether this is a script or a flow')
-})
-
-const getRunnableDetailsToolDef = createToolDef(
-	getRunnableDetailsSchema,
-	'get_runnable_details',
-	'Get details (summary, description, inputs schema, content) of a specific script or flow by path'
-)
-
-export const createGetRunnableDetailsTool = () => ({
-	def: getRunnableDetailsToolDef,
-	planModeSafe: true,
-	lookup: true,
-	fn: async ({
-		args,
-		workspace,
-		toolId,
-		toolCallbacks
-	}: {
-		args: any
-		workspace: string
-		toolId: string
-		toolCallbacks: ToolCallbacks
-	}) => {
-		const parsedArgs = getRunnableDetailsSchema.parse(args)
-		const { path, type } = parsedArgs
-		toolCallbacks.setToolStatus(toolId, {
-			content: `Getting ${type} details for "${path}"...`
-		})
-
-		try {
-			if (type === 'script') {
-				const script = await workspaceRunnablesSearch.getScript(path, workspace)
-				toolCallbacks.setToolStatus(toolId, {
-					content: `Retrieved script details for "${path}"`
-				})
-				const content = script.content ?? ''
-				const truncatedContent =
-					content.length > MAX_RUNNABLE_CONTENT_LENGTH
-						? content.slice(0, MAX_RUNNABLE_CONTENT_LENGTH) + '\n... (truncated)'
-						: content
-				return JSON.stringify(
-					{
-						path: script.path,
-						summary: script.summary,
-						description: script.description,
-						language: script.language,
-						schema: script.schema,
-						content: truncatedContent
-					},
-					null,
-					2
-				)
-			} else {
-				const flow = await workspaceRunnablesSearch.getFlow(path, workspace)
-				toolCallbacks.setToolStatus(toolId, {
-					content: `Retrieved flow details for "${path}"`
-				})
-				const flowValue = JSON.stringify(flow.value, null, 2)
-				const truncatedValue =
-					flowValue.length > MAX_RUNNABLE_CONTENT_LENGTH
-						? flowValue.slice(0, MAX_RUNNABLE_CONTENT_LENGTH) + '\n... (truncated)'
-						: flowValue
-				return JSON.stringify(
-					{
-						path: flow.path,
-						summary: flow.summary,
-						description: flow.description,
-						schema: flow.schema,
-						value: truncatedValue
-					},
-					null,
-					2
-				)
-			}
-		} catch (error) {
-			const errorMessage = error instanceof Error ? error.message : String(error)
-			toolCallbacks.setToolStatus(toolId, {
-				content: `Error getting ${type} details`,
-				error: errorMessage
-			})
-			return `Error getting ${type} details for "${path}": ${errorMessage}`
-		}
-	}
-})

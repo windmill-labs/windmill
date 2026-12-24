@@ -66,7 +66,7 @@ export function describeEdge(
 			}
 			const phrase =
 				t.kind === 'schedule' && t.schedule
-					? `runs on schedule: ${describeSchedule(t.schedule, t.timezone) ?? t.schedule}`
+					? `runs on schedule: ${describeSchedule(t.schedule, t.cron_version, t.timezone) ?? t.schedule}`
 					: `runs on ${TRIGGER_EVENT[t.kind] ?? `${t.kind} trigger`}`
 			return { subject: tgt, phrase, note: t.draft ? 'Draft trigger, created on save.' : draft }
 		}

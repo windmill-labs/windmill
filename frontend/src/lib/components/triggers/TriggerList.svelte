@@ -79,7 +79,7 @@
 	import NatsIcon from '$lib/components/icons/NatsIcon.svelte'
 	import TriggerModeToggle from './TriggerModeToggle.svelte'
 	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
-	import { getHttpRoute } from './http/utils'
+	import { getHttpRoute, httpRouteOrigin } from './http/utils'
 	import { getEmailAddress, getEmailDomain } from './email/utils'
 	import { TRIGGER_LIST_CONFIG, type TriggerRow } from './triggerListConfig'
 	import type { TriggerKind } from '$lib/components/sessions/previewPaths'
@@ -495,7 +495,8 @@
 						'r',
 						row.route_path,
 						(row.workspaced_route ?? false) || globalHttpWorkspacedRoute,
-						row.workspace_id!
+						row.workspace_id!,
+						httpRouteOrigin(row.authentication_method)
 					)
 				}
 			case 'gcp':
@@ -507,7 +508,7 @@
 							value: getHttpRoute(`${triggerKind}/w`, row.path, true, row.workspace_id!)
 						}
 			case 'email':
-				return { label: 'Copy email address', value: emailAddress(row) }
+				return emailDomain ? { label: 'Copy email address', value: emailAddress(row) } : undefined
 			default:
 				return undefined
 		}
@@ -518,7 +519,7 @@
 			row.local_part,
 			row.workspaced_local_part ?? false,
 			row.workspace_id!,
-			emailDomain ?? ''
+			emailDomain
 		)
 	}
 
@@ -1060,9 +1061,7 @@
 								icon: Plus,
 								onClick: () => editor?.openNew(false),
 								disabled: !!$triggerLock,
-								title: $triggerLock,
-								aiId: config.empty.aiId,
-								aiDescription: config.empty.aiDescription
+								title: $triggerLock
 							}
 						: undefined}
 				/>

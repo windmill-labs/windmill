@@ -258,14 +258,90 @@ mod schedule_push {
     }
 
     #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_preset_handler_takes_args_its_author_can_read(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms)
+             VALUES ('test-workspace', 'u/test-user-2/v', 'x', false, '', '{}'),
+                    ('test-workspace', 'f/other/x', 'x', false, '', '{\"g/error_handler\": false}')",
+        )
+        .execute(&db)
+        .await?;
+        let preset = windmill_common::runnable_ref::RunnableRef::from_prefixed(
+            "script/hub/30057/workspace-or-schedule-error-handler-slack",
+        )?;
+        let set = serde_json::json!({
+            "error": "replaced",
+            "path": "replaced",
+            "channel": "alerts",
+            "slack": "$res:f/slack_bot/bot_token",
+            "own": "$var:u/test-user-2/v",
+            "other": "$var:f/other/x",
+        });
+        let passed = |author_run_as| {
+            let db = db.clone();
+            let set = set.clone();
+            let preset = preset.clone();
+            async move {
+                let mut extra = std::collections::HashMap::from([(
+                    "path".to_string(),
+                    serde_json::value::to_raw_value("u/test-user-2/s").unwrap(),
+                )]);
+                let log = windmill_queue::add_handler_extra_args(
+                    &db,
+                    "test-workspace",
+                    &preset,
+                    &mut extra,
+                    &["error"],
+                    Some(sqlx::types::Json(serde_json::value::to_raw_value(&set)?)),
+                    author_run_as,
+                )
+                .await?;
+                anyhow::Ok((serde_json::to_value(&extra)?, log.unwrap_or_default()))
+            }
+        };
+
+        let (args, log) = passed(Some(("u/test-user-2", "g/error_handler"))).await?;
+        assert_eq!(args.get("error"), None, "{args}");
+        assert_eq!(args["path"], "u/test-user-2/s");
+        assert_eq!(args["channel"], "alerts");
+        assert_eq!(args["slack"], "$res:f/slack_bot/bot_token");
+        assert_eq!(args["own"], "$var:u/test-user-2/v");
+        assert!(
+            !args["other"].as_str().unwrap().starts_with("$var:"),
+            "{args}"
+        );
+        assert!(
+            log.contains("`error`, `path`") && log.contains("`other`"),
+            "{log}"
+        );
+
+        // A handler running as the schedule's own identity resolves what that identity reads.
+        let (args, _) = passed(Some(("u/test-user-2", "u/test-user-2"))).await?;
+        assert_eq!(args["other"], "$var:f/other/x");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
     async fn test_push_reserved_args_only_for_own_identity(
         db: Pool<Postgres>,
     ) -> anyhow::Result<()> {
         // (runnable, args the schedule set, args the job gets, what the job's log says)
         let entrypoint = r#"{"_ENTRYPOINT_OVERRIDE":"other","plain":"v"}"#;
         let cases = [
-            ("f/system/obo_script", entrypoint, r#"{"plain":"v"}"#, Some("`_ENTRYPOINT_OVERRIDE` not passed")),
-            ("f/system/obo_script", r#"{"plain":"v"}"#, r#"{"plain":"v"}"#, None),
+            (
+                "f/system/obo_script",
+                entrypoint,
+                r#"{"plain":"v"}"#,
+                Some("`_ENTRYPOINT_OVERRIDE` not passed"),
+            ),
+            (
+                "f/system/obo_script",
+                r#"{"plain":"v"}"#,
+                r#"{"plain":"v"}"#,
+                None,
+            ),
             ("f/system/test_script", entrypoint, entrypoint, None),
         ];
         for (i, (script_path, set, expected, log)) in cases.into_iter().enumerate() {
@@ -331,6 +407,10 @@ mod schedule_push {
     // checkout hangs until the acquire timeout.
     #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
     async fn test_push_holds_one_connection(db: Pool<Postgres>) -> anyhow::Result<()> {
+        // The tagged script's tag must pass the custom tag check, so the push takes that path.
+        windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(std::sync::Arc::new(
+            windmill_common::worker::CustomTags::from(vec!["custom-tag".to_string()]),
+        ));
         let one = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_secs(5))
@@ -837,6 +917,51 @@ mod schedule_push {
         .await?;
         assert!(!enabled);
         assert!(error.is_some());
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // try_schedule_next_job: an instance-disabled user's schedule is disabled,
+    // and runs again once both are re-enabled
+    // -----------------------------------------------------------------------
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_instance_disabled_user_disables_schedule(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO schedule (workspace_id, path, edited_by, edited_at, schedule, timezone, enabled, script_path, is_flow, email, extra_perms, ws_error_handler_muted, no_flow_overlap, permissioned_as)
+             VALUES ('test-workspace', 'f/system/test_schedule', 'test-user', now(), '0 0 */5 * * *', 'UTC', true, 'f/system/test_script', false, 'test@windmill.dev', '{}', false, false, 'u/test-user')"
+        )
+        .execute(&db)
+        .await?;
+        let schedule = make_schedule(|_| {});
+        let job = make_completed_job(&schedule);
+
+        for (user_disabled, queued) in [(true, 0), (false, 1)] {
+            sqlx::query("UPDATE password SET disabled = $1 WHERE email = 'test@windmill.dev'")
+                .bind(user_disabled)
+                .execute(&db)
+                .await?;
+            sqlx::query("UPDATE schedule SET enabled = true")
+                .execute(&db)
+                .await?;
+
+            let tx = db.begin().await?;
+            let (tx, err) =
+                try_schedule_next_job(&db, tx, &job, &schedule, &schedule.script_path).await;
+            assert!(err.is_none());
+            tx.commit().await?;
+
+            let (enabled, error): (bool, Option<String>) = sqlx::query_as(
+                "SELECT enabled, error FROM schedule WHERE path = 'f/system/test_schedule'",
+            )
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(enabled, !user_disabled);
+            assert_eq!(error.is_some(), user_disabled);
+            assert_eq!(count_queued_jobs(&db).await, queued);
+        }
         Ok(())
     }
 

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings\n         SET slack_oauth_client_id = $1, slack_oauth_client_secret = $2,\n             slack_signing_secret = CASE WHEN slack_oauth_client_id = $1::varchar\n                 THEN slack_signing_secret END,\n             slack_app_token = CASE WHEN slack_oauth_client_id = $1::varchar\n                 THEN slack_app_token END\n         WHERE workspace_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f91ff8cb3f433f60e9865079214855c44cb7c00fb68eb9a18e3a208cc5ef4ba1"
+}

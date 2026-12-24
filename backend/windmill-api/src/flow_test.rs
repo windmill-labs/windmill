@@ -208,6 +208,8 @@ fn walk_module(
     };
     walk_list(v.get_mut("modules"), ModuleKind::Step, cb);
     walk_list(v.get_mut("default"), ModuleKind::Step, cb);
+    walk_list(v.get_mut("try"), ModuleKind::Step, cb);
+    walk_list(v.get_mut("catch"), ModuleKind::Step, cb);
     if let Some(Value::Array(branches)) = v.get_mut("branches") {
         for b in branches {
             walk_list(b.get_mut("modules"), ModuleKind::Step, cb);
@@ -562,6 +564,8 @@ pub(crate) async fn run_flow_test(
             restarted_from: None,
             temp_script_refs: None,
             on_behalf_of: None,
+            use_drafts: false,
+            agent_overrides: None,
         },
         Some(subflows),
     )
@@ -618,6 +622,19 @@ mod tests {
             json!({ "type": "static", "value": "fake" })
         );
         serde_json::from_value::<FlowValue>(v).unwrap();
+    }
+
+    #[test]
+    fn overrides_reach_both_sides_of_a_trycatch() {
+        let step = |id: &str| json!({ "id": id, "value": { "type": "identity" } });
+        let mut v = json!({ "modules": [ { "id": "t", "value": {
+            "type": "trycatch", "try": [step("a")], "catch": [step("b")] } } ] });
+        let overrides =
+            HashMap::from(["a", "b"].map(|id| (id.to_string(), StepOverride::Mock(json!(id)))));
+        apply_step_overrides(&mut v, &overrides).unwrap();
+        let t = &v["modules"][0]["value"];
+        assert_eq!(t["try"][0]["mock"]["return_value"], "a");
+        assert_eq!(t["catch"][0]["mock"]["return_value"], "b");
     }
 
     #[test]

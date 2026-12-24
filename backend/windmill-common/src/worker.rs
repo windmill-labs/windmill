@@ -1401,8 +1401,14 @@ pub struct TypeScriptAnnotations {
     pub nodejs: bool,
     pub native: bool,
     pub nobundling: bool,
+    /// Bundle and run with `NODE_ENV=development`, whatever the instance default.
+    pub dev: bool,
+    /// Bundle and run with `NODE_ENV=production`, whatever the instance default.
+    pub prod: bool,
     pub sandbox: bool,
     pub no_network: bool,
+    /// Run the bundle compiled ahead of time by bun (`--aot --no-compile-runtime`).
+    pub aot: bool,
 }
 
 #[annotations("--")]

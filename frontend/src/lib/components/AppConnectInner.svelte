@@ -1398,8 +1398,6 @@
 				     the row's own hover is off — two lit rows at once would be ambiguous. -->
 				<ListRow
 					id={rowDomId(index)}
-					aiId={`app-connect-inner-${key}`}
-					aiDescription={`Connect to ${key}${configured ? ', which has an instance OAuth client' : ''}`}
 					{icon}
 					{title}
 					subtitle={resourceTypeDescriptions[key] ? subtitle : undefined}

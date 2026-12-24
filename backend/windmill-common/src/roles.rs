@@ -486,7 +486,7 @@ pub enum McpRoleAccess {
 }
 
 /// A role's MCP setting: a maximum for every connection of its members, workspace admins holding
-/// the role included. Apart from [`RoleCapabilities`], which it must not affect: seats and every
+/// the role included, except to a defined MCP server, which its sharing governs. Apart from [`RoleCapabilities`], which it must not affect: seats and every
 /// authoring gate read those. Set where capabilities are overridden, so on Community too, on a
 /// workspace's override of a default role.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]

@@ -842,6 +842,14 @@ fn compact_module(module: &Value, scripts: &mut HashMap<String, String>) -> Valu
             }
         }
         Some("branchall") => compact_branches(value, scripts),
+        Some("trycatch") => {
+            for key in ["try", "catch"] {
+                if truthy(value.get(key)) {
+                    let modules = compact_modules(value.get(key), scripts);
+                    value.insert(key.into(), modules);
+                }
+            }
+        }
         Some("aiagent") => {
             if let Some(Value::Array(tools)) = value.get_mut("tools") {
                 for tool in tools {
@@ -1392,6 +1400,7 @@ pub(super) fn empty_schema() -> Value {
 }
 
 pub(super) fn infer_script_schema(
+    w_id: &str,
     language: &str,
     content: &str,
     previous: Option<&Value>,
@@ -1401,6 +1410,7 @@ pub(super) fn infer_script_schema(
     let language: ScriptLang = serde_json::from_value(Value::String(language.to_string())).ok()?;
     let kind = (entrypoint == Some("preprocessor")).then_some(ScriptKind::Preprocessor);
     let schema = windmill_api_scripts::scripts::infer_main_schema(
+        w_id,
         &language,
         kind.as_ref(),
         content,
@@ -1903,6 +1913,11 @@ pub(super) async fn show_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
     if let Some(runs_url) = &runs_url {
         text.push_str(&format!("\nWhat it runs: {runs_url}"));
     }
+    for (key, label) in [("secret_url", "Secret URL"), ("custom_url", "Custom URL")] {
+        if let Some(url) = item["publicUrls"][key].as_str() {
+            text.push_str(&format!("\n{label}: {url}"));
+        }
+    }
     text.push_str(&format!("\n{}", super::views::CARD_NOTE));
     ctx.set_view(
         "windmill/item",
@@ -1951,9 +1966,14 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             }
             // The mode reported is the one deploying the draft leaves: a deployed app keeps
             // its own, which the Share dialog sets, and a never-deployed one takes the draft's.
+            let mut urls = None;
             let mode = if item_type == "app" {
                 let deployed = if item_exists(ctx, "app", None, path).await? {
-                    deployed_execution_mode(ctx, path).await?
+                    let app = ctx
+                        .get(&ctx.ws(&format!("apps/get/lite/{}", path_enc(path))))
+                        .await?;
+                    urls = super::apps::app_public_urls(ctx, path, &app).await;
+                    app.pointer("/policy/execution_mode").cloned()
                 } else {
                     None
                 };
@@ -1966,7 +1986,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             } else {
                 None
             };
-            return Ok(pretty(&serialize_for_read(&item, mode)));
+            let mut out = serialize_for_read(&item, mode);
+            if let (Some(out), Some(urls)) = (out.as_object_mut(), urls) {
+                out.insert("publicUrls".into(), urls);
+            }
+            return Ok(pretty(&out));
         }
     }
 
@@ -2046,6 +2070,11 @@ async fn read_workspace_item(ctx: &Ctx<'_>, args: &Value) -> ToolResult {
             );
             put(&mut item, "rawApp", app.get("raw_app").cloned());
             put(&mut item, "executionMode", mode);
+            put(
+                &mut item,
+                "publicUrls",
+                super::apps::app_public_urls(ctx, path, &app).await,
+            );
             put(&mut item, "extraPerms", app.get("extra_perms").cloned());
             item.insert("isDraft".into(), json!(false));
             Value::Object(item)
@@ -2211,7 +2240,8 @@ async fn write_script_draft(ctx: &Ctx<'_>, write: ScriptWrite<'_>) -> ToolResult
         let code = if content.is_empty() { " " } else { content };
         // A language this build cannot parse, or code that does not parse yet, keeps
         // the schema the draft had.
-        let schema = infer_script_schema(language, code, Some(&previous), None).unwrap_or(previous);
+        let schema = infer_script_schema(ctx.w_id, language, code, Some(&previous), None)
+            .unwrap_or(previous);
         draft.insert("schema".into(), schema);
     }
     if write.content.is_some() {

@@ -90,7 +90,7 @@
 			additionalInputsSchema?.['x-windmill-dyn-select-code'],
 			additionalInputsSchema?.['x-windmill-dyn-select-lang'],
 			path,
-			!$roleCaps.code
+			!$roleCaps.code || conversationKind === 'deployed'
 		)
 	)
 
@@ -424,11 +424,8 @@
 		bind:scrollElement
 		onTranscriptScroll={handleTranscriptScroll}
 		pastChats={[]}
-		diffMode={false}
 		selectedContext={[]}
-		availableContext={[]}
 		hideHeader
-		hideModeSelector
 		{wideLayout}
 		{emptyHint}
 		footerSettings={modalSchema || showModelButton || extraSettings || mcpInputs.length > 0
@@ -436,7 +433,7 @@
 			: undefined}
 		placeholder="Send a message to run the {subject}"
 		disabled={deploymentInProgress || !!modelGap || !!wrongKindReason}
-		sendBlockedReason={mcpMissing ? 'Pick your MCP server below to send' : undefined}
+		sendBlockedReason={mcpMissing ? 'Pick your MCP connection below to send' : undefined}
 		disabledMessage={deploymentInProgress
 			? 'Deployment in progress'
 			: (modelGap ?? wrongKindReason ?? '')}

@@ -11,12 +11,10 @@ path = "./src/lib.rs"
 test = false
 doctest = false
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-regex-lite.workspace = true
-
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 regex.workspace = true
 windmill-common.workspace = true
+windmill-parse-helper = { workspace = true, features = ["python"] }
 sqlx.workspace = true
 async-recursion.workspace = true
 toml.workspace = true
@@ -26,9 +24,7 @@ tracing.workspace = true
 
 [dependencies]
 windmill-parser.workspace = true
-ruff_python_parser.workspace = true
-ruff_python_ast.workspace = true
-phf.workspace = true
+windmill-parser-py.workspace = true
 itertools.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

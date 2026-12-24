@@ -6,6 +6,8 @@
 		icon: any
 		title: string
 		description?: string
+		/** Use reduced vertical padding in height-constrained panels. */
+		compact?: boolean
 		action?: {
 			label: string
 			icon?: any
@@ -23,19 +25,17 @@
 			/** Hover text on the button, not the heading above. Pass the reason whenever `disabled`
 			 *  comes from a permission — on an empty surface this button is the only thing to read. */
 			title?: string
-			aiId?: string
-			aiDescription?: string
-			/** The click only opens an editor or a drawer: see `Button`'s `aiNavigation`. */
-			aiNavigation?: boolean
 		}
 		children?: Snippet
 	}
 
-	let { icon: Icon, title, description, action, children }: Props = $props()
+	let { icon: Icon, title, description, compact = false, action, children }: Props = $props()
 </script>
 
 <div
-	class="flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-border-light px-6 py-16 text-center"
+	class="flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-border-light px-6 text-center {compact
+		? 'py-2'
+		: 'py-16'}"
 >
 	<div class="text-secondary">
 		<Icon size={32} />
@@ -57,9 +57,6 @@
 			title={action.title}
 			startIcon={action.icon ? { icon: action.icon } : undefined}
 			onClick={action.onClick}
-			aiId={action.aiId}
-			aiDescription={action.aiDescription}
-			aiNavigation={action.aiNavigation}
 		>
 			{action.label}
 		</Button>

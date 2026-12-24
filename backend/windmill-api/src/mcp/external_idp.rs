@@ -151,6 +151,21 @@ async fn decoding_key(
     Ok((DecodingKey::from_jwk(&jwk)?, alg))
 }
 
+fn validation(idp: &McpExternalIdp, alg: jsonwebtoken::Algorithm) -> Validation {
+    let mut validation = Validation::new(alg);
+    validation.set_issuer(&[&idp.issuer]);
+    validation.validate_nbf = true;
+    match &idp.audience {
+        Some(aud) => {
+            validation.set_audience(&[aud]);
+            // `set_audience` alone lets through a token that has no `aud` at all.
+            validation.set_required_spec_claims(&["exp", "aud"]);
+        }
+        None => validation.validate_aud = false,
+    }
+    validation
+}
+
 async fn verify(idp: &McpExternalIdp, token: &str) -> anyhow::Result<(Value, u64)> {
     let header = jsonwebtoken::decode_header(token)?;
     let kid = header
@@ -158,14 +173,7 @@ async fn verify(idp: &McpExternalIdp, token: &str) -> anyhow::Result<(Value, u64
         .clone()
         .ok_or_else(|| anyhow::anyhow!("token has no kid"))?;
     let (key, alg) = decoding_key(&idp.issuer, &kid, header.alg).await?;
-    let mut validation = Validation::new(alg);
-    validation.set_issuer(&[&idp.issuer]);
-    validation.validate_nbf = true;
-    match &idp.audience {
-        Some(aud) => validation.set_audience(&[aud]),
-        None => validation.validate_aud = false,
-    }
-    let claims = jsonwebtoken::decode::<Value>(token, &key, &validation)?.claims;
+    let claims = jsonwebtoken::decode::<Value>(token, &key, &validation(idp, alg))?.claims;
     // Without an audience to check, an ID token of the same client would pass for an access
     // token: the token must then name itself one (RFC 9068 `at+jwt`, or Keycloak's `Bearer`).
     if claims.get("typ").and_then(Value::as_str) == Some("ID") {
@@ -538,4 +546,42 @@ pub async fn external_idp_auth(
         extensions.insert(NoEndpointTools);
     }
     next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsonwebtoken::{Algorithm::HS256, EncodingKey, Header};
+    use serde_json::json;
+
+    #[test]
+    fn aud_is_required_only_with_an_audience_configured() {
+        let accepts = |audience: Value, aud: Option<&str>| {
+            let idp = windmill_common::global_settings::parse_mcp_external_idp(Some(&json!({
+                "issuer": "https://idp.example.com", "audience": audience
+            })))
+            .unwrap()
+            .unwrap();
+            let mut claims = json!({ "iss": idp.issuer, "exp": 4102444800u64 });
+            if let Some(aud) = aud {
+                claims["aud"] = json!(aud);
+            }
+            let token =
+                jsonwebtoken::encode(&Header::default(), &claims, &EncodingKey::from_secret(b"k"))
+                    .unwrap();
+            jsonwebtoken::decode::<Value>(
+                &token,
+                &DecodingKey::from_secret(b"k"),
+                &validation(&idp, HS256),
+            )
+            .is_ok()
+        };
+        assert!(accepts(json!("windmill"), Some("windmill")));
+        assert!(!accepts(json!("windmill"), Some("other")));
+        assert!(!accepts(json!("windmill"), None));
+        for unset in [Value::Null, json!(""), json!(" ")] {
+            assert!(accepts(unset.clone(), Some("other")));
+            assert!(accepts(unset, None));
+        }
+    }
 }

@@ -872,6 +872,7 @@
 
 		if (result.success) {
 			deploymentStatus[statusKey] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
 			if (kind === 'folder' && !removes) {
 				warnOnAddedFolderOwners(path, workspaceFrom, workspaceToDeployTo)
 			}

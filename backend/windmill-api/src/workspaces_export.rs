@@ -825,6 +825,14 @@ pub(crate) async fn tarball_workspace(
     let export_plain_secrets = plain_secrets.unwrap_or(false)
         && !skip_secrets.unwrap_or(false)
         && !skip_variables.unwrap_or(false);
+    if export_plain_secrets
+        && !windmill_store::variables::caller_may_load_secrets(&db, &w_id, &authed).await?
+    {
+        return Err(Error::PermissionDenied(
+            "Your role cannot load secret values in this workspace: export without plain_secrets"
+                .to_string(),
+        ));
+    }
 
     // Record what the export is about to disclose, once nothing left can reject the
     // request: an entry written before the gates above would claim a disclosure that

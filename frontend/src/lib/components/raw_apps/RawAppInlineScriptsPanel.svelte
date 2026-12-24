@@ -6,57 +6,52 @@
 	const operatingWorkspace = useOperatingWorkspace()
 	let opWs = $derived($operatingWorkspace)
 
+	export type RunnableTestState = { args: Record<string, any>; selectedTab: string }
+
 	interface Props {
 		runnables: Record<string, Runnable>
 		selectedRunnable: string | undefined
+		testState: RunnableTestState
+		onEdit: (id: string) => void
+		onDelete: (id: string) => void
 		appPath: string
 		previewOnBehalfOf?: string
-		/** Called when code is selected in the editor */
-		onSelectionChange?: (
-			selection: {
-				content: string
-				startLine: number
-				endLine: number
-				startColumn: number
-				endColumn: number
-			} | null
-		) => void
 	}
 
 	let {
 		runnables = $bindable(),
-		selectedRunnable = $bindable(),
+		selectedRunnable,
+		testState = $bindable(),
+		onEdit,
+		onDelete,
 		appPath,
-		previewOnBehalfOf,
-		onSelectionChange
+		previewOnBehalfOf
 	}: Props = $props()
 </script>
 
 {#if !selectedRunnable}
 	<div class="text-sm text-secondary text-center py-8 px-2">
-		Select a runnable on the left panel
+		Select a backend function in the left panel
 	</div>
 {:else if runnables?.[selectedRunnable]}
 	{#key selectedRunnable}
+		{@const id = selectedRunnable}
 		<RawAppInlineScripRunnable
 			{appPath}
+			{id}
 			{runnables}
 			{previewOnBehalfOf}
+			bind:args={testState.args}
+			bind:selectedTab={testState.selectedTab}
+			bind:runnable={runnables[id]}
+			onEdit={() => onEdit(id)}
+			on:delete={() => onDelete(id)}
 			on:createScriptFromInlineScript={(e) => {
-				createScriptFromInlineScript(selectedRunnable ?? '', e.detail, opWs ?? '', appPath)
+				createScriptFromInlineScript(id, e.detail, opWs ?? '', appPath)
 			}}
-			on:delete={() => {
-				if (selectedRunnable) {
-					delete runnables[selectedRunnable]
-				}
-				selectedRunnable = undefined
-			}}
-			id={selectedRunnable}
-			bind:runnable={runnables[selectedRunnable]}
-			{onSelectionChange}
 		/>{/key}
 {:else}
 	<div class="text-sm text-primary text-center py-8 px-2">
-		No runnable at id {selectedRunnable}
+		No backend function named {selectedRunnable}
 	</div>
 {/if}

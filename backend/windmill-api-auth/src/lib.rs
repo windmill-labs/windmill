@@ -114,7 +114,8 @@ pub struct ApiAuthed {
     /// must not regain them.
     pub admin_withheld: bool,
     /// The token row this identity came from does not carry its owner's superadmin rights
-    /// (`token.super_admin`, sessions excepted). Superadmin gates key off the account's email,
+    /// (`token.super_admin`, sessions excepted), or it was rebuilt from a stored run identity
+    /// ([`fetch_api_authed_from_permissioned_as`]). Superadmin gates key off the account's email,
     /// so they must read this: [`require_super_admin`], [`is_super_admin_authed`].
     pub super_admin_withheld: bool,
 }
@@ -423,20 +424,16 @@ pub async fn is_own_admin_of_other_workspace(
         || is_super_admin_authed(db, authed).await?)
 }
 
-/// Instance-global admin predicate, job-token-aware. `ApiAuthed::is_admin` is a
-/// *workspace*-admin claim (also true for superadmins), and a `WM_TOKEN` is capped
-/// at workspace admin (GHSA-hfh4-cx4h-3fcr). Routes with no workspace binding that
-/// treat `is_admin` as instance authorization (worker-group config, arbitrary
-/// workspace unarchive, global concurrency pruning) must use this instead of the
-/// raw `authed.is_admin`, so a job token can't wield a workspace-admin claim as an
-/// instance action. Interactive admins are unaffected.
-pub fn is_instance_admin(authed: &ApiAuthed) -> bool {
-    authed.is_admin && authed.job_id.is_none()
+/// Whether the caller may act at instance level: a superadmin account, under a credential that
+/// carries its superadmin rights. Decided from the account, as every other global gate is, and
+/// never from `ApiAuthed::is_admin`, which is a workspace claim: a token bound to workspaces may
+/// carry it, and a job token is capped at workspace admin.
+pub async fn is_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<bool> {
+    is_super_admin_authed(db, authed).await
 }
 
-/// Hard-gate variant of [`is_instance_admin`] for instance-global routes: rejects
-/// a job token (`WM_TOKEN`) explicitly, then requires admin.
-pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
+/// Hard-gate variant of [`is_instance_admin`] for instance-global routes.
+pub async fn require_instance_admin(db: &DB, authed: &ApiAuthed) -> error::Result<()> {
     if authed.job_id.is_some() {
         return Err(Error::NotAuthorized(
             "This endpoint cannot be called with a job token ($WM_TOKEN): it is an \
@@ -446,8 +443,10 @@ pub fn require_instance_admin(authed: &ApiAuthed) -> error::Result<()> {
                 .to_owned(),
         ));
     }
-    if !authed.is_admin {
-        return Err(Error::RequireAdmin(authed.username.clone()));
+    if !is_super_admin_authed(db, authed).await? {
+        return Err(Error::PermissionDenied(
+            "This endpoint is an instance-level action and requires superadmin rights".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -531,13 +530,23 @@ pub async fn caller_credential_expiry(
         .map_err(|e| Error::NotAuthorized(format!("invalid token: {e}")))?;
         return Ok(chrono::DateTime::from_timestamp(claims.exp as i64, 0));
     }
-    Ok(sqlx::query_scalar!(
+    let row = sqlx::query_scalar!(
         "SELECT expiration FROM token WHERE token_hash = $1",
         windmill_common::auth::hash_token(token)
     )
     .fetch_optional(db)
-    .await?
-    .flatten())
+    .await?;
+    match row {
+        Some(expiration) => Ok(expiration),
+        // The only credentials without a row that never expire.
+        None if is_no_auth() || is_superadmin_secret(SUPERADMIN_SECRET.as_deref(), token) => {
+            Ok(None)
+        }
+        // The auth cache serves a token for a while after its row was deleted or swept at expiry.
+        None => Err(Error::NotAuthorized(
+            "this token has expired or was deleted".to_string(),
+        )),
+    }
 }
 
 /// `requested`, no later than `ceiling`.
@@ -1515,7 +1524,10 @@ pub async fn fetch_api_authed_from_permissioned_as(
                 capabilities: None,
                 allowed_ips: None,
                 admin_withheld: false,
-                super_admin_withheld: false,
+                // A stored identity (a trigger's, an app's, a capture's) is named by whoever
+                // edited the definition, not by the person it names acting: it must not pass a
+                // superadmin gate or lift the tag restrictions as their own session would.
+                super_admin_withheld: true,
             };
 
             API_AUTHED_CACHE.insert(
@@ -1990,6 +2002,9 @@ pub fn require_path_read_access_for_preview(
         ))),
     }
 }
+
+#[cfg(test)]
+mod route_classes_tests;
 
 #[cfg(test)]
 mod tests {

@@ -44,7 +44,7 @@ interface ModuleVisitor {
 
 /**
  * Recursively walks all modules in a flow value, visiting leaf modules and
- * AI agent tools. Handles branchone, branchall, forloopflow, whileloopflow,
+ * AI agent tools. Handles branchone, branchall, trycatch, forloopflow, whileloopflow,
  * and aiagent nesting.
  */
 function walkModules(modules: any[], visitor: ModuleVisitor) {
@@ -64,6 +64,9 @@ function walkModules(modules: any[], visitor: ModuleVisitor) {
       if (val.default) {
         walkModules(val.default, visitor);
       }
+    } else if (val.type === "trycatch") {
+      walkModules(val.try ?? [], visitor);
+      walkModules(val.catch ?? [], visitor);
     } else if (val.type === "aiagent") {
       for (const tool of val.tools ?? []) {
         visitor.onTool(tool);

@@ -917,10 +917,10 @@ export class FlowChatViewHost implements ChatViewHost, DraftSender<ComposerAttac
 	isRunFormPending = () => false
 
 	// Copilot-only surfaces
-	mode = undefined
 	isSessionChat = false
 	supportsModelSettings = false
 	supportsMessageEditing = false
+	showsLinkCards = false
 	// The input's shape alone: whether this chat takes attachments at all is a fact about the
 	// flow, not about the workspace. Object storage decides whether it can right now, which is
 	// `attachmentsUnavailableReason` — a state on the control rather than a reason to move the
@@ -957,8 +957,6 @@ export class FlowChatViewHost implements ChatViewHost, DraftSender<ComposerAttac
 	workModesAvailable = false
 	workMode = AIWorkMode.BUILD
 	setWorkMode = () => {}
-	autoAcceptEditsActive = false
-	autoAcceptEditsAvailable = false
 	autoAcceptToolConfirmationsAvailable = false
 	planModeAvailable = false
 	attachedFiles = new AttachedFilesStore()

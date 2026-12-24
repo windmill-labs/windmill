@@ -19,7 +19,6 @@ use windmill_common::utils::WarnAfterExt;
 use windmill_common::workspace_dependencies::{
     WorkspaceDependencies, WorkspaceDependenciesPrefetched,
 };
-use windmill_parser_ts::parse_expr_for_imports;
 
 fn try_normalize(path: &Path) -> Option<PathBuf> {
     let mut ret = PathBuf::new();
@@ -47,7 +46,8 @@ fn parse_ts_relative_imports(
     script_path: &str,
 ) -> windmill_common::error::Result<Vec<String>> {
     let mut relative_imports = vec![];
-    let r = parse_expr_for_imports(raw_code, true)?;
+    let ctx = windmill_parse_helper::ParseCtx { workspace: None, path: Some(script_path) };
+    let r = windmill_parse_helper::ts_imports_blocking(&ctx, raw_code, true)?;
     for import in r {
         let import = import.trim_end_matches(".ts");
         if import.starts_with("/") {
@@ -77,7 +77,8 @@ pub fn extract_relative_imports(
     match language {
         #[cfg(feature = "python")]
         Some(ScriptLang::Python3) => {
-            windmill_parser_py_imports::parse_relative_imports(&raw_code, script_path).ok()
+            let ctx = windmill_parse_helper::ParseCtx { workspace: None, path: Some(script_path) };
+            windmill_parse_helper::py_relative_imports_blocking(&ctx, &raw_code, script_path).ok()
         }
         Some(ScriptLang::Bun) | Some(ScriptLang::Bunnative) | Some(ScriptLang::Deno) => {
             parse_ts_relative_imports(&raw_code, script_path).ok()

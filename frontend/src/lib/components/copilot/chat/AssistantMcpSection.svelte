@@ -466,7 +466,7 @@ switch that decides whether this chat carries its tools.
 					disabled={forkPending}
 					onClick={openConnect}
 				>
-					Connect a server
+					Add MCP connection
 				</Button>
 			{/snippet}
 
@@ -486,10 +486,10 @@ switch that decides whether this chat carries its tools.
 			{:else if servers.length === 0}
 				<EmptyState
 					icon={Plug}
-					title="No MCP server connected"
-					description="Connect an external MCP server and the chat can call its tools with your own credentials."
+					title="No MCP connections yet"
+					description="Add an MCP connection and the chat can call its tools with your own credentials."
 					action={{
-						label: 'Connect a server',
+						label: 'Add MCP connection',
 						icon: Plus,
 						onClick: openConnect,
 						disabled: forkPending

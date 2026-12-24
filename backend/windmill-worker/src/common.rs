@@ -1813,6 +1813,48 @@ fn lengthen_with_job_custom_timeout(
     }
 }
 
+/// Reads a datetime arg of a SQL script, however it is spelled: with a timezone (converted to
+/// UTC), without one (taken as is), or as a date alone (midnight). Form inputs submit a value
+/// the user did not edit unchanged, so an executor cannot count on a single format.
+pub(crate) fn parse_datetime_arg(s: &str) -> Option<chrono::NaiveDateTime> {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+
+    let s = s.trim();
+    let iso = s.replacen(' ', "T", 1);
+    iso.parse::<DateTime<Utc>>()
+        .map(|d| d.naive_utc())
+        .or_else(|_| DateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M%#z").map(|d| d.naive_utc()))
+        .or_else(|_| NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|_| NaiveDateTime::parse_from_str(&iso, "%Y-%m-%dT%H:%M"))
+        .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(|d| d.and_time(NaiveTime::MIN)))
+        .ok()
+}
+
+#[cfg(test)]
+mod parse_datetime_arg_tests {
+    use super::parse_datetime_arg;
+
+    #[test]
+    fn reads_every_spelling_a_form_can_submit() {
+        for (input, expected) in [
+            ("2026-12-22T10:00:07", "2026-12-22 10:00:07"),
+            ("2026-12-22 10:00:07.123456", "2026-12-22 10:00:07.123456"),
+            ("2026-12-22T10:00", "2026-12-22 10:00:00"),
+            ("2026-12-22", "2026-12-22 00:00:00"),
+            ("2026-12-22T10:00:07Z", "2026-12-22 10:00:07"),
+            ("2026-12-22T10:00:07.500Z", "2026-12-22 10:00:07.500"),
+            ("2026-12-22T10:00:07+05:30", "2026-12-22 04:30:07"),
+            ("2026-12-22 10:00:07-0800", "2026-12-22 18:00:07"),
+            ("2026-12-22T10:00Z", "2026-12-22 10:00:00"),
+            ("2026-12-22T10:00+05:30", "2026-12-22 04:30:00"),
+        ] {
+            let parsed = parse_datetime_arg(input).map(|d| d.to_string());
+            assert_eq!(parsed.as_deref(), Some(expected), "{input}");
+        }
+        assert_eq!(parse_datetime_arg("tomorrow"), None);
+    }
+}
+
 #[cfg(test)]
 mod job_timeout_tests {
     use super::{lengthen_with_job_custom_timeout, TimeoutSource};
@@ -3816,5 +3858,13 @@ mod job_file_tests {
             .unwrap();
         assert!(read_result(job_dir, None).await.is_err());
         assert!(read_and_check_file(result.to_str().unwrap()).await.is_err());
+    }
+}
+
+/// The job a parse is for, named in the log line of a parse stopped over a limit.
+pub(crate) fn parse_ctx(job: &MiniPulledJob) -> windmill_parse_helper::ParseCtx<'_> {
+    windmill_parse_helper::ParseCtx {
+        workspace: Some(&job.workspace_id),
+        path: job.runnable_path.as_deref(),
     }
 }

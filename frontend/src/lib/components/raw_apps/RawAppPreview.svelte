@@ -4,6 +4,7 @@
 	import type { Runnable } from './rawAppPolicy'
 	import { getContext, onMount, untrack } from 'svelte'
 	import {
+		RAW_APP_ALLOW,
 		RAW_APP_SANDBOX_FLAGS,
 		applyRawAppStorageOp,
 		rawAppStorageKey,
@@ -11,6 +12,7 @@
 		readRawAppStorage,
 		unsandboxedRawAppHtml
 	} from './utils'
+	import { serveRawAppPageApi } from './rawAppPageApi'
 	import { randomSecret } from '$lib/utils/uuid'
 	import { apiPath } from '$lib/apiPathParams'
 
@@ -160,6 +162,20 @@
 		return apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
 	})
 
+	let stopPageApi: (() => void) | undefined = undefined
+	// Our wrapper says `windmill:ready` before its `load`. A `load` without one is another
+	// document the app navigated the frame to, and the app's access ends with it.
+	let readyBeforeLoad = false
+	function onFrameLoad() {
+		loadedSrc = iframeSrc
+		if (!readyBeforeLoad) stopPageApi?.()
+		readyBeforeLoad = false
+	}
+	$effect(() => {
+		iframeSrc
+		return () => stopPageApi?.()
+	})
+
 	// Revoke blob: URLs (unsandboxed path) when they change or on unmount.
 	$effect(() => {
 		const url = iframeSrc
@@ -213,6 +229,7 @@
 			// caller's `$state` user is a proxy, which postMessage cannot clone.
 			ctx: appCtx($state.snapshot(user)),
 			initialHash,
+			notificationPermission: globalThis.Notification?.permission,
 			storage: { local: bundleStorage ?? {}, session: {} },
 			// The wrapper turns this into `window.process.env` before it injects the
 			// bundle, which is what a bundled `windmill-client` reads at module load.
@@ -298,6 +315,9 @@
 			if (data?.type === 'windmill:ready') {
 				// Hand the bundle its context + shared storage before it evaluates.
 				const nonceEcho = typeof data.nonce === 'string' ? data.nonce : undefined
+				// A new document replaced the one the page API was serving.
+				stopPageApi?.()
+				readyBeforeLoad = true
 				const port = event.ports?.[0]
 				if (!framed) {
 					bundleStorage = readRawAppStorage(SHARED_LS_KEY)
@@ -311,6 +331,13 @@
 				}
 			} else if (data?.type === 'windmill:asset') {
 				respondAsset(data.ext, data.nonce, event.ports?.[0])
+			} else if (data?.type === 'windmill:pageApi') {
+				// Nonce-gated as in `respondCtx`: the browser's prompts name this origin,
+				// so a document navigated into the frame must not be able to raise them.
+				const port = event.ports?.[0]
+				if (!port || data.nonce !== handshakeNonce) return
+				stopPageApi?.()
+				stopPageApi = serveRawAppPageApi(port, path)
 			} else if (data?.type === 'wm_ls_op') {
 				// The bundle mutated localStorage — apply it to the shared store.
 				if (!framed) {
@@ -386,9 +413,9 @@
 		title="raw-app"
 		src={iframeSrc}
 		sandbox={sandboxAttr}
-		allow="clipboard-read; clipboard-write; fullscreen"
+		allow={RAW_APP_ALLOW}
 		referrerpolicy={unsandboxed ? undefined : 'no-referrer'}
-		onload={() => (loadedSrc = iframeSrc)}
+		onload={onFrameLoad}
 		style="display: block; width: 100%; height: 100%; border: none"
 		style:background={loadedSrc === iframeSrc ? 'white' : 'transparent'}
 	></iframe>

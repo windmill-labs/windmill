@@ -216,7 +216,7 @@
 		 *  page itself, so it flips the tab there rather than navigating out of the session. */
 		onDetails?: (e: { path: string }) => void
 		/** Makes `Exit & see details` a link, so it opens in a new tab on middle/ctrl-click. Wins
-		 *  over `onDetails`. */
+		 *  over `onDetails`. Given, a deploy also opens it, unless the user chose to stay. */
 		detailsHref?: (path: string) => string
 		/** Opens the draft `Fork` saved. Without it, the fork opens in a new browser tab; a
 		 *  session opens it as one of its own tabs instead. */
@@ -724,7 +724,8 @@
 			})
 		}
 		rememberOwnDeploy($userStore?.email, opWorkspace!, deployed.path, deployed.version)
-		if (appPath !== npath) {
+		// Moving the editor to the renamed path would race the details page, and win.
+		if (appPath !== npath && !leavesForDetails()) {
 			onSavedNewAppPath?.(npath)
 		}
 		onDeploy?.({
@@ -734,6 +735,19 @@
 			headBy: head?.created_by,
 			headAt: head?.created_at
 		})
+		openDetailsAfterDeploy(npath)
+	}
+
+	// Chosen per deploy, and read once it lands: the run-as dialog and the override
+	// confirmation both finish the deploy after `deploy` has returned.
+	let stayAfterDeploy = false
+
+	function leavesForDetails(): boolean {
+		return !stayAfterDeploy && !!detailsHref && !inSessionPane
+	}
+
+	function openDetailsAfterDeploy(path: string) {
+		if (leavesForDetails()) goto(detailsHref!(path))
 	}
 
 	function openSettings(setting?: string) {
@@ -755,12 +769,13 @@
 	// Chosen in the first-deploy dialog, added once the run-as confirmation has created the app.
 	let firstDeployMembers: Record<string, boolean> = {}
 
-	async function deploy(message?: string) {
+	async function deploy(message?: string, stay = false) {
 		if (app == undefined) return
 		if (pathError != '') {
 			openSettings()
 			return
 		}
+		stayAfterDeploy = stay
 		deploymentMsg = message
 		firstDeployMembers = {}
 		if (isNewApp && firstDeployDialog) {
@@ -836,6 +851,7 @@
 			if (await createApp(path)) {
 				await applyFirstDeployMembers(workspace, 'raw_app', path, members)
 				if (offersSharing) showAppLinks(links)
+				openDetailsAfterDeploy(path)
 			}
 		} else {
 			await handleUpdateApp(newEditedPath)
@@ -1378,6 +1394,14 @@
 		unifiedSize={headerBtnSize}
 		dropdownItems={appPath != '' && !inSessionPane
 			? () => [
+					...(detailsHref
+						? [
+								{
+									label: 'Deploy & stay here',
+									onClick: (message: string) => deploy(message, true)
+								}
+							]
+						: []),
 					// `appPath`, not the live edited path: a rename that has not been deployed yet
 					// would land on a details page for something that does not exist.
 					...(newApp

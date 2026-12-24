@@ -26,6 +26,12 @@ function traverseFlowModules(
 			for (const branch of allBranches) {
 				traverseFlowModules(branch, visit, opts)
 			}
+		} else if (module.value.type == 'trycatch') {
+			const sides = [module.value.try, module.value.catch]
+			visit(module, modules, sides)
+			for (const side of sides) {
+				traverseFlowModules(side, visit, opts)
+			}
 		} else if (module.value.type == 'aiagent' && !opts.skipToolNodes) {
 			// Absent on a linked agent, whose tools live in the resource.
 			const tools = (module.value.tools ?? []) as FlowModule[]

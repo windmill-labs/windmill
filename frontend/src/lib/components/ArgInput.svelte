@@ -62,6 +62,7 @@
 		type?: string | undefined
 		oneOf?: SchemaProperty[] | undefined
 		required?: boolean
+		deferRequiredErrors?: boolean
 		pattern?: undefined | string
 		valid?: boolean
 		enum_?: EnumType
@@ -152,6 +153,7 @@
 		type = undefined,
 		oneOf = $bindable(undefined),
 		required = false,
+		deferRequiredErrors = false,
 		pattern = $bindable(undefined),
 		valid = $bindable(undefined), // Note : this should not exist, valid and error should be one coherent state
 		enum_ = $bindable(undefined),
@@ -265,6 +267,9 @@
 
 	let ignoreValueUndefined = $state(false)
 	let error: string = $state('')
+	let touched = $state(false)
+	const hideRequiredError = $derived(deferRequiredErrors && !touched && error === 'Required')
+	const visibleError = $derived(hideRequiredError ? '' : error)
 	// Parse error of the JSON editor below, which already displays it. Text that does not parse
 	// never reaches `value`, so without this the field would stay valid on its last parsed value.
 	let jsonError: string = $state('')
@@ -548,6 +553,7 @@
 
 	let { debounced, clearDebounce } = debounce(() => compareValues(value), 50)
 	let inputCat = $derived(computeInputCat(type, format, itemsType?.type, enum_, contentEncoding))
+	let fieldLabel = $derived(title && !emptyString(title) ? title : label)
 	let isNonStringSecret = $derived((password || extra?.['password'] == true) && type === 'object')
 
 	let displayJsonToggleHeader = $derived(
@@ -655,6 +661,7 @@
 						: ''
 	)}
 	data-schema-picker
+	onfocusout={deferRequiredErrors ? () => (touched = true) : undefined}
 >
 	{#if diffStatus && typeof diffStatus === 'object' && diffStatus.diff !== 'same'}
 		<div
@@ -686,7 +693,7 @@
 		<div class="flex items-end">
 			<FieldHeader
 				prettify={prettifyHeader}
-				label={title && !emptyString(title) ? title : label}
+				label={fieldLabel}
 				{disabled}
 				{required}
 				{type}
@@ -772,7 +779,7 @@
 							max: extra['max'],
 							step: extra['step']
 						}}
-						{error}
+						error={visibleError}
 						bind:value
 					/>
 					<!-- <input
@@ -801,7 +808,7 @@
 						e?.stopPropagation()
 					}}
 					{disabled}
-					class={valid
+					class={valid || hideRequiredError
 						? ''
 						: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-30 bg-red-100'}
 					bind:checked={value}
@@ -887,6 +894,7 @@
 					<div class="px-4 pt-4 border rounded-md w-full">
 						<SchemaForm
 							lightHeaderFont
+							{deferRequiredErrors}
 							{fillNullableDefault}
 							{onlyMaskPassword}
 							{disablePortal}
@@ -989,12 +997,13 @@
 															dispatch('blur')
 														}}
 														{defaultValue}
-														valid={valid ?? true}
+														valid={hideRequiredError || (valid ?? true)}
 														{disabled}
 														{autofocus}
 														bind:value={value[i]}
 														enum_={itemsType?.enum ?? []}
 														enumLabels={extra['enumLabels']}
+														ariaLabel={fieldLabel ? `${fieldLabel} ${i + 1}` : undefined}
 													/>
 													{@render deleteItemBtn()}
 												{:else if (itemsType?.type == 'resource' && itemsType?.resourceType && resourceTypes?.includes(itemsType.resourceType)) || (format?.startsWith('resource-') && resourceTypes?.includes(format.split('-')[1]))}
@@ -1031,6 +1040,7 @@
 													<div class="p-8 border rounded-md w-full">
 														<SchemaForm
 															lightHeaderFont
+															{deferRequiredErrors}
 															{fillNullableDefault}
 															{onlyMaskPassword}
 															{disablePortal}
@@ -1249,6 +1259,7 @@
 									{:else}
 										<SchemaForm
 											lightHeaderFont
+											{deferRequiredErrors}
 											{fillNullableDefault}
 											{nestedClasses}
 											{onlyMaskPassword}
@@ -1371,6 +1382,7 @@
 					{:else}
 						<SchemaForm
 							lightHeaderFont
+							{deferRequiredErrors}
 							{fillNullableDefault}
 							{nestedClasses}
 							{onlyMaskPassword}
@@ -1447,7 +1459,7 @@
 					}}
 					create={extra['disableCreate'] != true}
 					{defaultValue}
-					valid={valid ?? true}
+					valid={hideRequiredError || (valid ?? true)}
 					{disabled}
 					bind:value
 					{enum_}
@@ -1459,15 +1471,23 @@
 						dispatch('blur')
 					}}
 					enumLabels={extra['enumLabels']}
+					ariaLabel={fieldLabel || undefined}
 				/>
 			</div>
 		{:else if inputCat == 'date'}
 			{#if format === 'date'}
 				<DateInput {disabled} {autofocus} bind:value dateFormat={extra?.['dateFormat']} />
 			{:else if format === 'naive-date-time'}
-				<DateTimeInput {disabled} useDropdown {autofocus} bind:value timezone="naive" />
+				<DateTimeInput
+					{disabled}
+					useDropdown
+					markNoTimezone
+					{autofocus}
+					bind:value
+					timezone="naive"
+				/>
 			{:else}
-				<DateTimeInput {disabled} useDropdown {autofocus} bind:value />
+				<DateTimeInput {disabled} useDropdown markNoTimezone {autofocus} bind:value />
 			{/if}
 		{:else if isRawStringEditor(inputCat)}
 			{#if disabled}
@@ -1526,6 +1546,7 @@
 				{actions}
 				{workspace}
 				decision={format === 'ai-decision-provider'}
+				script={format === 'ai-script-provider'}
 			/>
 		{:else if inputCat == 'ai-decision-questions'}
 			<AiDecisionQuestionsEditor
@@ -1540,7 +1561,7 @@
 				onblur={bubble('blur')}
 				{disabled}
 				type="email"
-				class={valid
+				class={valid || hideRequiredError
 					? ''
 					: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-3'}
 				placeholder={placeholder ?? defaultValue ?? ''}
@@ -1577,7 +1598,7 @@
 									rows: extra?.['minRows'] ? extra['minRows']?.toString() : '1'
 								}}
 								bind:value
-								{error}
+								error={visibleError}
 								unifiedHeight={false}
 								underlyingInputEl="textarea"
 							/>
@@ -1620,12 +1641,12 @@
 		{/if}
 	{/if}
 
-	{#if !compact || (error && error != '')}
+	{#if !compact || visibleError}
 		<div class="text-right text-xs leading-3 text-red-600 dark:text-red-400 mb-2">
-			{#if disabled || error === ''}
+			{#if disabled || !visibleError}
 				&nbsp;
 			{:else}
-				{error}
+				{visibleError}
 			{/if}
 		</div>
 	{:else if !noMargin}

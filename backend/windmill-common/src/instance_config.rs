@@ -227,6 +227,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bun_install_min_release_age: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bun_production_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uv_exclude_newer: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_size_limit_mb: Option<i64>,
@@ -258,6 +260,8 @@ pub struct GlobalSettings {
     pub app_workspaced_route: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_route_workspaced_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_websites_on_instance_origin: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_default_maven: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,6 +602,9 @@ pub struct OAuthClient {
     pub login_config: Option<OAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Entra tenant ids a Microsoft login admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tenants: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant_types: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1276,7 +1283,7 @@ const NESTED_SENSITIVE_FIELDS: &[(&str, &[&str])] = &[
 
 /// Settings that are maps-of-objects where each child has sensitive sub-fields.
 const NESTED_MAP_SENSITIVE: &[(&str, &[&str])] = &[
-    ("oauths", &["secret", "signing_secret"]),
+    ("oauths", &["secret", "signing_secret", "app_token"]),
     ("external_secrets", &["token", "approle_secret_id"]),
 ];
 
@@ -1755,6 +1762,20 @@ pub async fn sync_global_settings_declarative(
     let idp_key = crate::global_settings::MCP_EXTERNAL_IDP_SETTING;
     crate::global_settings::parse_mcp_external_idp(desired.get(idp_key))
         .map_err(|e| anyhow::anyhow!("{idp_key}: {e}"))?;
+
+    let oauth_key = crate::global_settings::OAUTH_SETTING;
+    if let Some(serde_json::Value::Object(entries)) = desired.get(oauth_key) {
+        let stored = current.get(oauth_key);
+        for (name, entry) in entries {
+            let previous = stored.and_then(|s| s.get(name));
+            if previous == Some(entry) {
+                continue;
+            }
+            if let Some(e) = crate::oauth2::entra_login_entry_problem(name, entry, previous) {
+                return Err(anyhow::anyhow!("{oauth_key}.{name}: {e}"));
+            }
+        }
+    }
 
     let mut diff = diff_global_settings(current, desired, ApplyMode::Replace);
     let roles_key = crate::global_settings::WORKSPACE_ROLES_SETTING;
@@ -3391,6 +3412,7 @@ mod tests {
                         connect_config: None,
                         login_config: None,
                         tenant: None,
+                        allowed_tenants: None,
                         grant_types: vec![],
                         pkce: None,
                         logout_url: None,

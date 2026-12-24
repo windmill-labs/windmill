@@ -98,6 +98,8 @@
 				return holds(v.modules)
 			case 'branchone':
 				return holds(v.default) || v.branches.some((b) => holds(b.modules))
+			case 'trycatch':
+				return holds(v.try) || holds(v.catch)
 			case 'branchall':
 				return v.branches.some((b) => holds(b.modules))
 			default:

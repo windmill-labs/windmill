@@ -1,5 +1,5 @@
 import { get } from 'svelte/store'
-import { AppService, type AppWithLastVersion, type Policy } from '$lib/gen'
+import { AppService, SettingService, type AppWithLastVersion, type Policy } from '$lib/gen'
 import { isCloudHosted } from '$lib/cloud'
 import { instanceUi } from '$lib/instanceUi'
 
@@ -37,6 +37,32 @@ export function secretUrlOf(
 	return `${origin}/public/${encodeURIComponent(workspace)}/${secret}`
 }
 
+/** The links a deployed app opens at outside Windmill's own pages, from its stored row: the
+ *  secret URL of an app open to guests or anyone, and its custom URL. The MCP server's
+ *  `app_public_urls` builds the same. */
+export async function appPublicUrls(
+	workspace: string,
+	app: { path: string; policy?: Policy; custom_path?: string | null }
+): Promise<{ secret_url?: string; custom_url?: string }> {
+	const mode = app.policy?.execution_mode
+	const open = mode === 'guest' || mode === 'anonymous'
+	const origin = appLinkOrigin(mode === 'anonymous')
+	const out: { secret_url?: string; custom_url?: string } = {}
+	if (open) {
+		const secret = await AppService.getPublicSecretOfApp({ workspace, path: app.path }).catch(
+			() => undefined
+		)
+		if (secret) out.secret_url = secretUrlOf(workspace, secret, origin)
+	}
+	if (app.custom_path) {
+		const workspaced = await SettingService.getGlobal({ key: 'app_workspaced_route' })
+			.then((s) => (s as boolean) ?? false)
+			.catch(() => false)
+		out.custom_url = customUrlBaseOf(workspace, workspaced, origin) + app.custom_path
+	}
+	return out
+}
+
 /** The access a policy grants, on the three rungs the Share dialog offers. `viewer` runs the
  *  app as its viewer, which a guest cannot be, so it shows as members-only. */
 export function accessModeOf(policy: Policy | undefined): AppAccessMode {
@@ -58,7 +84,7 @@ export function modeChangeRefusal(
 	const runsAsSomeoneElse = !!policy.on_behalf_of && policy.on_behalf_of !== `u/${opts.username}`
 	if (runsAsSomeoneElse && opts.composeOnly && opts.canPreserveRunAs) return 'builder_run_as'
 	if (runsAsSomeoneElse && (opts.composeOnly || !opts.canPreserveRunAs)) return 'run_as'
-	if (opts.composeOnly && policy.sandbox !== true) return 'unsandboxed'
+	if (opts.composeOnly && policy.sandbox === false) return 'unsandboxed'
 	return undefined
 }
 

@@ -23,6 +23,8 @@
 	 * purposes, as foreign to the main app as a different domain. The opaque viewer's
 	 * API calls are cross-origin and rely on `Access-Control-Allow-Origin: *` + the
 	 * bearer token (no cookie); the raw wrapper document always carries `CSP: sandbox`.
+	 * Behind a proxy that wants a cookie of its own, they go through this page instead
+	 * (embedRelay.ts).
 	 */
 	import { BROWSER } from 'esm-env'
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
@@ -47,7 +49,8 @@
 	import { isOpaqueOrigin } from '../markupTrust'
 	import { hasStoredAppTrust, storeAppTrust } from '../appTrust'
 	import { loadAppPreview } from './loadAppPreview'
-	import { dropPrefetched, loadAppCss, type EmbedTokenOpts } from './publicAppApi'
+	import { dropPrefetched, loadAppCss, onEmbedTheme, type EmbedTokenOpts } from './publicAppApi'
+	import { useIsDarkMode } from '$lib/components/DarkModeObserver.svelte'
 	import {
 		hasStoredSdkConsent,
 		sdkConsentCovers,
@@ -62,6 +65,7 @@
 				Login: typeof import('$lib/components/Login.svelte').default
 				RawAppSdkConsent: typeof import('$lib/components/raw_apps/RawAppSdkConsent.svelte').default
 				AppTrustPrompt: typeof import('./AppTrustPrompt.svelte').default
+				AppRunApprovalPrompt: typeof import('./AppRunApprovalPrompt.svelte').default
 		  }>
 		| undefined
 	function loadFrameUi() {
@@ -70,12 +74,14 @@
 			import('$lib/components/common/alert/Alert.svelte'),
 			import('$lib/components/Login.svelte'),
 			import('$lib/components/raw_apps/RawAppSdkConsent.svelte'),
-			import('./AppTrustPrompt.svelte')
-		]).then(([, alert, login, consent, trust]) => ({
+			import('./AppTrustPrompt.svelte'),
+			import('./AppRunApprovalPrompt.svelte')
+		]).then(([, alert, login, consent, trust, runApproval]) => ({
 			Alert: alert.default,
 			Login: login.default,
 			RawAppSdkConsent: consent.default,
-			AppTrustPrompt: trust.default
+			AppTrustPrompt: trust.default,
+			AppRunApprovalPrompt: runApproval.default
 		})))
 	}
 
@@ -96,6 +102,11 @@
 			works_isolated?: boolean
 		} | null
 		trust_version?: number | null
+		run_approval?: {
+			version: number
+			settings_digest: string
+			deployed_by: string
+		} | null
 	}
 
 	let {
@@ -140,6 +151,7 @@
 
 	const EMBED_PARAM = 'wm_embed'
 	const ORIGIN_PARAM = 'wm_embedder_origin'
+	const MOVED_PARAM = 'wm_moved'
 
 	const framed = BROWSER && window.parent !== window
 	// The viewer is only ever the embedder's sandboxed iframe; anywhere else the page
@@ -154,6 +166,15 @@
 	// the page carries `wm_embed` but isn't actually framed by a Windmill embedder.
 	let viewerOrphaned = $state(false)
 	const expectedEmbedderOrigin = BROWSER ? page.url.searchParams.get(ORIGIN_PARAM) : null
+
+	/** The URL an embed redirected from the app's old address should use instead. */
+	const movedEmbedUrl = (() => {
+		if (!BROWSER || !framed || page.url.searchParams.get(MOVED_PARAM) !== '1') return undefined
+		const url = new URL(page.url)
+		url.searchParams.delete(MOVED_PARAM)
+		return url.toString()
+	})()
+	let movedEmbedDismissed = $state(false)
 
 	// Components that embed the token in a URL (images, PDFs, downloads, SSE) read
 	// it from the `AuthToken` context. In viewer mode that must be the embed token;
@@ -183,6 +204,8 @@
 			viewerReady = true
 			viewerOrphaned = false
 			onViewerReady?.(token, requestTokenRefresh)
+		} else if (e.data?.type === 'wm_embed_theme') {
+			onEmbedTheme(e.data.dark === true)
 		}
 	}
 
@@ -289,11 +312,10 @@
 		| 'notExists'
 		| 'sdkPrompt'
 		| 'trustPrompt'
+		| 'runApproval'
+		| 'leftUnrun'
 		| 'moved'
 	let status = $state<FrameStatus>('loading')
-	/** The same page on the domain the app moved to: query and hash included, so `wm_coep` and
-	 *  the app's own state come along. */
-	let movedUrl = $state('')
 	/** Whether the visitor holds an account session, probed whenever the app denies
 	 * them. An account this app still refuses is not something signing in again can
 	 * fix — an identity with an account is never given a guest session — so the card
@@ -404,6 +426,13 @@
 		}
 	})
 
+	// Run approval: the app's runnables run as the viewer (Viewer mode, or a raw app's SDK token),
+	// and the viewer has yet to approve its live version. The server refuses those runs until
+	// then; this asks once per version, before anything renders, and covers the trust prompt too
+	// when both apply.
+	let runApproval: NonNullable<EmbedToken['run_approval']> | undefined = $state(undefined)
+	let runApprovalCoversTrust = $state(false)
+
 	// Whether the server says this viewer gets the isolated render (the publisher
 	// opted in, or the viewer is not a member of the app's workspace). Read only from
 	// the embed-token response, and a response without it counts as isolated: the
@@ -460,11 +489,15 @@
 		try {
 			const resp = await fetchEmbedToken({ isolate: isolated })
 			if (resp.moved_to) {
-				const { protocol, port, pathname, search, hash } = window.location
-				movedUrl = `${protocol}//${resp.moved_to}${port ? ':' + port : ''}${pathname}${search}${hash}`
-				// An embed keeps working; a visit gets a page to follow, never a redirect.
-				if (framed) window.location.replace(movedUrl)
-				else status = 'moved'
+				// An embed follows to the same page, query and hash included, so `wm_coep` and the
+				// app's own state come along. A visit gets no link, so that nothing on the main host
+				// leads to author-written content.
+				if (framed) {
+					const url = new URL(window.location.href)
+					url.hostname = resp.moved_to
+					url.searchParams.set(MOVED_PARAM, '1')
+					window.location.replace(url)
+				} else status = 'moved'
 				return
 			}
 			embedToken = resp.token ?? null
@@ -481,6 +514,16 @@
 			trustPrompt = resp.trust_prompt ?? undefined
 			trustVersion = resp.trust_version ?? undefined
 			const answer = trustPrompt ? `${viewerEmail}:${trustPrompt.version}` : undefined
+			runApproval = resp.run_approval ?? undefined
+			if (runApproval) {
+				runApprovalCoversTrust =
+					!!trustPrompt &&
+					!trustPrompt.works_isolated &&
+					trusted !== answer &&
+					!hasStoredTrust(trustPrompt)
+				status = 'runApproval'
+				return
+			}
 			if (trustPrompt && trusted !== answer && !hasStoredTrust(trustPrompt)) {
 				trusted = undefined
 				if (trustPrompt.works_isolated && !isolated && !askInsteadOfIsolating) {
@@ -553,7 +596,17 @@
 				status = 'sdkPrompt'
 				return false
 			}
+			if (resp.run_approval) {
+				// Deployed again since the prompt: the new version is approved first.
+				runApproval = resp.run_approval
+				runApprovalCoversTrust = false
+				sdkToken = undefined
+				status = 'runApproval'
+				return false
+			}
 			sdkToken = resp.token ?? undefined
+			// The version the token was minted for: the page renders that one only.
+			trustVersion = resp.trust_version ?? trustVersion
 		} catch (e: any) {
 			if (e?.status === 401) {
 				status = 'noPermission'
@@ -620,6 +673,23 @@
 		initEmbedder()
 	}
 
+	/** The one answer covers the trust prompt and the SDK consent it showed, when they apply. */
+	function onRunApproved(approvedSdkScopes: string[]) {
+		if (runApprovalCoversTrust && trustPrompt) {
+			trusted = `${viewerEmail}:${trustPrompt.version}`
+			storeAppTrust(viewerEmail, workspaceId ?? '', appPath ?? '', trustPrompt)
+		}
+		if (approvedSdkScopes.length > 0) {
+			storeSdkConsent(viewerEmail, workspaceId ?? '', appPath ?? '', approvedSdkScopes)
+		}
+		runApproval = undefined
+		initEmbedder()
+	}
+
+	function onRunApprovalLeave() {
+		status = 'leftUnrun'
+	}
+
 	function onTrustIsolate() {
 		isolated = true
 		initEmbedder()
@@ -642,6 +712,14 @@
 		iframeEl?.contentWindow?.postMessage({ type: 'wm_embed_token', token: embedToken }, '*')
 	}
 
+	// The opaque frame cannot read the viewer's Windmill theme. It asks for its storage from
+	// app.html's first script, so answering there gets the theme in before the app renders.
+	function postThemeToIframe() {
+		const dark = document.documentElement.classList.contains('dark')
+		iframeEl?.contentWindow?.postMessage({ type: 'wm_embed_theme', dark }, '*')
+	}
+	useIsDarkMode({ onChange: postThemeToIframe })
+
 	// Persistence authority (WIN-2006): opaque app frames (the viewer SPA) have no
 	// real Web Storage, so the embedder — on the real origin — backs their
 	// `localStorage` here. The store is scoped PER APP (keyed by workspace + app path)
@@ -654,6 +732,15 @@
 		return readRawAppStorage(lsKey())
 	}
 
+	// Loaded on demand: only a viewer behind a proxy that refuses its own requests asks.
+	let stopRelay: (() => void) | undefined
+	async function serveRelay(port: MessagePort | undefined) {
+		if (!port) return
+		const { serveEmbedRelay } = await import('./embedRelay')
+		stopRelay?.()
+		stopRelay = serveEmbedRelay(port, { token: () => embedToken, workspace: () => workspaceId })
+	}
+
 	function handleEmbedderMessage(e: MessageEvent) {
 		// The viewer is opaque-origin (e.origin === 'null'), so we authenticate
 		// the message by source identity only. Storage messages come from the opaque
@@ -663,7 +750,10 @@
 			postTokenToIframe()
 		} else if (e.data?.type === 'wm_embed_unauthorized') {
 			initEmbedder()
+		} else if (e.data?.type === 'wm_embed_relay') {
+			serveRelay(e.ports[0])
 		} else if (e.data?.type === 'wm_ls_req') {
+			postThemeToIframe()
 			iframeEl?.contentWindow?.postMessage({ type: 'wm_ls_hydrate', data: readSharedLs() }, '*')
 		} else if (e.data?.type === 'wm_ls_op') {
 			applyRawAppStorageOp(lsKey(), e.data)
@@ -775,6 +865,7 @@
 		if (!BROWSER) return
 		window.removeEventListener('message', handleViewerMessage)
 		window.removeEventListener('message', handleEmbedderMessage)
+		stopRelay?.()
 		if (isViewer) {
 			uninstallHashRelay()
 			document.body.removeEventListener('click', relayLinkClick)
@@ -834,12 +925,30 @@
 			<AutoIsolatedAction deployedBy={autoIsolated.deployed_by} onOpen={openWithAccess} />
 		{/await}
 	{/if}
+	{#if movedEmbedUrl && !movedEmbedDismissed}
+		{#await loadFrameUi() then { Alert }}
+			<div
+				class="fixed bottom-3 left-3 right-3 z-50 max-w-xl mx-auto shadow-md rounded-md bg-surface"
+			>
+				<Alert
+					type="warning"
+					title="This embed uses an old address"
+					actions={[{ label: 'Dismiss', onClick: () => (movedEmbedDismissed = true) }]}
+				>
+					It will stop working soon. If you manage this page, change the embed's address to <code
+						class="break-all select-all">{movedEmbedUrl}</code
+					>
+				</Alert>
+			</div>
+		{/await}
+	{/if}
 {:else}
-	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt }}
+	{#await loadFrameUi() then { Alert, Login, RawAppSdkConsent, AppTrustPrompt, AppRunApprovalPrompt }}
 		{#if status === 'moved'}
 			<div class="px-4 mt-20 max-w-xl mx-auto">
 				<Alert type="info" title="This app has moved">
-					It is now at <a href={movedUrl} rel="nofollow noopener">{movedUrl}</a>
+					This link no longer works. Ask the person who shared it with you for the new one. If you
+					own this app, open it in Windmill to copy its new link.
 				</Alert>
 			</div>
 		{:else if status === 'notExists' && !offerSignIn}
@@ -847,6 +956,25 @@
 				<Alert type="error" title="Not found">
 					There was an error loading the app, is the url correct?
 					<a href="/">Go to Windmill</a>
+				</Alert>
+			</div>
+		{:else if status === 'runApproval' && runApproval}
+			<AppRunApprovalPrompt
+				workspace={workspaceId ?? ''}
+				path={appPath ?? ''}
+				deployedBy={runApproval.deployed_by}
+				alsoRendersWithSession={runApprovalCoversTrust}
+				onApproved={onRunApproved}
+				onLeave={onRunApprovalLeave}
+			/>
+		{:else if status === 'leftUnrun'}
+			<div class="px-4 mt-20 max-w-xl mx-auto">
+				<Alert
+					type="info"
+					title="This app was not run"
+					actions={[{ label: 'Review it again', onClick: () => initEmbedder() }]}
+				>
+					Nothing in it ran as you.
 				</Alert>
 			</div>
 		{:else if status === 'trustPrompt' && trustPrompt}

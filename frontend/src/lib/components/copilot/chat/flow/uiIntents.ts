@@ -7,7 +7,7 @@ export const uiIntentStore: Writable<UiIntent | null> = writable(null)
 /** The id a step's editor registers its intents under: loops and branches each have their own
  *  editor, every other step type is a FlowModuleComponent. */
 export function moduleIntentComponentId(type: string | undefined, moduleId: string): string {
-	const own = ['forloopflow', 'whileloopflow', 'branchone', 'branchall']
+	const own = ['forloopflow', 'whileloopflow', 'branchone', 'branchall', 'trycatch']
 	return `${type && own.includes(type) ? type : 'flow'}-${moduleId}`
 }
 

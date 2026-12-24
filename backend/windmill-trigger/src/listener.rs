@@ -618,7 +618,15 @@ pub trait Listener: TriggerCrud + TriggerJobArgs {
             "trigger_path".to_string(),
             to_raw_value(&listening_trigger.path),
         );
-        let (main_args, preprocessor_args) = Self::build_capture_payloads(&payload, trigger_info);
+        let (main_args, preprocessor_args) = Self::build_capture_payloads_for(
+            db,
+            &listening_trigger.workspace_id,
+            &listening_trigger.path,
+            listening_trigger.is_flow,
+            &payload,
+            trigger_info,
+        )
+        .await;
         if let Err(err) = insert_capture_payload(
             db,
             &listening_trigger.workspace_id,

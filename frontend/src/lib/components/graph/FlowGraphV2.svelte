@@ -49,13 +49,7 @@
 	import { Expand, MousePointer, Hand, Move, Copy, Trash2, Group, X } from 'lucide-svelte'
 	import Toggle from '../Toggle.svelte'
 	import DataflowEdge from './renderers/edges/DataflowEdge.svelte'
-	import {
-		encodeState,
-		readFieldsRecursively,
-		getModifierKey,
-		isMac,
-		type Item
-	} from '$lib/utils'
+	import { encodeState, readFieldsRecursively, getModifierKey, isMac, type Item } from '$lib/utils'
 	import BranchOneStart from './renderers/nodes/BranchOneStart.svelte'
 	import NoBranchNode from './renderers/nodes/NoBranchNode.svelte'
 	import HiddenBaseEdge from './renderers/edges/HiddenBaseEdge.svelte'
@@ -166,9 +160,10 @@
 		moveManager?: MoveManager
 		// Download: display a top level button to open the graph in a new tab
 		download?: boolean
+		onExpand?: () => void
 		fullSize?: boolean
 		disableAi?: boolean
-		triggerNode?: boolean
+		triggerNode?: boolean | Snippet
 		workspace?: string
 		editMode?: boolean
 		allowSimplifiedPoll?: boolean
@@ -208,7 +203,7 @@
 			flow?: { path: string; summary: string }
 			/** Saved `ai_agent` resource the inserted agent step links to, for `kind: 'aiagent'`. */
 			agentPath?: string
-			kind: InsertKind
+			kind: InsertKind | 'failure'
 			expandGroup?: { groupId: string; position: 'top' | 'bottom' }
 		}) => Promise<void>
 		onNewBranch?: (id: string) => Promise<void>
@@ -279,6 +274,7 @@
 		scroll = false,
 		moveManager = undefined,
 		download = false,
+		onExpand,
 		fullSize = false,
 		disableAi = false,
 		triggerNode = false,
@@ -442,7 +438,7 @@
 	}
 
 	onDestroy(() => {
-		if (isSimplifiable(modules)) {
+		if (allowSimplifiedPoll && isSimplifiable(modules)) {
 			triggerContext?.simplifiedPoll?.set(undefined)
 		}
 		diffManager.setDiffDrawer(undefined)
@@ -648,7 +644,6 @@
 
 		// Handle diff mode setup
 		if (diffBeforeFlow) {
-			diffManager.setEditMode(editMode)
 			diffManager.setBeforeFlow(diffBeforeFlow)
 			diffManager.setMarkRemovedAsShadowed(markRemovedAsShadowed)
 		} else if (moduleActions) {
@@ -669,7 +664,7 @@
 		diffManager.mergedFlow?.preprocessor_module ?? preprocessorModule
 	)
 
-	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions || editMode)
+	let canUseDiffDrawer = $derived(diffBeforeFlow || moduleActions)
 
 	// Derived state for multi-select operations
 	let resolvedModuleIds = $derived(
@@ -1073,6 +1068,7 @@
 				showJobStatus,
 				flowHasChanged,
 				chatInputEnabled,
+				triggerContent: typeof triggerNode === 'function' ? triggerNode : undefined,
 				additionalAssetsMap: flowGraphAssetsCtx?.val.additionalAssetsMap
 			},
 			untrack(() => effectiveFailureModule),
@@ -1254,10 +1250,6 @@
 		viewportSynchronizer?.zoomOut()
 	}
 
-	export function getDiffManager() {
-		return diffManager
-	}
-
 	export function enableNotes() {
 		if (!showNotes) {
 			showNotes = true
@@ -1373,6 +1365,18 @@
 								: [])
 						]
 	)
+
+	function openGraphInNewTab() {
+		try {
+			localStorage.setItem(
+				'svelvet',
+				encodeState({ modules, failureModule, preprocessorModule, notes, groups })
+			)
+		} catch (e) {
+			console.error('error interacting with local storage', e)
+		}
+		window.open('/view_graph', '_blank')
+	}
 
 	const modifierKey = isMac() ? 'Meta' : 'Control'
 </script>
@@ -1564,23 +1568,14 @@
 								</Tooltip>
 							</div>
 						{/if}
-						{#if download}
-							<ControlButton
-								onclick={() => {
-									try {
-										localStorage.setItem(
-											'svelvet',
-											encodeState({ modules, failureModule, preprocessorModule, notes, groups })
-										)
-									} catch (e) {
-										console.error('error interacting with local storage', e)
-									}
-									window.open('/view_graph', '_blank')
-								}}
-								class="!bg-surface"
-							>
-								<Expand size="14" />
-							</ControlButton>
+						{#if onExpand || download}
+							{@const label = onExpand ? 'Expand flow' : 'Open graph in new tab'}
+							<Tooltip>
+								<ControlButton onclick={onExpand ?? openGraphInNewTab} aria-label={label}>
+									<Expand size="14" />
+								</ControlButton>
+								{#snippet text()}{label}{/snippet}
+							</Tooltip>
 						{/if}
 						<FlowPanelPlacementPicker variant="control" placement="top-end" />
 					</Controls>

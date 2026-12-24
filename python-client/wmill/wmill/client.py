@@ -35,6 +35,9 @@ _TRANSIENT_GET_STATUSES = (429, 502, 503, 504)
 _GET_RETRIES = 3
 # Total sleep one GET may spend retrying; a Retry-After beyond it ends the retries.
 _GET_RETRY_BUDGET_SECONDS = 15.0
+_REQUEST_TIMEOUT_SECONDS = 900.0
+# A wait may time out because the server hangs: cancelling its job, then or at exit, must not hang too.
+_CANCEL_TIMEOUT_SECONDS = 10.0
 
 
 def _retry_after_seconds(retry_after: str, default: float) -> float:
@@ -78,6 +81,127 @@ AiSettingsProvider = Literal[
     "customai",
 ]
 AI_SETTINGS_PROVIDERS = get_args(AiSettingsProvider)
+
+# A script input filled with the AI provider picker: ``{"kind", "resource", "model",
+# "reasoning_effort"?}``, ``resource`` being ``"$ai_settings"`` for the workspace models or the
+# picked AI resource's contents. Pass it to ``get_ai_connection``.
+AiProvider = Dict[str, Any]
+
+_PROVIDER_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "mistral": "https://api.mistral.ai/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "togetherai": "https://api.together.xyz/v1",
+    "googleai": "https://generativelanguage.googleapis.com/v1beta",
+}
+
+# Mirrors `is_azure_endpoint`, `build_azure_openai_url` and `azure_foundry_root` in
+# `backend/windmill-ai/src/ai_providers.rs`. Instance settings (the Azure base path, extra headers)
+# aren't visible here, so a resource relying on them behaves differently than in an agent step.
+_AZURE_HOST_SUFFIXES = (".azure.com", ".azure.us", ".azure.cn", ".azure-api.net", ".azure-api.us", ".azure-api.cn")
+_AZURE_DEPLOYMENTS = "/openai/deployments"
+
+
+def _is_azure_endpoint(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").rstrip(".").lower()
+    return host.endswith(_AZURE_HOST_SUFFIXES) or _AZURE_DEPLOYMENTS in url.lower()
+
+
+def _azure_openai_base(url: str) -> str:
+    base = url.rstrip("/")
+    deployments = base.lower().find(_AZURE_DEPLOYMENTS)
+    if base.endswith("/openai/v1"):
+        return base
+    if base.endswith("/openai"):
+        return f"{base}/v1"
+    if deployments != -1:
+        return f"{base[:deployments]}/openai/v1"
+    if "/" not in base.split("://")[-1]:
+        return f"{base}/openai/v1"
+    return base
+
+
+def _azure_foundry_root(url: str) -> str:
+    base = url.rstrip("/")
+    deployments = base.lower().find(_AZURE_DEPLOYMENTS)
+    if deployments != -1:
+        return base[:deployments]
+    for suffix in ("/openai/v1", "/anthropic/v1", "/openai", "/anthropic", "/models"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)].rstrip("/")
+    return base
+
+
+def _is_claude(model: str) -> bool:
+    return model.lower().startswith("claude")
+
+
+def _resource_connection(kind: str, model: str, resource: dict) -> dict:
+    # Some hub resource types (anthropic, mistral, azure_openai) camel-case these, as agent steps accept.
+    r = {
+        **resource,
+        "api_key": resource.get("api_key") or resource.get("apiKey"),
+        "base_url": resource.get("base_url") or resource.get("baseUrl"),
+    }
+    if not r.get("api_key"):
+        raise ValueError(
+            f"This {kind} resource has no API key: scripts can't use federated, OAuth or Bedrock resources, "
+            "nor an endpoint without a key; use the workspace models or a resource with a key"
+        )
+    if kind.startswith("azure_") and str(r["api_key"]).strip() == "ms_entraid":
+        raise ValueError(
+            f"This {kind} resource authenticates with an Azure workload identity, which scripts can't use: "
+            "use the workspace models or a resource with a key"
+        )
+    if r.get("platform") not in (None, "standard"):
+        raise ValueError(f"Scripts can't use a {kind} resource on {r['platform']}: use a resource on the provider's own API")
+    if r.get("request_overrides"):
+        raise ValueError(
+            "This resource rewrites requests (request_overrides), which scripts don't apply: "
+            "use the workspace models or a resource without overrides"
+        )
+    api_key = r["api_key"]
+    headers = {
+        **({"OpenAI-Organization": r["organization_id"]} if r.get("organization_id") else {}),
+        **(r.get("headers") or {}),
+    }
+    base_url = r.get("base_url") or _PROVIDER_BASE_URLS.get(kind)
+
+    # Azure's `/openai/v1` takes the key as the library's bearer token, as Microsoft documents
+    # for the plain OpenAI client: an `api-key` header would only send it twice.
+    def openai(url: str) -> dict:
+        return {"api": "openai", "options": {"base_url": url, "api_key": api_key, "default_headers": headers}}
+
+    if kind == "anthropic":
+        # The SDK adds `/v1`, which a resource may already carry.
+        url = base_url.rstrip("/")
+        url = url[: -len("/v1")] if url.endswith("/v1") else url
+        return {"api": "anthropic", "options": {"base_url": url, "api_key": api_key, "default_headers": headers}}
+    if kind in ("azure_openai", "azure_foundry"):
+        if not r.get("base_url"):
+            raise ValueError(f"A {kind} resource needs a base URL")
+        if kind == "azure_foundry" and _is_claude(model):
+            return {
+                "api": "anthropic",
+                "options": {"base_url": f"{_azure_foundry_root(r['base_url'])}/anthropic", "api_key": api_key, "default_headers": headers},
+            }
+        return openai(_azure_openai_base(r["base_url"]))
+    if kind == "openai":
+        return openai(_azure_openai_base(base_url) if _is_azure_endpoint(base_url) else base_url)
+    if kind == "googleai":
+        return openai(f"{base_url.rstrip('/')}/openai")
+    if kind == "customai":
+        if not r.get("base_url"):
+            raise ValueError("A customai resource needs a base URL")
+        return openai(r["base_url"])
+    if kind in ("mistral", "deepseek", "groq", "openrouter", "togetherai"):
+        return openai(base_url)
+    raise ValueError(f"Scripts can't use {kind} through an AI provider input")
 
 
 class Windmill:
@@ -148,7 +272,7 @@ class Windmill:
             base_url=self.base_url,
             headers=self.headers,
             verify=self.verify,
-            timeout=httpx.Timeout(900.0),
+            timeout=httpx.Timeout(_REQUEST_TIMEOUT_SECONDS),
         )
 
     def get(
@@ -158,6 +282,7 @@ class Windmill:
         *,
         retry_transient: bool = True,
         retry_budget: float | None = None,
+        deadline: float | None = None,
         **kwargs,
     ) -> httpx.Response:
         """Make an HTTP GET request to the Windmill API.
@@ -168,6 +293,9 @@ class Windmill:
             retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
                 Retry-After. Pass False for an endpoint with a side effect.
             retry_budget: Most seconds to spend sleeping between retries (at most 15)
+            deadline: time.monotonic() value no attempt or retry sleep starts past. Each attempt
+                gets the time left as its httpx timeout, which applies to each network
+                operation: a response already arriving in chunks may finish later
             **kwargs: Additional arguments passed to httpx.get
 
         Returns:
@@ -181,6 +309,9 @@ class Windmill:
             budget = min(budget, max(retry_budget, 0.0))
         attempt = 0
         while True:
+            if deadline is not None:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                kwargs["timeout"] = min(remaining, _REQUEST_TIMEOUT_SECONDS)
             resp = self.client.get(f"/{endpoint}", **kwargs)
             if (
                 not retry_transient
@@ -189,7 +320,7 @@ class Windmill:
             ):
                 break
             delay = _retry_after_seconds(resp.headers.get("Retry-After", ""), 2**attempt)
-            if delay > budget:
+            if delay > budget or (deadline is not None and delay > deadline - time.monotonic()):
                 break
             time.sleep(delay)
             budget -= delay
@@ -539,25 +670,44 @@ class Windmill:
             self.post(
                 f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
                 json={"reason": "parent script cancelled"},
+                timeout=_CANCEL_TIMEOUT_SECONDS,
             ).raise_for_status()
 
         if cleanup:
             atexit.register(cancel_job)
 
-        start_time = time.time()
-
         if isinstance(timeout, dt.timedelta):
             timeout = timeout.total_seconds()
+        deadline = time.monotonic() + timeout if timeout else None
 
         while True:
-            result_res = self.get(
-                f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
-                True,
-                # this job is blocked on `job_id`: a child that can never start (every worker of
-                # its tag held by such a waiting job) fails the wait instead of hanging
-                params={"wait_for_child": "true"},
-                retry_budget=(timeout - (time.time() - start_time)) if timeout else None,
-            ).json()
+            if deadline is not None and time.monotonic() >= deadline:
+                msg = "reached timeout"
+                logger.warning(msg)
+                try:
+                    self.post(
+                        f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
+                        json={"reason": msg},
+                        timeout=_CANCEL_TIMEOUT_SECONDS,
+                    )
+                    atexit.unregister(cancel_job)
+                except Exception as e:
+                    logger.warning(f"could not cancel job {job_id}: {e!r}")
+                raise TimeoutError(msg)
+
+            try:
+                result_res = self.get(
+                    f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
+                    True,
+                    # this job is blocked on `job_id`: a child that can never start (every worker of
+                    # its tag held by such a waiting job) fails the wait instead of hanging
+                    params={"wait_for_child": "true"},
+                    deadline=deadline,
+                ).json()
+            except httpx.TimeoutException:
+                if deadline is None:
+                    raise
+                continue
 
             started = result_res["started"]
             completed = result_res["completed"]
@@ -579,18 +729,13 @@ class Windmill:
                     error = result["error"]
                     raise Exception(f"Job {job_id} was not successful: {str(error)}")
 
-            if timeout and ((time.time() - start_time) > timeout):
-                msg = "reached timeout"
-                logger.warning(msg)
-                self.post(
-                    f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
-                    json={"reason": msg},
-                )
-                raise TimeoutError(msg)
             if verbose:
                 logger.info(f"sleeping 0.5 seconds for {job_id = }")
 
-            time.sleep(0.5)
+            if deadline is None:
+                time.sleep(0.5)
+            else:
+                time.sleep(min(0.5, max(deadline - time.monotonic(), 0.0)))
 
     def cancel_job(self, job_id: str, reason: str = None) -> str:
         """Cancel a specific job by ID.
@@ -716,6 +861,25 @@ class Windmill:
             # Anthropic's api_key goes out as x-api-key, which Windmill does not authenticate.
             return {**connection, "auth_token": self.token}
         return {**connection, "api_key": self.token}
+
+    def get_ai_connection(self, llm: AiProvider) -> dict:
+        """The client library and keyword arguments for an ``AiProvider`` input, whatever the
+        runner picked: the workspace models (through the AI settings, with their limits) or one
+        of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
+        and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+        model.
+        """
+        if not isinstance(llm, dict) or not llm.get("kind"):
+            raise ValueError("Not an AI provider: expected {kind, resource, model}")
+        kind, model, resource = llm["kind"], llm.get("model") or "", llm.get("resource")
+        if isinstance(resource, dict):
+            return {**_resource_connection(kind, model, resource), "model": model}
+        if resource != "$ai_settings":
+            raise ValueError(f"The AI provider's resource was not resolved: {resource or 'none picked'}")
+        api = "anthropic" if kind == "anthropic" or (kind == "azure_foundry" and _is_claude(model)) else "openai"
+        options = self.get_ai_settings_connection(kind, api)
+        options["default_headers"]["x-windmill-ai-settings"] = "sdk-input"
+        return {"api": api, "options": options, "model": model}
 
     def get_job_status(self, job_id: str) -> JobStatus:
         """Get the status of a job.
@@ -1393,10 +1557,7 @@ class Windmill:
         Returns:
             Signed S3 object
         """
-        return self.post(
-            f"/w/{self.workspace}/apps/sign_s3_objects",
-            json=_sign_s3_objects_body([s3_object], expiry_secs),
-        ).json()[0]
+        return self.sign_s3_objects([s3_object], expiry_secs)[0]
 
     def get_presigned_s3_public_urls(
         self,
@@ -2126,6 +2287,26 @@ def get_ai_settings_connection(
         >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
     """
     return _client.get_ai_settings_connection(provider, library)
+
+
+@init_global_client
+def get_ai_connection(llm: AiProvider) -> dict:
+    """``{"api", "options", "model"}`` for an ``AiProvider`` input: ``options`` are the keyword
+    arguments for ``anthropic.Anthropic`` when ``api`` is ``anthropic``, else for
+    ``openai.OpenAI``.
+
+    Example:
+        >>> def main(llm: wmill.AiProvider, question: str):
+        ...     conn = wmill.get_ai_connection(llm)
+        ...     if conn["api"] == "anthropic":
+        ...         msg = anthropic.Anthropic(**conn["options"]).messages.create(
+        ...             model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}])
+        ...         return msg.content[0].text
+        ...     res = openai.OpenAI(**conn["options"]).chat.completions.create(
+        ...         model=conn["model"], messages=[{"role": "user", "content": question}])
+        ...     return res.choices[0].message.content
+    """
+    return _client.get_ai_connection(llm)
 
 
 @init_global_client

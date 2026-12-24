@@ -398,6 +398,15 @@ async fn flow_dynamic_select_strips_caller_control_args(db: Pool<Postgres>) -> a
     .bind(flow_path)
     .execute(&db)
     .await?;
+    sqlx::query(
+        "INSERT INTO dynamic_select_approval
+           (workspace_id, email, runnable_kind, runnable_path, version)
+         SELECT 'test-workspace', 'test2@windmill.dev', 'flow', path, versions[array_upper(versions, 1)]
+         FROM flow WHERE path = $1 AND workspace_id = 'test-workspace'",
+    )
+    .bind(flow_path)
+    .execute(&db)
+    .await?;
 
     let refs = json!({ "f/system/regions": "deadbeef" });
     let modules = json!({ "regions.ts": { "content": "export const v = 1", "language": "bun" } });
@@ -883,7 +892,8 @@ async fn dynamic_select_never_falls_back_to_main(db: Pool<Postgres>) -> anyhow::
         deploy(
             &db,
             Deployed {
-                content: "export async function main(opts: { zone: DynSelect_zone }) { return opts }
+                content:
+                    "export async function main(opts: { zone: DynSelect_zone }) { return opts }
                           export async function zone() { return [] }
                           export async function apply() { return 1 }",
                 schema: json!({ "type": "object", "properties": { "opts": { "type": "object",
@@ -894,6 +904,15 @@ async fn dynamic_select_never_falls_back_to_main(db: Pool<Postgres>) -> anyhow::
                 ..plain(hash, path)
             },
         )
+        .await?;
+        sqlx::query(
+            "INSERT INTO dynamic_select_approval
+               (workspace_id, email, runnable_kind, runnable_path, version)
+             VALUES ('test-workspace', 'test2@windmill.dev', 'script', $1, $2)",
+        )
+        .bind(path)
+        .bind(hash)
+        .execute(&db)
         .await?;
         let select = |function: &str| {
             json!({
@@ -950,11 +969,95 @@ async fn dynamic_select_runs_without_admin_rights(db: Pool<Postgres>) -> anyhow:
         json!({ "source": "inline", "code": "export async function zone() { return [] }",
             "lang": "bun" }),
     ] {
-        let body = json!({ "entrypoint_function": "zone", "args": {}, "runnable_ref": runnable_ref });
+        let body =
+            json!({ "entrypoint_function": "zone", "args": {}, "runnable_ref": runnable_ref });
         let run = post(&ws, "SECRET_TOKEN", "run/dynamic_select", body).await?;
         assert!(!job_is_admin(run).await?, "{runnable_ref}");
     }
-    let run = post(&ws, "SECRET_TOKEN", "run/p/u/test-user/dyn_admin", json!({})).await?;
+    let run = post(
+        &ws,
+        "SECRET_TOKEN",
+        "run/p/u/test-user/dyn_admin",
+        json!({}),
+    )
+    .await?;
     assert!(job_is_admin(run).await?);
+    Ok(())
+}
+
+/// A deployed runnable's dynamic select runs as a caller who did not deploy its version only once
+/// they approved that version.
+#[sqlx::test(fixtures("base"))]
+async fn dynamic_select_needs_the_callers_approval_of_the_version(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let (_server, ws) = server_ws(&db).await?;
+    let path = "u/test-user/dyn_approval";
+    deploy(
+        &db,
+        Deployed {
+            content: "export async function main(zone: DynSelect_zone) { return zone }
+                      export async function zone() { return [] }",
+            schema: json!({ "type": "object", "properties":
+                { "zone": { "type": "object", "format": "dynselect-zone" } } }),
+            on_behalf_of: false,
+            ..plain(323410, path)
+        },
+    )
+    .await?;
+    // An admin's versions run without asking, so the author is an ordinary member here.
+    sqlx::query("UPDATE usr SET is_admin = false, role = 'User' WHERE username = 'test-user'")
+        .execute(&db)
+        .await?;
+    // Only a sign-in session approves.
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('SESSION_TOKEN_2'::bytea), 'hex'), 'SESSION_TO', 'SESSION_TOKEN_2',
+                 'test2@windmill.dev', 'session', false)",
+    )
+    .execute(&db)
+    .await?;
+    let select = json!({ "entrypoint_function": "zone", "args": {},
+        "runnable_ref": { "source": "deployed", "path": path, "runnable_kind": "script" } });
+
+    // Its author runs it as deployed.
+    let run = post(&ws, "SECRET_TOKEN", "run/dynamic_select", select.clone()).await?;
+    assert_eq!(run.status, 201, "{}", run.body);
+
+    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select.clone()).await?;
+    assert_eq!(run.status, 428, "{}", run.body);
+    let state: Value = authed(
+        client().get(format!(
+            "{ws}/jobs/dynamic_select_approval?path={path}&runnable_kind=script"
+        )),
+        "SECRET_TOKEN_2",
+    )
+    .send()
+    .await?
+    .json()
+    .await?;
+    assert_eq!(state["approved"], false, "{state}");
+    assert_eq!(state["author"], "test-user", "{state}");
+    assert!(
+        state["code"].as_str().unwrap().contains("function zone"),
+        "{state}"
+    );
+
+    let approve = |version: &'static str| {
+        post(
+            &ws,
+            "SESSION_TOKEN_2",
+            "dynamic_select_approval",
+            json!({ "path": path, "runnable_kind": "script", "version": version }),
+        )
+    };
+    assert_eq!(
+        approve("323409").await?.status,
+        409,
+        "approved a version it did not read"
+    );
+    assert_eq!(approve("323410").await?.status, 204);
+    let run = post(&ws, "SECRET_TOKEN_2", "run/dynamic_select", select).await?;
+    assert_eq!(run.status, 201, "{}", run.body);
     Ok(())
 }

@@ -1,7 +1,7 @@
 openapi: '3.0.3'
 
 info:
-  version: 1.909.0
+  version: 1.918.0
   title: OpenFlow Spec
   contact:
     name: Ruben Fiszel
@@ -709,6 +709,7 @@ components:
         - $ref: '#/components/schemas/ForloopFlow'
         - $ref: '#/components/schemas/WhileloopFlow'
         - $ref: '#/components/schemas/BranchOne'
+        - $ref: '#/components/schemas/TryCatch'
         - $ref: '#/components/schemas/BranchAll'
         - $ref: '#/components/schemas/Identity'
         - $ref: '#/components/schemas/AiAgent'
@@ -722,6 +723,7 @@ components:
           forloopflow: '#/components/schemas/ForloopFlow'
           whileloopflow: '#/components/schemas/WhileloopFlow'
           branchone: '#/components/schemas/BranchOne'
+          trycatch: '#/components/schemas/TryCatch'
           branchall: '#/components/schemas/BranchAll'
           identity: '#/components/schemas/Identity'
           aiagent: '#/components/schemas/AiAgent'
@@ -1009,6 +1011,32 @@ components:
       required:
         - branches
         - default
+        - type
+
+    TryCatch:
+      type: object
+      description: Runs the steps in 'try' and, when one of them fails after its own retries, the steps in 'catch', which read the error as 'error'. A caught error does not fail the flow or run its failure_module. A cancel, the timeout of the whole flow, a worker crash and an out of memory kill are never caught. The result of the step is the result of the last step that ran
+      properties:
+        try:
+          type: array
+          description: Steps to execute first
+          items:
+            $ref: '#/components/schemas/FlowModule'
+        catch:
+          type: array
+          description: Steps to execute when a step in 'try' fails. Their expressions read the caught error as 'error', with 'error.name', 'error.message', 'error.stack' and 'error.step_id'. If empty, the error is ignored
+          items:
+            $ref: '#/components/schemas/FlowModule'
+        catch_if:
+          type: string
+          description: JavaScript expression that returns true to handle the error with 'catch'. Use 'error' for the error, 'flow_input' and 'results.step_id' for steps before this one. If absent, every error is caught. When false, the step fails with the error of 'try'
+        type:
+          type: string
+          enum:
+            - trycatch
+      required:
+        - try
+        - catch
         - type
 
     BranchAll:
@@ -1349,7 +1377,7 @@ components:
           properties:
             # A provider config whose kind is 'typesafe' (model 'jev-latest' unless pinned),
             # 'cloudflare' (model 'clef' or 'clef-flash'), 'openai' (model 'gpt-6-luna') or
-            # 'googleai' (model 'gemini-decision-1').
+            # 'googleai' (model 'gemini-decision-2' or 'gemini-decision-1').
             provider:
               $ref: '#/components/schemas/ProviderTransform'
             state:
@@ -1435,7 +1463,7 @@ components:
                 format: uuid
         continued_on_error:
           type: array
-          description: On a root flow, the steps at any depth that failed and that the flow went past because of continue_on_error (at most 100).
+          description: On a root flow, the steps at any depth that failed and that the flow went past because of continue_on_error, or whose error a trycatch step caught (at most 100).
           items:
             type: object
             properties:
@@ -1444,6 +1472,9 @@ components:
               job:
                 type: string
                 format: uuid
+              caught:
+                type: boolean
+                description: The step is a trycatch step that caught the failure of its 'try'
             required:
               - id
               - job
@@ -1517,6 +1548,10 @@ components:
               type: array
               items:
                 type: integer
+        caught_job:
+          type: string
+          format: uuid
+          description: On a trycatch step whose 'catch' runs or ran, the run of its failed 'try'. The run of 'catch' is then in 'job'
         branch_chosen:
           type: object
           properties:

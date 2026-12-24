@@ -53,3 +53,12 @@ groups that need it, control who may run jobs on those groups' tags, and keep ge
 workers without one (on AWS, no instance profile, or IMDSv2 with a hop limit of 1 so containers
 cannot reach it). The same holds for Windmill's own uses of a worker's identity (volumes, etags of
 cached S3 arguments, RDS IAM tokens, Azure workload identity for Postgres and MSSQL, Bedrock).
+
+An `azure_openai` or `azure_foundry` resource whose API key is `ms_entraid` follows the same rules
+(`azure_ai_access_token` in `windmill-common/src/azure_workload_identity.rs`): refused on
+cloud-hosted, and on self-hosted, where it needs Enterprise Edition, open to anyone who can read
+or write such a resource. One selected in the AI settings also serves every member who may use the
+workspace's AI, who needs no access to the resource itself. The bearer token is sent only to an
+https host Azure itself runs, from the server and the workers alike. That host list is narrower
+than `AZURE_HOST_SUFFIXES` in `windmill-ai`, which only picks request conventions and admits names
+anyone can rent (`*.azure-api.net`, `*.cloudapp.azure.com`).

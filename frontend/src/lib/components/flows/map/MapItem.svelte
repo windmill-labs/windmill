@@ -17,7 +17,7 @@
 	import { getGraphContext } from '$lib/components/graph/graphContext'
 	import { nextMock } from '../flowMock'
 	import { Bug } from 'lucide-svelte'
-	import { flowPathToHref, scriptPathToHref } from '$lib/scripts'
+	import { defaultScriptLanguages, flowPathToHref, scriptPathToHref } from '$lib/scripts'
 	import { hubBaseUrlStore } from '$lib/stores'
 
 	interface Props {
@@ -245,7 +245,7 @@
 						<FlowModuleIcon module={mod} />
 					{/snippet}
 				</FlowModuleSchemaItem>
-			{:else if mod.value.type === 'branchone'}
+			{:else if mod.value.type === 'branchone' || mod.value.type === 'trycatch'}
 				<FlowModuleSchemaItem
 					deletable={insertable}
 					{editMode}
@@ -259,7 +259,7 @@
 					alwaysShowOutputPicker
 					{...itemProps}
 					id={mod.id}
-					label={mod.summary || 'Run one branch'}
+					label={mod.summary || (mod.value.type === 'trycatch' ? 'Try/catch' : 'Run one branch')}
 					{nodeState}
 					{onTestUpTo}
 				>
@@ -324,7 +324,7 @@
 								: undefined) ||
 						(`path` in mod.value ? mod.value.path : undefined) ||
 						(mod.value.type === 'rawscript'
-							? `Inline ${prettyLanguage(mod.value.language)}`
+							? `${defaultScriptLanguages[mod.value.language] ?? prettyLanguage(mod.value.language)} script`
 							: 'To be defined')}
 					path={`path` in mod.value ? mod.value.path : ''}
 					pathHref={mod.value.type === 'script' && mod.value.path

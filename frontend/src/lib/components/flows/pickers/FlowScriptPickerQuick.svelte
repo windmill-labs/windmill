@@ -1,35 +1,56 @@
 <script lang="ts">
-	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import type { SupportedLanguage } from '$lib/common'
-	import Button from '$lib/components/common/button/Button.svelte'
+	import StepPickerRow from './StepPickerRow.svelte'
 	import LanguageIcon from '$lib/components/common/languageIcons/LanguageIcon.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { createEventDispatcher } from 'svelte'
 
 	interface Props {
 		label: string
-		lang?: SupportedLanguage | 'docker' | 'javascript' | 'claudesandbox' | 'pisandbox' | undefined
+		card?: boolean
+		appMode?: boolean
+		kind?: string
+		lang: SupportedLanguage | 'docker' | 'javascript' | 'claudesandbox' | 'pisandbox'
 		selected?: boolean
 		eeRestricted: boolean
 		enterpriseLangs?: string[]
-		onHover?: () => void
 	}
 
 	let {
 		label,
-		lang = undefined,
+		card = false,
+		appMode = false,
+		kind = 'script',
+		lang,
 		selected = false,
 		eeRestricted,
-		enterpriseLangs = [],
-		onHover = undefined
+		enterpriseLangs = []
 	}: Props = $props()
 
 	const dispatch = createEventDispatcher()
-	function handleKeydown(event: KeyboardEvent & { currentTarget: EventTarget & Window }) {
-		if (selected && event.key === 'Enter') {
-			click()
+	const previewKind = $derived.by(() => {
+		if (kind === 'approval') return 'Suspend template'
+		if (kind === 'trigger') return 'New trigger script'
+		if (lang === 'claudesandbox' || lang === 'pisandbox') return 'AI Sandbox'
+		return 'New script'
+	})
+	const description = $derived.by(() => {
+		if (eeRestricted) return 'This language requires Windmill Enterprise Edition.'
+		if (appMode) return `Write a ${label} script and call it from your app’s frontend.`
+		if (lang === 'claudesandbox' || lang === 'pisandbox')
+			return `Run ${label} in a sandbox with the files and instructions you provide.`
+		switch (kind) {
+			case 'trigger':
+				return `Run this ${label} script first to check for new items on a schedule.`
+			case 'approval':
+				return 'Customize this script to send its resume URL to a person or another system. The flow is suspended until it is resumed.'
+			case 'preprocessor':
+				return `Use ${label} to transform incoming data before the flow starts.`
+			case 'failure':
+				return `Run a ${label} script when the flow fails, for example to send an alert.`
 		}
-	}
+		return `Write ${label} directly in this flow. Pass in flow inputs or earlier results and use the output in later steps.`
+	})
 
 	function click() {
 		if (eeRestricted) {
@@ -43,24 +64,19 @@
 	}
 </script>
 
-<HostWindow onkeydown={handleKeydown} />
-
-<Button
+<StepPickerRow
 	id={`flow-editor-new-${lang}`}
-	onClick={click}
-	onmousemove={() => onHover?.()}
-	role="menuitem"
-	variant="subtle"
-	unifiedSize="sm"
-	btnClasses="justify-start {selected ? 'bg-surface-hover' : onHover ? 'hover:bg-transparent' : ''}"
+	value={lang}
+	label={card && lang === 'bun' ? 'TypeScript' : label}
+	title={`${label} · ${previewKind}`}
+	{description}
+	{card}
+	{selected}
+	muted={eeRestricted}
+	hint={eeRestricted ? '(EE)' : undefined}
+	onSelect={click}
 >
-	{#if lang}
-		<LanguageIcon {lang} width={13} height={13} />
-	{/if}
-	<span class="grow truncate text-left {eeRestricted ? 'text-disabled' : ''}">
-		{label}{#if eeRestricted}&nbsp;(EE){/if}
-	</span>
-	{#if selected}
-		<kbd class="!text-xs">&crarr;</kbd>
-	{/if}
-</Button>
+	{#snippet leading()}
+		<LanguageIcon lang={lang === 'docker' ? 'bash' : lang} width={16} height={16} />
+	{/snippet}
+</StepPickerRow>

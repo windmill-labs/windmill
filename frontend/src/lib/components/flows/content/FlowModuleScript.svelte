@@ -7,7 +7,6 @@
 			language: ScriptLang | undefined
 			lock: string | undefined
 			date: string | undefined
-			notFound: boolean
 			tag: string | undefined
 		}
 	> = {}
@@ -15,11 +14,15 @@
 
 <script lang="ts">
 	import HighlightCode from '$lib/components/HighlightCode.svelte'
+	import SourceLoadError, {
+		sourceLoadFailure,
+		type SourceLoadFailure
+	} from '$lib/components/SourceLoadError.svelte'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
-	import { ScriptService, type ScriptLang } from '$lib/gen'
+	import { ScriptService, type Script, type ScriptLang } from '$lib/gen'
 	import { getScriptByPath, scriptLangToEditorLang } from '$lib/scripts'
 	import { Loader2 } from 'lucide-svelte'
-	import { getContext, untrack } from 'svelte'
+	import { getContext, untrack, type Snippet } from 'svelte'
 	import type { FlowEditorContext } from '../types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
@@ -27,6 +30,8 @@
 
 	interface Props {
 		path: string
+		preloadedScript?: Script
+		renderLockfile?: Snippet<[string]>
 		hash?: string | undefined
 		previousHash?: string | undefined
 		showDate?: boolean
@@ -34,16 +39,21 @@
 		tag?: string | undefined
 		language?: ScriptLang | undefined
 		showDiff?: boolean
+		/** The step header still needs the worker language while the Code tab is closed. */
+		visible?: boolean
 	}
 
 	let {
 		path,
+		preloadedScript,
+		renderLockfile,
 		hash = undefined,
 		previousHash = undefined,
 		showDate = false,
 		showAllCode = $bindable(true),
 		tag = $bindable(undefined),
 		showDiff = false,
+		visible = true,
 		language = $bindable(undefined)
 	}: Props = $props()
 
@@ -54,7 +64,7 @@
 	let previousCode: string | undefined = $state()
 	let lock: string | undefined = $state(undefined)
 	let date: string | undefined = $state(undefined)
-	let notFound = $state(false)
+	let failure = $state<SourceLoadFailure>()
 
 	function getCachedKey(path: string, hash: string | undefined) {
 		return `${opWs}-${path}-${hash ?? ''}`
@@ -67,7 +77,6 @@
 		date = cachedValues[key]?.date
 		previousCode = cachedValues[key]?.previousCode
 		tag = cachedValues[key]?.tag
-		notFound = cachedValues[key]?.notFound ?? false
 	}
 
 	getCachedValues(
@@ -96,14 +105,16 @@
 		showAllCode = !showAllCode
 	}
 
-	async function loadCode(path: string, hash: string | undefined) {
+	async function loadCode(path: string, hash: string | undefined, preloaded?: Script) {
 		try {
-			notFound = false
-			const script = path.startsWith('hub/')
-				? await getScriptByPath(path!)
-				: hash
-					? await ScriptService.getScriptByHash({ workspace: opWs!, hash })
-					: await getScriptByPath(path!, opWs)
+			failure = undefined
+			const script =
+				preloaded ??
+				(path.startsWith('hub/')
+					? await getScriptByPath(path!)
+					: hash
+						? await ScriptService.getScriptByHash({ workspace: opWs!, hash })
+						: await getScriptByPath(path!, opWs))
 			code = script.content
 
 			language = script.language
@@ -120,61 +131,87 @@
 				tag: script.tag
 			}
 		} catch (e) {
-			notFound = true
+			const reason = sourceLoadFailure(e)
+			failure = reason === 'missing' && hash ? 'missingVersion' : reason
 			console.error(e)
 		}
 	}
 
 	$effect.pre(() => {
 		hash
-		path && untrack(() => loadCode(path, hash))
+		preloadedScript
+		path && untrack(() => loadCode(path, hash, preloadedScript))
 	})
 	$effect.pre(() => {
 		path && previousHash && untrack(() => loadPreviousCode(previousHash))
 	})
 </script>
 
-<div class="flex flex-col flex-1 h-full overflow-auto p-2">
-	{#if showDate && date}
-		<span class="text-xs text-primary mb-4"><TimeAgo agoOnlyIfRecent {date} /></span>
-	{/if}
-	{#if tag}
-		<div class="text-xs text-primary mb-4">tag: {tag}</div>
-	{/if}
-	{#if notFound}
-		<div class="text-red-400">script not found at {path} in workspace {opWs}</div>
-	{:else if showAllCode}
-		{#if showDiff}
-			{#key (previousCode ?? '') + (code ?? '')}
-				{#await import('$lib/components/DiffEditor.svelte')}
-					<Loader2 class="animate-spin" />
-				{:then Module}
-					<Module.default
-						open={true}
-						className="h-screen"
-						readOnly
-						automaticLayout
-						defaultLang={scriptLangToEditorLang(language)}
-						defaultOriginal={previousCode}
-						defaultModified={code}
-					/>
-				{/await}
-			{/key}
-		{:else}
-			<HighlightCode {language} {code} />
+{#if visible}
+	<!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users need to scroll the code and lockfile.) -->
+	<div
+		class="flex flex-col flex-1 min-h-0 min-w-0 h-full overflow-auto p-2"
+		role="region"
+		aria-label="Script code"
+		tabindex="0"
+	>
+		{#if showDate && date}
+			<span class="text-xs text-primary mb-4"><TimeAgo agoOnlyIfRecent {date} /></span>
 		{/if}
-	{:else}
-		<div class="code-container h-full">
-			<HighlightCode {language} code={code?.split('\n').slice(0, 10).join('\n')} />
-		</div>
-		<button onclick={toggleShowAll}>Show all</button>
-	{/if}
+		{#if tag}
+			<div class="text-xs text-primary mb-4">tag: {tag}</div>
+		{/if}
+		{#if failure}
+			<SourceLoadError
+				{failure}
+				kind={path.startsWith('hub/') ? 'Hub script' : 'script'}
+				{path}
+				onRetry={() => loadCode(path, hash, preloadedScript)}
+			/>
+		{:else if showAllCode}
+			{#if showDiff}
+				{#key (previousCode ?? '') + (code ?? '')}
+					{#await import('$lib/components/DiffEditor.svelte')}
+						<Loader2 class="animate-spin" />
+					{:then Module}
+						<Module.default
+							open={true}
+							className="h-screen"
+							readOnly
+							automaticLayout
+							defaultLang={scriptLangToEditorLang(language)}
+							defaultOriginal={previousCode}
+							defaultModified={code}
+						/>
+					{/await}
+				{/key}
+			{:else}
+				<HighlightCode
+					{language}
+					{code}
+					className="whitespace-pre-wrap break-words !max-h-none"
+					buttonsOnHover
+				/>
+			{/if}
+		{:else}
+			<div class="code-container h-full">
+				<HighlightCode {language} code={code?.split('\n').slice(0, 10).join('\n')} />
+			</div>
+			<button onclick={toggleShowAll}>Show all</button>
+		{/if}
 
-	{#if lock}
-		<h3 class="mb-2 mt-6">Lock</h3>
-		<pre class="bg-surface-secondary text-xs p-2 overflow-auto w-full">{lock}</pre>
-	{/if}
-</div>
+		{#if lock}
+			{#if renderLockfile}
+				{@render renderLockfile(lock)}
+			{:else}
+				<h3 class="mb-1 mt-6 text-xs font-semibold text-emphasis">Lockfile</h3>
+				<pre class="bg-surface-secondary rounded-md text-xs p-2 overflow-x-auto w-full shrink-0"
+					>{lock}</pre
+				>
+			{/if}
+		{/if}
+	</div>
+{/if}
 
 <style>
 	.code-container {

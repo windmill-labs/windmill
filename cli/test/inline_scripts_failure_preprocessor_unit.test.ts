@@ -702,3 +702,21 @@ describe("failOnInlineDirective option", () => {
     ).toThrow(/corrupted inline script/);
   });
 });
+
+test("both sides of a trycatch survive a pull then a push", async () => {
+  const original: FlowModule = {
+    id: "t",
+    value: {
+      type: "trycatch",
+      try: [makeRawscriptModule("a", "export function main() { return 1 }")],
+      catch: [makeRawscriptModule("b", "export function main() { return 2 }")],
+    },
+  };
+  const step = structuredClone(original);
+  const files = new Map(
+    extractInlineScripts([step], {}, "/", "bun").map((s) => [s.path, s.content]),
+  );
+  expect(JSON.stringify(step)).not.toContain("export function");
+  await replaceInlineScripts([step], async (path) => files.get(path)!, noopLogger, "/", "/");
+  expect(step).toEqual(original);
+});

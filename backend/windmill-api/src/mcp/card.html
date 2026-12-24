@@ -534,6 +534,7 @@
       case 'whileloopflow': return 'While loop';
       case 'branchall': return `Run all branches${module.parallel ? ' (parallel)' : ''}`;
       case 'branchone': return 'Run one branch';
+      case 'trycatch': return 'Try/catch';
       case 'flow': return 'Inner flow';
       case 'rawscript': return `Inline ${languageLabel(module.language)} script`;
       case 'script': return 'Workspace script';
@@ -1696,6 +1697,16 @@
           rows.push(row('Arguments', openWhole(plural(argCount, 'argument'))));
         }
         blocks.push(el('div', { class: 'rows' }, ...rows));
+        break;
+      }
+      case 'app': {
+        // The links the app opens at outside Windmill, which its own page is not.
+        const link = (url) => el('button', { class: 'more-line mono', type: 'button', title: 'Open the app', onclick: () => openLink(url) }, url, icon('external'));
+        const urls = item.publicUrls ?? {};
+        const rows = [];
+        if (urls.secret_url) rows.push(row('Secret URL', link(urls.secret_url)));
+        if (urls.custom_url) rows.push(row('Custom URL', link(urls.custom_url)));
+        if (rows.length) blocks.push(el('div', { class: 'rows' }, ...rows));
         break;
       }
       case 'trigger': {

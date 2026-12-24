@@ -36,11 +36,14 @@ def get_client() -> httpx.Client
 #     retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
 #         Retry-After. Pass False for an endpoint with a side effect.
 #     retry_budget: Most seconds to spend sleeping between retries (at most 15)
+#     deadline: time.monotonic() value no attempt or retry sleep starts past. Each attempt
+#         gets the time left as its httpx timeout, which applies to each network
+#         operation: a response already arriving in chunks may finish later
 #     **kwargs: Additional arguments passed to httpx.get
 # 
 # Returns:
 #     HTTP response object
-def get(endpoint, raise_for_status = True, *, retry_transient: bool = True, retry_budget: float | None = None, **kwargs) -> httpx.Response
+def get(endpoint, raise_for_status = True, *, retry_transient: bool = True, retry_budget: float | None = None, deadline: float | None = None, **kwargs) -> httpx.Response
 
 # Make an HTTP POST request to the Windmill API.
 # 
@@ -166,6 +169,13 @@ def get_id_token(audience: str, expires_in: int | None = None) -> str
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
 #     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
 def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
+# The client library and keyword arguments for an ``AiProvider`` input, whatever the
+# runner picked: the workspace models (through the AI settings, with their limits) or one
+# of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
+# and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 

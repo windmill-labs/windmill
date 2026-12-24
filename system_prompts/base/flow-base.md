@@ -249,7 +249,8 @@ is faster, cheaper, and its answers have a fixed shape.
 
 - `provider.kind` is `typesafe` (`model` `jev-latest` unless a version is pinned), `cloudflare`
   (`model` `clef`, or `clef-flash` for faster answers), `openai` (`model` `gpt-6-luna`, never a
-  chat model) or `googleai` (`model` `gemini-decision-1`, never a chat model); the resource is of
+  chat model) or `googleai` (`model` `gemini-decision-2`, or `gemini-decision-1` for flows tuned
+  against its probabilities, never a chat model); the resource is of
   that same type. On `"resource": "$ai_settings"`, only `openai` with `gpt-6-luna`, when the
   workspace AI settings enable it; as for an agent, a restricted job token must include `ai:write`
 - `state` is the content to evaluate: usually a text, such as the message to classify. To combine
@@ -473,6 +474,35 @@ Incorrect shape (identity has no resume URLs — not a real approval):
   value:
     type: identity
 ```
+
+## Try/Catch
+
+To handle errors of some steps without failing the flow, wrap them in a `trycatch` step. Prefer it over `continue_on_error` followed by a branch when several steps share the same handling, and over `failure_module` when the flow must carry on.
+
+```yaml
+- id: charge
+  value:
+    type: trycatch
+    try:
+      - id: call_api
+        value: { type: rawscript, language: bun, content: '...', input_transforms: {} }
+    catch:
+      - id: refund
+        value:
+          type: rawscript
+          language: bun
+          content: 'export async function main(reason: string) { ... }'
+          input_transforms:
+            reason: { type: javascript, expr: error.message }
+    catch_if: "error.name === 'RateLimited'"
+```
+
+- `try` runs first. When a step in it fails after its own retries, the rest of `try` is skipped and `catch` runs
+- Every expression of a step in `catch`, at any depth, reads the caught error as `error`, with `error.message`, `error.name`, `error.stack` and `error.step_id`. When iterations or branches running in parallel fail, `error.name` is `MultipleErrors` and `error.errors` lists each failure
+- Steps in `catch` cannot read `results.<id>` of steps in `try`; they can read those of steps before the `trycatch`
+- `catch_if` is optional: without it every error is caught. When it is false, or when a step in `catch` fails, the `trycatch` step fails like any other step: its own `retry` and `continue_on_error` apply, then `failure_module`
+- A caught error does not run `failure_module`. A cancel, the timeout of the whole flow, a worker crash and an out of memory kill are never caught, so keep a `failure_module` for alerting
+- After it, use `results.<trycatch_id>`: the result of the last step of `try`, or of `catch` if it ran. Make both return the same fields. With an empty `catch`, the result is `{ error: { ... } }` when `try` failed
 
 ## Branch Result Scope Rules
 

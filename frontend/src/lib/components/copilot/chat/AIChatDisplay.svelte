@@ -3,8 +3,6 @@
 	import AIChatMessage from './AIChatMessage.svelte'
 	import { messageDraft, segments } from './chatDraft'
 	import { lineCountLabel } from './pasteTokens'
-	import AppAvailableContextList from './AppAvailableContextList.svelte'
-	import ChatContextPicker from './ChatContextPicker.svelte'
 	import WorkspaceMentionPicker from './WorkspaceMentionPicker.svelte'
 	import { flushSync, untrack, type Snippet } from 'svelte'
 	import {
@@ -12,18 +10,14 @@
 		ArrowDown,
 		AtSign,
 		BookOpen,
-		CheckIcon,
 		FileText,
 		Folder,
 		HistoryIcon,
 		KeyRound,
-		MousePointer2,
 		Plug,
 		Plus,
 		SlidersHorizontal,
-		TextSelect,
-		X,
-		XIcon
+		X
 	} from 'lucide-svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import Kbd from '$lib/components/common/kbd/Kbd.svelte'
@@ -35,7 +29,6 @@
 	import AutonomyModePicker from './AutonomyModePicker.svelte'
 	import { availableAutonomyModeOptions, resolveAutonomyMode } from './autonomyModes'
 	import type { ContextElement } from './context'
-	import ChatQuickActions from './ChatQuickActions.svelte'
 	import ContextUsageIndicator from './ContextUsageIndicator.svelte'
 	import AIChatModelSettings from './AIChatModelSettings.svelte'
 	import ScrollFade from '$lib/components/ScrollFade.svelte'
@@ -46,12 +39,10 @@
 	import { scopeLabel } from './workingScope'
 	import { SkillsMenu } from './skills/skillsMenu.svelte'
 	import { McpMenu } from '$lib/components/mcp/mcpMenu.svelte'
-	import ChatMode from './ChatMode.svelte'
-	import DatatableCreationPolicy from './DatatableCreationPolicy.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import Markdown from 'svelte-exmarkdown'
 	import { twMerge } from 'tailwind-merge'
-	import { AIAutonomyMode, AIMode } from './AIChatManager.svelte'
+	import { AIAutonomyMode } from './AIChatManager.svelte'
 	import { AIWorkMode, type WorkModeLock } from './workMode'
 	import { getChatViewHost } from './chatViewHost'
 	import { getAiChatManager } from './aiChatManagerContext'
@@ -70,7 +61,6 @@
 	import QueuedMessageChip from './QueuedMessageChip.svelte'
 	import JobsSegment from './JobsSegment.svelte'
 	import { getModifierKey } from '$lib/utils'
-	import type { SelectedContext } from './app/core'
 	import { type FileToAttach } from './files/attachedFiles.svelte'
 	import { isImageFile } from './imageUtils'
 	import {
@@ -93,7 +83,7 @@
 	const MAX_YOLO_TOOLTIP_TOOLS = 8
 	const chatHost = getChatViewHost()
 	// The skill and MCP menus take an AIChatManager itself, which the seam deliberately
-	// doesn't carry. They render only under GLOBAL, which a non-copilot host never sets.
+	// doesn't carry. They render only for the copilot host.
 	const aiChatManager = getAiChatManager()
 
 	// The free grant pays for the copilot's own model, so its banners belong only to a host
@@ -110,22 +100,16 @@
 	let {
 		messages,
 		pastChats,
-		hasDiff,
-		diffMode = false, // todo: remove default
 		selectedContext = $bindable([]), // todo: remove default
-		availableContext = [], // todo: remove default
 		loadPastChat,
 		deletePastChat,
 		saveAndClear,
-		askAi = () => {}, // todo: remove default,
 		headerLeft,
 		headerRight,
 		disabled = false,
 		disabledMessage = '',
 		sendBlockedReason = undefined,
-		suggestions = [],
 		hideHeader = false,
-		hideModeSelector = false,
 		wideLayout = false,
 		emptyHint,
 		starter = undefined,
@@ -145,23 +129,17 @@
 	}: {
 		messages: DisplayMessage[]
 		pastChats: { id: string; title: string }[]
-		hasDiff?: boolean
-		diffMode: boolean
 		selectedContext: ContextElement[]
-		availableContext: ContextElement[]
 		loadPastChat: (id: string) => void
 		deletePastChat: (id: string) => void
 		saveAndClear: () => void
-		askAi?: (instructions: string, options?: { withCode?: boolean; withDiff?: boolean }) => void
 		headerLeft?: Snippet
 		headerRight?: Snippet
 		disabled?: boolean
 		disabledMessage?: string
 		/** Why sending is refused while the composer and its controls stay usable. */
 		sendBlockedReason?: string
-		suggestions?: string[]
 		hideHeader?: boolean
-		hideModeSelector?: boolean
 		// Center the messages + input columns inside a max-w-3xl px-8
 		// inner container. The session pane uses this for breathing
 		// room; the right-hand global chat panel is narrow enough that
@@ -187,7 +165,7 @@
 		onDraftChange?: (text: string) => void
 		initialAttachments?: DraftAttachments
 		onAttachmentsChange?: (attachments: DraftAttachments) => void
-		/** Composer placeholder. Falls back to the per-AI-mode wording. */
+		/** Composer placeholder. Falls back to the composer's own suggestion. */
 		placeholder?: string
 		/** The transcript's scroll container. A host that paginates older messages
 		 * needs it to measure and restore the scroll position. */
@@ -251,6 +229,30 @@
 		revealed = { first: transcriptKey, hidden: Math.max(0, shownFrom - REVEAL_BATCH) }
 		flushSync()
 		scrollElement.scrollTop = scrollElement.scrollHeight - fromBottom
+	}
+
+	/** Scrolls the transcript to the first message `matches` accepts, mounting the older items
+	 * it may be hidden in, and flashes it. False when no message matches. */
+	export function scrollToMessage(matches: (message: DisplayMessage) => boolean): boolean {
+		const index = messages.findIndex(matches)
+		if (index < 0 || !scrollElement) return false
+		const item = chatItems.findIndex((it) =>
+			it.kind === 'group' ? it.entries.some((e) => e.index === index) : it.index === index
+		)
+		if (item >= 0 && item < shownFrom) {
+			revealed = { first: transcriptKey, hidden: item }
+			flushSync()
+		}
+		const row = scrollElement.querySelector<HTMLElement>(`[data-chat-message="${index}"]`)
+		if (!row) return false
+		row.scrollIntoView({ block: 'center', behavior: 'smooth' })
+		// The token may carry its own alpha, so it is read whole rather than recomposed.
+		const accent = getComputedStyle(row).getPropertyValue('--color-surface-accent-selected')
+		row.animate([{ backgroundColor: `rgb(${accent})` }, { backgroundColor: 'transparent' }], {
+			duration: 1600,
+			easing: 'ease-out'
+		})
+		return true
 	}
 
 	// Escape stops the generation when focus is on the chat (or parked on
@@ -450,10 +452,6 @@
 		onTranscriptScroll?.()
 	}
 
-	function submitSuggestion(suggestion: string) {
-		chatHost.sendRequest({ instructions: suggestion })
-	}
-
 	export function focusInput(selection?: ComposerSelection) {
 		aiChatInput?.focusInput(selection)
 	}
@@ -489,14 +487,6 @@
 	// that answered and waits on background work writes nothing, so it shows none.
 	const showTypingIndicator = $derived(
 		(chatHost.loading && !chatHost.backgroundWait) || chatHost.runHeldElsewhere
-	)
-
-	// The manual `@` context-picker button. Shown in SCRIPT/FLOW (workspace items +
-	// code blocks) and APP (datatables, frontend files). Hidden in GLOBAL — there
-	// `@`-context is still invoked inline by typing `@` in the input, so the button
-	// is redundant. NAVIGATOR/ASK/API don't take @-context at all.
-	const showContextPicker = $derived(
-		chatHost.mode === AIMode.SCRIPT || chatHost.mode === AIMode.FLOW || chatHost.mode === AIMode.APP
 	)
 
 	// Why attaching is off, when this chat takes attachments but cannot right now. The `+` is
@@ -714,7 +704,7 @@
 	}
 
 	function mentionWorkspaceItem(element: ContextElement) {
-		void aiChatInput?.addContextToSelection(element)
+		aiChatInput?.addContextToSelection(element)
 		return aiChatInput?.insertMention(element.title)
 	}
 
@@ -726,7 +716,6 @@
 		input.value = ''
 	}
 	const autonomyAvailability = $derived({
-		autoAcceptEditsAvailable: chatHost.autoAcceptEditsAvailable,
 		autoAcceptToolConfirmationsAvailable: chatHost.autoAcceptToolConfirmationsAvailable
 	})
 	const effectiveAutonomyMode = $derived(
@@ -890,14 +879,6 @@
 		return pending?.action === 'question' ? pending.toolCallId : undefined
 	})
 
-	// Get app context for display when in APP mode
-	const appContext = $derived.by((): SelectedContext | undefined => {
-		if (chatHost.mode !== AIMode.APP || !chatHost.appAiChatHelpers) {
-			return undefined
-		}
-		return chatHost.appAiChatHelpers.getSelectedContext()
-	})
-
 	const yoloBypassedTools = $derived.by(() => {
 		return chatHost.tools
 			.filter(
@@ -919,26 +900,21 @@
 	const hiddenYoloBypassedToolCount = $derived(
 		Math.max(0, yoloBypassedTools.length - visibleYoloBypassedTools.length)
 	)
-	const showFlowPendingActionControls = $derived(
-		(chatHost.flowAiChatHelpers?.hasPendingChanges() ?? false) && !chatHost.autoAcceptEditsActive
-	)
 	// A disabled state with no message (a remote hold, a spent free grant) keeps
 	// the footer toolbar in place — swapping it for an empty strip would make
 	// the model/mode row flash out and back on every remote turn. A state with
 	// a real message (archived, AI off) still shows it, hold or not, matching
 	// the precedence disabledMessage itself encodes.
 	const footerMessageShown = $derived(disabled && disabledMessage !== '')
-	// `canAttachFiles` belongs in the group too: in GLOBAL mode the `+` always has the
-	// context picker or the autonomy selector beside it, but a host with attachments and
-	// nothing else would lose the group and the `+` with it.
+	// `canAttachFiles` belongs in the group too: in the copilot the `+` always has the
+	// autonomy selector beside it, but a host with attachments and nothing else would lose the
+	// group and the `+` with it.
 	const showFooterLeftControls = $derived(
 		!footerMessageShown &&
 			(canAttachFiles ||
 				!!actingOn ||
 				attachmentsOffReason !== undefined ||
-				showContextPicker ||
-				showAutonomyModeSelector ||
-				(chatHost.mode === AIMode.SCRIPT && hasDiff))
+				showAutonomyModeSelector)
 	)
 </script>
 
@@ -1151,9 +1127,10 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 						{#if hasStickyCopy}
 							{@const pinned = pinnedUserIndex === messageIndex}
 							<!-- Keeps its full height (the bubble's one line) inside the turn, so the turn's
-							     end pushes it out; the message below takes that height back with -mt-8. -->
+							     end pushes it out; the message below takes that height back with -mt-8.
+							     z-20: cards below carry z-10 (every `Tab` does), and a later z-10 paints over it. -->
 							<div
-								class="sticky top-0 z-10 h-8 px-2 bg-surface pointer-events-none"
+								class="sticky top-0 z-20 h-8 px-2 bg-surface pointer-events-none"
 								class:invisible={!pinned}
 								data-sticky-user={messageIndex}
 							>
@@ -1182,7 +1159,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 							<AIChatMessage
 								{message}
 								{messageIndex}
-								{availableContext}
 								bind:editingMessageIndex
 								{isLast}
 								{inGroup}
@@ -1240,12 +1216,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 						{@render freeTierExhaustedBanner()}
 					{/if}
 					{#if showTypingIndicator}
-						<div
-							class={twMerge(
-								'sticky z-10 -mt-10 ml-2 self-start pointer-events-none',
-								showFlowPendingActionControls ? 'bottom-14' : 'bottom-2'
-							)}
-						>
+						<div class="sticky z-10 -mt-10 ml-2 self-start pointer-events-none bottom-2">
 							<ChatTypingIndicator
 								loading={showTypingIndicator}
 								paused={waitingForUserAction}
@@ -1271,10 +1242,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 			{#if showScrollToLatest}
 				<div
 					transition:fade={{ duration: 120 }}
-					class={twMerge(
-						'absolute left-1/2 -translate-x-1/2 z-10 rounded-md bg-surface shadow-md',
-						showFlowPendingActionControls ? 'bottom-12' : 'bottom-2'
-					)}
+					class="absolute left-1/2 -translate-x-1/2 z-10 rounded-md bg-surface shadow-md bottom-2"
 				>
 					<Button
 						variant="default"
@@ -1342,41 +1310,13 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 			if (aiChatInput?.isDraftEmpty() ?? true) (document.activeElement as HTMLElement)?.blur()
 		}}
 	>
-		{#if showFlowPendingActionControls}
-			<div class="absolute -top-10 w-full flex flex-row justify-center gap-2">
-				<Button
-					startIcon={{ icon: CheckIcon }}
-					unifiedSize="sm"
-					variant="default"
-					btnClasses="bg-green-500 hover:bg-green-600 text-white hover:text-white"
-					onclick={() => {
-						chatHost.flowAiChatHelpers?.acceptAllModuleActions()
-					}}
-				>
-					Accept all
-				</Button>
-				<div class="rounded bg-surface">
-					<Button
-						startIcon={{ icon: XIcon }}
-						unifiedSize="sm"
-						variant="default"
-						btnClasses="dark:opacity-50 opacity-60 hover:opacity-100"
-						onclick={() => {
-							chatHost.flowAiChatHelpers?.rejectAllModuleActions()
-						}}
-					>
-						Reject all
-					</Button>
-				</div>
-			</div>
-		{/if}
 		<div>
 			<QueuedMessageChip {composerFocused} onFocusComposer={() => aiChatInput?.focusInput()} />
-			{#if chatHost.mode === AIMode.GLOBAL && !chatHost.isSessionChat}
-				<!-- Standalone Jobs bar for the global side-panel chat. In /sessions the
-				     Jobs segment lives inside the session bar (SessionChangesBar). -->
+			{#if chatHost.isCopilot && !chatHost.isSessionChat}
+				<!-- The Jobs bar of the global side-panel chat. In /sessions the jobs are a section
+				     of the session panel (SessionChangesBar). -->
 				<div class="mb-1">
-					<JobsSegment standalone />
+					<JobsSegment />
 				</div>
 			{/if}
 			<!-- Message-scoped chips (selected-context / DOM-selector / images) render
@@ -1393,7 +1333,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 			<AIChatInput
 				bind:this={aiChatInput}
 				bind:selectedContext
-				{availableContext}
 				placeholder={starterLayout
 					? workModeLock?.readsOnly
 						? READ_STARTER_PLACEHOLDER
@@ -1405,7 +1344,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{onDraftChange}
 				{initialAttachments}
 				{onAttachmentsChange}
-				showContext={chatHost.mode !== AIMode.GLOBAL}
+				showContext={!chatHost.isCopilot}
 				{disabled}
 				{sendBlockedReason}
 				{pendingQuestionToolCallId}
@@ -1418,11 +1357,11 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				clearHint={!starterLayout && clearHintShown}
 			>
 				{#snippet collapsedControls()}
-					{#if chatHost.mode === AIMode.GLOBAL}
+					{#if chatHost.isCopilot}
 						<WorkingInPicker ws={aiChatManager.operatingWorkspace ?? ''} onlyWhenScoped />
 					{/if}
 					{#if chatHost.supportsModelSettings}
-						<AIChatModelSettings promptSettings={false} />
+						<AIChatModelSettings />
 					{/if}
 				{/snippet}
 				{#snippet toolbar()}
@@ -1435,54 +1374,6 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 					>
 						{#if showFooterLeftControls}
 							<div class="flex flex-row items-center gap-x-1.5 min-w-0 flex-wrap wm-page-in">
-								{#if showContextPicker && !disabled}
-									<Popover placement="bottom-start">
-										{#snippet trigger()}
-											<Button
-												nonCaptureEvent
-												unifiedSize="2xs"
-												variant="default"
-												title="Add context"
-												iconOnly
-												startIcon={{ icon: AtSign }}
-											/>
-										{/snippet}
-										{#snippet content({ close })}
-											{#if chatHost.mode === AIMode.APP}
-												<AppAvailableContextList
-													{availableContext}
-													{selectedContext}
-													onSelect={(element) => {
-														void aiChatInput?.addContextToSelection(element)
-														close()
-													}}
-												/>
-											{:else}
-												<ChatContextPicker
-													{availableContext}
-													{selectedContext}
-													onSelect={(element) => {
-														void mentionWorkspaceItem(element)
-														close()
-														aiChatInput?.focusInput()
-													}}
-													onSelectWorkspaceItem={(element) => {
-														void mentionWorkspaceItem(element)
-														close()
-														aiChatInput?.focusInput()
-													}}
-													setShowing={(showing) => {
-														if (!showing) close()
-													}}
-													onSelectFile={(name) => {
-														aiChatInput?.insertFileMention(name)
-														close()
-													}}
-												/>
-											{/if}
-										{/snippet}
-									</Popover>
-								{/if}
 								{#if attachmentsOffReason}
 									<Tooltip small placement="top">
 										<Button
@@ -1501,8 +1392,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 									<DropdownV2
 										items={() => {
 											const closeMenu = () => (plusMenuOpen = false)
-											const inGlobal = chatHost.mode === AIMode.GLOBAL
-											if (inGlobal) {
+											if (chatHost.isCopilot) {
 												skillsMenu.refresh()
 												mcpMenu.refresh()
 											}
@@ -1532,7 +1422,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 															}
 														]
 													: []),
-												...(inGlobal
+												...(chatHost.isCopilot
 													? [
 															{
 																displayName: 'Mention file',
@@ -1545,7 +1435,7 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 															}
 														]
 													: []),
-												...(inGlobal
+												...(chatHost.isCopilot
 													? [
 															{
 																displayName: 'Skills',
@@ -1640,15 +1530,9 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										<AlertTriangle class="w-3 h-3 text-red-500" />
 										{#snippet text()}
 											<div class="max-w-64 text-xs">
-												<p class="font-semibold">
-													{chatHost.autoAcceptEditsAvailable
-														? 'Bypass permissions auto-accepts edits and tool usage.'
-														: 'Bypass permissions auto-accepts tool usage.'}
-												</p>
+												<p class="font-semibold">Bypass permissions auto-accepts tool usage.</p>
 												<p class="mt-1">
-													{chatHost.autoAcceptEditsAvailable
-														? 'This can result in edits being applied or tools being called without user confirmation.'
-														: 'This can result in tools being called without user confirmation.'}
+													This can result in tools being called without user confirmation.
 												</p>
 												{#if yoloBypassedTools.length > 0}
 													<p class="mt-2 font-semibold">Bypassed in current mode:</p>
@@ -1667,11 +1551,8 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 										{/snippet}
 									</Tooltip>
 								{/if}
-								{#if chatHost.mode === AIMode.GLOBAL}
+								{#if chatHost.isCopilot}
 									<WorkingInPicker ws={aiChatManager.operatingWorkspace ?? ''} />
-								{/if}
-								{#if chatHost.mode === AIMode.SCRIPT && hasDiff && !disabled}
-									<ChatQuickActions {askAi} {diffMode} />
 								{/if}
 							</div>
 						{/if}
@@ -1681,23 +1562,15 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 							</div>
 						{:else}
 							<div class="flex flex-row gap-x-1.5 min-w-0 flex-wrap items-center wm-page-in">
-								{#if chatHost.mode === AIMode.GLOBAL}
+								{#if chatHost.isCopilot}
 									<AttachedFilesBar />
-								{/if}
-								{#if !hideModeSelector}
-									<ChatMode />
-								{/if}
-								{#if chatHost.mode === AIMode.APP}
-									<DatatableCreationPolicy />
 								{/if}
 								<ContextUsageIndicator />
 								{#if chatHost.supportsModelSettings}
-									<!-- `promptSettings={false}`: in a session, GLOBAL, the settings modal's
-							     Instructions section owns the prompt entries. -->
-									<AIChatModelSettings promptSettings={false} />
+									<AIChatModelSettings />
 								{/if}
 								{@render footerSettings?.()}
-								{#if chatHost.mode === AIMode.GLOBAL}
+								{#if chatHost.isCopilot}
 									<Tooltip small placement="top">
 										<Button
 											unifiedSize="2xs"
@@ -1711,55 +1584,11 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 											<div class="max-w-64 text-xs">
 												<p class="font-semibold">Assistant settings</p>
 												<p class="mt-1"
-													>The tools, skills, instructions and MCP servers this chat can use.</p
+													>The tools, skills, instructions and MCP connections this chat can use.</p
 												>
 											</div>
 										{/snippet}
 									</Tooltip>
-								{/if}
-
-								{#if chatHost.mode === AIMode.APP && appContext && (appContext.inspectorElement || appContext.codeSelection)}
-									{#if appContext.inspectorElement}
-										<div
-											class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 text-2xs"
-											title={appContext.inspectorElement.path}
-										>
-											<MousePointer2 class="w-3 h-3" />
-											<span class="truncate max-w-[60px]">
-												{appContext.inspectorElement.tagName.toLowerCase()}{appContext
-													.inspectorElement.id
-													? `#${appContext.inspectorElement.id}`
-													: ''}{appContext.inspectorElement.className
-													? `.${appContext.inspectorElement.className.split(' ')[0]}`
-													: ''}
-											</span>
-											<button
-												class="hover:bg-purple-200 dark:hover:bg-purple-800/50 rounded p-0.5 -mr-0.5"
-												onclick={() => appContext.clearInspector?.()}
-												title="Clear element selection"
-											>
-												<X class="w-2.5 h-2.5" />
-											</button>
-										</div>
-									{/if}
-									{#if appContext.codeSelection}
-										<div
-											class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 text-2xs"
-											title={`${appContext.codeSelection.source}: lines ${appContext.codeSelection.startLine}-${appContext.codeSelection.endLine}`}
-										>
-											<TextSelect class="w-3 h-3" />
-											<span class="truncate max-w-[80px]">
-												L{appContext.codeSelection.startLine}-{appContext.codeSelection.endLine}
-											</span>
-											<button
-												class="hover:bg-amber-200 dark:hover:bg-amber-800/50 rounded p-0.5 -mr-0.5"
-												onclick={() => appContext.clearCodeSelection?.()}
-												title="Clear code selection"
-											>
-												<X class="w-2.5 h-2.5" />
-											</button>
-										</div>
-									{/if}
 								{/if}
 							</div>
 						{/if}
@@ -1785,26 +1614,10 @@ the panel, or the Escape-to-stop focus check would wrongly reject them. -->
 				{/if}
 			</div>
 		</div>
-		{#if (chatHost.mode === AIMode.NAVIGATOR || chatHost.mode === AIMode.ASK) && suggestions.length > 0 && messages.filter((m) => m.role === 'user').length === 0 && !disabled}
-			<div class="px-2 mt-4">
-				<div class="flex flex-col gap-2">
-					{#each suggestions as suggestion (suggestion)}
-						<Button
-							on:click={() => submitSuggestion(suggestion)}
-							variant="subtle"
-							size="xs2"
-							btnClasses="whitespace-normal text-center font-normal"
-						>
-							{suggestion}
-						</Button>
-					{/each}
-				</div>
-			</div>
-		{/if}
 	</div>
 </div>
 <!-- Outside the composer: Home's folded composer drops its toolbar, and the folder badges open
      this without unfolding it. -->
-{#if chatHost.mode === AIMode.GLOBAL}
+{#if chatHost.isCopilot}
 	<AssistantSettingsModal bind:this={assistantSettings} />
 {/if}

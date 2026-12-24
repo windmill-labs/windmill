@@ -72,6 +72,7 @@ export function readOnlyChatViewHost(options: {
 
 		isSessionChat: true,
 		untrustedTranscript: true,
+		showsLinkCards: false,
 		supportsModelSettings: false,
 		supportsMessageEditing: false,
 		supportsMessageAttachments: false,
@@ -86,8 +87,6 @@ export function readOnlyChatViewHost(options: {
 		workModesAvailable: false,
 		workMode: AIWorkMode.BUILD,
 		setWorkMode: noop,
-		autoAcceptEditsActive: false,
-		autoAcceptEditsAvailable: false,
 		autoAcceptToolConfirmationsAvailable: false,
 		planModeAvailable: false,
 		attachedFiles: new AttachedFilesStore(),

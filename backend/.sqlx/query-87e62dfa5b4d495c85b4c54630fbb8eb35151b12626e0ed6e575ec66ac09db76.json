@@ -1,0 +1,39 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT m.script_path AS \"script_path!\" FROM materialized_partition m\n           WHERE m.workspace_id = $1 AND m.asset_kind = $2 AND m.asset_path = $3\n             AND EXISTS (SELECT 1 FROM script s\n                         WHERE s.workspace_id = $1 AND s.path = m.script_path\n                           AND s.archived = false AND s.deleted = false)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "script_path!",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        {
+          "Custom": {
+            "name": "asset_kind",
+            "kind": {
+              "Enum": [
+                "s3object",
+                "resource",
+                "variable",
+                "ducklake",
+                "datatable",
+                "volume",
+                "dbt"
+              ]
+            }
+          }
+        },
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "87e62dfa5b4d495c85b4c54630fbb8eb35151b12626e0ed6e575ec66ac09db76"
+}

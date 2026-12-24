@@ -24,9 +24,21 @@ use crate::handle_child::run_future_with_polling_update_job_poller;
 // Re-export IdContext from windmill-jseval for backward compatibility
 pub use windmill_jseval::IdContext;
 
+/// What `expr` reads as `error` in the steps of a `catch`: the caught error rather than the
+/// previous step's.
+fn caught_error(
+    expr: &str,
+    flow_input: Option<&HashMap<String, Box<RawValue>>>,
+) -> Option<Arc<Box<RawValue>>> {
+    flow_input
+        .filter(|_| expr.contains("error"))?
+        .get(windmill_common::jobs::CAUGHT_ERROR_ARG)
+        .map(|error| Arc::new(error.clone()))
+}
+
 pub async fn eval_timeout(
     expr: String,
-    transform_context: HashMap<String, Arc<Box<RawValue>>>,
+    mut transform_context: HashMap<String, Arc<Box<RawValue>>>,
     flow_input: Option<mappable_rc::Marc<HashMap<String, Box<RawValue>>>>,
     flow_env: Option<&HashMap<String, Box<RawValue>>>,
     authed_client: Option<&AuthedClient>,
@@ -34,6 +46,10 @@ pub async fn eval_timeout(
     ctx: Option<Vec<(String, String)>>,
 ) -> anyhow::Result<Box<RawValue>> {
     let expr = expr.trim().to_string();
+
+    if let Some(error) = caught_error(&expr, flow_input.as_deref()) {
+        transform_context.insert("error".to_string(), error);
+    }
 
     tracing::debug!(
         "evaluating js eval: {} with context {:?}",
@@ -93,7 +109,13 @@ pub async fn eval_timeout(
 
         match result {
             Ok(v) => return Ok(v),
-            Err(e) if attempts < 2 && e.to_string().contains("took too long") => {
+            // A transient stop (no helper free, or reading results took the time) is tried
+            // again; an expression stopped at its own limit fails its step at once.
+            Err(e)
+                if attempts < 2
+                    && !windmill_jseval::is_time_limit(&e)
+                    && e.to_string().contains("took too long") =>
+            {
                 attempts += 1;
                 tracing::warn!(
                     "js eval timed out (attempt {}/3), retrying in 5s: {}",
@@ -107,8 +129,9 @@ pub async fn eval_timeout(
     }
 }
 
-/// [`eval_timeout`] for an expression that only reads `flow_input`, `flow_env` and `results`,
-/// bounded by `timeout` in total: no retry, and QuickJS is interrupted at the limit.
+/// [`eval_timeout`] for an expression that only reads `flow_input`, `flow_env`, `results` and,
+/// in a `catch`, `error`, bounded by `timeout` in total: no retry, and QuickJS is interrupted
+/// at the limit.
 pub async fn eval_within(
     timeout: std::time::Duration,
     expr: &str,
@@ -123,6 +146,9 @@ pub async fn eval_within(
     {
         return Ok(value);
     }
+    let context = caught_error(expr, Some(&flow_input))
+        .map(|error| HashMap::from([("error".to_string(), error)]))
+        .unwrap_or_default();
     let eval = async {
         if let Some(result) = windmill_jseval::handle_full_regex(expr, authed_client, by_id).await {
             return result;
@@ -130,7 +156,7 @@ pub async fn eval_within(
         windmill_jseval::eval_timeout_quickjs_within(
             timeout,
             expr.to_string(),
-            HashMap::new(),
+            context,
             Some(flow_input),
             flow_env,
             Some(authed_client),
@@ -189,12 +215,12 @@ pub fn add_step_context(
 }
 
 #[cfg(feature = "deno_core")]
-pub fn transpile_ts(expr: String) -> anyhow::Result<String> {
-    windmill_runtime_nativets::transpile_ts(expr)
+pub async fn transpile_ts(workspace_id: &str, code: &str) -> anyhow::Result<String> {
+    windmill_runtime_nativets::transpile_ts_for(workspace_id, code).await
 }
 
 #[cfg(not(feature = "deno_core"))]
-pub fn transpile_ts(_expr: String) -> anyhow::Result<String> {
+pub async fn transpile_ts(_workspace_id: &str, _code: &str) -> anyhow::Result<String> {
     Ok("require deno".to_string())
 }
 

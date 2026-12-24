@@ -2,7 +2,8 @@ import type { FlowModule } from '$lib/gen'
 
 export type EarlyReturnCandidate = {
 	id: string
-	// False for a step inside a branch to one: it only runs when its branch is taken.
+	// False for a step inside a branch to one, which only runs when its branch is taken, or inside a
+	// try/catch, where a failed step skips the ones after it.
 	deterministic: boolean
 }
 
@@ -22,7 +23,9 @@ function withinBranches(modules: FlowModule[], deterministic: boolean): EarlyRet
 							value.branches.flatMap((b) => b.modules),
 							deterministic
 						)
-					: []
+					: value.type === 'trycatch'
+						? withinBranches([...value.try, ...value.catch], false)
+						: []
 		return [{ id: module.id, deterministic }, ...nested]
 	})
 }

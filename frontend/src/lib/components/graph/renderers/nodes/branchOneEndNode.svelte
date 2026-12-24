@@ -16,7 +16,7 @@
 <NodeWrapper nodeId={id}>
 	{#snippet children({ darkMode })}
 		<VirtualItem
-			label={'Collect result from chosen branch'}
+			label={data.label ?? 'Collect result from chosen branch'}
 			id={data.id}
 			selectable={true}
 			selected={selectionManager?.isNodeSelected(id)}

@@ -18,7 +18,10 @@ use sqlx::{Postgres, Transaction};
 use std::str::FromStr;
 use windmill_api_auth::{
     build_scope_path_predicate, check_run_scopes, check_scopes,
-    composed::{check_builder_can_name_hub, check_new_hub_paths, resolve_hub_naming},
+    composed::{
+        authorize_new_runnables, check_builder_can_name_hub, check_new_hub_paths,
+        resolve_hub_naming,
+    },
     maybe_refresh_folders, require_super_admin, ApiAuthed,
 };
 use windmill_audit::audit_oss::audit_log;
@@ -137,6 +140,7 @@ pub fn workspaced_service() -> Router {
         .route("/delete/{*path}", delete(delete_schedule))
         .route("/setenabled/{*path}", post(set_enabled))
         .route("/setdefaulthandler", post(set_default_error_handler))
+        .route("/default_handlers", get(get_default_handlers))
     // .route("/catchup/*path", post(do_catchup).get(list_catchup))
 }
 
@@ -289,6 +293,18 @@ fn handler_runnables(handlers: [Option<&str>; 3]) -> Vec<RunnableRef> {
         .collect()
 }
 
+/// A handler kept from `old` is not checked again.
+async fn authorize_new_handlers(
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    new: &[RunnableRef],
+    old: &[RunnableRef],
+) -> Result<()> {
+    authorize_new_runnables(db, tx, authed, w_id, new, old, "Schedule handler: ").await
+}
+
 async fn create_schedule(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -404,6 +420,19 @@ async fn create_schedule(
 
     let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
 
+    authorize_new_handlers(
+        &db,
+        &mut tx,
+        &authed,
+        &w_id,
+        &handler_runnables([
+            ns.on_failure.as_deref(),
+            ns.on_recovery.as_deref(),
+            ns.on_success.as_deref(),
+        ]),
+        &[],
+    )
+    .await?;
     check_path_conflict(&mut tx, &w_id, &ns.path).await?;
     check_flow_conflict(&mut tx, &w_id, &ns.path, ns.is_flow, &ns.script_path).await?;
 
@@ -664,14 +693,12 @@ async fn edit_schedule(
     }
 
     let before = trigger_history::snapshot_row(&mut *tx, "schedule", &w_id, path).await?;
-    check_new_hub_paths(
-        &hub,
-        &new_handlers,
-        &handler_runnables(
-            ["on_failure", "on_recovery", "on_success"]
-                .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
-        ),
-    )?;
+    let old_handlers = handler_runnables(
+        ["on_failure", "on_recovery", "on_success"]
+            .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
+    );
+    check_new_hub_paths(&hub, &new_handlers, &old_handlers)?;
+    authorize_new_handlers(&db, &mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
     // The edit sets the stored target's args, so its run scope is checked as on create.
     let target = before.as_ref().and_then(|b| {
         RunnableRef::from_path(
@@ -1559,6 +1586,34 @@ async fn delete_schedule(
     .await?;
 
     Ok(format!("schedule {} deleted", path))
+}
+
+#[derive(Serialize)]
+struct DefaultHandlers {
+    error: Option<serde_json::Value>,
+    recovery: Option<serde_json::Value>,
+    success: Option<serde_json::Value>,
+}
+
+/// The handlers a new schedule of this workspace starts with. Their extra args can hold secrets,
+/// so members read them here and the settings routes serve them to superadmins only.
+async fn get_default_handlers(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Path(w_id): Path<String>,
+) -> JsonResult<DefaultHandlers> {
+    check_scopes(&authed, || "schedules:read".to_string())?;
+    let handlers = sqlx::query_as!(
+        DefaultHandlers,
+        "SELECT
+            (SELECT value FROM global_settings WHERE name = 'default_error_handler_' || $1) AS error,
+            (SELECT value FROM global_settings WHERE name = 'default_recovery_handler_' || $1) AS recovery,
+            (SELECT value FROM global_settings WHERE name = 'default_success_handler_' || $1) AS success",
+        w_id
+    )
+    .fetch_one(&db)
+    .await?;
+    Ok(Json(handlers))
 }
 
 async fn set_default_error_handler(

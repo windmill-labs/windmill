@@ -583,6 +583,46 @@ export function main() {
     Ok(())
 }
 
+/// A preview runs unbundled, so it reads `NODE_ENV` from its environment rather than from the
+/// value a deployed bundle inlines: both must follow `//prod`, `//dev` or the instance default.
+#[sqlx::test(fixtures("base"))]
+async fn test_bun_preview_node_env(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    for (header, expected) in [
+        ("", "development"),
+        ("//prod\n", "production"),
+        ("//dev\n", "development"),
+    ] {
+        let job = JobPayload::Code(RawCode {
+            hash: None,
+            content: format!("{header}export function main() {{ return process.env.NODE_ENV; }}"),
+            path: None,
+            language: ScriptLang::Bun,
+            lock: None,
+            concurrency_settings: windmill_common::runnable_settings::ConcurrencySettings::default(
+            )
+            .into(),
+            debouncing_settings: windmill_common::runnable_settings::DebouncingSettings::default(),
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            dedicated_worker: None,
+            modules: None,
+            tag: None,
+        });
+
+        let result = run_job_in_new_worker_until_complete(&db, false, job, port)
+            .await
+            .json_result()
+            .unwrap();
+
+        assert_eq!(result, serde_json::json!(expected), "{header:?}");
+    }
+    Ok(())
+}
+
 /// Regression test: a `//nobundling` script that pulls a package whose CJS
 /// internals do bare-specifier `require()` of a sibling dependency.
 ///
@@ -703,6 +743,26 @@ export function main() {
     .to_string();
 
     run_deployed_relative_imports(&db, content.clone(), ScriptLang::Bun).await?;
+    run_preview_relative_imports(&db, content, ScriptLang::Bun).await?;
+    Ok(())
+}
+
+/// A preview has no lock, so it runs unbundled and its imports go through the runtime
+/// loader, which must complete an import written without its extension.
+#[sqlx::test(fixtures("base", "relative_bun"))]
+async fn test_bun_unbundled_imports_without_extension(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let content = r#"
+import { main as test1 } from "/f/system/same_folder_script";
+import { main as test2 } from "./same_folder_script";
+import { main as test3 } from "/f/system_relative/different_folder_script";
+import { main as test4 } from "../system_relative/different_folder_script";
+
+export function main() {
+    return [test1(), test2(), test3(), test4()];
+}
+"#
+    .to_string();
+
     run_preview_relative_imports(&db, content, ScriptLang::Bun).await?;
     Ok(())
 }
@@ -1063,6 +1123,75 @@ async fn test_bun_bundles_pinned_dynamic_import(db: Pool<Postgres>) -> anyhow::R
     )
     .await;
     assert!(std::fs::read_to_string(bundle)?.contains("lodash@4.17.20"));
+    Ok(())
+}
+
+/// A step nested in a branch or loop runs at a path with extra segments, which its relative
+/// imports ignore: redeploying what it (or its module files) imports must change its bundle key.
+#[sqlx::test(fixtures("base"))]
+async fn test_bun_bundle_key_covers_nested_step_imports(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use windmill_common::scripts::ScriptModule;
+
+    const IMPORTED: &str = "f/bundle_key_nested/shared";
+    let deploy = |hash: i64| {
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO script (workspace_id, created_by, content, summary, description, \
+                 path, hash, language, lock, created_at) VALUES ('test-workspace', 'test-user', \
+                 'export const v = 1', '', '', $1, $2, 'bun', '', to_timestamp($2))",
+            )
+            .bind(IMPORTED)
+            .bind(hash)
+            .execute(&db)
+            .await
+            .unwrap();
+            windmill_common::invalidate_latest_script_hash_caches("test-workspace", IMPORTED);
+        }
+    };
+    let keys = || async {
+        let import = "import { v } from '../shared';\nexport function main() { return v; }";
+        let modules = std::collections::HashMap::from([(
+            "helper.ts".to_string(),
+            ScriptModule { content: import.to_string(), language: ScriptLang::Bun, lock: None },
+        )]);
+        let mut keys = vec![];
+        for (content, modules) in [
+            (import, None),
+            (
+                "import './helper';\nexport function main() {}",
+                Some(&modules),
+            ),
+        ] {
+            for nesting in [
+                "branchone-0/branchone-2",
+                "branchall-1",
+                "forloop-0",
+                "loop-3",
+            ] {
+                let (_, key) = windmill_worker::compute_bundle_local_and_remote_path(
+                    content,
+                    "{}\n//bun.lock\n<empty>",
+                    &format!("f/bundle_key_nested/flow/{nesting}/a"),
+                    Some(&db),
+                    "test-workspace",
+                    &None,
+                    modules,
+                )
+                .await;
+                keys.push(key);
+            }
+        }
+        keys
+    };
+
+    deploy(1001).await;
+    let before = keys().await;
+    assert_eq!(before, keys().await);
+    deploy(1002).await;
+    for (before, after) in before.iter().zip(keys().await) {
+        assert_ne!(before, &after);
+    }
     Ok(())
 }
 

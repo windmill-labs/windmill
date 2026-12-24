@@ -100,7 +100,7 @@
 	{:else if effectiveKind === 'raw_app_file'}
 		<FileIcon name={path ?? ''} {size} />
 	{:else if effectiveKind === 'script'}
-		<Code2 {size} class="text-blue-500" />
+		<Code2 {size} class="text-blue-500 dark:text-blue-300" />
 	{:else if effectiveKind === 'agent'}
 		<Bot {size} class="text-violet-500" />
 	{:else if effectiveKind === 'variable'}

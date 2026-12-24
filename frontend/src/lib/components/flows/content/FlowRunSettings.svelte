@@ -107,6 +107,7 @@
 	const isFailure = $derived(selectedId === 'failure')
 	const isRawScript = $derived(flowModule.value.type === 'rawscript')
 	const isWorkspaceScript = $derived(flowModule.value.type === 'script')
+	const isTryCatch = $derived(flowModule.value.type === 'trycatch')
 	const s3Language = $derived(
 		flowModule.value.type === 'rawscript' &&
 			(flowModule.value.language === 'python3' || flowModule.value.language === 'deno')
@@ -142,9 +143,13 @@
 					<FlowModuleEarlyStop bind:flowModule blocks={earlyStopBlocks} />
 				</div>
 
-				<div data-setting="suspend">
-					<FlowModuleSuspend previousModuleId={previousModule?.id} bind:flowModule />
-				</div>
+				<!-- A denial of an approval on the try/catch step itself comes too late for its
+				     catch: the approval belongs on a step in try. -->
+				{#if !isTryCatch}
+					<div data-setting="suspend">
+						<FlowModuleSuspend previousModuleId={previousModule?.id} bind:flowModule />
+					</div>
+				{/if}
 
 				<div data-setting="sleep">
 					<FlowModuleSleep previousModuleId={previousModule?.id} bind:flowModule {isAgentTool} />
@@ -159,7 +164,9 @@
 				<div data-setting="retries">
 					<FlowRetries bind:flowModuleRetry={flowModule.retry} bind:flowModule {isAgentTool} />
 				</div>
+			{/if}
 
+			{#if !loopSubset || isTryCatch}
 				<div data-setting="error-handling" class="flex flex-col gap-2">
 					<Toggle
 						size="xs"
@@ -167,8 +174,9 @@
 						bind:checked={flowModule.continue_on_error}
 						options={{
 							right: 'Continue on error',
-							rightTooltip:
-								"The flow continues to the next step even if this step fails (after exhausting retries, if any). The step's error becomes its return, so a following branch can handle it."
+							rightTooltip: isTryCatch
+								? "The flow continues to the next step even if the error is not caught, or if a step in Catch fails. The error becomes this step's result."
+								: "The flow continues to the next step even if this step fails (after exhausting retries, if any). The step's error becomes its return, so a following branch can handle it."
 						}}
 					/>
 					{#if suspendNeedsItsOwnContinueToggle}
@@ -179,7 +187,9 @@
 						</Alert>
 					{/if}
 				</div>
+			{/if}
 
+			{#if !loopSubset}
 				<!-- The error handler runs outside the flow's control graph; only its own
 			     failure handling applies. -->
 				{#if !isFailure}
@@ -351,7 +361,10 @@
 				</div>
 			{/if}
 
-			<JobTokenScopesSetting bind:value={flowModule.job_token_scopes} kind="step" />
+			<!-- No badge shows this restriction, so one set outside the editor has to appear here. -->
+			{#if !isTryCatch || flowModule.job_token_scopes != null}
+				<JobTokenScopesSetting bind:value={flowModule.job_token_scopes} kind="step" />
+			{/if}
 		</div></SettingGroup
 	>
 
