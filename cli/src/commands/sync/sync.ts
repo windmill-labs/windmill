@@ -1263,7 +1263,8 @@ export function ZipFSElement(
   // `!inline` references (module id -> file). The export carries script
   // source, never a reference, so without a checkout to defer to every file
   // is named from the step summary, and a file the checkout names otherwise
-  // reads as a delete + add on every push while the resolved flows are equal.
+  // reads as a delete + add on every push, and is renamed by every pull,
+  // while the resolved flows are equal.
   localFlowInlineMapping?: (
     flowDir: string,
   ) => Promise<Record<string, string>>,
@@ -4113,6 +4114,10 @@ export async function pull(
     opts.includeDatatablePermissions,
   );
 
+  // The checkout is the working tree even for a stateful pull.
+  const localFlowInlineMapping = (flowDir: string) =>
+    checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
+
   const remote = ZipFSElement(
     zipFile!,
     !opts.json,
@@ -4121,6 +4126,7 @@ export async function pull(
     resourceTypeToIsFileset,
     true,
     parseSyncBehavior(opts.syncBehavior) >= 1,
+    localFlowInlineMapping,
   );
 
   const local = !opts.stateful
