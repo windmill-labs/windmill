@@ -122,8 +122,13 @@
 	import ItemReviewComments from '$lib/components/gitModel/ItemReviewComments.svelte'
 	import { gitModelState, personNameIn } from '$lib/components/gitModel/gitModel.svelte'
 	import {
+		EDIT_IN_FORK_LABEL,
+		EDIT_IN_FORK_TOOLTIP,
 		editsInFork as editsInForkOf,
-		gitModelEditClick
+		gitModelEditClick,
+		gitModelEditHref,
+		gitModelOn,
+		openForkDialogIfAsked
 	} from '$lib/components/gitModel/editClick'
 	import { isWorkflowAsCode } from '$lib/components/graph/wacToFlow'
 	import WacDiagram from '$lib/components/graph/WacDiagram.svelte'
@@ -384,6 +389,7 @@
 			carriedTag = undefined
 		}
 		loadTriggers(script.path)
+		openForkDialogIfAsked(workspace, searchParams, () => editInForkDialog?.open())
 
 		intervalId && clearInterval(intervalId)
 		deploymentInProgress = script.lock == undefined && script.lock_error_logs == undefined
@@ -557,6 +563,8 @@
 	let editInForkDialog: EditInForkDialog | undefined = $state()
 	// Under the Git model, live is changed only through a review: Edit starts a fork.
 	const editsInFork = $derived(editsInForkOf(gitModelState(workspace)))
+	// Today's forks and the template copy would be a second way into a fork, without a branch.
+	const modelOn = $derived(gitModelOn(gitModelState(workspace)))
 
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
@@ -585,9 +593,10 @@
 
 		if (!topHash && script && caps.code && !script.codebase) {
 			buttons.push({
-				label: 'Fork',
+				label: modelOn ? 'Copy as a new script' : 'Fork',
 				description: `Start a new script from a copy of this one`,
-				placement: { dropdownOf: 'Edit' },
+				placement: modelOn ? 'menu' : { dropdownOf: 'Edit' },
+				alwaysPlaced: modelOn,
 				buttonProps: {
 					href: operatingHref(`/scripts/add?template=${script.path}`),
 					onClick: interceptNav(onNavigate, `/scripts/add?template=${script.path}`),
@@ -604,7 +613,7 @@
 			script &&
 			caps.code &&
 			!isCloudHosted() &&
-			!editsInFork &&
+			!modelOn &&
 			editInForkAllowed(workspace, $userWorkspaces)
 		) {
 			buttons.push({
@@ -699,8 +708,12 @@
 				}`
 				buttons.push({
 					label: 'Edit',
+					text: editsInFork ? EDIT_IN_FORK_LABEL : undefined,
+					tooltip: editsInFork ? EDIT_IN_FORK_TOOLTIP : undefined,
 					buttonProps: {
-						href: operatingHref(editUrl),
+						href: operatingHref(
+							topHash ? editUrl : gitModelEditHref(workspace, 'script', script.path, editUrl)
+						),
 						onClick: gitModelEditClick(workspace, editUrl, onNavigate, () =>
 							editInForkDialog?.open()
 						),

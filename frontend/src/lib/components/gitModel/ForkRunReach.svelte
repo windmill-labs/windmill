@@ -1,6 +1,6 @@
 <!--
 @component
-"In this fork" on the run page of a job in a Git model fork: each connection the run asked for and
+"What this run reached" on the run page of a job in a Git model fork: each connection the run asked for and
 what it got under live's "In forks" setting.
 -->
 <script lang="ts">
@@ -52,10 +52,11 @@ what it got under live's "In forks" setting.
 
 	// Whether anything was sent depends on when the step asked; the step's error says which.
 	const outcomeText: Record<GitModelConnectionAccess['outcome'], string> = {
-		test: 'test value',
-		live: 'live value',
-		none: 'not available'
+		test: 'test value, not live',
+		live: 'live value, shared with forks by your admin',
+		none: 'not available in forks: nothing went through it'
 	}
+	const readsLive = $derived(!!reads.current?.some((r) => r.outcome === 'live'))
 	const outcomeIcon = { test: FlaskConical, live: Share2, none: Ban }
 </script>
 
@@ -64,7 +65,16 @@ what it got under live's "In forks" setting.
 		class="mt-4 rounded-md border bg-surface-tertiary p-3 flex flex-col gap-2"
 		data-testid="fork-run-reach"
 	>
-		<div class="text-xs font-semibold text-emphasis">In this fork</div>
+		<div class="flex flex-col gap-0.5">
+			<div class="text-xs font-semibold text-emphasis">What this run reached</div>
+			<div class="text-xs text-primary" data-testid="fork-run-reach-summary">
+				{#if readsLive}
+					This run is in your fork, not live. Connections marked live value are the real ones.
+				{:else}
+					This run is in your fork, not live: it used no live connection.
+				{/if}
+			</div>
+		</div>
 		<ul class="flex flex-col gap-1.5 text-xs text-secondary">
 			{#each reads.current as r (`${r.step ?? ''}:${r.kind}:${r.path}:${r.outcome}`)}
 				{@const Icon = outcomeIcon[r.outcome]}

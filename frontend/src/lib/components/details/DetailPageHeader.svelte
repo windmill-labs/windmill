@@ -2,6 +2,7 @@
 	import { Badge, Button } from '$lib/components/common'
 
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import ErrorHandlerToggleButton from './ErrorHandlerToggleButton.svelte'
 	import { createEventDispatcher, getContext, tick, type Snippet } from 'svelte'
 	import SummaryPathDisplay from '$lib/components/SummaryPathDisplay.svelte'
@@ -22,7 +23,12 @@
 	const operatingWorkspace = useOperatingWorkspace()
 
 	type MainButton = {
+		/** Names the button for placement (`dropdownOf`, Share before Edit); shown unless `text` is set. */
 		label: string
+		/** What the button says, when it differs from its `label`. */
+		text?: string
+		/** Shown on hover of the bar button. */
+		tooltip?: string
 		/** Shown under the label once the button is a row of a menu. */
 		description?: string
 		buttonProps: ButtonProps
@@ -210,8 +216,8 @@
 
 	const allMenuItems: Item[] = $derived([
 		...menuButtons.map((b) => ({
-			displayName: b.label,
-			description: b.description,
+			displayName: b.text ?? b.label,
+			description: b.description ?? b.tooltip,
 			icon: b.buttonProps.startIcon,
 			href: b.buttonProps.href,
 			action: b.buttonProps.onClick,
@@ -250,8 +256,8 @@
 		const items = buttons
 			.filter((b) => dropdownHost(b) === host)
 			.map((b) => ({
-				label: b.label,
-				description: b.description,
+				label: b.text ?? b.label,
+				description: b.description ?? b.tooltip,
 				icon: b.buttonProps.startIcon,
 				href: b.buttonProps.href,
 				onClick: b.buttonProps.onClick,
@@ -342,17 +348,34 @@
 		{#if ownsPageHeader && i === sessionAt}
 			<OpenInSessionButton source={sessionSource} />
 		{/if}
-		<Button
-			{...btn.buttonProps}
-			startIcon={{ icon: btn.buttonProps.startIcon }}
-			unifiedSize={size}
-			{dropdownItems}
-			dropdownWidth={dropdownItems?.some((i) => i.description) ? 288 : undefined}
-			btnClasses="flex items-center gap-1 whitespace-nowrap"
-		>
-			{btn.label}
-		</Button>
+		{#if btn.tooltip}
+			<Tooltip placement="bottom-end" class="inline-flex">
+				{@render barButton(btn, size, dropdownItems)}
+				{#snippet text()}
+					<span class="block max-w-72">{btn.tooltip}</span>
+				{/snippet}
+			</Tooltip>
+		{:else}
+			{@render barButton(btn, size, dropdownItems)}
+		{/if}
 	{/each}
+{/snippet}
+
+{#snippet barButton(
+	btn: MainButton,
+	size: 'sm' | 'md',
+	dropdownItems: ReturnType<typeof dropdownItemsOf>
+)}
+	<Button
+		{...btn.buttonProps}
+		startIcon={{ icon: btn.buttonProps.startIcon }}
+		unifiedSize={size}
+		{dropdownItems}
+		dropdownWidth={dropdownItems?.some((i) => i.description) ? 288 : undefined}
+		btnClasses="flex items-center gap-1 whitespace-nowrap"
+	>
+		{btn.text ?? btn.label}
+	</Button>
 {/snippet}
 
 {#snippet actions()}

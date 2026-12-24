@@ -8,6 +8,54 @@ export function editsInFork(state: GitModelState | undefined): boolean {
 	return !!state?.enabled && !state.fork
 }
 
+/** Whether the workspace is live under the model or one of its forks. */
+export function gitModelOn(state: GitModelState | undefined): boolean {
+	return !!state?.enabled || !!state?.fork
+}
+
+/** What the Edit button says and explains where Edit starts a fork. */
+export const EDIT_IN_FORK_LABEL = 'Edit a copy'
+export const EDIT_IN_FORK_TOOLTIP =
+	'Your changes go in a fork, your own copy of this workspace. What runs in live does not change until a reviewer merges your review.'
+
+/** Query parameter of an item's page that opens its Edit dialog on arrival. */
+export const EDIT_IN_FORK_PARAM = 'edit'
+
+/**
+ * Where an Edit link points. Where Edit starts a fork it is the item's own page, which opens
+ * the fork dialog on arrival, so a new-tab click or a list row takes the same path as Edit.
+ */
+export function gitModelEditHref(
+	workspace: string | undefined,
+	kind: 'flow' | 'script',
+	path: string,
+	liveEditorUrl: string
+): string {
+	if (!workspace || !editsInFork(gitModelState(workspace))) return liveEditorUrl
+	return `/${kind === 'flow' ? 'flows' : 'scripts'}/get/${path}?workspace=${encodeURIComponent(workspace)}&${EDIT_IN_FORK_PARAM}=fork`
+}
+
+/**
+ * Opens the fork dialog when the page was reached through {@link gitModelEditHref}, then drops
+ * the parameter so a reload does not open it again.
+ */
+export async function openForkDialogIfAsked(
+	workspace: string | undefined,
+	searchParams: URLSearchParams | undefined,
+	openForkDialog: () => void
+): Promise<void> {
+	if (!workspace || searchParams?.get(EDIT_IN_FORK_PARAM) !== 'fork') return
+	const state = await gitModelStateReady(workspace)
+	if (!editsInFork(state)) return
+	const url = new URL(window.location.href)
+	if (url.searchParams.get(EDIT_IN_FORK_PARAM) === 'fork') {
+		url.searchParams.delete(EDIT_IN_FORK_PARAM)
+		history.replaceState(history.state, '', url)
+	}
+	await tick()
+	openForkDialog()
+}
+
 /**
  * The click handler of an Edit link whose `href` is the live editor `url`. With the model
  * off it behaves as the plain link; with it on, any click (a new-tab one included) opens the

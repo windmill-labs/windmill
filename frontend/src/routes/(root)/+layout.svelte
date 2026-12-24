@@ -111,12 +111,10 @@
 		if (parentId != undefined) {
 			switchWorkspace(parentId)
 			const parentUser = await getUserExt(parentId)
+			// Silent: a fork is deleted once its work is merged, so landing in its parent is the
+			// expected outcome, not an error.
 			if (parentUser) {
 				$userStore = parentUser
-				sendUserToast(
-					`Workspace ${workspaceId} not found, switched to parent workspace ${parentId}.`,
-					'warning'
-				)
 				await goto('/')
 				return true
 			}

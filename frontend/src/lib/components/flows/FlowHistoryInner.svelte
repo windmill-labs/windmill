@@ -12,6 +12,9 @@
 	import type { FlowEditorContext } from './types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import GitItemHistory from '$lib/components/gitModel/GitItemHistory.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { editsInFork, gitModelOn } from '$lib/components/gitModel/editClick'
+	import { userStore } from '$lib/stores'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -25,6 +28,8 @@
 
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
 	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
+	// Live under the Git model changes through a review; a direct redeploy is an admin's bypass.
+	const liveUnderModel = $derived(editsInFork(gitModelState(opWs)))
 
 	let loading: boolean = $state(false)
 
@@ -233,7 +238,7 @@
 								{/if}
 							</span>
 							<div class="flex p-1 gap-2">
-								{#if allowFork}
+								{#if allowFork && !gitModelOn(gitModelState(opWs))}
 									<div class="flex">
 										<Button
 											size="sm"
@@ -246,11 +251,23 @@
 									</div>
 								{/if}
 
-								<div class="flex">
-									<Button size="sm" variant="accent" on:click={() => restoreVersion(selected)}
-										>Redeploy with that version
-									</Button>
-								</div>
+								{#if !liveUnderModel}
+									<div class="flex">
+										<Button size="sm" variant="accent" on:click={() => restoreVersion(selected)}
+											>Redeploy with that version
+										</Button>
+									</div>
+								{:else if $userStore?.is_admin}
+									<div class="flex">
+										<Button
+											unifiedSize="sm"
+											variant="default"
+											on:click={() => restoreVersion(selected)}
+											title="Deploys this version to live directly, as an admin, without a review"
+											>Deploy to live without review
+										</Button>
+									</div>
+								{/if}
 							</div>
 						</div>
 						{#await import('$lib/components/FlowViewer.svelte')}

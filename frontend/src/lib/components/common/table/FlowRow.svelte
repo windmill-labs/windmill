@@ -43,6 +43,13 @@
 	import { editInForkAllowed, editInForkLabel, onEditInForkClick } from '$lib/utils/editInFork'
 	import EditInForkButton from './EditInForkButton.svelte'
 	import { isCloudHosted } from '$lib/cloud'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import {
+		EDIT_IN_FORK_LABEL,
+		editsInFork,
+		gitModelEditHref,
+		gitModelOn
+	} from '$lib/components/gitModel/editClick'
 
 	interface Props {
 		flow: Flow & {
@@ -130,6 +137,11 @@
 	let flowHistory: FlowHistory | undefined = $state(undefined)
 
 	let hideForOperator = $derived(!canAuthor)
+	// Under the Git model, Edit starts a fork through the item's page; today's forks have no branch.
+	const modelOn = $derived(gitModelOn(gitModelState($workspaceStore ?? undefined)))
+	const editHref = $derived(
+		gitModelEditHref($workspaceStore ?? undefined, 'flow', flow.path, `/flows/edit/${flow.path}`)
+	)
 </script>
 
 {#if menuOpen}
@@ -179,18 +191,13 @@
 			<AskAiRowButton kind="flow" path={flow.path} summary={flow.summary} />
 			{#if !hideForOperator && showEditButton && flow.canWrite && !flow.archived}
 				<div>
-					<Button
-						variant="subtle"
-						unifiedSize="sm"
-						startIcon={{ icon: Pen }}
-						href="/flows/edit/{flow.path}"
-					>
-						Edit
+					<Button variant="subtle" unifiedSize="sm" startIcon={{ icon: Pen }} href={editHref}>
+						{editsInFork(gitModelState($workspaceStore ?? undefined)) ? EDIT_IN_FORK_LABEL : 'Edit'}
 					</Button>
 				</div>
 			{/if}
 			<!-- Hidden from every role without code, flow composers included. -->
-			{#if $roleCapabilities.code && !isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces) && (!showEditButton || !flow.canWrite)}
+			{#if $roleCapabilities.code && !isCloudHosted() && !modelOn && editInForkAllowed($workspaceStore, $userWorkspaces) && (!showEditButton || !flow.canWrite)}
 				<EditInForkButton itemType="flow" path={flow.path} />
 			{/if}
 		</span>
@@ -285,6 +292,7 @@
 							hide:
 								!$roleCapabilities.code ||
 								isCloudHosted() ||
+								modelOn ||
 								!editInForkAllowed($workspaceStore, $userWorkspaces)
 						},
 						{

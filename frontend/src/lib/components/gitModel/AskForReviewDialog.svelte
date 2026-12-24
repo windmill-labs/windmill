@@ -30,9 +30,32 @@
 	const fork = $derived(model?.fork ?? undefined)
 	const repository = $derived(model?.repository ?? undefined)
 
+	// What was typed survives closing the dialog and reloading, until the review is asked for.
+	const draftKey = $derived(`gitModelReviewDraft:${workspace}`)
+	function readDraft(): { title?: string; description?: string } {
+		try {
+			return JSON.parse(localStorage.getItem(draftKey) ?? '{}') ?? {}
+		} catch {
+			return {}
+		}
+	}
+	function writeDraft() {
+		try {
+			localStorage.setItem(draftKey, JSON.stringify({ title, description }))
+		} catch {
+			// Storage full or blocked: the draft lives as long as the page.
+		}
+	}
+	function clearDraft() {
+		try {
+			localStorage.removeItem(draftKey)
+		} catch {}
+	}
+
 	export function open() {
-		title = fork?.title ?? ''
-		description = ''
+		const draft = readDraft()
+		title = draft.title ?? fork?.title ?? ''
+		description = draft.description ?? ''
 		reviewer = undefined
 		sending = false
 		candidates = undefined
@@ -55,10 +78,18 @@
 				requestBody: { title: title.trim(), body: description.trim(), reviewer }
 			})
 			setGitModelReview(workspace, review)
+			clearDraft()
 			isOpen = false
 			await goto(`/review?workspace=${encodeURIComponent(workspace)}`)
 		} catch (e) {
-			sendUserToast(`Could not ask for review: ${errorText(e)}`, true)
+			// GitHub refuses a pull request whose branch has no commit of its own.
+			const text = errorText(e)
+			sendUserToast(
+				/\b422\b/.test(text)
+					? 'Nothing to review yet: deploy a change in this fork first.'
+					: `Could not ask for review: ${text}`,
+				true
+			)
 		} finally {
 			sending = false
 		}
@@ -82,14 +113,26 @@
 		<label class="flex flex-col gap-1">
 			<span class="text-xs font-semibold text-emphasis">Title</span>
 			<TextInput
-				bind:value={title}
+				bind:value={
+					() => title,
+					(v) => {
+						title = v ?? ''
+						writeDraft()
+					}
+				}
 				inputProps={{ disabled: sending, 'data-testid': 'ask-review-title' }}
 			/>
 		</label>
 		<label class="flex flex-col gap-1">
 			<span class="text-xs font-semibold text-emphasis">Description</span>
 			<TextInput
-				bind:value={description}
+				bind:value={
+					() => description,
+					(v) => {
+						description = v ?? ''
+						writeDraft()
+					}
+				}
 				underlyingInputEl="textarea"
 				unifiedHeight={false}
 				inputProps={{

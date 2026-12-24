@@ -6,7 +6,16 @@ import { orderedYamlStringify } from '$lib/utils/orderedYaml'
 
 export function prepareDiff(data: Value, isFlow = false) {
 	const metadata = cleanValueProperties(replaceFalseWithUndefined(data))
-	if (isFlow) delete metadata.version_id
+	if (isFlow) {
+		delete metadata.version_id
+		// A step's `assets` are inferred by the editor from its code whenever the step is opened,
+		// so they differ from the deployed flow without anyone changing anything.
+		if (metadata.value) {
+			metadata.value = JSON.parse(
+				JSON.stringify(metadata.value, (k, v) => (k === 'assets' ? undefined : v))
+			)
+		}
+	}
 	const content = metadata['content']
 	if (content !== undefined) metadata['content'] = 'check content diff'
 	return {

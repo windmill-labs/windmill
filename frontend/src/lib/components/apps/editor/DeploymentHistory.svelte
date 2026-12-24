@@ -22,6 +22,9 @@
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 	import GitItemHistory from '$lib/components/gitModel/GitItemHistory.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { editsInFork, gitModelOn } from '$lib/components/gitModel/editClick'
+	import { userStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
 
 	const operatingWorkspace = useOperatingWorkspace()
@@ -307,25 +310,32 @@
 							{/if}
 						</span>
 						<div class="flex p-1 gap-2">
-							<Button
-								size="xs"
-								href={`${selected?.raw_app ? '/apps_raw' : '/apps'}/add?template_id=${selectedVersion?.version}`}
-								target="_blank"
-								onClick={() =>
-									consentToSeed(
-										seedKey('template_id', selectedVersion?.version ?? '', $operatingWorkspace)
-									)}
-							>
-								Restore as fork
-							</Button>
-							<Button
-								size="xs"
-								on:click={() =>
-									onRestore && selected && selectedVersion
-										? onRestore(selected, selectedVersion.version)
-										: dispatch('restore', selected)}
-								>Redeploy with that version
-							</Button>
+							{#if !gitModelOn(gitModelState($operatingWorkspace))}
+								<Button
+									size="xs"
+									href={`${selected?.raw_app ? '/apps_raw' : '/apps'}/add?template_id=${selectedVersion?.version}`}
+									target="_blank"
+									onClick={() =>
+										consentToSeed(
+											seedKey('template_id', selectedVersion?.version ?? '', $operatingWorkspace)
+										)}
+								>
+									Restore as fork
+								</Button>
+							{/if}
+							<!-- Live under the Git model changes through a review; a direct redeploy is an admin's bypass. -->
+							{#if !editsInFork(gitModelState($operatingWorkspace)) || $userStore?.is_admin}
+								<Button
+									size="xs"
+									on:click={() =>
+										onRestore && selected && selectedVersion
+											? onRestore(selected, selectedVersion.version)
+											: dispatch('restore', selected)}
+									>{editsInFork(gitModelState($operatingWorkspace))
+										? 'Deploy to live without review'
+										: 'Redeploy with that version'}
+								</Button>
+							{/if}
 						</div>
 					</div>
 

@@ -17,8 +17,10 @@
 
 <script lang="ts">
 	import { Button } from '$lib/components/common'
-	import { Save, CornerDownLeft } from 'lucide-svelte'
+	import { Save, CornerDownLeft, GitCommitHorizontal } from 'lucide-svelte'
 	import { createEventDispatcher } from 'svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 
 	type DropdownItem = DeployDropdownItem
 
@@ -37,6 +39,12 @@
 	} = $props()
 
 	const dispatch = createEventDispatcher()
+
+	// In a Git model fork a deploy is a commit whose message Windmill writes from what changed,
+	// so the message field would be ignored: the popover says where the deploy goes instead.
+	const operatingWorkspace = useOperatingWorkspace()
+	const fork = $derived(gitModelState($operatingWorkspace)?.fork ?? undefined)
+	const label = $derived(fork ? 'Deploy to fork' : 'Deploy')
 
 	let msgInput: HTMLInputElement | undefined = $state(undefined)
 	let hideDropdown = $state(false)
@@ -66,7 +74,7 @@
 	variant="accent"
 	{unifiedSize}
 	{iconOnly}
-	title={iconOnly ? 'Deploy' : undefined}
+	title={iconOnly ? label : undefined}
 	startIcon={{ icon: Save }}
 	on:click={() => dispatch('save', deploymentMsg)}
 	dropdownItems={items}
@@ -92,29 +100,50 @@
 		dropdownOpen = detail
 	}}
 >
-	Deploy
+	{label}
 	{#snippet tooltip()}
-		<div class="flex flex-row gap-2 w-80 p-4 bg-surface rounded-lg shadow-lg dark:border z-[5001]">
-			<input
-				type="text"
-				placeholder="Deployment message"
-				bind:value={deploymentMsg}
-				onkeydown={async (e) => {
-					if (e.key === 'Enter') {
-						dispatch('save', deploymentMsg)
-					}
-				}}
-				bind:this={msgInput}
-			/>
-			<Button
-				unifiedSize="md"
-				variant="accent"
-				on:click={async () => dispatch('save', deploymentMsg)}
-				endIcon={{ icon: CornerDownLeft }}
-				loading={loadingSave}
+		{#if fork}
+			<div
+				class="flex flex-col gap-1 w-80 p-4 bg-surface rounded-lg shadow-lg dark:border z-[5001] text-xs"
+				data-testid="deploy-to-fork-popover"
 			>
-				Deploy
-			</Button>
-		</div>
+				<span class="font-semibold text-emphasis">Deploys this version in your fork</span>
+				<span class="text-secondary"
+					>You and your reviewer can run it here. Live keeps running its version until your review
+					is merged.</span
+				>
+				<span class="flex items-center gap-1 pt-1 font-mono text-2xs text-hint min-w-0">
+					<GitCommitHorizontal size={12} class="shrink-0" />
+					<span class="truncate">Commits to {fork.branch}</span>
+				</span>
+			</div>
+		{:else}
+			{@render messageForm()}
+		{/if}
 	{/snippet}
 </Button>
+
+{#snippet messageForm()}
+	<div class="flex flex-row gap-2 w-80 p-4 bg-surface rounded-lg shadow-lg dark:border z-[5001]">
+		<input
+			type="text"
+			placeholder="Deployment message"
+			bind:value={deploymentMsg}
+			onkeydown={async (e) => {
+				if (e.key === 'Enter') {
+					dispatch('save', deploymentMsg)
+				}
+			}}
+			bind:this={msgInput}
+		/>
+		<Button
+			unifiedSize="md"
+			variant="accent"
+			on:click={async () => dispatch('save', deploymentMsg)}
+			endIcon={{ icon: CornerDownLeft }}
+			loading={loadingSave}
+		>
+			Deploy
+		</Button>
+	</div>
+{/snippet}
