@@ -921,6 +921,51 @@ mod schedule_push {
     }
 
     // -----------------------------------------------------------------------
+    // try_schedule_next_job: an instance-disabled user's schedule is disabled,
+    // and runs again once both are re-enabled
+    // -----------------------------------------------------------------------
+
+    #[sqlx::test(migrations = "../migrations", fixtures("base", "schedule_push"))]
+    async fn test_instance_disabled_user_disables_schedule(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO schedule (workspace_id, path, edited_by, edited_at, schedule, timezone, enabled, script_path, is_flow, email, extra_perms, ws_error_handler_muted, no_flow_overlap, permissioned_as)
+             VALUES ('test-workspace', 'f/system/test_schedule', 'test-user', now(), '0 0 */5 * * *', 'UTC', true, 'f/system/test_script', false, 'test@windmill.dev', '{}', false, false, 'u/test-user')"
+        )
+        .execute(&db)
+        .await?;
+        let schedule = make_schedule(|_| {});
+        let job = make_completed_job(&schedule);
+
+        for (user_disabled, queued) in [(true, 0), (false, 1)] {
+            sqlx::query("UPDATE password SET disabled = $1 WHERE email = 'test@windmill.dev'")
+                .bind(user_disabled)
+                .execute(&db)
+                .await?;
+            sqlx::query("UPDATE schedule SET enabled = true")
+                .execute(&db)
+                .await?;
+
+            let tx = db.begin().await?;
+            let (tx, err) =
+                try_schedule_next_job(&db, tx, &job, &schedule, &schedule.script_path).await;
+            assert!(err.is_none());
+            tx.commit().await?;
+
+            let (enabled, error): (bool, Option<String>) = sqlx::query_as(
+                "SELECT enabled, error FROM schedule WHERE path = 'f/system/test_schedule'",
+            )
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(enabled, !user_disabled);
+            assert_eq!(error.is_some(), user_disabled);
+            assert_eq!(count_queued_jobs(&db).await, queued);
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
     // try_schedule_next_job: successful push is atomic with tx commit
     // If the caller commits, both the next tick and any prior writes persist.
     // -----------------------------------------------------------------------

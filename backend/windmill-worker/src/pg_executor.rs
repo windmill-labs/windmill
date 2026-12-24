@@ -39,8 +39,8 @@ use windmill_queue::{CanceledBy, MiniPulledJob};
 use crate::agent_workers::get_datatable_resource_from_agent_http;
 use crate::common::{
     build_args_values, build_literal_args_values, get_reserved_variables, narrow_sql_int,
-    s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs, sizeof_val, OccupancyMetrics,
-    S3ModeWorkerData,
+    parse_datetime_arg, s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs, sizeof_val,
+    OccupancyMetrics, S3ModeWorkerData,
 };
 use crate::handle_child::run_future_with_polling_update_job_poller;
 use crate::sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args;
@@ -1647,6 +1647,7 @@ fn parse_naive_date(s: &str) -> Result<chrono::NaiveDate, chrono::ParseError> {
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ"))
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ"))
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.date()).ok_or(e))
 }
 
 /// Parse a time string in formats produced by chrono's Display or JS frontends.
@@ -1661,6 +1662,7 @@ fn parse_naive_time(s: &str) -> Result<chrono::NaiveTime, chrono::ParseError> {
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ"))
                 .map(|dt| dt.time())
         })
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.time()).ok_or(e))
 }
 
 /// Parse a naive datetime string in formats produced by chrono's Display or JS frontends.
@@ -1670,6 +1672,7 @@ fn parse_naive_datetime(s: &str) -> Result<chrono::NaiveDateTime, chrono::ParseE
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ"))
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ"))
+        .or_else(|e| parse_datetime_arg(s).ok_or(e))
 }
 
 /// Parse a timestamptz string in formats produced by chrono's Display or JS frontends.
@@ -1693,6 +1696,7 @@ fn parse_datetime_utc(s: &str) -> Result<chrono::DateTime<Utc>, chrono::ParseErr
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%SZ"))
                 .map(|ndt| ndt.and_utc())
         })
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.and_utc()).ok_or(e))
 }
 
 fn map_as_single_type<T>(

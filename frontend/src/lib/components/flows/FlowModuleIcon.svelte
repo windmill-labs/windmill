@@ -3,7 +3,7 @@
 	import LanguageIcon from '$lib/components/common/languageIcons/LanguageIcon.svelte'
 	import RunnableIcon from '$lib/components/RunnableIcon.svelte'
 	import type { FlowModule } from '$lib/gen'
-	import { Repeat, Square, ArrowDown, GitBranch, Bot, Scale } from 'lucide-svelte'
+	import { Repeat, Square, ArrowDown, GitBranch, Bot, Scale, ShieldAlert } from 'lucide-svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 
 	interface Props {
@@ -42,6 +42,8 @@
 	<Repeat {size} />
 {:else if module?.value?.type === 'branchone' || module?.value?.type === 'branchall'}
 	<GitBranch {size} />
+{:else if module?.value?.type === 'trycatch'}
+	<ShieldAlert {size} />
 {:else}
 	<!-- Fallback icon for unknown module types -->
 	<BarsStaggered {size} />

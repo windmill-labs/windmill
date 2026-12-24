@@ -16582,6 +16582,11 @@ async fn get_cloud_quotas(
             SELECT DISTINCT ON (path) hash FROM script
             WHERE workspace_id = $1 AND deleted = false
             ORDER BY path, created_at DESC
+        ) AND s.hash NOT IN (
+            SELECT DISTINCT ON (path) hash FROM script
+            WHERE workspace_id = $1 AND deleted = false
+                AND lock IS NOT NULL AND lock_error_logs IS NULL
+            ORDER BY path, created_at DESC
         )",
         &w_id
     )
@@ -16704,11 +16709,19 @@ async fn prune_versions(
             let mut tx = db.begin().await?;
             let deleted = windmill_common::DeletedScriptVersions::new(
                 &w_id,
+                // A path runs its newest locked version (`get_latest_deployed_script_hash`), which
+                // is not the newest row while that row awaits its lock or failed to get one, so
+                // both are kept.
                 sqlx::query_as::<_, (String, i64)>(
                     "DELETE FROM script
                     WHERE workspace_id = $1 AND hash NOT IN (
                         SELECT DISTINCT ON (path) hash FROM script
                         WHERE workspace_id = $1 AND deleted = false
+                        ORDER BY path, created_at DESC
+                    ) AND hash NOT IN (
+                        SELECT DISTINCT ON (path) hash FROM script
+                        WHERE workspace_id = $1 AND deleted = false
+                            AND lock IS NOT NULL AND lock_error_logs IS NULL
                         ORDER BY path, created_at DESC
                     )
                     RETURNING path, hash",

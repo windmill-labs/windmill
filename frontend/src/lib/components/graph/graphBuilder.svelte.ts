@@ -25,6 +25,7 @@ export type InsertKind =
 	| 'whileloop'
 	| 'branchone'
 	| 'branchall'
+	| 'trycatch'
 	| 'flow'
 	| 'trigger'
 	| 'approval'
@@ -279,6 +280,8 @@ export type BranchOneStartN = {
 		preLabel: string | undefined
 		branchIndex: number
 		modules: FlowModule[]
+		/** The `try` lane of a try/catch step. */
+		isTry?: boolean
 	}
 }
 
@@ -286,6 +289,7 @@ export type BranchOneEndN = {
 	type: 'branchOneEnd'
 	data: {
 		id: string
+		label?: string
 		eventHandlers: GraphEventHandlers
 	}
 }
@@ -1179,6 +1183,68 @@ export function graphBuilder(
 								branchHandlerTarget
 							)
 						})
+
+						previousId = endNode.id
+					} else if (module.value.type === 'trycatch') {
+						addNode(module)
+
+						const endNode: NodeLayout = {
+							id: `${module.id}-end`,
+							data: {
+								eventHandlers: eventHandlers,
+								id: module.id,
+								label: 'Result of try, or of catch if it ran'
+							},
+							type: 'branchOneEnd'
+						}
+						nodes.push(endNode)
+
+						const { catch_if } = module.value
+						const lanes = [
+							{ label: 'Try', preLabel: undefined, suffix: 'default', modules: module.value.try },
+							{ label: 'Catch', preLabel: catch_if, suffix: '0', modules: module.value.catch }
+						]
+						const startNodes = lanes.map(
+							(lane, laneIndex): NodeLayout => ({
+								id: `${module.id}-branch-${lane.suffix}`,
+								data: {
+									label: lane.label,
+									preLabel: lane.preLabel,
+									id: module.id,
+									branchIndex: laneIndex - 1,
+									eventHandlers: eventHandlers,
+									// Neither lane can be deleted.
+									insertable: false,
+									selected: false,
+									modules: lane.modules,
+									isTry: laneIndex === 0
+								},
+								type: 'branchOneStart'
+							})
+						)
+						nodes.push(...startNodes)
+						addEdge(module.id, startNodes[0].id, { rootId: module.id, branch: 0 }, prefix, {
+							type: 'empty'
+						})
+
+						// `catch` hangs off the end of `try`, not off the step: that is what makes the
+						// layout put it below rather than beside.
+						startNodes.forEach((startNode, laneIndex) => {
+							processModules(
+								item.branches[laneIndex]?.children ?? [],
+								{ rootId: module.id, branch: laneIndex },
+								startNode,
+								startNodes[laneIndex + 1] ?? endNode,
+								false,
+								prefix,
+								localDisableMoveIds,
+								parentIndex ? `${parentIndex}-${index}` : index.toString(),
+								endNode.id
+							)
+						})
+						for (const edge of edges) {
+							if (edge.target === startNodes[1].id) edge.data = { ...edge.data, intoCatch: true }
+						}
 
 						previousId = endNode.id
 					} else {

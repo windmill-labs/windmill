@@ -311,7 +311,12 @@ function withTriggerDrafts(
 			unsaved: true,
 			draft: true,
 			...(d.kind === 'schedule'
-				? { schedule: d.config.schedule as string, timezone: d.config.timezone as string }
+				? {
+						schedule: d.config.schedule as string,
+						timezone: d.config.timezone as string,
+						// Deploying a schedule without a version stores v2.
+						cron_version: (d.config.cron_version as string | undefined) ?? 'v2'
+					}
 				: {}),
 			...(d.config.summary ? { summary: d.config.summary as string } : {})
 		}))

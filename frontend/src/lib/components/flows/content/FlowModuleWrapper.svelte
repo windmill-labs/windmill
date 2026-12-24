@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { moduleSlot, savedModuleById } from '../moduleSlot'
 	import FlowModuleWrapper from './FlowModuleWrapper.svelte'
-	import { type FlowModule } from '$lib/gen'
+	import type { FlowModule, TryCatch } from '$lib/gen'
 	import { getContext } from 'svelte'
 
 	import { stepSettingDefaults } from '$lib/components/flows/flowStepSettings'
@@ -11,6 +11,7 @@
 	import FlowModuleComponent from './FlowModuleComponent.svelte'
 	import FlowBranchAllWrapper from './FlowBranchAllWrapper.svelte'
 	import FlowBranchOneWrapper from './FlowBranchOneWrapper.svelte'
+	import FlowTryCatchWrapper from './FlowTryCatchWrapper.svelte'
 	import {
 		createInlineScriptModule,
 		pickFlow,
@@ -125,8 +126,10 @@
 	}
 </script>
 
-{#if flowModule.id === selectedId}
-	{#if flowModule.value.type === 'forloopflow'}
+{#if flowModule.id === selectedId || (flowModule.value.type === 'trycatch' && [`${flowModule.id}-branch-default`, `${flowModule.id}-branch-0`].includes(selectedId))}
+	{#if flowModule.value.type === 'trycatch'}
+		<FlowTryCatchWrapper {noEditor} {previousModule} {parentModule} bind:flowModule />
+	{:else if flowModule.value.type === 'forloopflow'}
 		<FlowLoop {noEditor} bind:mod={flowModule} {parentModule} {previousModule} {enableAi} />
 	{:else if flowModule.value.type === 'whileloopflow'}
 		<FlowWhileLoop {noEditor} bind:mod={flowModule} {previousModule} {parentModule} />
@@ -304,6 +307,24 @@
 				/>
 			{/each}
 		{/if}
+	{/each}
+{:else if flowModule.value.type === 'trycatch'}
+	{#each ['try', 'catch'] as const as side (side)}
+		{@const getSide = () => (flowModule.value as TryCatch)[side]}
+		{#each getSide() as child, index (child.id ?? index)}
+			{@const slot = moduleSlot(getSide, child.id, child)}
+			<FlowModuleWrapper
+				{flowModuleSchemaMap}
+				{noEditor}
+				bind:flowModule={slot.get, slot.set}
+				bind:parentModule={flowModule}
+				previousModule={getSide()[index - 1]}
+				savedModule={savedModuleById(savedModule, child.id)}
+				{enableAi}
+				{forceTestTab}
+				{highlightArg}
+			/>
+		{/each}
 	{/each}
 {:else if flowModule.value.type === 'branchall'}
 	{#each flowModule.value.branches as branch, branchIndex (branch)}

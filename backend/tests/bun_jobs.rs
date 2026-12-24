@@ -1126,6 +1126,75 @@ async fn test_bun_bundles_pinned_dynamic_import(db: Pool<Postgres>) -> anyhow::R
     Ok(())
 }
 
+/// A step nested in a branch or loop runs at a path with extra segments, which its relative
+/// imports ignore: redeploying what it (or its module files) imports must change its bundle key.
+#[sqlx::test(fixtures("base"))]
+async fn test_bun_bundle_key_covers_nested_step_imports(db: Pool<Postgres>) -> anyhow::Result<()> {
+    use windmill_common::scripts::ScriptModule;
+
+    const IMPORTED: &str = "f/bundle_key_nested/shared";
+    let deploy = |hash: i64| {
+        let db = db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO script (workspace_id, created_by, content, summary, description, \
+                 path, hash, language, lock, created_at) VALUES ('test-workspace', 'test-user', \
+                 'export const v = 1', '', '', $1, $2, 'bun', '', to_timestamp($2))",
+            )
+            .bind(IMPORTED)
+            .bind(hash)
+            .execute(&db)
+            .await
+            .unwrap();
+            windmill_common::invalidate_latest_script_hash_caches("test-workspace", IMPORTED);
+        }
+    };
+    let keys = || async {
+        let import = "import { v } from '../shared';\nexport function main() { return v; }";
+        let modules = std::collections::HashMap::from([(
+            "helper.ts".to_string(),
+            ScriptModule { content: import.to_string(), language: ScriptLang::Bun, lock: None },
+        )]);
+        let mut keys = vec![];
+        for (content, modules) in [
+            (import, None),
+            (
+                "import './helper';\nexport function main() {}",
+                Some(&modules),
+            ),
+        ] {
+            for nesting in [
+                "branchone-0/branchone-2",
+                "branchall-1",
+                "forloop-0",
+                "loop-3",
+            ] {
+                let (_, key) = windmill_worker::compute_bundle_local_and_remote_path(
+                    content,
+                    "{}\n//bun.lock\n<empty>",
+                    &format!("f/bundle_key_nested/flow/{nesting}/a"),
+                    Some(&db),
+                    "test-workspace",
+                    &None,
+                    modules,
+                )
+                .await;
+                keys.push(key);
+            }
+        }
+        keys
+    };
+
+    deploy(1001).await;
+    let before = keys().await;
+    assert_eq!(before, keys().await);
+    deploy(1002).await;
+    for (before, after) in before.iter().zip(keys().await) {
+        assert_ne!(before, &after);
+    }
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base", "bun_edge_cases"))]
 async fn test_bun_shared_imports_both_styles(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;

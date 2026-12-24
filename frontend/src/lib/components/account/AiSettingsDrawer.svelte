@@ -13,7 +13,7 @@
 		<div class="flex flex-col gap-6 pb-8">
 			<div class="text-xs text-secondary">
 				To use Windmill from Claude, ChatGPT or Cursor, see
-				<a href={accountSettingsHref('mcp')}>Connect an AI client</a>.
+				<a href={accountSettingsHref('mcp')}>Windmill MCP</a>.
 			</div>
 			<AIUserSettings />
 			<!-- Keyed on the workspace `copilotInfo` reflects, not on `$workspaceStore`:

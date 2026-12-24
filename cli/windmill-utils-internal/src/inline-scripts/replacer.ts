@@ -107,6 +107,10 @@ export async function replaceInlineScripts(
           await replaceInlineScripts(branch.modules, fileReader, logger, localPath, separator, removeLocks, missing);
         }));
         await replaceInlineScripts(module.value.default, fileReader, logger, localPath, separator, removeLocks, missing);
+      } else if (module.value.type === "trycatch") {
+        await Promise.all([module.value.try, module.value.catch].map(async (modules) => {
+          await replaceInlineScripts(modules, fileReader, logger, localPath, separator, removeLocks, missing);
+        }));
       } else if (module.value.type === "aiagent") {
         await Promise.all((module.value.tools ?? []).map(async (tool) => {
           const toolValue = tool.value;
@@ -182,6 +186,9 @@ export async function replacePathScriptsWithLocal(
         await replacePathScriptsWithLocal(branch.modules, scriptReader, logger);
       }));
       await replacePathScriptsWithLocal(module.value.default, scriptReader, logger);
+    } else if (module.value.type === "trycatch") {
+      await replacePathScriptsWithLocal(module.value.try, scriptReader, logger);
+      await replacePathScriptsWithLocal(module.value.catch, scriptReader, logger);
     } else if (module.value.type === "aiagent") {
       await Promise.all((module.value.tools ?? []).map(async (tool) => {
         const toolValue = tool.value;
@@ -231,6 +238,9 @@ function collectPathScriptPathsFromModules(
         collectPathScriptPathsFromModules(branch.modules, paths);
       }
       collectPathScriptPathsFromModules(module.value.default, paths);
+    } else if (module.value.type === "trycatch") {
+      collectPathScriptPathsFromModules(module.value.try, paths);
+      collectPathScriptPathsFromModules(module.value.catch, paths);
     } else if (module.value.type === "aiagent") {
       for (const tool of module.value.tools ?? []) {
         const toolValue = tool.value;

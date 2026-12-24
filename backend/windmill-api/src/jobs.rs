@@ -3723,6 +3723,7 @@ fn flow_tree_entry_label(
     let kind_label = match parent_module_type {
         "branchall" => " branchall",
         "branchone" => " branchone",
+        "trycatch" => " trycatch",
         "forloopflow" => " forloop",
         "whileloopflow" => " whileloop",
         "aiagent" => " ai-agent",
@@ -3748,6 +3749,12 @@ fn flow_tree_entry_label(
             // branch (branchone only enqueues the branch it selected) — don't
             // pretend to know which branch ran.
             format!("Step {}{} (selected branch)", path, kind_label)
+        } else if parent_module_type == "trycatch" {
+            // One run for `try`, one for `catch` if it ran, for each attempt of the step.
+            format!(
+                "Step {}{} (run {}/{})",
+                path, kind_label, sibling_index, sibling_count
+            )
         } else if parent_module_type == "branchall" {
             format!("Step {}{} (branch {})", path, kind_label, sibling_index)
         } else if parent_module_type == "forloopflow" || parent_module_type == "whileloopflow" {
@@ -4122,7 +4129,7 @@ struct ResolvedStepJob {
 fn is_fan_out_module(parent_module_type: &str) -> bool {
     matches!(
         parent_module_type,
-        "forloopflow" | "whileloopflow" | "branchall" | "branchone" | "aiagent"
+        "forloopflow" | "whileloopflow" | "branchall" | "branchone" | "trycatch" | "aiagent"
     )
 }
 
@@ -6270,6 +6277,7 @@ fn may_hold_approval(step: &serde_json::Value) -> bool {
         Some("forloopflow" | "whileloopflow") => holds(&v["modules"]),
         Some("branchone") => holds(&v["default"]) || branches(v),
         Some("branchall") => branches(v),
+        Some("trycatch") => holds(&v["try"]) || holds(&v["catch"]),
         _ => false,
     }
 }
@@ -6286,8 +6294,9 @@ fn approval_holders(modules: &[serde_json::Value], out: &mut HashSet<String>) {
             }
         }
         let v = &m["value"];
-        let nested = std::iter::once(&v["modules"])
-            .chain(std::iter::once(&v["default"]))
+        let nested = ["modules", "default", "try", "catch"]
+            .into_iter()
+            .map(|key| &v[key])
             .chain(
                 v["branches"]
                     .as_array()
@@ -8783,6 +8792,19 @@ async fn resolve_nested_restart(
                 })?;
                 (job, parent_status_module.branch_chosen())
             }
+            // Only `try` can be resumed from one of its steps: `catch` needs the error it handled.
+            FlowModuleValue::TryCatch { .. } => {
+                let job = parent_status_module
+                    .caught_job()
+                    .or_else(|| parent_status_module.job())
+                    .ok_or_else(|| {
+                        Error::BadRequest(format!(
+                            "Try/catch step '{}' has no child job in original run",
+                            parent_step_id
+                        ))
+                    })?;
+                (job, None)
+            }
             FlowModuleValue::Flow { .. } => {
                 let job = parent_status_module.job().ok_or_else(|| {
                     Error::BadRequest(format!(
@@ -8832,7 +8854,7 @@ async fn resolve_nested_restart(
             }
             _ => {
                 return Err(Error::BadRequest(format!(
-                    "step '{}' is not a container (BranchOne / sequential ForLoop / Subflow); cannot have a nested restart",
+                    "step '{}' is not a container (BranchOne / try / sequential ForLoop / Subflow); cannot have a nested restart",
                     parent_step_id
                 )));
             }

@@ -250,6 +250,9 @@ function findRawScriptsInModules(
       if (m.value.default) {
         results.push(...findRawScriptsInModules(m.value.default));
       }
+    } else if (m.value.type === "trycatch") {
+      results.push(...findRawScriptsInModules(m.value.try));
+      results.push(...findRawScriptsInModules(m.value.catch));
     } else if (m.value.type === "aiagent") {
       for (const tool of m.value.tools ?? []) {
         const toolValue = tool.value;

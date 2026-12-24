@@ -185,6 +185,10 @@ export function extractInlineScripts(
           options
         ),
       ];
+    } else if (m.value.type == "trycatch") {
+      return [m.value.try, m.value.catch].flatMap((modules) =>
+        extractInlineScripts(modules, mapping, separator, defaultTs, assigner, options)
+      );
     } else if (m.value.type == "aiagent") {
       return (m.value.tools ?? []).flatMap((tool) => {
         const toolValue = tool.value;
@@ -257,6 +261,9 @@ export function extractCurrentMapping(
         extractCurrentMapping(b.modules, mapping)
       );
       extractCurrentMapping(m.value.default, mapping);
+    } else if (m.value.type === "trycatch") {
+      extractCurrentMapping(m.value.try, mapping);
+      extractCurrentMapping(m.value.catch, mapping);
     } else if (m.value.type === "aiagent") {
       (m.value.tools ?? []).forEach((tool) => {
         const toolValue = tool.value;

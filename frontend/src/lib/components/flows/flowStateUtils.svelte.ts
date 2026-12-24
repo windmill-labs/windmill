@@ -185,6 +185,16 @@ export async function createBranches(id: string): Promise<[FlowModule, FlowModul
 	return [branchesFlowModules, flowModuleState]
 }
 
+export async function createTryCatch(id: string): Promise<[FlowModule, FlowModuleState]> {
+	const tryCatchModule: FlowModule = {
+		id,
+		value: { type: 'trycatch', try: [], catch: [] },
+		summary: ''
+	}
+
+	return [tryCatchModule, await loadFlowModuleState(tryCatchModule)]
+}
+
 export async function createBranchAll(id: string): Promise<[FlowModule, FlowModuleState]> {
 	const branchesFlowModules: FlowModule = {
 		id,
@@ -395,6 +405,9 @@ export function sliceModules(
 					b.modules = sliceModules(b.modules, upTo, idOrders)
 					return b
 				})
+			} else if (m.value.type === 'trycatch') {
+				m.value.try = sliceModules(m.value.try, upTo, idOrders)
+				m.value.catch = sliceModules(m.value.catch, upTo, idOrders)
 			}
 			return m
 		})
@@ -548,6 +561,8 @@ export async function createNewModule(
 		;[module, state] = await createBranches(module.id)
 	} else if (kind == 'branchall') {
 		;[module, state] = await createBranchAll(module.id)
+	} else if (kind == 'trycatch') {
+		;[module, state] = await createTryCatch(module.id)
 	} else if (kind == 'aidecision') {
 		;[module, state] = await createAiDecision(module.id)
 	} else if (kind == 'aiagent') {

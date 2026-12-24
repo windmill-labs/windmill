@@ -63,3 +63,41 @@ describe('compoundLayout expanded subflows', () => {
 		expect(loop.positions.get('c')!.x).toBeGreaterThan(loop.positions.get('x-subflow')!.x)
 	})
 })
+
+describe('compoundLayout try/catch', () => {
+	const at = (nodes: { id: string; parentIds?: string[] }[]) => {
+		const { positions } = compoundLayout(nodes)
+		return (id: string) => positions.get(id)!
+	}
+
+	it('stacks catch below try, with the steps of both indented', () => {
+		const pos = at([
+			{ id: 't' },
+			{ id: 't-branch-default', parentIds: ['t'] },
+			{ id: 'a', parentIds: ['t-branch-default'] },
+			{ id: 't-branch-0', parentIds: ['a'] },
+			{ id: 'b', parentIds: ['t-branch-0'] },
+			{ id: 't-end', parentIds: ['b'] },
+			{ id: 'next', parentIds: ['t-end'] }
+		])
+		const order = ['t', 't-branch-default', 'a', 't-branch-0', 'b', 't-end', 'next']
+		for (let i = 1; i < order.length; i++) {
+			expect(pos(order[i]).y).toBeGreaterThanOrEqual(pos(order[i - 1]).y + NODE.height)
+		}
+		for (const id of ['t-branch-default', 't-branch-0', 't-end']) {
+			expect(pos(id).x).toBe(pos('t').x)
+		}
+		expect(pos('a').x).toBeGreaterThan(pos('t').x)
+		expect(pos('b').x).toBe(pos('a').x)
+	})
+
+	it('keeps the branches of a branch-one side by side', () => {
+		const pos = at([
+			{ id: 'o' },
+			{ id: 'o-branch-default', parentIds: ['o'] },
+			{ id: 'o-branch-0', parentIds: ['o'] },
+			{ id: 'o-end', parentIds: ['o-branch-default', 'o-branch-0'] }
+		])
+		expect(pos('o-branch-0').y).toBe(pos('o-branch-default').y)
+	})
+})

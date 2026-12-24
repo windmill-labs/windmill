@@ -2273,7 +2273,7 @@ paths:
                   public_app_domain:
                     type: string
                     nullable: true
-                    description: on Windmill Cloud, the domain anonymous apps are served from (PUBLIC_APP_DOMAIN), null elsewhere
+                    description: on Windmill Cloud, the domain anonymous apps and HTTP routes without authentication are served from (PUBLIC_APP_DOMAIN), null elsewhere
 
   /settings_u/ruff_config:
     get:
@@ -15713,6 +15713,45 @@ paths:
                   - content
                   - truncated
 
+  /w/{workspace}/link_preview:
+    post:
+      summary: get the title and description of a public web page
+      description: >
+        Fetches the page from the Windmill server, refusing private addresses at every redirect,
+        and reads its Open Graph tags, falling back to its title and meta description. A page
+        that cannot be previewed returns an empty object. Results are cached for an hour. The URL
+        is sent in the body so that it stays out of request logs.
+      operationId: getLinkPreview
+      tags:
+        - ai
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - url
+              properties:
+                url:
+                  type: string
+      responses:
+        "200":
+          description: the page's preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  title:
+                    type: string
+                  description:
+                    type: string
+                  site_name:
+                    type: string
+
   /w/{workspace}/ai_evals/datasets/list:
     get:
       summary: list eval datasets
@@ -18918,7 +18957,7 @@ paths:
                   description: with `failed_only`, resume each failed iteration (branch) at the step where it failed, keeping the steps before it, rather than rerunning it from its first step.
                 nested_path:
                   type: array
-                  description: path of additional steps to descend into AFTER `step_id`. Each entry represents one level of nesting inside the spawned child of the previous level's container (BranchOne / sequential ForLoop iteration / Subflow). When non-empty, the actual restart point is the LAST entry's step_id.
+                  description: path of additional steps to descend into AFTER `step_id`. Each entry represents one level of nesting inside the spawned child of the previous level's container (BranchOne / the `try` of a try/catch / sequential ForLoop iteration / Subflow). When non-empty, the actual restart point is the LAST entry's step_id.
                   items:
                     type: object
                     required:
@@ -32861,6 +32900,8 @@ components:
       $ref: "../../openflow.openapi.yaml#/components/schemas/BranchOne"
     BranchAll:
       $ref: "../../openflow.openapi.yaml#/components/schemas/BranchAll"
+    TryCatch:
+      $ref: "../../openflow.openapi.yaml#/components/schemas/TryCatch"
     AiAgent:
       $ref: "../../openflow.openapi.yaml#/components/schemas/AiAgent"
     AiDecision:

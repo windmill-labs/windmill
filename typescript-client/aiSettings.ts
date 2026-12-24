@@ -147,6 +147,11 @@ const resourceConnection = (kind: string, model: string, resource: Record<string
       `This ${kind} resource has no API key: scripts can't use federated, OAuth or Bedrock resources, nor an endpoint without a key; use the workspace models or a resource with a key`
     );
   }
+  if (kind.startsWith("azure_") && String(r.api_key).trim() === "ms_entraid") {
+    throw new Error(
+      `This ${kind} resource authenticates with an Azure workload identity, which scripts can't use: use the workspace models or a resource with a key`
+    );
+  }
   if (r.platform && r.platform !== "standard") {
     throw new Error(`Scripts can't use a ${kind} resource on ${r.platform}: use a resource on the provider's own API`);
   }
