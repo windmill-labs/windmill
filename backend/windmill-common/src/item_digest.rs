@@ -110,6 +110,9 @@ fn module_value_references_flow_nodes(value: &FlowModuleValue) -> bool {
             default_node.is_some() || any(default) || branches(b)
         }
         FlowModuleValue::BranchAll { branches: b, .. } => branches(b),
+        FlowModuleValue::TryCatch { try_modules, try_node, catch, catch_node, .. } => {
+            try_node.is_some() || catch_node.is_some() || any(try_modules) || any(catch)
+        }
         FlowModuleValue::AIAgent { tools, .. } => agent_tools_reference_flow_nodes(tools),
         _ => false,
     }

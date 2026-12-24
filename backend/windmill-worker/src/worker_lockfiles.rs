@@ -1863,6 +1863,52 @@ async fn lock_modules(
                     }
                     .into()
                 }
+                FlowModuleValue::TryCatch {
+                    try_modules,
+                    try_node,
+                    catch,
+                    catch_node,
+                    catch_if,
+                } => {
+                    let mut locked = vec![];
+                    for modules in [try_modules, catch] {
+                        let (nmodules, inner_modified_ids, inner_errors) = Box::pin(lock_modules(
+                            modules,
+                            job,
+                            mem_peak,
+                            canceled_by,
+                            job_dir,
+                            db,
+                            worker_name,
+                            worker_dir,
+                            job_path,
+                            base_internal_url,
+                            token,
+                            locks_to_reload,
+                            occupancy_metrics,
+                            skip_flow_update,
+                            &raw_deps,
+                            dependency_map,
+                            raw_workspace_dependencies_o,
+                            triggered_by_relative_import,
+                            temp_script_refs,
+                        ))
+                        .await?;
+                        nmodified_ids.extend(inner_modified_ids);
+                        errors.extend(inner_errors);
+                        locked.push(nmodules);
+                    }
+                    let catch = locked.pop().unwrap_or_default();
+                    let try_modules = locked.pop().unwrap_or_default();
+                    e.value = FlowModuleValue::TryCatch {
+                        try_modules,
+                        try_node,
+                        catch,
+                        catch_node,
+                        catch_if,
+                    }
+                    .into();
+                }
                 FlowModuleValue::BranchOne { branches, default, default_node } => {
                     let mut nbranches = vec![];
                     for mut b in branches {
@@ -2397,6 +2443,22 @@ async fn reduce_flow<'c>(
                     modules_node,
                 )
                 .await?;
+            }
+            TryCatch { try_modules, try_node, catch, catch_node, .. } => {
+                for (modules, node) in [(try_modules, try_node), (catch, catch_node)] {
+                    // Without the failure module, as the worker starts a preview's.
+                    tx = insert_flow_modules(
+                        tx,
+                        path,
+                        workspace_id,
+                        None,
+                        same_worker,
+                        preserve_step_tags,
+                        modules,
+                        node,
+                    )
+                    .await?;
+                }
             }
             BranchOne { branches, default, default_node, .. } => {
                 for branch in branches.iter_mut() {

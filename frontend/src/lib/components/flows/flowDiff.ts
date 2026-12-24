@@ -62,6 +62,9 @@ function normalizeModuleForComparison(module: FlowModule): FlowModule {
 				...branch,
 				modules: branch.modules.map((m) => normalizeModuleForComparison(m))
 			}))
+		} else if (value.type === 'trycatch') {
+			value.try = value.try.map((m) => normalizeModuleForComparison(m))
+			value.catch = value.catch.map((m) => normalizeModuleForComparison(m))
 		}
 	}
 
@@ -213,6 +216,8 @@ export function locationsEqual(
 		case 'aiagent':
 			return a.parentId === (b as typeof a).parentId
 		case 'branchone-default':
+		case 'trycatch-try':
+		case 'trycatch-catch':
 			return a.parentId === (b as typeof a).parentId
 		case 'branchone-branch':
 		case 'branchall-branch':
@@ -252,6 +257,9 @@ function prependModuleId(module: FlowModule, prefix: string): FlowModule {
 			...branch,
 			modules: branch.modules.map((m) => prependModuleId(m, prefix))
 		}))
+	} else if (newModule.value.type === 'trycatch') {
+		newModule.value.try = newModule.value.try.map((m) => prependModuleId(m, prefix))
+		newModule.value.catch = newModule.value.catch.map((m) => prependModuleId(m, prefix))
 	} else if (newModule.value.type === 'aiagent' && newModule.value.tools) {
 		// Handle aiagent tools - only prefix FlowModule tools, not MCP tools
 		newModule.value.tools = newModule.value.tools.map((tool) => {
@@ -338,6 +346,9 @@ function fixDuplicateIds(merged: FlowValue, beforeFlow: FlowValue): void {
 			for (const branch of module.value.branches) {
 				branch.modules = branch.modules.map((m) => processModule(m))
 			}
+		} else if (module.value.type === 'trycatch') {
+			module.value.try = module.value.try.map((m) => processModule(m))
+			module.value.catch = module.value.catch.map((m) => processModule(m))
 		} else if (module.value.type === 'aiagent' && module.value.tools) {
 			// For aiagent tools, we need to track IDs of FlowModule tools
 			for (const tool of module.value.tools) {

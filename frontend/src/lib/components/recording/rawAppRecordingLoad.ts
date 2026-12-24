@@ -305,7 +305,7 @@ function countFlowModules(modules: unknown, budget: number): number {
 	for (const m of modules) {
 		if (++n > budget) return n
 		if (!isObject(m) || !isObject(m.value)) continue
-		for (const key of ['modules', 'default'] as const) {
+		for (const key of ['modules', 'default', 'try', 'catch'] as const) {
 			n += countFlowModules((m.value as Record<string, unknown>)[key], budget - n)
 			if (n > budget) return n
 		}

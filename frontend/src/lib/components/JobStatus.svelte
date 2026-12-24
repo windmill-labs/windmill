@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { flowFailures } from './flowFailures'
 	import { displayDate, msToReadableTime } from '$lib/utils'
 	import type { CompletedJob, QueuedJob } from '$lib/gen'
 	import Badge from './common/badge/Badge.svelte'
@@ -22,7 +23,9 @@
 
 	let { job, large = false, heldByConcurrency = false, stepWaiting }: Props = $props()
 
-	let continuedOnError = $derived(job?.flow_status?.continued_on_error ?? [])
+	let failures = $derived(flowFailures(job?.flow_status))
+	let continuedOnError = $derived(failures.continued)
+	let caughtErrors = $derived(failures.caught)
 </script>
 
 {#snippet continuedOnErrorBadge()}
@@ -34,10 +37,20 @@
 				.map((f) => f.id)
 				.join(', ')}"
 		>
-			{continuedOnError.length}{continuedOnError.length >= 100 ? '+' : ''} failed step{continuedOnError.length >
+			{continuedOnError.length}{failures.truncated ? '+' : ''} failed step{continuedOnError.length >
 			1
 				? 's'
 				: ''} continued
+		</Badge>
+	{/if}
+	{#if caughtErrors.length > 0}
+		<Badge
+			{large}
+			color="gray"
+			title="Errors caught by a try/catch step: {caughtErrors.map((f) => f.id).join(', ')}"
+		>
+			{caughtErrors.length}{failures.truncated ? '+' : ''} error{caughtErrors.length > 1 ? 's' : ''}
+			caught
 		</Badge>
 	{/if}
 {/snippet}

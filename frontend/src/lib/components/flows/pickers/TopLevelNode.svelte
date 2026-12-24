@@ -13,6 +13,7 @@
 		Puzzle,
 		Repeat,
 		Scale,
+		ShieldAlert,
 		Square,
 		SquareTerminal,
 		Zap
@@ -59,6 +60,11 @@
 		Branches: {
 			icon: GitBranch,
 			description: 'Choose one branch based on a condition or run all branches.'
+		},
+		'Try/catch': {
+			icon: ShieldAlert,
+			description:
+				'Run steps and, if one of them fails, run other steps to handle the error instead of failing the flow.'
 		},
 		Triggers: {
 			icon: Zap,

@@ -12,6 +12,7 @@ export type ModuleParentLocation =
 	| { type: 'branchone-default'; parentId: string; index: number }
 	| { type: 'branchone-branch'; parentId: string; branchIndex: number; index: number }
 	| { type: 'branchall-branch'; parentId: string; branchIndex: number; index: number }
+	| { type: 'trycatch-try' | 'trycatch-catch'; parentId: string; index: number }
 	| { type: 'aiagent'; parentId: string; index: number }
 	| { type: 'failure'; index: -1 }
 	| { type: 'preprocessor'; index: -1 }
@@ -55,6 +56,10 @@ export function getChildModuleBranches(module: FlowModule): FlowModule[][] {
 
 	if (module.value.type === 'branchall') {
 		return module.value.branches.map((branch) => branch.modules)
+	}
+
+	if (module.value.type === 'trycatch') {
+		return [module.value.try, module.value.catch]
 	}
 
 	if (module.value.type === 'aiagent' && module.value.tools) {
@@ -135,13 +140,20 @@ function visitNestedFlowNodesOfModule(
 										branchIndex: branchIndex - 1,
 										index: childIndex
 									}) as ArrayBackedModuleParentLocation
-						: (childIndex: number) =>
-								({
-									type: 'branchall-branch',
-									parentId: module.id,
-									branchIndex,
-									index: childIndex
-								}) as ArrayBackedModuleParentLocation
+						: module.value.type === 'trycatch'
+							? (childIndex: number) =>
+									({
+										type: branchIndex === 0 ? 'trycatch-try' : 'trycatch-catch',
+										parentId: module.id,
+										index: childIndex
+									}) as ArrayBackedModuleParentLocation
+							: (childIndex: number) =>
+									({
+										type: 'branchall-branch',
+										parentId: module.id,
+										branchIndex,
+										index: childIndex
+									}) as ArrayBackedModuleParentLocation
 
 		if (visitFlowNodesInModules(branch, locationBuilder, visit)) {
 			return true
@@ -221,6 +233,9 @@ export function collectAllFlowModuleIds(flow: FlowModuleTree): string[] {
 				for (const branch of module.value.branches) {
 					walkModules(branch.modules)
 				}
+			} else if (module.value.type === 'trycatch') {
+				walkModules(module.value.try)
+				walkModules(module.value.catch)
 			} else if (module.value.type === 'aiagent' && module.value.tools) {
 				walkModules(module.value.tools as FlowModule[])
 			}
@@ -386,6 +401,14 @@ function resolveModuleArrayByLocation(
 			}
 		}
 		return branch?.modules ?? null
+	}
+
+	if (location.type === 'trycatch-try' && parentModule.value.type === 'trycatch') {
+		return parentModule.value.try ?? null
+	}
+
+	if (location.type === 'trycatch-catch' && parentModule.value.type === 'trycatch') {
+		return parentModule.value.catch ?? null
 	}
 
 	if (location.type === 'aiagent' && parentModule.value.type === 'aiagent') {

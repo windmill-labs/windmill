@@ -20,6 +20,9 @@ export function agentSteps(modules: FlowModule[] | undefined): FlowModule[] {
 			} else if (value?.type === 'branchone') {
 				walk(value.default ?? [])
 				for (const branch of value.branches ?? []) walk(branch.modules ?? [])
+			} else if (value?.type === 'trycatch') {
+				walk(value.try ?? [])
+				walk(value.catch ?? [])
 			} else if (value?.type === 'branchall') {
 				for (const branch of value.branches ?? []) walk(branch.modules ?? [])
 			}

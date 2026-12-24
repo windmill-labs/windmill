@@ -18,7 +18,7 @@ type LayoutConstants = {
 }
 
 type CompoundGroup = {
-	type: 'branch' | 'loop' | 'group' | 'subflow'
+	type: 'branch' | 'stacked' | 'loop' | 'group' | 'subflow'
 	headId: string
 	endId: string
 	branches: {
@@ -35,6 +35,7 @@ type LayoutResult = {
 }
 
 const LOOP_INDENT = 25
+const STACKED_INDENT = 40
 export const GROUP_PADDING = 16
 export const GROUP_TOP_PADDING = 32
 export const SUBFLOW_END_SUFFIX = '-subflow-end'
@@ -43,6 +44,7 @@ export const SUBFLOW_END_SUFFIX = '-subflow-end'
  * Detect compound groups from a flat list of node IDs.
  * Uses ID naming conventions from graphBuilder:
  * - BranchAll/BranchOne: node X has children X-branch-N and X-end
+ * - Try/catch: same ids, but each branch label after the first follows the branch before it
  * - ForLoop/WhileLoop: node X has child X-start and X-end
  * - Expanded subflow: start bound X (flagged subflowHead by the caller) and end bound X-subflow-end
  */
@@ -90,13 +92,21 @@ function detectGroups(
 		const hasStart = nodeIds.has(`${baseId}-start`)
 
 		if (branchLabelIds.length > 0) {
+			const stacked = branchLabelIds
+				.slice(1)
+				.some((labelId) => !allNodes.get(labelId)?.parentIds?.includes(baseId))
 			// Branches are already in correct order: default first, then 0, 1, 2...
-			const branches = branchLabelIds.map((labelId) => ({
+			const branches = branchLabelIds.map((labelId, i) => ({
 				labelId,
-				innerIds: findInnerIds(labelId, id, nodeIds, childrenMap)
+				innerIds: findInnerIds(
+					labelId,
+					stacked ? (branchLabelIds[i + 1] ?? id) : id,
+					nodeIds,
+					childrenMap
+				)
 			}))
 
-			groups.push({ type: 'branch', headId: baseId, endId: id, branches })
+			groups.push({ type: stacked ? 'stacked' : 'branch', headId: baseId, endId: id, branches })
 		} else if (hasStart) {
 			const innerIds = findInnerIds(`${baseId}-start`, id, nodeIds, childrenMap)
 
@@ -351,11 +361,14 @@ function layoutLevel(
 	)
 
 	// The head is shifted down by its reserved decoration space (group notes, assets),
-	// so the subflow body has to start below that too
-	const subflowHeadRow = (headId: string) => {
+	// so the body has to start below that too
+	const headRow = (headId: string) => {
 		const extra = nodeExtraSpace?.get(headId)
 		return (extra?.top ?? 0) + constants.nodeHeight + (extra?.bottom ?? 0) + constants.gapV
 	}
+
+	// An empty branch takes no row
+	const stackedBodyRow = (height: number) => (height > 0 ? height + constants.gapV : 0)
 
 	// Build final groupOwnedIds and groupByHeadId from top-level only
 	const groupOwnedIds = new Set<string>()
@@ -394,7 +407,8 @@ function layoutLevel(
 		const isBranch = group.type === 'branch'
 
 		for (const branch of group.branches) {
-			const branchNodeIds = [branch.labelId, ...branch.innerIds]
+			const branchNodeIds =
+				group.type === 'stacked' ? branch.innerIds : [branch.labelId, ...branch.innerIds]
 
 			// Find sub-groups within this branch
 			const result = layoutLevel(
@@ -431,6 +445,15 @@ function layoutLevel(
 			maxBranchHeight = Math.max(0, ...branchLayouts.map((bl) => bl.bbox.height))
 			// head row + branch content + end row
 			wrapperHeight = rowHeight + maxBranchHeight + rowHeight
+		} else if (group.type === 'stacked') {
+			// Every label sits under the head, with its own steps indented below it
+			const bodyWidth = Math.max(...branchLayouts.map((bl) => bl.bbox.width))
+			wrapperWidth = Math.max(bodyWidth, constants.nodeWidth) + STACKED_INDENT * 2
+			// head row + label row and body of each branch + end row
+			wrapperHeight = branchLayouts.reduce(
+				(h, bl) => h + rowHeight + stackedBodyRow(bl.bbox.height),
+				headRow(group.headId) + constants.nodeHeight
+			)
 		} else if (group.type === 'group') {
 			// Group: body is centered with padding on all sides
 			const bodyWidth = branchLayouts[0]?.bbox.width ?? constants.nodeWidth
@@ -448,7 +471,7 @@ function layoutLevel(
 			wrapperWidth = Math.max(bodyWidth + GROUP_PADDING * 2, constants.nodeWidth)
 			maxBranchHeight = bodyHeight
 			// head row (with its decorations) + body + end row
-			wrapperHeight = subflowHeadRow(group.headId) + bodyHeight + rowHeight
+			wrapperHeight = headRow(group.headId) + bodyHeight + rowHeight
 		} else {
 			// Loop: body is indented
 			const bodyWidth = branchLayouts[0]?.bbox.width ?? constants.nodeWidth
@@ -565,6 +588,20 @@ function layoutLevel(
 				x: wrapperPos.x,
 				y: wrapperPos.y + rowHeight + maxBranchHeight + constants.gapV
 			})
+		} else if (gl.group.type === 'stacked') {
+			let y = wrapperPos.y + headRow(headId)
+			for (const bl of gl.branchLayouts) {
+				positions.set(bl.labelId, { x: wrapperPos.x, y })
+				y += rowHeight
+				for (const [innerNodeId, innerPos] of bl.result.positions) {
+					positions.set(innerNodeId, {
+						x: wrapperPos.x + STACKED_INDENT + innerPos.x,
+						y: y + innerPos.y
+					})
+				}
+				y += stackedBodyRow(bl.bbox.height)
+			}
+			positions.set(gl.group.endId, { x: wrapperPos.x, y })
 		} else if (isGroup) {
 			// Group: body is centered within wrapper (no x offset)
 			const headExtra = nodeExtraSpace?.get(gl.group.headId)
@@ -586,20 +623,20 @@ function layoutLevel(
 				y: wrapperPos.y + groupHeadRow + bodyHeight + GROUP_PADDING
 			})
 		} else if (isSubflow) {
-			const headRow = subflowHeadRow(headId)
+			const bodyY = wrapperPos.y + headRow(headId)
 			const bl = gl.branchLayouts[0]
 			if (bl) {
 				for (const [innerNodeId, innerPos] of bl.result.positions) {
 					positions.set(innerNodeId, {
 						x: wrapperPos.x + innerPos.x,
-						y: wrapperPos.y + headRow + innerPos.y
+						y: bodyY + innerPos.y
 					})
 				}
 			}
 			const bodyHeight = bl?.bbox.height ?? 0
 			positions.set(gl.group.endId, {
 				x: wrapperPos.x,
-				y: wrapperPos.y + headRow + bodyHeight + constants.gapV
+				y: bodyY + bodyHeight + constants.gapV
 			})
 		} else {
 			// Loop: position start, body, and end

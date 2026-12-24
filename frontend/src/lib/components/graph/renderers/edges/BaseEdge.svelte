@@ -44,6 +44,7 @@
 			shouldOffsetInsertBtnDueToAssetNode?: boolean
 			steps?: string[]
 			bypassed?: true | 'replaced'
+			intoCatch?: true
 		}
 	} = $props()
 

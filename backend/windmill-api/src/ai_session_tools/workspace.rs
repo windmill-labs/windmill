@@ -842,6 +842,14 @@ fn compact_module(module: &Value, scripts: &mut HashMap<String, String>) -> Valu
             }
         }
         Some("branchall") => compact_branches(value, scripts),
+        Some("trycatch") => {
+            for key in ["try", "catch"] {
+                if truthy(value.get(key)) {
+                    let modules = compact_modules(value.get(key), scripts);
+                    value.insert(key.into(), modules);
+                }
+            }
+        }
         Some("aiagent") => {
             if let Some(Value::Array(tools)) = value.get_mut("tools") {
                 for tool in tools {

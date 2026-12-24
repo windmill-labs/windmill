@@ -1351,6 +1351,9 @@ fn child_modules(module: &Value, with_tools: bool) -> Vec<&Value> {
     match value["type"].as_str() {
         Some("forloopflow" | "whileloopflow") => modules_of(value, "modules").collect(),
         Some("branchall") => branches().collect(),
+        Some("trycatch") => modules_of(value, "try")
+            .chain(modules_of(value, "catch"))
+            .collect(),
         Some("branchone") => branches().chain(modules_of(value, "default")).collect(),
         Some("aiagent") if with_tools => modules_of(value, "tools")
             .filter(|tool| {
@@ -2138,11 +2141,12 @@ const SHRINK_LADDER: [(usize, usize); 4] = [
 ];
 /// Module types whose sibling jobs are iterations or branches; sibling jobs of any
 /// other step are retry attempts of it.
-const FAN_OUT_MODULE_TYPES: [&str; 5] = [
+const FAN_OUT_MODULE_TYPES: [&str; 6] = [
     "forloopflow",
     "whileloopflow",
     "branchall",
     "branchone",
+    "trycatch",
     "aiagent",
 ];
 const LOGS_UNREADABLE: &str = "Logs could not be read for this run.";
@@ -3527,7 +3531,8 @@ fn card_steps(entries: &[Value], job: &Value) -> Vec<Value> {
     let mut modules = HashMap::new();
     collect_modules(&job["raw_flow"], &mut modules);
     name_steps(&mut steps, &modules);
-    // Which branch a top-level branch-one step took, which only the flow's status says.
+    // Which branch a top-level branch-one step took, or side a try/catch ended on, which only the
+    // flow's status says.
     for status in job["flow_status"]["modules"]
         .as_array()
         .into_iter()
@@ -3537,7 +3542,12 @@ fn card_steps(entries: &[Value], job: &Value) -> Vec<Value> {
         let Some(step) = steps.iter_mut().find(|s| s["step"] == status["id"]) else {
             continue;
         };
+        let is_trycatch = modules
+            .get(status["id"].as_str().unwrap_or_default())
+            .is_some_and(|m| m["value"]["type"] == "trycatch");
         let taken = match (chosen["type"].as_str(), chosen["branch"].as_u64()) {
+            (Some("default"), _) if is_trycatch => "Try".to_string(),
+            (Some("branch"), _) if is_trycatch => "Catch".to_string(),
             (Some("default"), _) => "Default branch".to_string(),
             (Some("branch"), Some(i)) => modules
                 .get(status["id"].as_str().unwrap_or_default())
@@ -3622,7 +3632,7 @@ fn collect_modules<'a>(value: &'a Value, out: &mut HashMap<&'a str, &'a Value>) 
         }
         collect_modules(&module["value"], out);
     };
-    for key in ["modules", "default"] {
+    for key in ["modules", "default", "try", "catch"] {
         for module in value[key].as_array().into_iter().flatten() {
             visit(module, out);
         }

@@ -54,6 +54,9 @@ export function savedModuleById(
 				for (const b of v.branches) walk(b.modules)
 			} else if (v.type === 'branchall') {
 				for (const b of v.branches) walk(b.modules)
+			} else if (v.type === 'trycatch') {
+				walk(v.try)
+				walk(v.catch)
 			}
 		}
 	}

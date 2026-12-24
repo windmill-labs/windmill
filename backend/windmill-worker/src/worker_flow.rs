@@ -52,7 +52,7 @@ use windmill_common::flow_status::{
 use windmill_common::flows::{add_virtual_items_if_necessary, Branch, FlowNodeId, StopAfterIf};
 use windmill_common::jobs::{
     script_path_to_payload, JobKind, JobPayload, OnBehalfOf, RawCode, RunOrigin, TriggerKindLabel,
-    ENTRYPOINT_OVERRIDE,
+    CAUGHT_ERROR_ARG, ENTRYPOINT_OVERRIDE,
 };
 use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::runnable_settings::{
@@ -201,7 +201,13 @@ pub async fn update_flow_status_after_job_completion(
         stop_early_override,
         has_triggered_error_handler: false,
         recovered_by_child: false,
+        uncatchable: false,
     };
+    rec.uncatchable = !success
+        && (matches!(
+            step_failure,
+            StepFailureKind::Unrecoverable | StepFailureKind::WorkerLost
+        ) || killed_out_of_memory(&rec.result));
     let mut step_failure = step_failure;
     loop {
         potentially_crash_for_testing();
@@ -221,6 +227,7 @@ pub async fn update_flow_status_after_job_completion(
             rec.stop_early_override,
             rec.has_triggered_error_handler,
             rec.recovered_by_child,
+            rec.uncatchable,
             worker_name,
             job_completed_tx.clone(),
             flow_runners.clone(),
@@ -251,6 +258,7 @@ pub async fn update_flow_status_after_job_completion(
                     rec.stop_early_override,
                     rec.has_triggered_error_handler,
                     false,
+                    rec.uncatchable,
                     worker_name,
                     job_completed_tx.clone(),
                     flow_runners.clone(),
@@ -308,6 +316,89 @@ pub struct RecUpdateFlowStatusAfterJobCompletion {
     /// failure as it would any other, so the same steps run; only a root flow that this failure
     /// ends turns green.
     recovered_by_child: bool,
+    /// The failure is a worker crash, an out of memory kill or a cancel, at any depth: no
+    /// enclosing `trycatch` handles it, so that an infrastructure problem is not hidden as a
+    /// handled error.
+    uncatchable: bool,
+}
+
+/// Whether a step's process was killed for running out of memory, going by its error: its exit
+/// code when a shell or tini relays the signal, or the signal itself. Nothing tells that kill
+/// from another SIGKILL, or from a script that exits 137 of its own accord.
+fn killed_out_of_memory(result: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct ErrorShape {
+        exit_code: Option<i32>,
+        message: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Wrapped {
+        error: ErrorShape,
+    }
+    serde_json::from_str::<Wrapped>(result.get()).is_ok_and(|Wrapped { error }| {
+        error.exit_code == Some(137)
+            || error.message.is_some_and(|m| {
+                m.strip_prefix("execution error:\n")
+                    .unwrap_or(&m)
+                    .strip_prefix("process terminated by signal: Some(")
+                    .is_some_and(|rest| rest.trim_start().starts_with("9,"))
+            })
+    })
+}
+
+/// What a `catch` reads as `error`: the error of a failed step's `result`, derived as expressions
+/// outside of a `catch` derive `error` from `previous_result` (`eval_quickjs_inner`).
+fn error_of_result(result: &RawValue) -> Value {
+    let result: Value = serde_json::from_str(result.get()).unwrap_or(Value::Null);
+    let multiple =
+        |message: String| json!({ "name": "MultipleErrors", "message": message, "errors": result });
+    if let Some(error) = result.get("error").filter(|e| !e.is_null()) {
+        return error.clone();
+    }
+    match &result {
+        Value::Array(items) => {
+            let errors = items
+                .iter()
+                .filter_map(|i| i.get("error"))
+                .collect::<Vec<_>>();
+            match errors.as_slice() {
+                [] => multiple("Could not parse errors".to_string()),
+                [error] => (*error).clone(),
+                errors => multiple(
+                    errors
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            let text = |key: &str| e.get(key).and_then(|v| v.as_str());
+                            format!(
+                                "[{}] {}",
+                                text("step_id").map_or_else(|| i.to_string(), str::to_string),
+                                text("message").or_else(|| text("name")).unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                ),
+            }
+        }
+        Value::Null => json!({ "name": "UnknownError", "message": "No error found" }),
+        _ => {
+            json!({ "name": "UnknownError", "message": "Could not parse the error", "error": result })
+        }
+    }
+}
+
+/// `args` without the error an enclosing `catch` handles, for an expression whose `error` is the
+/// failure at hand.
+fn without_caught_error(
+    args: Marc<HashMap<String, Box<RawValue>>>,
+) -> Marc<HashMap<String, Box<RawValue>>> {
+    if !args.contains_key(CAUGHT_ERROR_ARG) {
+        return args;
+    }
+    let mut args = (*args).clone();
+    args.remove(CAUGHT_ERROR_ARG);
+    Marc::new(args)
 }
 
 #[derive(Deserialize)]
@@ -443,6 +534,12 @@ async fn evaluate_stop_after_all_iters_if(
 const FAILURE_THRESHOLD_ERROR: &str = "FailureThresholdReached";
 const FAILURE_THRESHOLD_CANCELER: &str = "failure threshold";
 
+/// The iterations a loop's failure threshold cancels are part of the loop's own failure, not a
+/// cancel of the flow.
+fn is_threshold_cancel(canceled_by: Option<&str>) -> bool {
+    canceled_by == Some(FAILURE_THRESHOLD_CANCELER)
+}
+
 fn failure_threshold_message(threshold: u32, parallel: bool) -> String {
     let s = if threshold == 1 { "" } else { "s" };
     let mut message =
@@ -473,9 +570,10 @@ pub async fn update_flow_status_after_job_completion_internal(
     mut step_failure: StepFailureKind,
     same_worker_tx: &SameWorkerSender,
     worker_dir: &str,
-    stop_early_override: Option<bool>,
+    mut stop_early_override: Option<bool>,
     has_triggered_error_handler: bool,
     mut recovered_by_child: bool,
+    mut uncatchable: bool,
     worker_name: &str,
     job_completed_tx: JobCompletedSender,
     flow_runners: Option<Arc<FlowRunners>>,
@@ -581,9 +679,19 @@ pub async fn update_flow_status_after_job_completion_internal(
             _ => None,
         };
 
-        if current_module.is_some_and(|x| x.is_flow()) {
+        let is_trycatch = current_module.is_some_and(|x| x.is_trycatch());
+        if is_trycatch || current_module.is_some_and(|x| x.is_flow()) {
             has_triggered_error_handler = false;
         }
+        // A `stop_after_if` that raises an error inside a `try` or `catch` fails it like any
+        // other error, where elsewhere it stops the enclosing flow without its failure module.
+        if is_trycatch && !success {
+            stop_early_override = None;
+        }
+        let catch_if = match current_module.filter(|_| is_trycatch) {
+            Some(module) => module.catch_if()?,
+            None => None,
+        };
 
         // Resolve flow_env for predicate evaluations (stop_after_if,
         // stop_after_all_iters_if, retry_if). Two-level gate:
@@ -610,6 +718,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                     .as_ref()
                     .is_some_and(|s| expr_uses_flow_env(&s.expr))
                 || retry_if_uses_flow_env(m)
+                || catch_if.as_deref().is_some_and(expr_uses_flow_env)
         }) || flow_value
             .failure_module
             .as_ref()
@@ -750,7 +859,10 @@ pub async fn update_flow_status_after_job_completion_internal(
         // as an identity job.  We must skip the stop_after_if evaluation in that
         // case because the result is just a pass-through of the previous step's
         // result, not the output of the actual step logic.
-        let is_identity_job = if current_module.is_some_and(|m| m.skip_if.is_some()) {
+        // An empty `catch` is an identity job too, on a step that did run.
+        let is_identity_job = if current_module.is_some_and(|m| m.skip_if.is_some())
+            && module_status.caught_job().is_none()
+        {
             sqlx::query_scalar!(
                 "SELECT kind = 'identity' FROM v2_job WHERE id = $1",
                 job_id_for_status
@@ -933,7 +1045,90 @@ pub async fn update_flow_status_after_job_completion_internal(
             _ => false,
         };
 
+        // A loop that reaches its failure threshold fails on all its failed iterations, one that
+        // ran out of iterations or time on none of them.
+        let reached_threshold = |err: &Option<(&str, String)>| {
+            err.as_ref()
+                .is_some_and(|(name, _)| *name == FAILURE_THRESHOLD_ERROR)
+        };
+        uncatchable = !success
+            && (loop_err.is_none() || reached_threshold(&loop_err_msg))
+            && (uncatchable
+                || canceled_by
+                    .as_ref()
+                    .is_some_and(|c| !is_threshold_cancel(c.username.as_deref()))
+                || (reached_threshold(&loop_err_msg) && module_status.is_uncatchable()));
+        if is_failure_step {
+            // The flow fails on what its failure module handled.
+            let handled = old_status.failure_module.parent_module.as_deref();
+            uncatchable |= old_status
+                .modules
+                .iter()
+                .any(|m| Some(m.id().as_str()) == handled && m.is_uncatchable());
+        }
+
+        // Runs the `catch` of a `trycatch` step whose `try` just failed.
+        let catches = is_trycatch
+            && !success
+            && !uncatchable
+            && step_failure.honors_step_error_policy()
+            && matches!(
+                module_status,
+                FlowStatusModule::InProgress { branch_chosen: Some(BranchChosen::Default), .. }
+            )
+            && match &catch_if {
+                None => true,
+                Some(expr) => {
+                    let args = from_result_to_args(args.as_ref().await.get_ref())?;
+                    let id_ctx = get_id_ctx_for_expr(expr, flow, db, &old_status).await?;
+                    let caught = compute_bool_from_expr(
+                        expr,
+                        without_caught_error(Marc::new(args)),
+                        resolved_flow_env.as_deref(),
+                        result.clone(),
+                        None,
+                        id_ctx.as_ref(),
+                        Some(client),
+                        None,
+                        None,
+                    )
+                    .await;
+                    // The step then fails with the error of its `try`, which tells more than
+                    // the one of its condition.
+                    if let Err(e) = &caught {
+                        append_predicate_error_to_root_logs(
+                            db,
+                            fetch_root_flow_id(db, flow).await,
+                            w_id,
+                            current_module.map(|m| m.id.as_str()),
+                            "catch_if",
+                            expr,
+                            e,
+                        )
+                        .await;
+                    }
+                    caught.unwrap_or(false)
+                }
+            };
+
         let mut tx = db.begin().await?;
+
+        if uncatchable
+            && matches!(
+                module_status,
+                FlowStatusModule::InProgress { flow_jobs: Some(_), .. }
+            )
+        {
+            sqlx::query!(
+                "UPDATE v2_job_status
+                 SET flow_status = JSONB_SET(flow_status, ARRAY['modules', $1::TEXT, 'uncatchable'], 'true')
+                 WHERE id = $2",
+                old_status.step.to_string(),
+                flow
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
 
         add_time!(bench, "process module status START");
 
@@ -1264,6 +1459,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                              flow_jobs_labels: module_status.flow_jobs_labels(),
                              flow_jobs_duration: flow_jobs_duration.clone(),
                              branch_chosen: None,
+                             caught_job: None,
                              approvers: vec![],
                              failed_retries: vec![],
                              skipped: stop_early && skip_if_stop_early,
@@ -1272,6 +1468,15 @@ pub async fn update_flow_status_after_job_completion_internal(
                          }
                      } else {
                          success = false;
+                         uncatchable = (loop_err.is_none() || reached_threshold(&loop_err_msg))
+                             && sqlx::query_scalar!(
+                                 "SELECT coalesce((flow_status->'modules'->$1::int->'uncatchable')::boolean, false) AS \"uncatchable!\"
+                                  FROM v2_job_status WHERE id = $2",
+                                 old_status.step,
+                                 flow
+                             )
+                             .fetch_one(&mut *tx)
+                             .await?;
                          FlowStatusModule::Failure {
                              id: module_status.id(),
                              job: job_id_for_status.clone(),
@@ -1280,6 +1485,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                              flow_jobs_labels: module_status.flow_jobs_labels(),
                              flow_jobs_duration: flow_jobs_duration.clone(),
                              branch_chosen: None,
+                             caught_job: None,
+                             uncatchable,
                              failed_retries: vec![],
                              agent_actions: None,
                              agent_actions_success: None,
@@ -1419,6 +1626,15 @@ pub async fn update_flow_status_after_job_completion_internal(
                 }
                 (false, None)
             }
+            // The status stays on the failed `try` until `catch` is pushed.
+            _ if catches => {
+                continued_on_error = Some(ContinuedOnError {
+                    id: module_status.id(),
+                    job: *job_id_for_status,
+                    caught: true,
+                });
+                (false, None)
+            }
             _ => {
                 // this case is when when not a parallel loops/branchall and not an in progress loop/branchall
 
@@ -1523,6 +1739,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                             flow_jobs_labels: module_status.flow_jobs_labels(),
                             flow_jobs_duration,
                             branch_chosen,
+                            caught_job: module_status.caught_job(),
                             approvers: vec![],
                             failed_retries: old_status.retry.failed_jobs.clone(),
                             skipped: is_skipped,
@@ -1561,6 +1778,7 @@ pub async fn update_flow_status_after_job_completion_internal(
                         continued_on_error = Some(ContinuedOnError {
                             id: module_status.id(),
                             job: *job_id_for_status,
+                            caught: false,
                         });
                     }
                     if (stop_early && stop_early_err_msg.is_some()) || loop_err.is_some() {
@@ -1577,6 +1795,8 @@ pub async fn update_flow_status_after_job_completion_internal(
                             flow_jobs_labels: module_status.flow_jobs_labels(),
                             flow_jobs_duration,
                             branch_chosen,
+                            caught_job: module_status.caught_job(),
+                            uncatchable,
                             failed_retries: old_status.retry.failed_jobs.clone(),
                             agent_actions: module_status.agent_actions(),
                             agent_actions_success: module_status.agent_actions_success(),
@@ -2038,6 +2258,7 @@ pub async fn update_flow_status_after_job_completion_internal(
         let recoverable_failure_at_last_step = !success
             && is_last_step
             && step_failure.honors_step_error_policy()
+            && !catches
             && (skip_seq_branch_failure || skip_loop_failures || continue_on_error);
 
         // A flow cancelled by its own timeout still runs its failure module, once, before it
@@ -2052,6 +2273,7 @@ pub async fn update_flow_status_after_job_completion_internal(
             _ if timeout_to_failure_module => true,
             _ if stop_early => stop_early_err_msg.is_some() && flow_value.failure_module.is_some(), // if stop_early_err_msg some, we want to trigger the error handler before stopping the flow, if any
             _ if flow_job.is_canceled() => false,
+            _ if catches => true,
             true => !is_last_step,
             // A failure the module's error policy does not describe (a worker crash/OOM
             // surfaced by the zombie handler, an error raised while updating the flow status,
@@ -2506,6 +2728,10 @@ pub async fn update_flow_status_after_job_completion_internal(
                         has_triggered_error_handler: has_triggered_error_handler || is_failure_step,
                         recovered_by_child: failure_step_recovers
                             || (recovered_by_child && !success),
+                        uncatchable: !own_timeout
+                            && (uncatchable
+                                || (flow_job.is_canceled()
+                                    && !is_threshold_cancel(flow_job.canceled_by.as_deref()))),
                     },
                 ));
             }
@@ -2890,7 +3116,7 @@ async fn evaluate_retry(
     if let Some(retry_if) = &retry.retry_if {
         let should_retry = compute_bool_from_expr(
             &retry_if.expr,
-            flow_args,
+            without_caught_error(flow_args),
             flow_env,
             result,
             None,
@@ -4149,6 +4375,8 @@ async fn push_next_flow_job(
             flow_jobs_labels: None,
             flow_jobs_duration: None,
             branch_chosen: None,
+            caught_job: None,
+            uncatchable: false,
             failed_retries: vec![],
             agent_actions: None,
             agent_actions_success: None,
@@ -4316,7 +4544,25 @@ async fn push_next_flow_job(
     }
 
     // Compute and initialize last_job_result
-    let mut arc_last_job_result = if status_module.is_failure() {
+    // A `trycatch` step still on its `try` is here for that to have failed: `catch` handles its
+    // result, even on the first step, whose previous result is otherwise the flow's args.
+    let failed_try = match &status_module {
+        FlowStatusModule::InProgress {
+            job, branch_chosen: Some(BranchChosen::Default), ..
+        } if flow
+            .get_flow_module_at_step(step)
+            .is_ok_and(|m| m.is_trycatch()) =>
+        {
+            Some(*job)
+        }
+        _ => None,
+    };
+    let mut arc_last_job_result = if let Some(failed_try) = failed_try {
+        match last_job_result {
+            Some(result) => result,
+            None => Arc::new(retrieve_job_result(db, &flow_job.workspace_id, &failed_try).await?),
+        }
+    } else if status_module.is_failure() {
         // if job is being retried, pass the result of its previous failure
         last_job_result.unwrap_or_else(|| Arc::new(to_raw_value(&json!("{}"))))
     } else if matches!(step, Step::Step { idx: 0, .. }) || step.is_preprocessor_step() {
@@ -4930,7 +5176,7 @@ async fn push_next_flow_job(
         Ok(Marc::new(hm))
     } else if module.pass_flow_input_directly.unwrap_or(false) {
         // If pass_flow_input_directly is set, use flow args directly
-        Ok(arc_flow_job_args.clone())
+        Ok(without_caught_error(arc_flow_job_args.clone()))
     } else {
         let value = module.get_value();
         match &value {
@@ -5046,6 +5292,7 @@ async fn push_next_flow_job(
                         Some(FlowJobsDuration { started_at: vec![], duration_ms: vec![] })
                     },
                     branch_chosen: branch_chosen,
+                    caught_job: None,
                     approvers: vec![],
                     failed_retries: vec![],
                     skipped: false,
@@ -5323,6 +5570,35 @@ async fn push_next_flow_job(
         let marc;
         let me;
         let args = match &next_status {
+            // Set on both sides: a retry reuses the args of the job that failed, which may be
+            // the previous attempt's `catch`.
+            NextStatus::BranchChosen { caught_job, .. } if module.is_trycatch() => {
+                let error = if caught_job.is_some() {
+                    Some(to_raw_value(&error_of_result(&arc_last_job_result)))
+                } else {
+                    arc_flow_job_args.get(CAUGHT_ERROR_ARG).cloned()
+                };
+                match nargs {
+                    // An empty `catch`.
+                    Ok(_) if matches!(payload_tag.payload, JobPayload::Identity { .. }) => {
+                        marc = Marc::new(HashMap::from([(
+                            "previous_result".to_string(),
+                            (*arc_last_job_result).clone(),
+                        )]));
+                        Ok(&marc)
+                    }
+                    Ok(args) => {
+                        let mut args = args.as_ref().clone();
+                        match error {
+                            Some(error) => args.insert(CAUGHT_ERROR_ARG.to_string(), error),
+                            None => args.remove(CAUGHT_ERROR_ARG),
+                        };
+                        marc = Marc::new(args);
+                        Ok(&marc)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             NextStatus::AllFlowJobs {
                 branchall: Some(BranchAllStatus { .. }),
                 iterator: None,
@@ -5954,6 +6230,11 @@ async fn push_next_flow_job(
                 flow_jobs_duration,
                 flow_jobs_labels,
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: matches!(
+                    status_module,
+                    FlowStatusModule::InProgress { uncatchable: true, .. }
+                ),
                 branchall: None,
                 id: status_module.id(),
                 parallel: false,
@@ -5988,6 +6269,8 @@ async fn push_next_flow_job(
                 flow_jobs_duration: Some(flow_jobs_duration),
                 flow_jobs_labels: has_iteration_label.then_some(iteration_labels),
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: false,
                 branchall,
                 id: status_module.id(),
                 parallel: true,
@@ -6020,6 +6303,8 @@ async fn push_next_flow_job(
                 flow_jobs_labels: None,
                 flow_jobs_duration,
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: false,
                 branchall: Some(status),
                 id: status_module.id(),
                 parallel: false,
@@ -6030,7 +6315,7 @@ async fn push_next_flow_job(
             }
         }
 
-        NextStatus::BranchChosen(branch) => FlowStatusModule::InProgress {
+        NextStatus::BranchChosen { branch, caught_job } => FlowStatusModule::InProgress {
             job: one_uuid?,
             iterator: None,
             flow_jobs: None,
@@ -6038,6 +6323,8 @@ async fn push_next_flow_job(
             flow_jobs_labels: None,
             flow_jobs_duration: None,
             branch_chosen: Some(branch),
+            caught_job,
+            uncatchable: false,
             branchall: None,
             id: status_module.id(),
             parallel: false,
@@ -6273,7 +6560,11 @@ struct NextBranch {
 #[derive(Debug)]
 enum NextStatus {
     NextStep,
-    BranchChosen(BranchChosen),
+    BranchChosen {
+        branch: BranchChosen,
+        /// The failed `try` whose `catch` this starts.
+        caught_job: Option<Uuid>,
+    },
     NextBranchStep(NextBranch),
     NextLoopIteration {
         next: ForloopNextIteration,
@@ -6995,7 +7286,61 @@ async fn compute_next_flow_transform(
                     timeout: None,
                     on_behalf_of: None,
                 }),
-                NextStatus::BranchChosen(branch),
+                NextStatus::BranchChosen { branch, caught_job: None },
+            ))
+        }
+        FlowModuleValue::TryCatch { try_modules, try_node, catch, catch_node, .. } => {
+            let caught_job = match status_module {
+                FlowStatusModule::WaitingForPriorSteps { .. }
+                | FlowStatusModule::WaitingForEvents { .. }
+                | FlowStatusModule::WaitingForExecutor { .. } => None,
+                FlowStatusModule::InProgress {
+                    job,
+                    branch_chosen: Some(BranchChosen::Default),
+                    ..
+                } => Some(*job),
+                _ => Err(Error::BadRequest(format!(
+                    "Unrecognized module status for TryCatch {status_module:?}"
+                )))?,
+            };
+            let (branch, modules, modules_node, branch_idx) = match caught_job {
+                None => (BranchChosen::Default, try_modules, try_node, 0),
+                Some(_) => (BranchChosen::Branch { branch: 0 }, catch, catch_node, 1),
+            };
+            let payload = payload_from_modules(
+                modules,
+                modules_node,
+                // The failure module handles the failure of the whole step, once.
+                None,
+                flow.same_worker,
+                flow.preserve_step_tags,
+                String::new,
+                || format!("{}/branchone-{}", flow_job.runnable_path(), branch_idx),
+                true,
+            );
+            let payload = match payload {
+                Some(payload) if caught_job.is_none() => {
+                    nested_restart_payload(status, &module.id, None).unwrap_or(payload)
+                }
+                Some(payload) => payload,
+                // An empty `catch` ignores the error, which stays the step's result.
+                None if caught_job.is_some() => {
+                    JobPayload::Identity { mocked: false, skipped: false }
+                }
+                None => {
+                    return Ok(NextFlowTransform::EmptyInnerFlows { branch_chosen: Some(branch) })
+                }
+            };
+            Ok(NextFlowTransform::Continue(
+                ContinuePayload::SingleJob(JobPayloadWithTag {
+                    payload,
+                    tag: None,
+                    delete_after_use,
+                    delete_after_secs,
+                    timeout: None,
+                    on_behalf_of: None,
+                }),
+                NextStatus::BranchChosen { branch, caught_job },
             ))
         }
         FlowModuleValue::BranchAll { branches, parallel, .. } => {
@@ -7897,19 +8242,27 @@ pub async fn get_previous_job_result(
             // Empty branch — no real job was executed, return empty object
             Ok(None)
         }
-        Some(FlowStatusModule::Success { job, .. }) => Ok(Some(
-            sqlx::query_scalar!(
-                "SELECT result AS \"result!: Json<Box<RawValue>>\"
-                 FROM v2_job_completed WHERE id = $1 AND workspace_id = $2",
-                job,
-                w_id
-            )
-            .fetch_one(db)
-            .await?
-            .0,
-        )),
+        Some(FlowStatusModule::Success { job, .. }) => {
+            Ok(Some(retrieve_job_result(db, w_id, job).await?))
+        }
         _ => Ok(None),
     }
+}
+
+async fn retrieve_job_result(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    job: &Uuid,
+) -> error::Result<Box<RawValue>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT result AS \"result!: Json<Box<RawValue>>\"
+                 FROM v2_job_completed WHERE id = $1 AND workspace_id = $2",
+        job,
+        w_id
+    )
+    .fetch_one(db)
+    .await?
+    .0)
 }
 
 #[cfg(test)]

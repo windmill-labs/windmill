@@ -460,7 +460,7 @@
 
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
-		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'aidecision' }
+		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'trycatch' | 'aidecision' }
 		| {
 				tool:
 					| 'pickMcpTool'
@@ -530,6 +530,11 @@
 				}
 			)
 			if (stop) entries.push({ label: 'End flow', page: 'home' })
+			entries.push({
+				label: 'Try/catch',
+				hint: 'Handle errors of a group of steps',
+				insert: 'trycatch'
+			})
 		}
 		return [
 			{ label: 'Actions', items: actions },
@@ -565,6 +570,9 @@
 			}
 			return (
 				item.label.toLowerCase().includes(query) ||
+				('insert' in item &&
+					item.insert === 'trycatch' &&
+					['error', 'except', 'on error', 'handle error'].some((word) => word.startsWith(query))) ||
 				('page' in item && item.page === 'inline' && 'inline script'.startsWith(query)) ||
 				('page' in item &&
 					item.page === 'workspace' &&
