@@ -253,6 +253,42 @@ async fn test_agent_worker_token_and_ping(db: Pool<Postgres>) -> anyhow::Result<
     Ok(())
 }
 
+/// A `WORKER_SUFFIX` label is joined to the suffix with `_`, which base64url JWTs also
+/// contain: the server must not split the bearer at the first `_`.
+#[sqlx::test(fixtures("base"))]
+async fn test_agent_worker_labelled_suffix_authenticates(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let (client, port, _server) = init_client_agent_mode(db.clone()).await;
+    let token = create_agent_token(&client, "lbl-grp").await?;
+    let base_url = format!("http://localhost:{port}");
+    let http_client =
+        windmill_common::agent_workers::build_agent_http_client("host-ab12c_1", &token, &base_url);
+
+    let resp = http_client
+        .client
+        .post(format!("{base_url}/api/agent_workers/update_ping"))
+        .json(&json!({
+            "worker_instance": "lbl-instance",
+            "ip": "127.0.0.1",
+            "tags": ["bun"],
+            "version": "test",
+            "ping_type": "Initial"
+        }))
+        .send()
+        .await?;
+    assert!(resp.status().is_success(), "ping: {}", resp.status());
+
+    let worker = sqlx::query_scalar::<_, String>(
+        "SELECT worker FROM worker_ping WHERE worker_group = 'lbl-grp'",
+    )
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(worker, "ag-lbl-grp-hostab12c_1");
+
+    Ok(())
+}
+
 async fn create_agent_token(
     client: &windmill_api_client::Client,
     worker_group: &str,
