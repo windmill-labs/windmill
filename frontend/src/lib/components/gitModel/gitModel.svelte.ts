@@ -3,32 +3,50 @@ import { GitModelService, type GetGitModelResponse, type GitModelPush } from '$l
 
 export type GitModelState = GetGitModelResponse
 
-const OFF: GitModelState = { enabled: false, repository: null, fork: null }
-
 const states: Record<string, GitModelState> = $state({})
 const loading = new Map<string, Promise<GitModelState>>()
 
+// A failed read is not cached: taken as "off", it would let Edit open the live editor of a
+// workspace whose live is changed only through a review.
 function load(workspace: string): Promise<GitModelState> {
-	const pending = GitModelService.getGitModel({ workspace })
-		.catch(() => OFF)
-		.then((state) => {
+	const pending = GitModelService.getGitModel({ workspace }).then(
+		(state) => {
 			states[workspace] = state
 			loading.delete(workspace)
 			return state
-		})
+		},
+		(e) => {
+			loading.delete(workspace)
+			throw e
+		}
+	)
 	loading.set(workspace, pending)
 	return pending
 }
 
 /**
  * The Git model state of `workspace`, read once per workspace and shared by every reader.
- * Undefined until the first answer lands.
+ * Undefined until an answer lands; a read that failed is tried again on the next call.
  */
 export function gitModelState(workspace: string | undefined): GitModelState | undefined {
 	if (!workspace) return undefined
 	const state = states[workspace]
-	if (!state && !loading.has(workspace)) load(workspace)
+	if (!state && !loading.has(workspace)) load(workspace).catch(() => {})
 	return state
+}
+
+/**
+ * The Git model state of `workspace`, waiting for the read in flight or starting one.
+ * Undefined when the server did not answer.
+ */
+export async function gitModelStateReady(workspace: string): Promise<GitModelState | undefined> {
+	const state = states[workspace]
+	if (state) return state
+	try {
+		return await (loading.get(workspace) ?? load(workspace))
+	} catch {
+		return undefined
+	}
 }
 
 /** Reads `workspace` again, after the model was turned on or off there. */

@@ -102,7 +102,7 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
 	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
-	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { gitModelState, gitModelStateReady } from '$lib/components/gitModel/gitModel.svelte'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 
 	let {
@@ -405,6 +405,19 @@
 		const state = gitModelState(workspace)
 		return !!state?.enabled && !state.fork
 	})
+	const gitModelKnown = $derived(!workspace || gitModelState(workspace) !== undefined)
+
+	async function editOnceGitModelKnown(e: Event | undefined, url: string) {
+		e?.preventDefault()
+		if (!workspace) return
+		if (!(await gitModelStateReady(workspace))) {
+			sendUserToast('Could not reach the server: try Edit again', true)
+			return
+		}
+		await tick()
+		if (editsInFork) editInForkDialog?.open()
+		else await onNavigate(url)
+	}
 
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
@@ -441,7 +454,15 @@
 			})
 		}
 
-		if (flow && caps.code && !isCloudHosted() && editInForkAllowed(workspace, $userWorkspaces)) {
+		// A fork made here would not be a branch: with the model on, Edit makes the fork.
+		if (
+			flow &&
+			caps.code &&
+			!isCloudHosted() &&
+			gitModelKnown &&
+			!editsInFork &&
+			editInForkAllowed(workspace, $userWorkspaces)
+		) {
 			buttons.push({
 				label: editInForkLabel(workspace, $userWorkspaces),
 				description: editInForkDescription('flow', workspace, $userWorkspaces),
@@ -523,10 +544,12 @@
 		buttons.push({
 			label: 'Edit',
 			buttonProps: {
-				href: editsInFork ? undefined : operatingHref(`/flows/edit/${path}`),
+				href: editsInFork || !gitModelKnown ? undefined : operatingHref(`/flows/edit/${path}`),
 				onClick: editsInFork
 					? () => editInForkDialog?.open()
-					: interceptNav(onNavigate, `/flows/edit/${path}`),
+					: gitModelKnown
+						? interceptNav(onNavigate, `/flows/edit/${path}`)
+						: (e?: Event) => editOnceGitModelKnown(e, `/flows/edit/${path}`),
 				variant: 'accent',
 				unifiedSize: 'md',
 				disabled: !can_write || !showEditButtons,
