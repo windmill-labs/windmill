@@ -4296,11 +4296,23 @@ paths:
       summary: Approve the review of a Git model fork
       description: >-
         Records an approval on the pull request's current head and sets the
-        `Windmill review` status. Refused to the requester and to anyone who
-        wrote a commit on the branch.
+        `Windmill review` status. Refused to the requester, to anyone who
+        wrote a commit on the branch, and to job tokens. Answers 409 when the
+        head moved past `head_sha`, the head the caller saw.
       operationId: approveGitModelReview
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                head_sha:
+                  type: string
+              required:
+                - head_sha
       responses:
         "200":
           description: the review
@@ -4319,14 +4331,18 @@ paths:
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               type: object
               properties:
+                head_sha:
+                  type: string
                 body:
                   type: string
+              required:
+                - head_sha
       responses:
         "200":
           description: the review
@@ -43652,6 +43668,12 @@ components:
               created_at:
                 type: string
                 format: date-time
+              not_counted_reason:
+                type: string
+                nullable: true
+                description: >-
+                  why this decision does not count towards the rule (not a member of
+                  live, an operator, the requester or an author); null when it counts
             required: [state, head_sha, current, name, source, created_at]
         comments:
           type: array

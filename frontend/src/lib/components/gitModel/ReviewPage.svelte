@@ -18,7 +18,12 @@
 	import ReviewCommentCard from './ReviewCommentCard.svelte'
 	import AskForReviewDialog from './AskForReviewDialog.svelte'
 	import { gitModelState } from './gitModel.svelte'
-	import { errorText, gitModelReview, setGitModelReview } from './gitModelReview.svelte'
+	import {
+		errorText,
+		gitModelReview,
+		reloadGitModelReview,
+		setGitModelReview
+	} from './gitModelReview.svelte'
 
 	interface Props {
 		workspace: string
@@ -71,6 +76,9 @@
 	)
 
 	async function act(kind: 'comment' | 'approve' | 'changes') {
+		if (!review) return
+		// The decision is bound to the head shown: the server refuses it once the head moved.
+		const head_sha = review.head_sha
 		busy = kind
 		try {
 			const r =
@@ -80,15 +88,19 @@
 							requestBody: { body: comment.trim() }
 						})
 					: kind === 'approve'
-						? await GitModelService.approveGitModelReview({ workspace })
+						? await GitModelService.approveGitModelReview({
+								workspace,
+								requestBody: { head_sha }
+							})
 						: await GitModelService.requestChangesOnGitModelReview({
 								workspace,
-								requestBody: comment.trim() ? { body: comment.trim() } : {}
+								requestBody: comment.trim() ? { head_sha, body: comment.trim() } : { head_sha }
 							})
 			setGitModelReview(workspace, r)
 			if (kind !== 'approve') comment = ''
 		} catch (e) {
 			sendUserToast(errorText(e), true)
+			if ((e as { status?: number })?.status === 409) await reloadGitModelReview(workspace)
 		} finally {
 			busy = undefined
 		}
@@ -174,6 +186,26 @@
 				</a>
 			</div>
 		</div>
+		{#if review.state === 'closed'}
+			<div
+				class="flex items-center gap-3 rounded-md border p-3 text-xs"
+				data-testid="review-closed"
+			>
+				<span class="text-emphasis font-medium">Review closed on GitHub</span>
+				<span class="text-secondary"
+					>Live did not change. Its comments stay below. Reopen it on GitHub, or ask again.</span
+				>
+				<Button
+					variant="default"
+					unifiedSize="sm"
+					wrapperClasses="ml-auto"
+					onclick={() => askDialog?.open()}
+				>
+					Ask for review
+				</Button>
+			</div>
+			<AskForReviewDialog bind:this={askDialog} {workspace} />
+		{/if}
 
 		<div class="grid grid-cols-1 lg:grid-cols-[1fr_20rem] gap-6 items-start">
 			<div class="flex flex-col gap-6 min-w-0">
@@ -269,6 +301,11 @@
 									<span class="font-mono text-2xs">{shortSha(a.head_sha)}</span>
 									{#if !a.current}<span>(an earlier version)</span>{/if}
 								</li>
+								{#if a.not_counted_reason}
+									<li class="text-2xs text-secondary pl-3" data-testid="review-not-counted">
+										{a.not_counted_reason}
+									</li>
+								{/if}
 							{/each}
 						</ul>
 					{/if}

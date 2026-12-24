@@ -10,6 +10,7 @@
 	import DeployToSetting from '$lib/components/DeployToSetting.svelte'
 	import RemoteDeployTargetSetting from '$lib/components/RemoteDeployTargetSetting.svelte'
 	import DevWorkspaceSetting from '$lib/components/DevWorkspaceSetting.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 	import ErrorOrRecoveryHandler from '$lib/components/ErrorOrRecoveryHandler.svelte'
 	import {
 		cloneHandlerDraft,
@@ -558,6 +559,8 @@
 		!requiresTypedWorkspaceId || typedWorkspaceId.trim() === ($workspaceStore ?? '')
 	)
 	const isSpecialWorkspace = $derived($workspaceStore === 'admins')
+	// A Git model fork reaches live only through its review, never the compare page.
+	const isGitModelFork = $derived(!!gitModelState($workspaceStore ?? undefined)?.fork)
 
 	// The deploy filters configure what may be promoted into the parent, so they only mean
 	// something for a fork. A root workspace deploys nowhere by lineage.
@@ -1943,7 +1946,10 @@
 							<DevWorkspaceSetting {deployTarget} />
 							<!-- Last, and below the lineage target above: the escape hatch for a
 						     destination the lineage cannot express. -->
-							<div class="flex flex-col gap-2 max-w-2xl mt-8 pt-6 border-t">
+							<div
+								class="flex flex-col gap-2 max-w-2xl mt-8 pt-6 border-t"
+								class:hidden={isGitModelFork}
+							>
 								<span class="text-xs font-semibold text-emphasis"
 									>Deploy into another workspace</span
 								>

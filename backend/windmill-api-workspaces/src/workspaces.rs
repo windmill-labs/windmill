@@ -10425,6 +10425,37 @@ pub async fn create_git_model_fork(
     .await
 }
 
+/// Seats the parent's member `email` in the Git model fork `fork_workspace_id` with the role
+/// the parent's ruleset maps theirs to, as creating the fork seats its creator.
+pub async fn add_git_model_fork_member(
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    parent_workspace_id: &str,
+    fork_workspace_id: &str,
+    email: &str,
+) -> Result<()> {
+    let roles = fork_roles(db, parent_workspace_id).await?;
+    copy_workspace_members(
+        tx,
+        parent_workspace_id,
+        fork_workspace_id,
+        &roles,
+        false,
+        Some(email),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO usr_to_group (workspace_id, usr, group_)
+         SELECT $1, username, 'all' FROM usr WHERE workspace_id = $1 AND email = $2
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(fork_workspace_id)
+    .bind(email)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Update a forked workspace's datatable config to point to the new database.
 /// For instance datatables: updates resource_path in the datatable config.
 /// For resource datatables: updates the resource's dbname and marks it as ws_specific.

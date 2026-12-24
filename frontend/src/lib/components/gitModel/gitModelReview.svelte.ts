@@ -41,6 +41,11 @@ export function gitModelReview(workspace: string | undefined): GitModelReview | 
 	return reviews[workspace]
 }
 
+/** Reads the review again now, for every reader. */
+export function reloadGitModelReview(workspace: string): Promise<void> {
+	return loadReview(workspace)
+}
+
 /** Records the review an action answered with, so every reader shows it at once. */
 export function setGitModelReview(workspace: string, review: GitModelReview | null): void {
 	reviews[workspace] = review

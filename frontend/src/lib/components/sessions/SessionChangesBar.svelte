@@ -57,6 +57,7 @@
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
 	import ArtifactsSegment from '$lib/components/copilot/chat/artifacts/ArtifactsSegment.svelte'
 	import { panelRowCaps } from './sessionPanelCaps'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 
 	// What the session holds: the messages pinned in it, what its chat changed (pending
 	// drafts and deployed items, reviewed in the session diff drawer), its artifacts, its
@@ -262,8 +263,9 @@
 	const deletionOnly = $derived(
 		isFork && (mask?.size ?? 0) > 0 && existing.keys !== undefined && dockItems.length === 0
 	)
+	// A Git model fork reaches live only through its review, never the compare page.
 	const compareHref = $derived(
-		committedId
+		committedId && !gitModelState(committedId)?.fork
 			? `/forks/compare?workspace_id=${encodeURIComponent(committedId)}&mode=fork` +
 					(session.chatId ? `&from_session=${encodeURIComponent(session.chatId)}` : '')
 			: undefined

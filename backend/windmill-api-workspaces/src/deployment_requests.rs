@@ -147,6 +147,7 @@ async fn get_open_deployment_request(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<Option<DeploymentRequest>> {
+    refuse_git_model_fork(&db, &w_id).await?;
     let parent = parent_of_fork(&db, &w_id).await?;
 
     let req = sqlx::query!(
@@ -369,6 +370,7 @@ async fn cancel_deployment_request(
     Extension(db): Extension<DB>,
     Path((w_id, id)): Path<(String, i64)>,
 ) -> Result<String> {
+    refuse_git_model_fork(&db, &w_id).await?;
     let row = sqlx::query!(
         "SELECT requested_by, closed_at FROM workspace_fork_deployment_request WHERE id = $1 AND fork_workspace_id = $2",
         id,
@@ -554,6 +556,7 @@ async fn create_deployment_request_comment(
     Path((w_id, id)): Path<(String, i64)>,
     Json(body): Json<CreateDeploymentRequestCommentBody>,
 ) -> JsonResult<DeploymentRequestComment> {
+    refuse_git_model_fork(&db, &w_id).await?;
     if body.body.trim().is_empty() {
         return Err(Error::BadRequest("Comment body is empty".to_string()));
     }
