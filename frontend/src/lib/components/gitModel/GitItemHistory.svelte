@@ -1,8 +1,10 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte'
-	import { Badge, Skeleton } from '$lib/components/common'
+	import { base } from '$app/paths'
+	import { Badge, Button, Skeleton } from '$lib/components/common'
 	import { GitModelService, type GitModelItemHistory } from '$lib/gen'
 	import { displayDate, displayDateOnly } from '$lib/utils'
+	import { sendUserToast } from '$lib/toast'
 	import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-svelte'
 	import VersionListItem from '$lib/components/VersionListItem.svelte'
 	import { gitModelState, repositoryUrl } from './gitModel.svelte'
@@ -31,7 +33,30 @@
 			? GitModelService.getGitModelItemHistory({ workspace, kind, path })
 			: undefined
 	)
+	// Pages past the first, kept for the item they were read for.
+	const itemKey = $derived(`${workspace}:${kind}:${path}`)
+	let morePages: { item: string; rows: Row[]; next?: string } | undefined = $state()
+	const more = $derived(morePages?.item === itemKey ? morePages : undefined)
+	let loadingMore = $state(false)
 	let expanded: Record<string, boolean> = $state({})
+
+	async function showOlder(before: string) {
+		if (!workspace) return
+		const item = itemKey
+		loadingMore = true
+		try {
+			const page = await GitModelService.getGitModelItemHistory({ workspace, kind, path, before })
+			morePages = {
+				item,
+				rows: [...(more?.rows ?? []), ...page.rows],
+				next: page.next_before
+			}
+		} catch (e) {
+			sendUserToast(`Could not read older history: ${e}`, true)
+		} finally {
+			loadingMore = false
+		}
+	}
 
 	const DEPLOY_STATES: Record<string, { label: string; color: 'yellow' | 'red' | 'gray' }> = {
 		merged: { label: 'Waiting to deploy', color: 'yellow' },
@@ -48,14 +73,31 @@
 	}
 
 	function meta(row: Row): string {
-		const who = row.windmill_user ?? row.author_name
+		const who = row.person_name ?? row.author_name
 		const parts =
-			row.kind === 'merge' && row.pr_number ? [`merged by ${who}`] : [who, row.sha.slice(0, 7)]
+			row.kind === 'merge' && row.pr_number
+				? [`merged by ${who}`]
+				: row.kind === 'version'
+					? [who]
+					: [who, row.sha.slice(0, 7)]
 		parts.push(displayDate(row.committed_at))
-		return parts.join(' · ')
+		return parts.filter(Boolean).join(' · ')
+	}
+
+	/** Why a version deployed here has no commit. */
+	function notInGit(
+		row: Row,
+		inFork: boolean
+	): { label: string; color: 'yellow' | 'red' | 'gray' } {
+		if (inFork && row.git_state === 'pending')
+			return { label: 'Not saved to Git yet', color: 'yellow' }
+		if (inFork && row.git_state === 'failed')
+			return { label: 'Could not be saved to Git', color: 'red' }
+		return { label: 'Not in Git', color: 'gray' }
 	}
 
 	function link(row: Row): string | undefined {
+		if (row.kind === 'version') return undefined
 		return repositoryUrl(
 			model,
 			row.kind === 'merge' && row.pr_number ? `pull/${row.pr_number}` : `commit/${row.sha}`
@@ -72,11 +114,14 @@
 		{#if !h.enabled}
 			{@render older(undefined)}
 		{:else}
+			{@const rows = [...h.rows, ...(more?.rows ?? [])]}
+			{@const next = more ? more.next : h.next_before}
 			<div class="flex flex-col gap-2" data-testid="git-item-history">
-				{#each h.rows as row (row.sha)}
+				{#each rows as row (row.key)}
 					{@const deployState = row.deploy_state ? DEPLOY_STATES[row.deploy_state] : undefined}
+					{@const mark = row.kind === 'version' ? notInGit(row, h.in_fork) : undefined}
 					{@const url = link(row)}
-					<div class="flex flex-col gap-1">
+					<div class="flex flex-col gap-1" data-testid="git-history-row" data-kind={row.kind}>
 						<VersionListItem
 							selected={!!row.version && row.version === selected}
 							onclick={() => {
@@ -102,7 +147,18 @@
 								{#if deployState}
 									<span><Badge small color={deployState.color}>{deployState.label}</Badge></span>
 								{/if}
-								{#if row.hidden_items > 0}
+								{#if mark}
+									<span data-testid="git-history-not-in-git">
+										{#if mark.color === 'red'}
+											<a href="{base}/git_activity?failed_only=true">
+												<Badge small color={mark.color}>{mark.label}</Badge>
+											</a>
+										{:else}
+											<Badge small color={mark.color}>{mark.label}</Badge>
+										{/if}
+									</span>
+								{/if}
+								{#if row.kind === 'merge' && row.hidden_items > 0}
 									<span class="text-2xs text-secondary">
 										and {row.hidden_items}
 										{row.hidden_items === 1 ? 'item' : 'items'} you cannot see
@@ -132,16 +188,16 @@
 							<button
 								type="button"
 								class="flex items-center gap-1 text-2xs text-secondary hover:text-primary pl-2 w-fit"
-								aria-expanded={!!expanded[row.sha]}
-								onclick={() => (expanded[row.sha] = !expanded[row.sha])}
+								aria-expanded={!!expanded[row.key]}
+								onclick={() => (expanded[row.key] = !expanded[row.key])}
 							>
-								{#if expanded[row.sha]}<ChevronDown size={12} />{:else}<ChevronRight
+								{#if expanded[row.key]}<ChevronDown size={12} />{:else}<ChevronRight
 										size={12}
 									/>{/if}
 								{row.commits.length}
 								{row.commits.length === 1 ? 'commit' : 'commits'}
 							</button>
-							{#if expanded[row.sha]}
+							{#if expanded[row.key]}
 								<ul class="flex flex-col gap-1 pl-5 border-l ml-3">
 									{#each row.commits as c (c.sha)}
 										{@const commitUrl = repositoryUrl(model, `commit/${c.sha}`)}
@@ -169,7 +225,16 @@
 				{:else}
 					<div class="text-xs text-secondary">No commits yet.</div>
 				{/each}
-				{#if h.divider_at}
+				{#if next}
+					<Button
+						variant="subtle"
+						unifiedSize="sm"
+						loading={loadingMore}
+						onClick={() => showOlder(next)}
+					>
+						Show older
+					</Button>
+				{:else if h.divider_at}
 					<div class="flex items-center gap-2 text-2xs text-secondary pt-2">
 						<span class="border-t grow"></span>
 						<span class="shrink-0">
@@ -179,7 +244,9 @@
 						<span class="border-t grow"></span>
 					</div>
 				{/if}
-				{@render older(h.divider_at)}
+				{#if !next}
+					{@render older(h.divider_at)}
+				{/if}
 			</div>
 		{/if}
 	{:catch}

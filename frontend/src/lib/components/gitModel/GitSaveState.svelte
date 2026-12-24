@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { Button } from '$lib/components/common'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import { sendUserToast } from '$lib/toast'
@@ -67,7 +68,7 @@
 		>
 			Retry
 		</Button>
-		<a href="/git_activity?failed_only=true" class="text-2xs" data-testid="git-save-activity"
+		<a href="{base}/git_activity?failed_only=true" class="text-2xs" data-testid="git-save-activity"
 			>Details</a
 		>
 	{/if}

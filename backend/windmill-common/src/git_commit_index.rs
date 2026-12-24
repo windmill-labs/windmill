@@ -3,7 +3,7 @@
 //! commit read from a pull request); history reads it, so it works while the host is down.
 
 use crate::{error::Result, DB};
-use sqlx::PgConnection;
+use sqlx::{Acquire, PgConnection};
 
 #[derive(Debug, Clone)]
 pub struct IndexedCommit {
@@ -101,6 +101,9 @@ pub async fn index_commit(
     } else {
         "DO NOTHING"
     };
+    // One transaction: a commit row without its items would count as known and never be read
+    // again.
+    let mut tx = conn.begin().await?;
     let written = sqlx::query(&format!(
         "INSERT INTO git_commit (workspace_id, sha, parents, author_name, author_email,
              windmill_user, committed_at, message, pr_number, kind, approved_by, merge_sha)
@@ -119,7 +122,7 @@ pub async fn index_commit(
     .bind(c.kind)
     .bind(&c.approved_by)
     .bind(&c.merge_sha)
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
     if written == 0 {
@@ -128,50 +131,121 @@ pub async fn index_commit(
     sqlx::query("DELETE FROM git_commit_item WHERE workspace_id = $1 AND sha = $2")
         .bind(w_id)
         .bind(&c.sha)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
-    for i in items {
-        sqlx::query(
-            "INSERT INTO git_commit_item (workspace_id, sha, kind, path, change, version_id)
-             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-        )
-        .bind(w_id)
-        .bind(&c.sha)
-        .bind(&i.kind)
-        .bind(&i.path)
-        .bind(i.change)
-        .bind(i.version_id)
-        .execute(&mut *conn)
-        .await?;
-    }
+    sqlx::query(
+        "INSERT INTO git_commit_item (workspace_id, sha, kind, path, change, version_id)
+         SELECT $1, $2, k, p, ch, v FROM unnest($3::text[], $4::text[], $5::text[], $6::bigint[])
+             AS t(k, p, ch, v)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(w_id)
+    .bind(&c.sha)
+    .bind(items.iter().map(|i| i.kind.clone()).collect::<Vec<_>>())
+    .bind(items.iter().map(|i| i.path.clone()).collect::<Vec<_>>())
+    .bind(
+        items
+            .iter()
+            .map(|i| i.change.to_string())
+            .collect::<Vec<_>>(),
+    )
+    .bind(items.iter().map(|i| i.version_id).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
 }
 
-/// The version of `kind` `path` that runs in `w_id` now: a script's hash, a flow's or an app's
-/// version id. `None` for kinds without versions and for items that are gone.
-pub async fn current_version(
-    conn: &mut PgConnection,
-    w_id: &str,
-    kind: &str,
-    path: &str,
-) -> Result<Option<i64>> {
-    let sql = match kind {
-        "script" => {
-            "SELECT hash FROM script WHERE workspace_id = $1 AND path = $2
-               AND NOT archived AND NOT deleted ORDER BY created_at DESC LIMIT 1"
-        }
-        "flow" => "SELECT versions[array_upper(versions, 1)] FROM flow WHERE workspace_id = $1 AND path = $2",
-        "app" | "raw_app" => {
-            "SELECT versions[array_upper(versions, 1)] FROM app WHERE workspace_id = $1 AND path = $2"
-        }
-        _ => return Ok(None),
+/// The exchanges of the forks in the CTE `scope_forks(fork_workspace_id)` that live in the
+/// fork's own rows, which go when the fork is deleted. Columns: at, kind, ok, error, actor_email,
+/// fork, items, sha, pr_number, branch, job_id, detail, key (unique, the sort's tiebreaker).
+pub const FORK_EVENTS: &str = "
+    SELECT f.created_at AS at, 'fork_created'::text AS kind, true AS ok, NULL::text AS error,
+        f.created_by::text AS actor_email, f.fork_workspace_id::text AS fork, '[]'::jsonb AS items,
+        f.base_sha::text AS sha, NULL::bigint AS pr_number, f.branch::text AS branch,
+        NULL::uuid AS job_id, f.title::text AS detail, 'f:' || f.fork_workspace_id AS key
+    FROM git_fork f JOIN scope_forks s ON s.fork_workspace_id = f.fork_workspace_id
+    UNION ALL
+    SELECT p.updated_at, CASE p.state WHEN 'saved' THEN 'commit_saved'
+            WHEN 'pending' THEN 'commit_pending' ELSE 'commit_superseded' END,
+        true, NULL, p.author_email, p.workspace_id, p.items, p.sha, NULL, p.branch, p.job_id,
+        split_part(p.message, E'\\n', 1), 'p:' || p.id
+    FROM git_push p JOIN scope_forks s ON s.fork_workspace_id = p.workspace_id
+    WHERE p.state <> 'failed'
+    UNION ALL
+    SELECT r.requested_at, 'pr_opened', true, NULL, r.requested_by_email, r.fork_workspace_id,
+        '[]'::jsonb, NULL, r.pr_number, NULL, NULL, r.title, 'r:' || r.id
+    FROM workspace_fork_deployment_request r
+    JOIN scope_forks s ON s.fork_workspace_id = r.fork_workspace_id
+    WHERE r.pr_number IS NOT NULL
+    UNION ALL
+    SELECT c.created_at,
+        CASE WHEN c.host_author IS NOT NULL THEN 'comment_from_github' ELSE 'comment_to_github' END,
+        true, NULL, NULLIF(c.author_email, ''), r.fork_workspace_id,
+        CASE WHEN c.anchor_path IS NOT NULL
+             THEN jsonb_build_array(jsonb_build_object('kind', c.anchor_kind, 'path', c.anchor_path))
+             ELSE '[]'::jsonb END,
+        NULL, r.pr_number, NULL, NULL,
+        COALESCE('@' || c.host_author, c.author) || ': ' || left(c.body, 140), 'c:' || c.id
+    FROM workspace_fork_deployment_request_comment c
+    JOIN workspace_fork_deployment_request r ON r.id = c.request_id
+    JOIN scope_forks s ON s.fork_workspace_id = r.fork_workspace_id
+    WHERE c.host_id IS NOT NULL AND r.pr_number IS NOT NULL
+    UNION ALL
+    SELECT a.created_at,
+        CASE WHEN a.source = 'host' THEN 'decision_from_github' ELSE 'decision_to_github' END,
+        true, NULL, a.email, r.fork_workspace_id, '[]'::jsonb, a.head_sha, r.pr_number, NULL, NULL,
+        a.state || COALESCE(' by @' || a.host_login, ''), 'a:' || a.id
+    FROM workspace_fork_deployment_request_approval a
+    JOIN workspace_fork_deployment_request r ON r.id = a.request_id
+    JOIN scope_forks s ON s.fork_workspace_id = r.fork_workspace_id
+    WHERE r.pr_number IS NOT NULL";
+
+/// Copies the exchanges of Git model fork `fork` that its own rows record into `git_event`, in
+/// the transaction that deletes those rows, so its activity outlives it. No-op for other
+/// workspaces.
+pub async fn copy_fork_activity(conn: &mut PgConnection, fork: &str) -> Result<()> {
+    sqlx::query(&format!(
+        "WITH scope_forks AS (
+             SELECT fork_workspace_id, parent_workspace_id FROM git_fork
+             WHERE fork_workspace_id = $1)
+         INSERT INTO git_event (live_workspace_id, fork_workspace_id, kind, ok, error,
+             actor_email, items, sha, pr_number, branch, job_id, detail, created_at, updated_at,
+             copied)
+         SELECT (SELECT parent_workspace_id FROM scope_forks), ev.fork, ev.kind, ev.ok, ev.error,
+             ev.actor_email, ev.items, ev.sha, ev.pr_number, ev.branch, ev.job_id, ev.detail,
+             ev.at, ev.at, true
+         FROM ({FORK_EVENTS}) ev WHERE ev.at IS NOT NULL"
+    ))
+    .bind(fork)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// `items` (`[{kind, path, ...}]`) with each item once, the first occurrence kept.
+pub fn dedup_items(items: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Array(items) = items else {
+        return serde_json::json!([]);
     };
-    Ok(sqlx::query_scalar::<_, Option<i64>>(sql)
-        .bind(w_id)
-        .bind(path)
-        .fetch_optional(conn)
-        .await?
-        .flatten())
+    let mut seen = std::collections::HashSet::new();
+    serde_json::Value::Array(
+        items
+            .into_iter()
+            .filter(|i| {
+                seen.insert((
+                    i.get("kind")
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    i.get("path")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                ))
+            })
+            .collect(),
+    )
 }
 
 /// The live workspace `w_id` belongs to under the Git model, with the fork when `w_id` is one.
@@ -213,11 +287,7 @@ pub struct GitEvent {
 
 /// Best effort: a lost event only leaves a gap on the activity page.
 pub async fn record_git_event(db: &DB, e: GitEvent) {
-    let items = if e.items.is_null() {
-        serde_json::json!([])
-    } else {
-        e.items
-    };
+    let items = dedup_items(e.items);
     if let Err(err) = sqlx::query(
         "INSERT INTO git_event (live_workspace_id, fork_workspace_id, review_id, kind, ok, error,
              actor_email, items, sha, pr_number, branch, job_id, detail)

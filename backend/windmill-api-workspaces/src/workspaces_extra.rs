@@ -1234,6 +1234,7 @@ pub(crate) async fn delete_workspace(
     // The fork's `git_fork` row and review cascade with it: what to close on the host is read now.
     let git_model_teardown =
         windmill_common::git_host_oss::git_model_fork_teardown(&db, &w_id).await;
+    windmill_common::git_commit_index::copy_fork_activity(&mut *tx, &w_id).await?;
 
     delete_workspace_rows(&mut tx, &w_id).await?;
 

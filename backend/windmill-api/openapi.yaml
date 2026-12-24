@@ -4474,7 +4474,9 @@ paths:
         In live, one row per arrival on the default branch that touched the
         item (a merged review expands to its pull request's commits); in a
         fork, the commits of its branch. Rows come only from items the caller
-        can read; other items of a commit are counted, not named.
+        can read; other items of a commit are counted, not named. Versions
+        deployed since the divider that no commit holds are listed among them.
+        200 rows per page.
       operationId: getGitModelItemHistory
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
@@ -4486,6 +4488,12 @@ paths:
         - name: path
           in: query
           required: true
+          schema:
+            type: string
+        - name: before
+          description: the next_before of the previous page
+          in: query
+          required: false
           schema:
             type: string
       responses:
@@ -4504,15 +4512,17 @@ paths:
       description: >-
         Newest first, 50 per page. In a fork, the fork's own exchanges. In
         live, everything for an admin; for others, the exchanges of forks
-        they belong to and of items they can read.
+        they belong to and of items they can read, with only the items they
+        can read.
       operationId: listGitModelActivity
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
-        - name: page
+        - name: before
+          description: the next_before of the previous page
           in: query
           required: false
           schema:
-            type: integer
+            type: string
         - name: failed_only
           in: query
           required: false
@@ -43636,11 +43646,13 @@ components:
           items:
             type: object
             properties:
+              key:
+                type: string
               sha:
                 type: string
               kind:
                 type: string
-                enum: [merge, commit]
+                enum: [merge, commit, version]
               subject:
                 type: string
               message:
@@ -43650,6 +43662,8 @@ components:
               author_email:
                 type: string
               windmill_user:
+                type: string
+              person_name:
                 type: string
               approved_by:
                 type: array
@@ -43687,7 +43701,12 @@ components:
                   required: [sha, author_name, subject, committed_at]
               hidden_items:
                 type: integer
-            required: [sha, kind, subject, message, author_name, approved_by, committed_at, change, commits, hidden_items]
+              git_state:
+                type: string
+                enum: [none, pending, failed]
+            required: [key, sha, kind, subject, message, author_name, approved_by, committed_at, change, commits, hidden_items]
+        next_before:
+          type: string
       required: [enabled, in_fork, rows]
 
     GitModelActivity:
@@ -43697,11 +43716,15 @@ components:
           type: string
         has_more:
           type: boolean
+        next_before:
+          type: string
         events:
           type: array
           items:
             type: object
             properties:
+              key:
+                type: string
               at:
                 type: string
                 format: date-time
@@ -43739,7 +43762,7 @@ components:
                 type: string
               detail:
                 type: string
-            required: [at, kind, ok, items]
+            required: [key, at, kind, ok, items]
       required: [live, has_more, events]
 
     GitModelPush:

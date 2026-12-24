@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { Badge } from '$lib/components/common'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import { CircleAlert } from 'lucide-svelte'
@@ -17,7 +18,7 @@
 
 {#if unsaved}
 	<Tooltip class="inline-flex items-center">
-		<a href="/git_activity?failed_only=true" data-testid="git-save-mark">
+		<a href="{base}/git_activity?failed_only=true" data-testid="git-save-mark">
 			<Badge color="red" small icon={{ icon: CircleAlert, position: 'left' }}>
 				Not saved to Git
 			</Badge>

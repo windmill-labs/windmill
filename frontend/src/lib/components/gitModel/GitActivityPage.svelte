@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resource } from 'runed'
+	import { base } from '$app/paths'
 	import { page as pageState } from '$app/state'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
@@ -28,19 +29,28 @@
 	let path = $state(pageState.url.searchParams.get('path') ?? '')
 	let person = $state('')
 	let page = $state(1)
+	// The `before` cursor of each page seen: index 0 is the first page.
+	let cursors: (string | undefined)[] = $state([undefined])
 
 	const activity = resource(
-		[() => workspace, () => failedOnly, () => path, () => person, () => page],
-		([ws, failed, p, who, pg]) =>
+		[() => workspace, () => failedOnly, () => path, () => person, () => cursors[page - 1]],
+		([ws, failed, p, who, before]) =>
 			GitModelService.listGitModelActivity({
 				workspace: ws,
 				failedOnly: failed || undefined,
 				path: p.trim() || undefined,
 				person: who.trim() || undefined,
-				page: pg
+				before
 			}),
 		{ debounce: 300 }
 	)
+
+	function nextPage() {
+		const next = activity.current?.next_before
+		if (!next) return
+		cursors[page] = next
+		page += 1
+	}
 
 	const WHAT: Record<string, string> = {
 		fork_created: 'Made a fork',
@@ -62,7 +72,8 @@
 		deploy_failed: 'Deploy failed',
 		deploy_retried: 'Retried the deploy',
 		reverted: 'Reverted',
-		live_commit: 'Commit on the main branch'
+		live_commit: 'Commit on the main branch',
+		live_push_failed: 'Could not save a live deploy to Git'
 	}
 
 	function links(e: Event): { label: string; href: string }[] {
@@ -71,12 +82,14 @@
 		if (e.pr_number) add(`#${e.pr_number}`, repositoryUrl(model, `pull/${e.pr_number}`))
 		if (e.sha) add(e.sha.slice(0, 7), repositoryUrl(model, `commit/${e.sha}`))
 		if (e.branch && !e.pr_number) add(e.branch, repositoryUrl(model, `tree/${e.branch}`))
-		if (e.job_id) add('Job', `/run/${e.job_id}?workspace=${e.fork ?? activity.current?.live}`)
+		if (e.job_id)
+			add('Job', `${base}/run/${e.job_id}?workspace=${e.fork ?? activity.current?.live}`)
 		return out
 	}
 
 	function filtersChanged() {
 		page = 1
+		cursors = [undefined]
 	}
 </script>
 
@@ -119,7 +132,7 @@
 				paginated
 				currentPage={page}
 				hasMore={activity.current?.has_more ?? false}
-				on:next={() => (page += 1)}
+				on:next={nextPage}
 				on:previous={() => (page = Math.max(1, page - 1))}
 			>
 				<Head>
@@ -142,7 +155,7 @@
 							<td colspan="6" class="text-xs text-secondary p-4">Nothing matches.</td>
 						</tr>
 					{:else}
-						{#each activity.current.events as e, i (i + e.at + e.kind)}
+						{#each activity.current.events as e (e.key)}
 							<tr data-testid="git-activity-row" data-kind={e.kind}>
 								<Cell first class="text-xs whitespace-nowrap">{displayDate(e.at)}</Cell>
 								<Cell class="text-xs">
