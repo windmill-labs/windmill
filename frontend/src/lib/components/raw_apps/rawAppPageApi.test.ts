@@ -29,3 +29,41 @@ it('gives an app only listed methods, on handles picked over its own port', asyn
 	expect(move).not.toHaveBeenCalled()
 	expect(getFile).toHaveBeenCalledTimes(1)
 })
+
+it('turns the camera off when the app is left, even while its prompt is open', async () => {
+	const camera = () => {
+		const track = { kind: 'video', stop: vi.fn(), addEventListener() {} }
+		return { track, getTracks: () => [track] }
+	}
+	const [running, prompted] = [camera(), camera()]
+	let answerPrompt = (_: unknown) => {}
+	const getUserMedia = vi
+		.fn()
+		.mockResolvedValueOnce(running)
+		.mockReturnValueOnce(new Promise((resolve) => (answerPrompt = resolve)))
+	vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } })
+	vi.stubGlobal(
+		'RTCPeerConnection',
+		class {
+			iceGatheringState = 'complete'
+			addTrack() {}
+			addEventListener() {}
+			async setLocalDescription() {}
+			getTransceivers = () => []
+			close() {}
+		}
+	)
+	const { port1, port2 } = new MessageChannel()
+	const stop = serveRawAppPageApi(port2, 'u/a/app')
+	const answered = new Promise((resolve) => (port1.onmessage = resolve))
+	port1.postMessage({ id: 1, method: 'getUserMedia', args: [{ video: true }] })
+	await answered
+	port1.postMessage({ release: 1 })
+	port1.postMessage({ id: 2, method: 'getUserMedia', args: [{ video: true }] })
+	await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2))
+
+	stop()
+	expect(running.track.stop).toHaveBeenCalled()
+	answerPrompt(prompted)
+	await vi.waitFor(() => expect(prompted.track.stop).toHaveBeenCalled())
+})
