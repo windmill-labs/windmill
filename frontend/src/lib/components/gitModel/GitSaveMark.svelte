@@ -23,8 +23,8 @@
 			</Badge>
 		</span>
 		{#snippet text()}
-			{unsaved?.error ?? 'The push failed'} The last deploy is kept in this fork; retry from the bar
-			at the top.
+			{unsaved?.error ?? 'This deploy could not be saved to Git.'} The last deploy is kept in this fork;
+			retry from the bar at the top.
 		{/snippet}
 	</Tooltip>
 {/if}

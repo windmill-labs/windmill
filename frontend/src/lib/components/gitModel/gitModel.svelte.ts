@@ -97,7 +97,11 @@ export function branchSaveState(list: GitModelPush[] | undefined): BranchSaveSta
 	if (!list?.length) return { kind: 'none' }
 	const failed = list.filter((p) => p.state === 'failed')
 	if (failed.length) {
-		return { kind: 'failed', error: failed[0].error ?? 'The push failed', failed }
+		return {
+			kind: 'failed',
+			error: failed[0].error ?? 'This deploy could not be saved to Git.',
+			failed
+		}
 	}
 	if (list.some((p) => p.state === 'pending')) return { kind: 'saving' }
 	const sha = list.find((p) => p.sha)?.sha

@@ -43156,13 +43156,15 @@ components:
           nullable: true
         state:
           type: string
-          enum: [pending, saved, failed]
+          description: superseded is a failed push whose items a later push saved or replaced
+          enum: [pending, saved, failed, superseded]
         sha:
           type: string
           nullable: true
         error:
           type: string
           nullable: true
+          description: why a failed push failed; on a saved push, a note that its commit kept the sync script's author and message
         attempts:
           type: integer
         next_retry_at:
