@@ -4173,6 +4173,207 @@ paths:
               schema:
                 type: string
 
+  /w/{workspace}/git_model/review:
+    get:
+      tags:
+        - Git Model
+      summary: Get the review of a Git model fork
+      description: >-
+        The fork's review, which is a pull request from the fork's branch
+        into live's branch: its commits, checks, approvals and comments, as
+        last read from the repository. Null when the fork has not asked for
+        review.
+      operationId: getGitModelReview
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the review, or null
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+    post:
+      tags:
+        - Git Model
+      summary: Ask for review of a Git model fork
+      description: >-
+        Opens a pull request from the fork's branch into live's branch with
+        the title and description given, records the reviewer and adds them
+        to the fork.
+      operationId: askForGitModelReview
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                body:
+                  type: string
+                reviewer:
+                  type: string
+                  description: username of a member of the live workspace
+              required: [title, reviewer]
+      responses:
+        "200":
+          description: the review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/review/reviewers:
+    get:
+      tags:
+        - Git Model
+      summary: List who can review a Git model fork
+      description: The members of the live workspace other than the caller, operators excluded.
+      operationId: listGitModelReviewers
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the possible reviewers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    username:
+                      type: string
+                    email:
+                      type: string
+                    name:
+                      type: string
+                    is_admin:
+                      type: boolean
+                  required: [username, email, name, is_admin]
+
+  /w/{workspace}/git_model/review/comment:
+    post:
+      tags:
+        - Git Model
+      summary: Comment on the review of a Git model fork
+      description: >-
+        Posts the comment on the pull request, prefixed with the author's
+        name, and records it on the review, on an item when one is named.
+      operationId: commentOnGitModelReview
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                body:
+                  type: string
+                item_kind:
+                  type: string
+                item_path:
+                  type: string
+              required: [body]
+      responses:
+        "200":
+          description: the review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/review/approve:
+    post:
+      tags:
+        - Git Model
+      summary: Approve the review of a Git model fork
+      description: >-
+        Records an approval on the pull request's current head and sets the
+        `Windmill review` status. Refused to the requester and to anyone who
+        wrote a commit on the branch.
+      operationId: approveGitModelReview
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/review/request_changes:
+    post:
+      tags:
+        - Git Model
+      summary: Request changes on the review of a Git model fork
+      description: Records a request for changes on the pull request's current head, as approve does.
+      operationId: requestChangesOnGitModelReview
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                body:
+                  type: string
+      responses:
+        "200":
+          description: the review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/reviews:
+    get:
+      tags:
+        - Git Model
+      summary: List the open reviews of a live workspace's forks
+      operationId: listGitModelReviews
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the open reviews, latest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    fork_workspace_id:
+                      type: string
+                    title:
+                      type: string
+                    number:
+                      type: integer
+                    url:
+                      type: string
+                    state:
+                      type: string
+                    requested_by_name:
+                      type: string
+                    requested_at:
+                      type: string
+                      format: date-time
+                    reviewers:
+                      type: array
+                      items:
+                        type: string
+                  required: [fork_workspace_id, title, number, url, state, requested_by_name, requested_at, reviewers]
+
   /w/{workspace}/git_model/connections:
     get:
       tags:
@@ -43325,6 +43526,204 @@ components:
           type: string
           format: date-time
       required: [id, branch, items, message, author_email, state, attempts, created_at, updated_at]
+
+    GitModelReview:
+      type: object
+      nullable: true
+      description: The review of a Git model fork, a pull request from its branch into live's branch.
+      properties:
+        id:
+          type: integer
+        live_workspace_id:
+          type: string
+        fork_workspace_id:
+          type: string
+        title:
+          type: string
+        body:
+          type: string
+        number:
+          type: integer
+        url:
+          type: string
+        state:
+          type: string
+          enum: [open, closed, merged]
+        head_sha:
+          type: string
+        branch:
+          type: string
+        base_branch:
+          type: string
+        repository:
+          type: string
+        mergeable:
+          type: boolean
+          nullable: true
+        merged_by:
+          type: string
+          nullable: true
+        requested_by:
+          type: string
+        requested_by_email:
+          type: string
+        requested_by_name:
+          type: string
+        requested_at:
+          type: string
+          format: date-time
+        reviewers:
+          type: array
+          items:
+            type: object
+            properties:
+              username:
+                type: string
+              email:
+                type: string
+              name:
+                type: string
+            required: [username, email, name]
+        commits:
+          type: array
+          items:
+            type: object
+            properties:
+              sha:
+                type: string
+              message:
+                type: string
+              author:
+                type: string
+              author_email:
+                type: string
+                nullable: true
+              author_login:
+                type: string
+                nullable: true
+              date:
+                type: string
+                nullable: true
+            required: [sha, message, author]
+        checks:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              state:
+                type: string
+                enum: [pending, success, failure, error]
+              description:
+                type: string
+                nullable: true
+              url:
+                type: string
+                nullable: true
+            required: [name, state]
+        approvals:
+          type: array
+          items:
+            type: object
+            properties:
+              state:
+                type: string
+                enum: [approved, changes_requested]
+              head_sha:
+                type: string
+              current:
+                type: boolean
+                description: given on the current head; an approval of an earlier head is stale
+              name:
+                type: string
+              username:
+                type: string
+                nullable: true
+              host_login:
+                type: string
+                nullable: true
+              source:
+                type: string
+                enum: [windmill, host]
+              body:
+                type: string
+                nullable: true
+              created_at:
+                type: string
+                format: date-time
+            required: [state, head_sha, current, name, source, created_at]
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitModelReviewComment"
+        verdict:
+          type: object
+          description: the `Windmill review` status of the head
+          properties:
+            state:
+              type: string
+              enum: [pending, success, failure]
+            description:
+              type: string
+          required: [state, description]
+        merge_blocked_reason:
+          type: string
+        can_decide:
+          type: boolean
+        cannot_decide_reason:
+          type: string
+          nullable: true
+        polled_at:
+          type: string
+          format: date-time
+          nullable: true
+      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, merge_blocked_reason, can_decide]
+
+    GitModelReviewComment:
+      type: object
+      properties:
+        id:
+          type: integer
+        author:
+          type: string
+        author_email:
+          type: string
+        author_name:
+          type: string
+          nullable: true
+        body:
+          type: string
+        anchor_kind:
+          type: string
+          nullable: true
+        anchor_path:
+          type: string
+          nullable: true
+        part:
+          type: string
+          nullable: true
+          description: the flow step or app runnable the commented file is
+        file_path:
+          type: string
+          nullable: true
+        line:
+          type: integer
+          nullable: true
+        code_line:
+          type: string
+          nullable: true
+        host_author:
+          type: string
+          nullable: true
+          description: the GitHub login of a comment written on GitHub
+        host_url:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+      required: [id, author, author_email, body, created_at]
 
     ForkRepoPullRequests:
       type: object
