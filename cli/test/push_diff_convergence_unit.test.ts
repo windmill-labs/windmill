@@ -323,13 +323,13 @@ test("checkout inline names stay inside the flow folder and keep a compared exte
   const flowYaml = join(process.cwd(), "flow.yaml");
   writeFileSync(
     flowYaml,
-    `summary: x\nvalue:\n  modules:\n    - id: a\n      value:\n        type: rawscript\n        content: '!inline a.inline_script.py'\n        language: python3\n    - id: b\n      value:\n        type: rawscript\n        content: '!inline ../shared/b.py'\n        language: python3\n    - id: c\n      value:\n        type: rawscript\n        content: '!inline /tmp/c.py'\n        language: python3\n    - id: d\n      value:\n        type: rawscript\n        content: '!inline handler.mjs'\n        language: bun\n`,
+    `summary: x\nvalue:\n  modules:\n    - id: a\n      value:\n        type: rawscript\n        content: '!inline a.inline_script.py'\n        language: python3\n    - id: b\n      value:\n        type: rawscript\n        content: '!inline ../shared/b.py'\n        language: python3\n    - id: c\n      value:\n        type: rawscript\n        content: '!inline /tmp/c.py'\n        language: python3\n    - id: d\n      value:\n        type: rawscript\n        content: '!inline handler.mjs'\n        language: bun\n    - id: e\n      value:\n        type: rawscript\n        content: '!inline site.json'\n        language: ansible\n`,
   );
-  expect((await checkoutInlineNames(flowYaml)).names).toEqual({
+  expect((await checkoutInlineNames(flowYaml, false)).names).toEqual({
     a: "a.inline_script.py",
   });
   expect(
-    await checkoutInlineNames(join(process.cwd(), "missing.yaml")),
+    await checkoutInlineNames(join(process.cwd(), "missing.yaml"), false),
   ).toEqual({ names: {}, languages: {} });
 });
 

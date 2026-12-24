@@ -2158,7 +2158,15 @@ const TRACKED_EXTENSIONS = [
   // for related places search: ADD_NEW_LANG
 ];
 
-function isTrackedExtension(p: string): boolean {
+// Whether the differ compares an item file at `p` (not a resource file,
+// raw-app file or dependency file, which it filters on their own rules). A
+// checkout inline name it would skip must not be kept: both sides of that
+// file would be invisible, hiding an edit either way.
+export function isComparedItemFile(p: string, json: boolean): boolean {
+  // The metadata format decides which of the two metadata twins is read,
+  // and drops the other.
+  if (json && p.endsWith(".yaml")) return false;
+  if (!json && p.endsWith(".json")) return false;
   return TRACKED_EXTENSIONS.includes(p.split(".").pop() ?? "");
 }
 
@@ -2210,14 +2218,10 @@ export async function elementsToMap(
       !isRawAppFile(path) &&
       !isWorkspaceDependencies(path)
     ) {
-      // The metadata format decides which of the two metadata twins is read,
-      // and drops the other. A dbt descriptor is not metadata and is not
-      // reached here: it lives inside the project folder, so the module branch
-      // above already took it, in both modes.
-      if (json && path.endsWith(".yaml")) continue;
-      if (!json && path.endsWith(".json")) continue;
-
-      if (!isTrackedExtension(path)) {
+      // A dbt descriptor is not metadata and is not reached here: it lives
+      // inside the project folder, so the module branch above already took
+      // it, in both modes.
+      if (!isComparedItemFile(path, json)) {
         continue;
       }
     }
@@ -4132,7 +4136,10 @@ export async function pull(
   const localFlowInlineMapping = opts.stateful
     ? undefined
     : (flowDir: string) =>
-        checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
+        checkoutInlineNames(
+          path.join(process.cwd(), flowDir, "flow.yaml"),
+          opts.json ?? false,
+        );
 
   const remote = ZipFSElement(
     zipFile!,
@@ -5031,6 +5038,7 @@ export function inlineStepLanguages(
 // the remote render. Empty when the flow has no local flow.yaml.
 export async function checkoutInlineNames(
   flowYamlPath: string,
+  json: boolean,
 ): Promise<CheckoutInlineNames> {
   let flow: any;
   try {
@@ -5045,13 +5053,12 @@ export async function checkoutInlineNames(
     flow?.value?.preprocessor_module,
   );
   // A reference that leaves the flow folder would render the remote step
-  // onto another item's path, and one sync does not compare would hide an
-  // edit on either side: such a step keeps its summary-derived name.
+  // onto another item's path: such a step keeps its summary-derived name.
   for (const [id, ref] of Object.entries(mapping)) {
     if (
       path.isAbsolute(ref) ||
       ref.split(/[\\/]/).includes("..") ||
-      !isTrackedExtension(ref)
+      !isComparedItemFile(ref, json)
     ) {
       delete mapping[id];
     }
@@ -5272,7 +5279,10 @@ export async function push(
 
   // See ZipFSElement's `localFlowInlineMapping`.
   const localFlowInlineMapping = (flowDir: string) =>
-    checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
+    checkoutInlineNames(
+          path.join(process.cwd(), flowDir, "flow.yaml"),
+          opts.json ?? false,
+        );
 
   const remote = ZipFSElement(
     (await downloadZip(
