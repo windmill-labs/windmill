@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS git_fork;
+DROP TABLE IF EXISTS git_model;

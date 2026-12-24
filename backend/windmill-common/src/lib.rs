@@ -100,6 +100,9 @@ pub mod workspace_dependencies;
 #[cfg(feature = "private")]
 pub mod git_sync_ee;
 pub mod git_sync_oss;
+#[cfg(feature = "private")]
+pub mod git_host_ee;
+pub mod git_host_oss;
 pub mod item_digest;
 pub mod job_provenance;
 pub mod jobs;

@@ -117,6 +117,8 @@
 		openEditInFork
 	} from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
+	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 	import { isWorkflowAsCode } from '$lib/components/graph/wacToFlow'
 	import WacDiagram from '$lib/components/graph/WacDiagram.svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -546,6 +548,13 @@
 		}
 	}
 
+	let editInForkDialog: EditInForkDialog | undefined = $state()
+	// Under the Git model, live is changed only through a review: Edit starts a fork.
+	const editsInFork = $derived.by(() => {
+		const state = gitModelState(workspace)
+		return !!state?.enabled && !state.fork
+	})
+
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
 	let persistentScriptDrawer: PersistentScriptDrawer | undefined = $state()
@@ -681,8 +690,10 @@
 				buttons.push({
 					label: 'Edit',
 					buttonProps: {
-						href: operatingHref(editUrl),
-						onClick: interceptNav(onNavigate, editUrl),
+						href: editsInFork ? undefined : operatingHref(editUrl),
+						onClick: editsInFork
+							? () => editInForkDialog?.open()
+							: interceptNav(onNavigate, editUrl),
 						unifiedSize: 'md',
 						startIcon: Pen,
 						variant: 'accent',
@@ -849,6 +860,16 @@
 <DeployWorkspaceDrawer bind:this={deploymentDrawer} />
 <PersistentScriptDrawer bind:this={persistentScriptDrawer} />
 <ShareModal bind:this={shareModal} source="detail" />
+{#if script && editsInFork && workspace}
+	<EditInForkDialog
+		bind:this={editInForkDialog}
+		{workspace}
+		workspaceName={$userWorkspaces.find((w) => w.id === workspace)?.name ?? workspace}
+		itemKind="script"
+		itemPath={script.path}
+		itemLabel={script.summary || script.path.split('/').pop() || script.path}
+	/>
+{/if}
 
 <Drawer bind:open={versionsDrawerOpen} size="1200px">
 	<DrawerContent title="Versions History" on:close={() => (versionsDrawerOpen = false)} noPadding>

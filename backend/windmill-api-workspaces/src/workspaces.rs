@@ -10264,6 +10264,68 @@ async fn create_workspace_fork_branch(
     ))
 }
 
+fn git_model_fork_request(id: &str, name: &str) -> CreateWorkspaceFork {
+    CreateWorkspaceFork {
+        id: id.to_string(),
+        name: name.to_string(),
+        color: None,
+        forked_datatables: vec![],
+        shared_ducklakes: vec![],
+        shared_storages: vec![],
+        is_dev_workspace: false,
+        lock_prod_deploy: false,
+        lock_prod_forking: false,
+        copy_members: false,
+        dev_workspace_label: None,
+    }
+}
+
+/// The guards `create_workspace_fork` applies, run by the Git model before it creates the fork's
+/// branch so that a refused fork leaves no branch behind.
+pub async fn check_git_model_fork(
+    db: &DB,
+    authed: &ApiAuthed,
+    parent_workspace_id: &str,
+    id: &str,
+    name: &str,
+) -> Result<()> {
+    enforce_fork_depth(db, parent_workspace_id, 0).await?;
+    #[cfg(feature = "cloud")]
+    if *CLOUD_HOSTED {
+        enforce_cloud_fork_cap(db, parent_workspace_id).await?;
+    }
+    enforce_fork_allowed(db, authed, parent_workspace_id).await?;
+    enforce_isolated_forks(
+        db,
+        authed,
+        parent_workspace_id,
+        &git_model_fork_request(id, name),
+    )
+    .await?;
+    validate_fork_workspace_id(id)?;
+    validate_workspace_name(name)?;
+    check_fork_w_id_conflict(db, id).await
+}
+
+/// A fork of `parent_workspace_id` made by the Git model. It gets no `wm-fork/**` branch: its
+/// branch is the one the model created and records in `git_fork`.
+pub async fn create_git_model_fork(
+    db: DB,
+    authed: ApiAuthed,
+    parent_workspace_id: String,
+    id: &str,
+    name: &str,
+) -> Result<String> {
+    create_workspace_fork(
+        authed,
+        Extension(db),
+        Path(parent_workspace_id),
+        Query(CreateWorkspaceForkQuery { background: None }),
+        Json(git_model_fork_request(id, name)),
+    )
+    .await
+}
+
 /// Update a forked workspace's datatable config to point to the new database.
 /// For instance datatables: updates resource_path in the datatable config.
 /// For resource datatables: updates the resource's dbname and marks it as ws_specific.
