@@ -18,6 +18,12 @@ pub async fn git_model_fork_teardown(_db: &DB, _w_id: &str) -> Option<ForkTeardo
     None
 }
 
+/// Without the enterprise build there are no model forks to archive.
+#[cfg(not(all(feature = "private", feature = "enterprise")))]
+pub async fn git_model_fork_archived(_db: &DB, _w_id: &str, _delete_branch: bool) -> Result<()> {
+    Ok(())
+}
+
 /// Git sync settings name a repository resource as `$res:<path>`, the Git model's tables store
 /// `<path>`: compare the two only through this.
 pub fn repo_resource_path(path: &str) -> &str {
