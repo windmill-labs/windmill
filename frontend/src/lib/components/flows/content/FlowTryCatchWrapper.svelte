@@ -107,12 +107,23 @@
 				style="scrollbar-gutter: stable"
 			>
 				{#if selectedTab === 'catch'}
-					<p class="text-xs text-secondary">
-						A step in Try is retried first, if it has retries. Steps in Catch read the error as
-						<code>error</code>. The flow's error handler only runs if the error is not caught, or if
-						a step in Catch fails. Cancelled runs, flow timeouts, worker crashes and out of memory
-						kills are never caught.
-					</p>
+					<ul class="flex flex-col gap-2 text-xs text-secondary">
+						<li>
+							<span class="font-semibold text-emphasis">A step in Try fails</span>, after its own
+							retries if it has any: Catch runs, and its steps can read the error as
+							<code>error</code>. The flow then continues.
+						</li>
+						<li>
+							<span class="font-semibold text-emphasis"
+								>A step in Catch fails, or the error is not one you catch</span
+							>: this step fails with that error and the flow stops, unless "Continue on error" is
+							on in the run settings. The flow's error handler then runs, if there is one.
+						</li>
+						<li>
+							<span class="font-semibold text-emphasis">Never caught</span>: cancelled runs, flow
+							timeouts, worker crashes and out of memory kills.
+						</li>
+					</ul>
 					<PropPickerWrapper
 						sidePane
 						error

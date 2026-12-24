@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { flowFailures } from './flowFailures'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import FlowStatusViewerInner from './FlowStatusViewerInner.svelte'
 
@@ -1760,9 +1761,9 @@
 		)
 	)
 
-	let failedAndPassed = $derived(job?.flow_status?.continued_on_error ?? [])
-	let continuedOnError = $derived(failedAndPassed.filter((f) => !f.caught))
-	let caughtErrors = $derived(failedAndPassed.filter((f) => f.caught))
+	let failures = $derived(flowFailures(job?.flow_status))
+	let continuedOnError = $derived(failures.continued)
+	let caughtErrors = $derived(failures.caught)
 </script>
 
 {#snippet failureLinks(failures: { id: string; job: string }[])}
@@ -1802,7 +1803,7 @@
 			<Alert
 				type="warning"
 				size="xs"
-				title="{continuedOnError.length}{failedAndPassed.length >= 100
+				title="{continuedOnError.length}{failures.truncated
 					? '+'
 					: ''} step{continuedOnError.length > 1
 					? 's'
@@ -1811,13 +1812,19 @@
 				{@render failureLinks(continuedOnError)}
 			</Alert>
 		{/if}
+		{#if !isListJob && failures.catchFailed.length > 0}
+			<Alert type="warning" size="xs" title="Catch failed after an error in Try">
+				The try/catch step failed with the error from Catch. Original error in Try:
+				{@render failureLinks(failures.catchFailed)}
+			</Alert>
+		{/if}
 		{#if !isListJob && caughtErrors.length > 0}
 			<Alert
 				type="info"
 				size="xs"
-				title="{caughtErrors.length}{failedAndPassed.length >= 100
-					? '+'
-					: ''} error{caughtErrors.length > 1 ? 's' : ''} caught by a try/catch step"
+				title="{caughtErrors.length}{failures.truncated ? '+' : ''} error{caughtErrors.length > 1
+					? 's'
+					: ''} caught by a try/catch step"
 			>
 				{@render failureLinks(caughtErrors)}
 			</Alert>
