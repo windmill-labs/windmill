@@ -1110,6 +1110,18 @@ pub(crate) struct DeleteWorkspaceQuery {
     pub(crate) only_delete_forks: Option<bool>,
 }
 
+/// Deletes the fork `w_id` as `authed`, who must own it: a Git model fork that could not be linked
+/// to its branch.
+pub async fn delete_git_model_fork(db: DB, authed: ApiAuthed, w_id: String) -> Result<String> {
+    delete_workspace(
+        Extension(db),
+        Path(w_id),
+        authed,
+        Query(DeleteWorkspaceQuery { only_delete_forks: Some(true) }),
+    )
+    .await
+}
+
 pub(crate) async fn delete_workspace(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
