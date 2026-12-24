@@ -716,6 +716,7 @@ describe('resolveGraph', () => {
 		expect(r.triggers.filter((t) => t.trigger_kind === 'schedule')).toEqual([
 			{
 				trigger_kind: 'schedule',
+				cron_version: 'v2',
 				path: 'f/x/new_schedule',
 				runnable_kind: 'script',
 				runnable_path: 'f/x/new',
