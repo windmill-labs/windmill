@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.919.1](https://github.com/windmill-labs/windmill/compare/v1.919.0...v1.919.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* unbreak the windows worker release build ([#13422](https://github.com/windmill-labs/windmill/issues/13422)) ([9e11a0b](https://github.com/windmill-labs/windmill/commit/9e11a0b5374187bf3e444f6b7f802c62031be79a))
+
 ## [1.919.0](https://github.com/windmill-labs/windmill/compare/v1.918.0...v1.919.0) (2026-12-24)
 
 
