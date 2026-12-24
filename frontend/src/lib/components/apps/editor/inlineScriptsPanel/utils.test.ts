@@ -54,4 +54,7 @@ it('keeps the user resource permission across syncs until the resource type chan
 	})
 
 	expect(sync('resource-mysql', synced)['db'].allowUserResources).toBeUndefined()
+
+	const untypedOtherFormat = { db: { ...generated.db, format: 'resource-mysql' } }
+	expect(sync('resource-postgresql', untypedOtherFormat)['db'].allowUserResources).toBeUndefined()
 })

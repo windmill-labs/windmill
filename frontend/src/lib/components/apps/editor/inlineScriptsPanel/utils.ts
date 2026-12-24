@@ -19,6 +19,11 @@ export interface AppScriptsList {
 	imported: { name: string; id: string; transformer: boolean }[]
 }
 
+// A user resource permission is granted for one resource type. Saved inputs may lack the format.
+function sameResourceType(oldInput: { format?: string }, newInput: { format?: string }) {
+	return !oldInput.format || oldInput.format === newInput.format
+}
+
 // When the schema is loaded, we need to update the inputs spec
 // in order to render the inputs the component panel
 // Note: fields can include CtxInput for raw apps
@@ -52,7 +57,8 @@ export function computeFields(
 				result[key] = Object.assign({}, oldInput, {
 					fieldType: newInput.fieldType,
 					format: newInput.format,
-					...('selectOptions' in newInput ? { selectOptions: newInput.selectOptions } : {})
+					...('selectOptions' in newInput ? { selectOptions: newInput.selectOptions } : {}),
+					...(sameResourceType(oldInput, newInput) ? {} : { allowUserResources: undefined })
 				})
 			} else if (
 				(preserveSources && newInput.fieldType !== oldInput.fieldType) ||
@@ -71,13 +77,13 @@ export function computeFields(
 				if (preserveSources && oldInput.type === 'static') {
 					result[key] = { ...newInput, type: 'static', value: oldInput.value }
 				} else if (preserveSources && oldInput.type === 'user') {
-					// The permission is for one resource type. Saved inputs may lack the format.
-					const sameFormat = !oldInput.format || oldInput.format === newInput.format
 					result[key] = {
 						...newInput,
 						type: 'user',
 						sensitive: oldInput.sensitive,
-						allowUserResources: sameFormat ? oldInput.allowUserResources : undefined
+						allowUserResources: sameResourceType(oldInput, newInput)
+							? oldInput.allowUserResources
+							: undefined
 					}
 				} else {
 					result[key] = newInput
