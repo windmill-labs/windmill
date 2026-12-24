@@ -1106,10 +1106,10 @@
 											{:else if entry.error}
 												<div class="p-3">
 													{#if entry.error?.startsWith('Not Found')}
-														<Alert type="info" size="xs" title="Log file not reachable">
-															Servers and workers need a shared log volume, or the EE object storage
-															for logs set in the instance settings, for their log files to be
-															readable from here.
+														<Alert type="info" size="xs" title="Log file expired or not reachable">
+															Without the EE object storage for logs set in the instance settings,
+															each host keeps only its latest 20 log files. Servers and workers also
+															need a shared log volume for those files to be readable from here.
 														</Alert>
 													{:else}
 														<Alert type="error" size="xs" title="Could not load this log file">
