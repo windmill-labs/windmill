@@ -569,6 +569,7 @@ value:
           def main(): pass
         language: python3
         input_transforms: {}
+  same_worker: false # not a string: quoting it would change its type
 `,
       "utf-8",
     );
@@ -576,7 +577,7 @@ value:
     const report = await runLint({} as any, tempDir);
     expect(report.warnings.map((w) => w.message)).toEqual([
       'line 1: the value is "Notify" and "#channel" is a comment, which sync drops; quote the value to keep it',
-      "comment on line 2: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
+      "comments on lines 2, 14: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
     ]);
     // Warnings alone do not fail lint unless --fail-on-warn is set.
     expect(report.exitCode).toBe(0);
