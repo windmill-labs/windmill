@@ -523,7 +523,6 @@
 					page: 'branches'
 				},
 				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
-				{ label: 'Try/catch', hint: 'Handle errors of a group of steps', insert: 'trycatch' },
 				{
 					label: 'Suspend & approval',
 					hint: 'Resumed by a person or an API call',
@@ -531,6 +530,11 @@
 				}
 			)
 			if (stop) entries.push({ label: 'End flow', page: 'home' })
+			entries.push({
+				label: 'Try/catch',
+				hint: 'Handle errors of a group of steps',
+				insert: 'trycatch'
+			})
 		}
 		return [
 			{ label: 'Actions', items: actions },
