@@ -246,29 +246,35 @@ test("push: an inline script the checkout names differently from the step summar
   ).toEqual(["edited f/mail/flow_v2.flow/process_mail.inline_script.py"]);
 });
 
-test("a checkout name is kept while its step keeps its language, whatever the extension", async () => {
+test("only a checkout name of the shape sync writes, for an unchanged language, is kept", async () => {
   const skips = { includeSchedules: false };
-  const bunName = async () => ({
-    names: { a: "handler.js" },
-    languages: { a: "bun" },
-  });
-  const render = (language: string) =>
-    ZipFSElement(
-      remoteFlow("export function main() {}\n", language),
-      true,
-      "bun",
-      {},
-      {},
-      false,
-      true,
-      bunName,
-    ) as any;
-  const checkout = localFlow("export function main() {}\n", "handler.js", "bun");
+  const content = "export function main() {}\n";
+  const rowsFor = (file: string, remoteLanguage: string) =>
+    diff(
+      localFlow(content, file, "bun"),
+      ZipFSElement(
+        remoteFlow(content, remoteLanguage),
+        true,
+        "bun",
+        {},
+        {},
+        false,
+        true,
+        async () => ({ names: { a: file }, languages: { a: "bun" } }),
+      ) as any,
+      skips,
+    );
+  const summaryName =
+    "deleted f/mail/flow_v2.flow/process_one_mail_end-to-end_(spam_check,_classify).inline_script";
 
-  expect(await diff(checkout, render("bun"), skips)).toEqual([]);
-  // The remote step is now Python: it takes a Python file name.
-  expect(await diff(checkout, render("python3"), skips)).toContain(
-    "deleted f/mail/flow_v2.flow/process_one_mail_end-to-end_(spam_check,_classify).inline_script.py",
+  // A name sync wrote for an earlier summary is kept.
+  expect(await rowsFor("old_summary.inline_script.ts", "bun")).toEqual([]);
+  // A hand-picked name is not: the differ might not compare it.
+  expect(await rowsFor("handler.ts", "bun")).toContain(`${summaryName}.ts`);
+  expect(await rowsFor("handler.mjs", "bun")).toContain(`${summaryName}.ts`);
+  // Nor is one whose step changed language.
+  expect(await rowsFor("old_summary.inline_script.ts", "python3")).toContain(
+    `${summaryName}.py`,
   );
 });
 
@@ -319,17 +325,17 @@ test("push: a checkout name that collides with another step's summary-derived na
   ]);
 });
 
-test("checkout inline names stay inside the flow folder and keep a compared extension", async () => {
+test("push: checkout inline names stay inside the flow folder", async () => {
   const flowYaml = join(process.cwd(), "flow.yaml");
   writeFileSync(
     flowYaml,
-    `summary: x\nvalue:\n  modules:\n    - id: a\n      value:\n        type: rawscript\n        content: '!inline a.inline_script.py'\n        language: python3\n    - id: b\n      value:\n        type: rawscript\n        content: '!inline ../shared/b.py'\n        language: python3\n    - id: c\n      value:\n        type: rawscript\n        content: '!inline /tmp/c.py'\n        language: python3\n    - id: d\n      value:\n        type: rawscript\n        content: '!inline handler.mjs'\n        language: bun\n    - id: e\n      value:\n        type: rawscript\n        content: '!inline site.json'\n        language: ansible\n`,
+    `summary: x\nvalue:\n  modules:\n    - id: a\n      value:\n        type: rawscript\n        content: '!inline a.inline_script.py'\n        language: python3\n    - id: b\n      value:\n        type: rawscript\n        content: '!inline ../shared/b.py'\n        language: python3\n    - id: c\n      value:\n        type: rawscript\n        content: '!inline /tmp/c.py'\n        language: python3\n`,
   );
-  expect((await checkoutInlineNames(flowYaml, false)).names).toEqual({
+  expect((await checkoutInlineNames(flowYaml)).names).toEqual({
     a: "a.inline_script.py",
   });
   expect(
-    await checkoutInlineNames(join(process.cwd(), "missing.yaml"), false),
+    await checkoutInlineNames(join(process.cwd(), "missing.yaml")),
   ).toEqual({ names: {}, languages: {} });
 });
 

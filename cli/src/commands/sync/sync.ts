@@ -165,6 +165,7 @@ import {
   newPathAssigner,
   newRawAppPathAssigner,
   PathAssigner,
+  SupportedLanguage,
 } from "../../../windmill-utils-internal/src/path-utils/path-assigner.ts";
 import {
   extractInlineScripts as extractInlineScriptsForFlows,
@@ -1422,13 +1423,34 @@ export function ZipFSElement(
               const checkout = localFlowInlineMapping
                 ? await localFlowInlineMapping(finalPath)
                 : undefined;
-              // A step whose language changed takes its new language's name
-              // rather than keep a file named for the old one.
+              // Only a name of the shape sync itself writes is kept: one file
+              // in the flow folder ending in the extension its step's language
+              // gets, for a step whose language did not change. Any other name
+              // can fall to one of the differ's filename filters (extension,
+              // metadata format, item suffixes), hiding an edit on both sides.
               const remoteLanguages = inlineStepLanguages(flow.value);
+              const shapeOf = newPathAssigner(defaultTs, {
+                skipInlineScriptSuffix: getNonDottedPaths(),
+              });
+              // `.inline_script.py`, or `.py` with non-dotted paths: the
+              // assigner's base name carries everything after its first dot.
+              const shapeSuffix = (language: string) => {
+                const [base, ext] = shapeOf.assignPath(
+                  "x",
+                  language as SupportedLanguage,
+                );
+                return base.slice(base.indexOf(".")) + ext;
+              };
               const inlineMapping = Object.fromEntries(
-                Object.entries(checkout?.names ?? {}).filter(
-                  ([id]) => checkout!.languages[id] === remoteLanguages[id],
-                ),
+                Object.entries(checkout?.names ?? {}).filter(([id, ref]) => {
+                  const language = remoteLanguages[id];
+                  return (
+                    language !== undefined &&
+                    checkout!.languages[id] === language &&
+                    !/[\\/]/.test(ref) &&
+                    ref.endsWith(shapeSuffix(language))
+                  );
+                }),
               );
               let rendered = render(flow, inlineMapping);
               // The assigner keeps the names it hands out unique, not the
@@ -2133,43 +2155,6 @@ type WsSpecificFlag = {
 
 type Change = Added | Deleted | Edit | WsSpecificFlag;
 
-// The file extensions sync compares; a file with any other one is invisible
-// to it on both sides.
-const TRACKED_EXTENSIONS = [
-  "json",
-  "yaml",
-  "go",
-  "sh",
-  "ts",
-  "py",
-  "sql",
-  "gql",
-  "ps1",
-  "php",
-  "js",
-  "lock",
-  "rs",
-  "cs",
-  "yml",
-  "nu",
-  "java",
-  "rb",
-  "r",
-  // for related places search: ADD_NEW_LANG
-];
-
-// Whether the differ compares an item file at `p` (not a resource file,
-// raw-app file or dependency file, which it filters on their own rules). A
-// checkout inline name it would skip must not be kept: both sides of that
-// file would be invisible, hiding an edit either way.
-export function isComparedItemFile(p: string, json: boolean): boolean {
-  // The metadata format decides which of the two metadata twins is read,
-  // and drops the other.
-  if (json && p.endsWith(".yaml")) return false;
-  if (!json && p.endsWith(".json")) return false;
-  return TRACKED_EXTENSIONS.includes(p.split(".").pop() ?? "");
-}
-
 export async function elementsToMap(
   els: DynFSElement,
   ignore: (path: string, isDirectory: boolean) => boolean,
@@ -2218,10 +2203,37 @@ export async function elementsToMap(
       !isRawAppFile(path) &&
       !isWorkspaceDependencies(path)
     ) {
-      // A dbt descriptor is not metadata and is not reached here: it lives
-      // inside the project folder, so the module branch above already took
-      // it, in both modes.
-      if (!isComparedItemFile(path, json)) {
+      // The metadata format decides which of the two metadata twins is read,
+      // and drops the other. A dbt descriptor is not metadata and is not
+      // reached here: it lives inside the project folder, so the module branch
+      // above already took it, in both modes.
+      if (json && path.endsWith(".yaml")) continue;
+      if (!json && path.endsWith(".json")) continue;
+
+      if (
+        ![
+          "json",
+          "yaml",
+          "go",
+          "sh",
+          "ts",
+          "py",
+          "sql",
+          "gql",
+          "ps1",
+          "php",
+          "js",
+          "lock",
+          "rs",
+          "cs",
+          "yml",
+          "nu",
+          "java",
+          "rb",
+          "r",
+          // for related places search: ADD_NEW_LANG
+        ].includes(path.split(".").pop() ?? "")
+      ) {
         continue;
       }
     }
@@ -4136,10 +4148,7 @@ export async function pull(
   const localFlowInlineMapping = opts.stateful
     ? undefined
     : (flowDir: string) =>
-        checkoutInlineNames(
-          path.join(process.cwd(), flowDir, "flow.yaml"),
-          opts.json ?? false,
-        );
+        checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
 
   const remote = ZipFSElement(
     zipFile!,
@@ -5038,7 +5047,6 @@ export function inlineStepLanguages(
 // the remote render. Empty when the flow has no local flow.yaml.
 export async function checkoutInlineNames(
   flowYamlPath: string,
-  json: boolean,
 ): Promise<CheckoutInlineNames> {
   let flow: any;
   try {
@@ -5053,13 +5061,9 @@ export async function checkoutInlineNames(
     flow?.value?.preprocessor_module,
   );
   // A reference that leaves the flow folder would render the remote step
-  // onto another item's path: such a step keeps its summary-derived name.
+  // onto another item's path; such a step keeps its summary-derived name.
   for (const [id, ref] of Object.entries(mapping)) {
-    if (
-      path.isAbsolute(ref) ||
-      ref.split(/[\\/]/).includes("..") ||
-      !isComparedItemFile(ref, json)
-    ) {
+    if (path.isAbsolute(ref) || ref.split(/[\\/]/).includes("..")) {
       delete mapping[id];
     }
   }
@@ -5279,10 +5283,7 @@ export async function push(
 
   // See ZipFSElement's `localFlowInlineMapping`.
   const localFlowInlineMapping = (flowDir: string) =>
-    checkoutInlineNames(
-          path.join(process.cwd(), flowDir, "flow.yaml"),
-          opts.json ?? false,
-        );
+    checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
 
   const remote = ZipFSElement(
     (await downloadZip(
