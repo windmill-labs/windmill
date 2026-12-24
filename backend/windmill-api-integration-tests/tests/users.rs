@@ -1936,7 +1936,6 @@ async fn test_password_reset_request_is_uniform_and_throttled(
     let request = |email: &'static str| {
         let url = url.clone();
         async move {
-            let started = std::time::Instant::now();
             let resp = client()
                 .post(url)
                 .header("X-Forwarded-For", "203.0.113.10")
@@ -1946,7 +1945,7 @@ async fn test_password_reset_request_is_uniform_and_throttled(
             let status = resp.status();
             let headers = resp.headers().clone();
             let body = resp.text().await?;
-            anyhow::Ok((status, headers, body, started.elapsed()))
+            anyhow::Ok((status, headers, body))
         }
     };
     let link_of = |email: &'static str| {
@@ -1967,21 +1966,28 @@ async fn test_password_reset_request_is_uniform_and_throttled(
         }
     };
 
-    let (known_status, _, known_body, known_took) = request("test2@windmill.dev").await?;
-    let (unknown_status, _, unknown_body, unknown_took) = request("nobody@example.com").await?;
+    // The account is looked at after the reply, whose timing would otherwise tell if it exists:
+    // with its row locked, a reply that waited on it would never come.
+    let mut lock = db.begin().await?;
+    sqlx::query("SELECT 1 FROM password WHERE email = 'test2@windmill.dev' FOR UPDATE")
+        .fetch_one(&mut *lock)
+        .await?;
+    let (known_status, _, known_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        request("test2@windmill.dev"),
+    )
+    .await
+    .expect("the reply does not wait on the account")?;
+    lock.rollback().await?;
+    let (unknown_status, _, unknown_body) = request("nobody@example.com").await?;
     assert_eq!(known_status, 200);
     assert_eq!((known_status, &known_body), (unknown_status, &unknown_body));
-    // The account is looked at after the reply, so neither waits on the database or mail.
-    assert!(
-        known_took.abs_diff(unknown_took) < std::time::Duration::from_millis(500),
-        "{known_took:?} vs {unknown_took:?}"
-    );
     let first = link_of("test2@windmill.dev")
         .await?
         .expect("a link is issued");
 
     // Within the cooldown: the same reply, and the link first sent stays the valid one.
-    let (status, _, body, _) = request("test2@windmill.dev").await?;
+    let (status, _, body) = request("test2@windmill.dev").await?;
     assert_eq!((status, body), (known_status, known_body));
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let tokens: Vec<String> =
@@ -1996,7 +2002,7 @@ async fn test_password_reset_request_is_uniform_and_throttled(
     for _ in 0..2 {
         assert_eq!(request("nobody@example.com").await?.0, 200);
     }
-    let (status, headers, _, _) = request("nobody@example.com").await?;
+    let (status, headers, _) = request("nobody@example.com").await?;
     assert_eq!(status, 429);
     let retry_after: u64 = headers
         .get("retry-after")

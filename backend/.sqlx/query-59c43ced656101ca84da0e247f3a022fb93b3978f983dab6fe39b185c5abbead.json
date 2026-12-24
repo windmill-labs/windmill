@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH blocked AS (\n            SELECT DISTINCT r.worker, c.tag, r.id AS parent\n            FROM v2_job_queue r\n                JOIN v2_job rj ON rj.id = r.id\n                JOIN v2_job_queue c ON c.id = COALESCE(r.extras->'waiting_on'->>'stuck',\n                                                       r.extras->'waiting_on'->>'child')::uuid\n            WHERE r.running AND r.worker IS NOT NULL AND r.suspend = 0 AND r.started_at IS NOT NULL\n                AND (r.extras->'waiting_on'->>'at')::timestamptz\n                    > now() - make_interval(secs => $2)\n                AND rj.kind NOT IN ('flow', 'flowpreview', 'singlestepflow', 'flownode',\n                                    'unassigned_flow', 'unassigned_singlestepflow')\n                AND NOT c.running AND c.suspend = 0\n                AND c.scheduled_for <= now() - make_interval(secs => $1::bigint::double precision)\n        )\n        SELECT p.worker AS \"worker!\", p.custom_tags AS \"tags!\", p.native_mode AS \"native_mode!\",\n            b.parent AS \"parent?\", b.tag AS \"stuck_on?\"\n        FROM worker_ping p LEFT JOIN blocked b ON b.worker = p.worker\n        WHERE p.ping_at > now() - interval '60 seconds' AND p.draining IS NOT TRUE\n            AND p.custom_tags && (SELECT array_agg(tag::text) FROM blocked)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "worker!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "tags!",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 2,
+        "name": "native_mode!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 3,
+        "name": "parent?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "stuck_on?",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "59c43ced656101ca84da0e247f3a022fb93b3978f983dab6fe39b185c5abbead"
+}
