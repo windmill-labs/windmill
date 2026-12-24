@@ -4030,6 +4030,10 @@ paths:
                       title:
                         type: string
                     required: [parent_workspace_id, branch, base_sha, state, title]
+                  live_sha:
+                    type: string
+                    nullable: true
+                    description: the commit live runs, set by the first merge deployed from Windmill
                 required: [enabled]
 
   /w/{workspace}/git_model/enable:
@@ -4346,6 +4350,77 @@ paths:
       responses:
         "200":
           description: the review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/merge:
+    post:
+      tags:
+        - Git Model
+      summary: Merge the review of a Git model fork and deploy it to live
+      description: >-
+        Merges the pull request on the host with a merge commit, pinned to
+        `expected_head_sha`, then applies every item the review changed to live
+        in one transaction: all of them or none. Allowed to the requester and to
+        admins of live once an approval counts on the head, the host says the pull
+        request can merge, every deploy of the fork is saved to Git and live did
+        not change one of its items since the fork was made.
+      operationId: mergeGitModelReview
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_head_sha:
+                  type: string
+              required:
+                - expected_head_sha
+      responses:
+        "200":
+          description: the review, with the deploy's state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/merge/retry:
+    post:
+      tags:
+        - Git Model
+      summary: Run a failed deploy of a merged Git model review again
+      description: Applies the same merge commit to live again, all items or none.
+      operationId: retryGitModelDeploy
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the review, with the deploy's state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelReview"
+
+  /w/{workspace}/git_model/merge/revert:
+    post:
+      tags:
+        - Git Model
+      summary: Revert a merge whose deploy to live failed
+      description: >-
+        Puts the default branch back to the merge's first parent through a pull
+        request opened and merged at once. Live, which applied nothing, is not
+        changed; the fork stays open.
+      operationId: revertGitModelMerge
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the review, with the deploy's state
           content:
             application/json:
               schema:
@@ -43689,8 +43764,18 @@ components:
             description:
               type: string
           required: [state, description]
+        can_merge:
+          type: boolean
+          description: whether the caller may merge now; when not, merge_blocked_reason says why
         merge_blocked_reason:
           type: string
+        merge_items:
+          type: array
+          description: what live does with each item the review changed
+          items:
+            $ref: "#/components/schemas/GitModelDeployItem"
+        deploy:
+          $ref: "#/components/schemas/GitModelDeploy"
         can_decide:
           type: boolean
         cannot_decide_reason:
@@ -43700,7 +43785,71 @@ components:
           type: string
           format: date-time
           nullable: true
-      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, merge_blocked_reason, can_decide]
+      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, can_merge, merge_blocked_reason, merge_items, can_decide]
+
+    GitModelDeployItem:
+      type: object
+      properties:
+        kind:
+          type: string
+        path:
+          type: string
+        name:
+          type: string
+        action:
+          type: string
+          enum: [create, update, delete, keep]
+        note:
+          type: string
+          description: why the item is kept as live has it, or not carried
+        version:
+          type: integer
+          description: the version live got (script hash, flow or app version id)
+      required: [kind, path, name, action]
+
+    GitModelDeploy:
+      type: object
+      nullable: true
+      description: The merge of a review from Windmill and its deploy to live.
+      properties:
+        state:
+          type: string
+          enum: [merged, deploying, deployed, failed, reverted]
+        merge_sha:
+          type: string
+        previous_live_sha:
+          type: string
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/GitModelDeployItem"
+        attempts:
+          type: integer
+        live_name:
+          type: string
+        by_name:
+          type: string
+        revert_pr_number:
+          type: integer
+          nullable: true
+        revert_url:
+          type: string
+          nullable: true
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+          nullable: true
+        can_act:
+          type: boolean
+          description: whether the caller may retry or revert a failed deploy
+      required: [state, merge_sha, items, attempts, live_name, by_name, started_at, can_act]
 
     GitModelReviewComment:
       type: object

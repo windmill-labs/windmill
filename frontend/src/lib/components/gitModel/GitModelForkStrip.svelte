@@ -5,7 +5,7 @@
 	import GitBranchLabel from './GitBranchLabel.svelte'
 	import GitSaveState from './GitSaveState.svelte'
 	import { gitModelState } from './gitModel.svelte'
-	import { gitModelReview } from './gitModelReview.svelte'
+	import { gitModelReview, reviewStage } from './gitModelReview.svelte'
 	import AskForReviewDialog from './AskForReviewDialog.svelte'
 
 	interface Props {
@@ -17,19 +17,8 @@
 
 	const fork = $derived(gitModelState($workspaceStore ?? undefined)?.fork ?? undefined)
 	const review = $derived(fork ? gitModelReview($workspaceStore ?? undefined) : undefined)
-	const reviewLabel = $derived(
-		!review
-			? ''
-			: review.state === 'merged'
-				? 'Merged'
-				: review.state === 'closed'
-					? 'Review closed'
-					: review.verdict.state === 'success'
-						? 'Approved'
-						: review.verdict.state === 'failure'
-							? 'Changes requested'
-							: 'In review'
-	)
+	const reviewLabel = $derived(review ? reviewStage(review).text : '')
+	const archived = $derived(fork?.state === 'archived')
 	let askDialog: AskForReviewDialog | undefined = $state()
 	const liveName = $derived(
 		fork
@@ -52,9 +41,15 @@
 			>
 			<GitBranchLabel branch={fork.branch} class="min-w-0" />
 			<span class="text-hint">·</span>
-			<span class="text-secondary truncate" title="This fork is a copy of {liveName}"
-				>Live is not changed until your review is merged</span
-			>
+			{#if archived}
+				<span class="text-secondary truncate" data-testid="git-model-strip-archived"
+					>Archived: its review is merged and deployed to {liveName}</span
+				>
+			{:else}
+				<span class="text-secondary truncate" title="This fork is a copy of {liveName}"
+					>Live is not changed until your review is merged</span
+				>
+			{/if}
 			{#if $workspaceStore}
 				<div class="ml-auto flex items-center gap-3">
 					<GitSaveState workspace={$workspaceStore} />
@@ -67,7 +62,7 @@
 							{reviewLabel}
 							<span class="font-mono text-2xs text-secondary">#{review.number}</span>
 						</a>
-					{:else if review === null}
+					{:else if review === null && !archived}
 						<Button
 							variant="accent"
 							unifiedSize="sm"

@@ -10122,7 +10122,7 @@ async fn clone_apps(
 
 /// Points every `inlineScript.id` of a cloned lite app value at the fork's copy of that row.
 /// False when some id has no copy.
-fn remap_app_script_ids(value: &mut serde_json::Value, mapping: &HashMap<i64, i64>) -> bool {
+pub fn remap_app_script_ids(value: &mut serde_json::Value, mapping: &HashMap<i64, i64>) -> bool {
     match value {
         serde_json::Value::Object(object) => {
             if let Some(serde_json::Value::Object(script)) = object.get_mut("inlineScript") {
@@ -10423,6 +10423,13 @@ pub async fn create_git_model_fork(
         Json(git_model_fork_request(id, name)),
     )
     .await
+}
+
+/// Archives the Git model fork `id` once its merge is deployed: schedules off, jobs cancelled,
+/// tokens dropped, hidden, as an admin's archive does.
+pub async fn archive_git_model_fork(db: &DB, authed: &ApiAuthed, id: &str) -> Result<()> {
+    archive_workspace_impl(db, id, authed, None).await?;
+    Ok(())
 }
 
 /// Seats the parent's member `email` in the Git model fork `fork_workspace_id` with the role
@@ -13026,6 +13033,7 @@ async fn archive_workspace(
     // root archived out from under its dev is the pre-existing shape and not this pairing's to police.
     let (schedules_count, canceled_count, deleted_tokens_count) =
         archive_workspace_impl(&db, &w_id, &authed, dev_lock_parent.as_deref()).await?;
+    windmill_common::git_host_oss::git_model_fork_archived(&db, &w_id, false).await?;
 
     // Audit log
     let mut tx = db.begin().await?;
