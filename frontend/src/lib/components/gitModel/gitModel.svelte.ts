@@ -1,4 +1,5 @@
-import { GitModelService, type GetGitModelResponse } from '$lib/gen'
+import { createSubscriber } from 'svelte/reactivity'
+import { GitModelService, type GetGitModelResponse, type GitModelPush } from '$lib/gen'
 
 export type GitModelState = GetGitModelResponse
 
@@ -33,6 +34,85 @@ export function gitModelState(workspace: string | undefined): GitModelState | un
 /** Reads `workspace` again, after the model was turned on or off there. */
 export function refreshGitModel(workspace: string): Promise<GitModelState> {
 	return load(workspace)
+}
+
+const pushes: Record<string, GitModelPush[]> = $state({})
+const pushWatchers = new Map<string, () => void>()
+const PUSH_POLL_MS = 4000
+
+async function loadPushes(workspace: string): Promise<void> {
+	try {
+		pushes[workspace] = await GitModelService.listGitModelPushes({ workspace, limit: 50 })
+	} catch {
+		// Kept as last read: the next poll tries again.
+	}
+}
+
+/**
+ * The deploys of the fork `workspace`, latest first, kept fresh while something on the page
+ * reads them: a deploy becomes a push a few seconds later, and a failed one is retried by the
+ * server on its own.
+ */
+export function gitModelPushes(workspace: string | undefined): GitModelPush[] | undefined {
+	if (!workspace) return undefined
+	let watch = pushWatchers.get(workspace)
+	if (!watch) {
+		watch = createSubscriber(() => {
+			loadPushes(workspace)
+			const timer = setInterval(() => loadPushes(workspace), PUSH_POLL_MS)
+			return () => clearInterval(timer)
+		})
+		pushWatchers.set(workspace, watch)
+	}
+	watch()
+	return pushes[workspace]
+}
+
+export type BranchSaveState =
+	| { kind: 'none' }
+	| { kind: 'saving' }
+	| { kind: 'saved'; sha: string }
+	| { kind: 'failed'; error: string; failed: GitModelPush[] }
+
+/** Whether every deploy of the fork is a commit on its branch, and its last commit. */
+export function branchSaveState(list: GitModelPush[] | undefined): BranchSaveState {
+	if (!list?.length) return { kind: 'none' }
+	const failed = list.filter((p) => p.state === 'failed')
+	if (failed.length) {
+		return { kind: 'failed', error: failed[0].error ?? 'The push failed', failed }
+	}
+	if (list.some((p) => p.state === 'pending')) return { kind: 'saving' }
+	const sha = list.find((p) => p.sha)?.sha
+	return sha ? { kind: 'saved', sha } : { kind: 'none' }
+}
+
+/** The latest deploy of `path` when it is not saved to Git. */
+export function unsavedPushOf(
+	list: GitModelPush[] | undefined,
+	path: string | undefined
+): GitModelPush | undefined {
+	if (!path) return undefined
+	const last = list?.find((p) => p.items.some((i) => i.path === path))
+	return last?.state === 'failed' ? last : undefined
+}
+
+/** Pushes again the failed deploys `failed` (one request per push job they share). */
+export async function retryGitModelPushes(
+	workspace: string,
+	failed: GitModelPush[]
+): Promise<void> {
+	const seen = new Set<string>()
+	const firsts = failed.filter((p) => {
+		const key = p.job_id ?? p.id
+		if (seen.has(key)) return false
+		seen.add(key)
+		return true
+	})
+	try {
+		await Promise.all(firsts.map((p) => GitModelService.retryGitModelPush({ workspace, id: p.id })))
+	} finally {
+		await loadPushes(workspace)
+	}
 }
 
 /** Lowercase words joined by `-`, cut at `max` characters on a word boundary. */

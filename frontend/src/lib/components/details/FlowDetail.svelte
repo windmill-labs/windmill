@@ -101,6 +101,7 @@
 	} from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
+	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
 	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 
@@ -778,6 +779,7 @@
 					small={false}
 				/>
 			{/snippet}
+			<GitSaveMark {workspace} path={flow?.path} />
 			<OnBehalfOfBadge
 				onBehalfOf={flow?.on_behalf_of}
 				onBehalfOfEmail={flow?.on_behalf_of_email}

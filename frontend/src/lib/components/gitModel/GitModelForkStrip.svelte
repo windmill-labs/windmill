@@ -3,6 +3,7 @@
 	import { GitFork } from 'lucide-svelte'
 	import { userWorkspaces, workspaceStore } from '$lib/stores'
 	import GitBranchLabel from './GitBranchLabel.svelte'
+	import GitSaveState from './GitSaveState.svelte'
 	import { gitModelState } from './gitModel.svelte'
 
 	interface Props {
@@ -37,6 +38,11 @@
 			<span class="text-secondary truncate" title="This fork is a copy of {liveName}"
 				>Live is not changed until your review is merged</span
 			>
+			{#if $workspaceStore}
+				<div class="ml-auto">
+					<GitSaveState workspace={$workspaceStore} />
+				</div>
+			{/if}
 		</div>
 	</div>
 {/if}

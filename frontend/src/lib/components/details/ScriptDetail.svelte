@@ -118,6 +118,7 @@
 	} from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
+	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
 	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 	import { isWorkflowAsCode } from '$lib/components/graph/wacToFlow'
 	import WacDiagram from '$lib/components/graph/WacDiagram.svelte'
@@ -971,6 +972,7 @@
 						></Badge
 					>
 				{/if}
+				<GitSaveMark {workspace} path={script?.path} />
 				<OnBehalfOfBadge
 					onBehalfOf={script?.on_behalf_of}
 					onBehalfOfEmail={script?.on_behalf_of_email}
