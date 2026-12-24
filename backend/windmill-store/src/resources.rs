@@ -1743,9 +1743,10 @@ async fn create_resource(
             .await?;
     }
     windmill_common::git_host_oss::record_fork_person_edit(
+        &db,
         &mut *tx,
         &w_id,
-        &resource.path,
+        &[resource.path.as_str()],
         authed.job_id,
         &authed.username,
     )
@@ -1992,9 +1993,10 @@ async fn delete_resource(
         .await?;
     }
     windmill_common::git_host_oss::record_fork_person_edit(
+        &db,
         &mut *tx,
         &w_id,
-        path,
+        &[path],
         authed.job_id,
         &authed.username,
     )
@@ -2555,16 +2557,16 @@ async fn delete_resources_bulk(
         )
         .await?;
     }
-    for path in &deleted_paths {
-        windmill_common::git_host_oss::record_fork_person_edit(
-            &mut *tx,
-            &w_id,
-            path,
-            authed.job_id,
-            &authed.username,
-        )
-        .await?;
-    }
+    let deleted: Vec<&str> = deleted_paths.iter().map(String::as_str).collect();
+    windmill_common::git_host_oss::record_fork_person_edit(
+        &db,
+        &mut *tx,
+        &w_id,
+        &deleted,
+        authed.job_id,
+        &authed.username,
+    )
+    .await?;
 
     tx.commit().await?;
 
@@ -2948,16 +2950,18 @@ async fn update_resource(
     if authed.is_admin && ns.value.is_some() {
         windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, &w_id, &npath).await?;
     }
-    for p in std::iter::once(npath.as_str()).chain((npath != path).then_some(path)) {
-        windmill_common::git_host_oss::record_fork_person_edit(
-            &mut *tx,
-            &w_id,
-            p,
-            authed.job_id,
-            &authed.username,
-        )
-        .await?;
-    }
+    let edited: Vec<&str> = std::iter::once(npath.as_str())
+        .chain((npath != path).then_some(path))
+        .collect();
+    windmill_common::git_host_oss::record_fork_person_edit(
+        &db,
+        &mut *tx,
+        &w_id,
+        &edited,
+        authed.job_id,
+        &authed.username,
+    )
+    .await?;
     tx.commit().await?;
 
     // Detect if this was a rename operation
@@ -3320,9 +3324,10 @@ async fn set_resource_value(
         windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, w_id, path).await?;
     }
     windmill_common::git_host_oss::record_fork_person_edit(
+        db,
         &mut *tx,
         w_id,
-        path,
+        &[path],
         authed.job_id,
         &authed.username,
     )

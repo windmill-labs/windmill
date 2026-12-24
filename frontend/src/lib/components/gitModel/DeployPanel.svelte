@@ -113,7 +113,7 @@
 				>{/if}. This fork is still open with your work.
 		</Alert>
 	{/if}
-	{#if changed.length > 0}
+	{#if changed.length > 0 || deploy.hidden_items > 0}
 		<ul class="flex flex-col gap-0.5 text-xs text-secondary" data-testid="review-deploy-items">
 			{#each changed as i (i.kind + i.path)}
 				<li>
@@ -122,6 +122,12 @@
 					<span class="font-mono text-2xs">{i.path}</span>
 				</li>
 			{/each}
+			{#if deploy.hidden_items > 0}
+				<li data-testid="review-deploy-hidden">
+					{changed.length > 0 ? 'and ' : ''}{deploy.hidden_items}
+					{deploy.hidden_items === 1 ? 'item' : 'items'} you cannot see
+				</li>
+			{/if}
 		</ul>
 	{/if}
 </section>

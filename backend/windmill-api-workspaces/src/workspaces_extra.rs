@@ -55,6 +55,21 @@ pub(crate) async fn change_workspace_id(
         require_admin(authed.is_admin, &authed.username)?;
     }
 
+    // A branch, its pull request and live's history are keyed by these ids.
+    let in_git_model: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM git_model WHERE workspace_id = $1)
+             OR EXISTS (SELECT 1 FROM git_fork
+                        WHERE fork_workspace_id = $1 OR parent_workspace_id = $1)",
+    )
+    .bind(&old_id)
+    .fetch_one(&db)
+    .await?;
+    if in_git_model {
+        return Err(Error::BadRequest(
+            "This workspace is connected to Git with forks: its id cannot change.".to_string(),
+        ));
+    }
+
     // An isolating fork's objects live under a prefix derived from its id: under a new id it
     // would see none of them, and descendants would lose them from their read-through.
     let isolates_storage = sqlx::query_scalar!(

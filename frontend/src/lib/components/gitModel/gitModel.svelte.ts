@@ -1,5 +1,5 @@
 import { createSubscriber } from 'svelte/reactivity'
-import { GitModelService, type GetGitModelResponse, type GitModelPush } from '$lib/gen'
+import { GitModelService, UserService, type GetGitModelResponse, type GitModelPush } from '$lib/gen'
 
 export type GitModelState = GetGitModelResponse
 
@@ -47,6 +47,29 @@ export async function gitModelStateReady(workspace: string): Promise<GitModelSta
 	} catch {
 		return undefined
 	}
+}
+
+const names: Record<string, string> = $state({})
+const namesAsked = new Set<string>()
+
+/**
+ * The name of `username` where the Git model's screens show a person: in a workspace with the
+ * model on, or in one of its forks. Elsewhere, and until the name is read, the username.
+ */
+export function personNameIn(workspace: string | undefined, username: string): string {
+	const state = gitModelState(workspace)
+	if (!workspace || !username || !(state?.enabled || state?.fork)) return username
+	const key = `${workspace}/${username}`
+	if (!namesAsked.has(key)) {
+		namesAsked.add(key)
+		UserService.whois({ workspace, username }).then(
+			(u) => {
+				if (u.name?.trim()) names[key] = u.name.trim()
+			},
+			() => {}
+		)
+	}
+	return names[key] ?? username
 }
 
 /** A page of the GitHub repository behind `state`: `pull/12`, `commit/<sha>`, `tree/<branch>`. */

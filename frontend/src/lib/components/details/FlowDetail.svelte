@@ -103,7 +103,11 @@
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
 	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
 	import ItemReviewComments from '$lib/components/gitModel/ItemReviewComments.svelte'
-	import { gitModelState, gitModelStateReady } from '$lib/components/gitModel/gitModel.svelte'
+	import { gitModelState, personNameIn } from '$lib/components/gitModel/gitModel.svelte'
+	import {
+		editsInFork as editsInForkOf,
+		gitModelEditClick
+	} from '$lib/components/gitModel/editClick'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 
 	let {
@@ -402,23 +406,7 @@
 
 	let editInForkDialog: EditInForkDialog | undefined = $state()
 	// Under the Git model, live is changed only through a review: Edit starts a fork.
-	const editsInFork = $derived.by(() => {
-		const state = gitModelState(workspace)
-		return !!state?.enabled && !state.fork
-	})
-	const gitModelKnown = $derived(!workspace || gitModelState(workspace) !== undefined)
-
-	async function editOnceGitModelKnown(e: Event | undefined, url: string) {
-		e?.preventDefault()
-		if (!workspace) return
-		if (!(await gitModelStateReady(workspace))) {
-			sendUserToast('Could not reach the server: try Edit again', true)
-			return
-		}
-		await tick()
-		if (editsInFork) editInForkDialog?.open()
-		else await onNavigate(url)
-	}
+	const editsInFork = $derived(editsInForkOf(gitModelState(workspace)))
 
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
@@ -460,7 +448,6 @@
 			flow &&
 			caps.code &&
 			!isCloudHosted() &&
-			gitModelKnown &&
 			!editsInFork &&
 			editInForkAllowed(workspace, $userWorkspaces)
 		) {
@@ -545,12 +532,10 @@
 		buttons.push({
 			label: 'Edit',
 			buttonProps: {
-				href: editsInFork || !gitModelKnown ? undefined : operatingHref(`/flows/edit/${path}`),
-				onClick: editsInFork
-					? () => editInForkDialog?.open()
-					: gitModelKnown
-						? interceptNav(onNavigate, `/flows/edit/${path}`)
-						: (e?: Event) => editOnceGitModelKnown(e, `/flows/edit/${path}`),
+				href: operatingHref(`/flows/edit/${path}`),
+				onClick: gitModelEditClick(workspace, `/flows/edit/${path}`, onNavigate, () =>
+					editInForkDialog?.open()
+				),
 				variant: 'accent',
 				unifiedSize: 'md',
 				disabled: !can_write || !showEditButtons,
@@ -1021,7 +1006,10 @@
 
 							<div class="pt-4 flex flex-col gap-1 w-full items-end">
 								<span class="text-2xs text-secondary">
-									Edited <TimeAgo date={flow.edited_at ?? ''} noSeconds /> by {flow.edited_by}
+									Edited <TimeAgo date={flow.edited_at ?? ''} noSeconds /> by {personNameIn(
+										workspace,
+										flow.edited_by
+									)}
 								</span>
 							</div>
 						{/if}

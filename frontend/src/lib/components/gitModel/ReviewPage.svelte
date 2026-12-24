@@ -394,7 +394,7 @@
 									>{review.merge_blocked_reason}</span
 								>
 							{/if}
-							{#if toApply.length > 0}
+							{#if toApply.length > 0 || review.hidden_items > 0}
 								<div class="flex flex-col gap-0.5 pt-1" data-testid="review-merge-items">
 									<span class="text-2xs text-secondary">When merged, live gets:</span>
 									{#each toApply as item (item.kind + item.path)}
@@ -408,6 +408,12 @@
 											{item.name}</span
 										>
 									{/each}
+									{#if review.hidden_items > 0}
+										<span class="text-2xs text-secondary" data-testid="review-merge-hidden"
+											>{toApply.length > 0 ? 'and ' : ''}{review.hidden_items}
+											{review.hidden_items === 1 ? 'item' : 'items'} you cannot see</span
+										>
+									{/if}
 								</div>
 							{/if}
 							{#if notCarried.length > 0}

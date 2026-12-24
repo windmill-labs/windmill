@@ -43,29 +43,51 @@ pub async fn git_model_repo(db: &DB, w_id: &str) -> Result<Option<String>> {
     .await?)
 }
 
-/// Records, in the caller's transaction and after its write, a person's write of the resource
-/// `path` in a Git model fork, with the value the write left (none for a delete): a merge carries
-/// a resource only through these. A job's write is never recorded. No-op outside model forks.
+/// Whether any workspace has the Git model on. Each background pass of the model starts with
+/// this and returns when false, so an instance without the model runs none of their queries.
+pub async fn git_model_in_use(db: &DB) -> bool {
+    match sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM git_model)")
+        .fetch_one(db)
+        .await
+    {
+        Ok(on) => on,
+        Err(e) => {
+            tracing::error!("git model: could not read whether it is in use: {e:#}");
+            false
+        }
+    }
+}
+
+/// Records, in the caller's transaction and after its write, a person's write of the resources
+/// `paths` in a Git model fork, with the value the write left (none for a delete): a merge carries
+/// a resource only through these. A job's write is never recorded. No-op outside model forks,
+/// where the cached fork lookup of the reads spares the write its statement.
 pub async fn record_fork_person_edit(
+    db: &DB,
     conn: &mut sqlx::PgConnection,
     w_id: &str,
-    path: &str,
+    paths: &[&str],
     job_id: Option<uuid::Uuid>,
     edited_by: &str,
 ) -> Result<()> {
-    if job_id.is_some() {
+    if job_id.is_some()
+        || paths.is_empty()
+        || !crate::git_fork_access_oss::is_model_fork(db, w_id).await?
+    {
         return Ok(());
     }
     sqlx::query(
         "INSERT INTO git_fork_person_edit
              (workspace_id, path, edited_by, deleted, value, description, resource_type)
-         SELECT f.fork_workspace_id, $2, $3, r.path IS NULL, r.value, r.description, r.resource_type
+         SELECT f.fork_workspace_id, p.path, $3, r.path IS NULL, r.value, r.description,
+                r.resource_type
          FROM git_fork f
-         LEFT JOIN resource r ON r.workspace_id = f.fork_workspace_id AND r.path = $2
+         CROSS JOIN unnest($2::text[]) AS p(path)
+         LEFT JOIN resource r ON r.workspace_id = f.fork_workspace_id AND r.path = p.path
          WHERE f.fork_workspace_id = $1 AND f.state = 'active'",
     )
     .bind(w_id)
-    .bind(path)
+    .bind(paths)
     .bind(edited_by)
     .execute(conn)
     .await?;

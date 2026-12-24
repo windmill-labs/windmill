@@ -43989,6 +43989,9 @@ components:
           description: what live does with each item the review changed
           items:
             $ref: "#/components/schemas/GitModelDeployItem"
+        hidden_items:
+          type: integer
+          description: items of the review the caller cannot see, left out of merge_items
         deploy:
           $ref: "#/components/schemas/GitModelDeploy"
         can_decide:
@@ -44000,7 +44003,7 @@ components:
           type: string
           format: date-time
           nullable: true
-      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, can_merge, merge_blocked_reason, merge_items, can_decide]
+      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, can_merge, merge_blocked_reason, merge_items, hidden_items, can_decide]
 
     GitModelDeployItem:
       type: object
@@ -44068,7 +44071,10 @@ components:
         can_retry:
           type: boolean
           description: whether the caller may retry it (failed, and no later merge deployed)
-      required: [state, merge_sha, items, attempts, live_name, by_name, started_at, can_act, can_retry]
+        hidden_items:
+          type: integer
+          description: items of the deploy the caller cannot see, left out of items
+      required: [state, merge_sha, items, hidden_items, attempts, live_name, by_name, started_at, can_act, can_retry]
 
     GitModelReviewComment:
       type: object
