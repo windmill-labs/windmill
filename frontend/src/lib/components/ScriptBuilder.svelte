@@ -144,6 +144,8 @@
 	import WorkerTagSelect from './WorkerTagSelect.svelte'
 	import type { ButtonType } from './common/button/model'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { gitModelOn } from '$lib/components/gitModel/editClick'
 	import RunOnBehalfOfSetting from './itemSettings/RunOnBehalfOfSetting.svelte'
 	import ScriptRuntimeSettings from './itemSettings/ScriptRuntimeSettings.svelte'
 	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
@@ -1403,12 +1405,19 @@
 											handleEditScript(true, deploymentMsg)
 										}
 									},
-									{
-										label: 'Fork',
-										href: `/scripts/add?template=${initialPath}`,
-										hrefTarget: '_blank' as const
-									},
-									...(!isCloudHosted() && editInForkAllowed(opWorkspace, $userWorkspaces)
+									// Under the Git model these would be a second way into a fork, without a branch.
+									...(gitModelOn(gitModelState(opWorkspace))
+										? []
+										: [
+												{
+													label: 'Fork',
+													href: `/scripts/add?template=${initialPath}`,
+													hrefTarget: '_blank' as const
+												}
+											]),
+									...(!isCloudHosted() &&
+									!gitModelOn(gitModelState(opWorkspace)) &&
+									editInForkAllowed(opWorkspace, $userWorkspaces)
 										? [
 												{
 													label: editInForkLabel(opWorkspace, $userWorkspaces),

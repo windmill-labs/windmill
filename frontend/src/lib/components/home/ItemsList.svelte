@@ -64,6 +64,7 @@
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import { getLocalSetting, isOwner, storeLocalSetting } from '$lib/utils'
 	import { sendUserToast } from '$lib/toast'
+	import { missingWorkspaceId } from '$lib/missingWorkspace'
 	import Drawer from '../common/drawer/Drawer.svelte'
 	import HighlightCode from '../HighlightCode.svelte'
 	import DrawerContent from '../common/drawer/DrawerContent.svelte'
@@ -441,6 +442,8 @@
 			loading = false
 			// A cached first page has no cursor to page on from, so it can offer no "Load more".
 			if (reset) hasMoreServer = false
+			// A deleted workspace is moved away from by the root layout, which says so if needed.
+			if (missingWorkspaceId(e) === ws) return
 			sendUserToast(`Failed to load items: ${e?.body ?? e?.message ?? e}`, true)
 			return
 		}
@@ -1276,7 +1279,12 @@
 	}
 	const kindOptions: KindOption[] = [
 		{ value: 'all', label: 'All kinds' },
-		{ value: 'script', label: 'Scripts', icon: Code2, iconClass: 'text-blue-500 dark:text-blue-300' },
+		{
+			value: 'script',
+			label: 'Scripts',
+			icon: Code2,
+			iconClass: 'text-blue-500 dark:text-blue-300'
+		},
 		...(HOME_SEARCH_SHOW_FLOW
 			? [
 					{

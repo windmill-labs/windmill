@@ -4465,6 +4465,87 @@ paths:
                         type: string
                   required: [fork_workspace_id, title, number, url, state, requested_by_name, requested_at, reviewers]
 
+  /w/{workspace}/git_model/history:
+    get:
+      tags:
+        - Git Model
+      summary: The commits that touched an item
+      description: >-
+        In live, one row per arrival on the default branch that touched the
+        item (a merged review expands to its pull request's commits); in a
+        fork, the commits of its branch. Rows come only from items the caller
+        can read; other items of a commit are counted, not named. Versions
+        deployed since the divider that no commit holds are listed among them.
+        200 rows per page.
+      operationId: getGitModelItemHistory
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: kind
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: before
+          description: the next_before of the previous page
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the item's commits, latest first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelItemHistory"
+
+  /w/{workspace}/git_model/activity:
+    get:
+      tags:
+        - Git Model
+      summary: Every exchange between Windmill and the repository
+      description: >-
+        Newest first, 50 per page. In a fork, the fork's own exchanges. In
+        live, everything for an admin; for others, the exchanges of forks
+        they belong to and of items they can read, with only the items they
+        can read.
+      operationId: listGitModelActivity
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: before
+          description: the next_before of the previous page
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: failed_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: person
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: one page of exchanges
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelActivity"
+
   /w/{workspace}/git_model/connections:
     get:
       tags:
@@ -43550,6 +43631,140 @@ components:
         - path
         - outcome
 
+    GitModelItemHistory:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        in_fork:
+          type: boolean
+        divider_at:
+          type: string
+          format: date-time
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              key:
+                type: string
+              sha:
+                type: string
+              kind:
+                type: string
+                enum: [merge, commit, version]
+              subject:
+                type: string
+              message:
+                type: string
+              author_name:
+                type: string
+              author_email:
+                type: string
+              windmill_user:
+                type: string
+              person_name:
+                type: string
+              approved_by:
+                type: array
+                items:
+                  type: string
+              pr_number:
+                type: integer
+              committed_at:
+                type: string
+                format: date-time
+              change:
+                type: string
+              version:
+                type: string
+              deploy_state:
+                type: string
+              review_title:
+                type: string
+              commits:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    sha:
+                      type: string
+                    author_name:
+                      type: string
+                    author_email:
+                      type: string
+                    subject:
+                      type: string
+                    committed_at:
+                      type: string
+                      format: date-time
+                  required: [sha, author_name, subject, committed_at]
+              hidden_items:
+                type: integer
+              git_state:
+                type: string
+                enum: [none, pending, failed]
+            required: [key, sha, kind, subject, message, author_name, approved_by, committed_at, change, commits, hidden_items]
+        next_before:
+          type: string
+      required: [enabled, in_fork, rows]
+
+    GitModelActivity:
+      type: object
+      properties:
+        live:
+          type: string
+        has_more:
+          type: boolean
+        next_before:
+          type: string
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              key:
+                type: string
+              at:
+                type: string
+                format: date-time
+              kind:
+                type: string
+              ok:
+                type: boolean
+              error:
+                type: string
+              actor_email:
+                type: string
+              actor_name:
+                type: string
+              fork:
+                type: string
+              items:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind:
+                      type: string
+                    path:
+                      type: string
+                    name:
+                      type: string
+                  required: [kind, path]
+              sha:
+                type: string
+              pr_number:
+                type: integer
+              branch:
+                type: string
+              job_id:
+                type: string
+              detail:
+                type: string
+            required: [key, at, kind, ok, items]
+      required: [live, has_more, events]
+
     GitModelPush:
       type: object
       description: One deploy in a Git model fork, and the commit it is on the fork's branch.
@@ -43774,6 +43989,9 @@ components:
           description: what live does with each item the review changed
           items:
             $ref: "#/components/schemas/GitModelDeployItem"
+        hidden_items:
+          type: integer
+          description: items of the review the caller cannot see, left out of merge_items
         deploy:
           $ref: "#/components/schemas/GitModelDeploy"
         can_decide:
@@ -43785,7 +44003,7 @@ components:
           type: string
           format: date-time
           nullable: true
-      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, can_merge, merge_blocked_reason, merge_items, can_decide]
+      required: [id, live_workspace_id, fork_workspace_id, title, body, number, url, state, head_sha, branch, base_branch, repository, requested_by, requested_by_email, requested_by_name, requested_at, reviewers, commits, checks, approvals, comments, verdict, can_merge, merge_blocked_reason, merge_items, hidden_items, can_decide]
 
     GitModelDeployItem:
       type: object
@@ -43814,9 +44032,10 @@ components:
       properties:
         state:
           type: string
-          enum: [merged, deploying, deployed, failed, reverted]
+          enum: [merging, merged, deploying, deployed, failed, reverting, revert_failed, reverted]
         merge_sha:
           type: string
+          nullable: true
         previous_live_sha:
           type: string
           nullable: true
@@ -43848,8 +44067,14 @@ components:
           nullable: true
         can_act:
           type: boolean
-          description: whether the caller may retry or revert a failed deploy
-      required: [state, merge_sha, items, attempts, live_name, by_name, started_at, can_act]
+          description: whether the caller may revert a failed deploy, or finish a revert
+        can_retry:
+          type: boolean
+          description: whether the caller may retry it (failed, and no later merge deployed)
+        hidden_items:
+          type: integer
+          description: items of the deploy the caller cannot see, left out of items
+      required: [state, merge_sha, items, hidden_items, attempts, live_name, by_name, started_at, can_act, can_retry]
 
     GitModelReviewComment:
       type: object

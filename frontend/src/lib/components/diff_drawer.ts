@@ -6,7 +6,19 @@ import { orderedYamlStringify } from '$lib/utils/orderedYaml'
 
 export function prepareDiff(data: Value, isFlow = false) {
 	const metadata = cleanValueProperties(replaceFalseWithUndefined(data))
-	if (isFlow) delete metadata.version_id
+	// Locks are written at deploy and missing from drafts, and a step's `assets` are inferred
+	// whenever the step is opened: either would show as a change nobody made.
+	delete metadata.lock
+	if (isFlow) {
+		delete metadata.version_id
+		if (metadata.value) {
+			metadata.value = JSON.parse(
+				JSON.stringify(metadata.value, (k, v) =>
+					k === 'assets' || k === 'lock' || k === 'lock_error_logs' ? undefined : v
+				)
+			)
+		}
+	}
 	const content = metadata['content']
 	if (content !== undefined) metadata['content'] = 'check content diff'
 	return {

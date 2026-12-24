@@ -120,7 +120,16 @@
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
 	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
 	import ItemReviewComments from '$lib/components/gitModel/ItemReviewComments.svelte'
-	import { gitModelState, gitModelStateReady } from '$lib/components/gitModel/gitModel.svelte'
+	import { gitModelState, personNameIn } from '$lib/components/gitModel/gitModel.svelte'
+	import {
+		EDIT_IN_FORK_LABEL,
+		EDIT_IN_FORK_TOOLTIP,
+		editsInFork as editsInForkOf,
+		gitModelEditClick,
+		gitModelEditHref,
+		gitModelOn,
+		openForkDialogIfAsked
+	} from '$lib/components/gitModel/editClick'
 	import { isWorkflowAsCode } from '$lib/components/graph/wacToFlow'
 	import WacDiagram from '$lib/components/graph/WacDiagram.svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -380,6 +389,7 @@
 			carriedTag = undefined
 		}
 		loadTriggers(script.path)
+		openForkDialogIfAsked(workspace, searchParams, () => editInForkDialog?.open())
 
 		intervalId && clearInterval(intervalId)
 		deploymentInProgress = script.lock == undefined && script.lock_error_logs == undefined
@@ -552,23 +562,9 @@
 
 	let editInForkDialog: EditInForkDialog | undefined = $state()
 	// Under the Git model, live is changed only through a review: Edit starts a fork.
-	const editsInFork = $derived.by(() => {
-		const state = gitModelState(workspace)
-		return !!state?.enabled && !state.fork
-	})
-	const gitModelKnown = $derived(!workspace || gitModelState(workspace) !== undefined)
-
-	async function editOnceGitModelKnown(e: Event | undefined, url: string) {
-		e?.preventDefault()
-		if (!workspace) return
-		if (!(await gitModelStateReady(workspace))) {
-			sendUserToast('Could not reach the server: try Edit again', true)
-			return
-		}
-		await tick()
-		if (editsInFork) editInForkDialog?.open()
-		else await onNavigate(url)
-	}
+	const editsInFork = $derived(editsInForkOf(gitModelState(workspace)))
+	// Today's forks and the template copy would be a second way into a fork, without a branch.
+	const modelOn = $derived(gitModelOn(gitModelState(workspace)))
 
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
@@ -597,9 +593,10 @@
 
 		if (!topHash && script && caps.code && !script.codebase) {
 			buttons.push({
-				label: 'Fork',
+				label: modelOn ? 'Copy as a new script' : 'Fork',
 				description: `Start a new script from a copy of this one`,
-				placement: { dropdownOf: 'Edit' },
+				placement: modelOn ? 'menu' : { dropdownOf: 'Edit' },
+				alwaysPlaced: modelOn,
 				buttonProps: {
 					href: operatingHref(`/scripts/add?template=${script.path}`),
 					onClick: interceptNav(onNavigate, `/scripts/add?template=${script.path}`),
@@ -616,8 +613,7 @@
 			script &&
 			caps.code &&
 			!isCloudHosted() &&
-			gitModelKnown &&
-			!editsInFork &&
+			!modelOn &&
 			editInForkAllowed(workspace, $userWorkspaces)
 		) {
 			buttons.push({
@@ -712,13 +708,15 @@
 				}`
 				buttons.push({
 					label: 'Edit',
+					text: editsInFork ? EDIT_IN_FORK_LABEL : undefined,
+					tooltip: editsInFork ? EDIT_IN_FORK_TOOLTIP : undefined,
 					buttonProps: {
-						href: editsInFork || !gitModelKnown ? undefined : operatingHref(editUrl),
-						onClick: editsInFork
-							? () => editInForkDialog?.open()
-							: gitModelKnown
-								? interceptNav(onNavigate, editUrl)
-								: (e?: Event) => editOnceGitModelKnown(e, editUrl),
+						href: operatingHref(
+							topHash ? editUrl : gitModelEditHref(workspace, 'script', script.path, editUrl)
+						),
+						onClick: gitModelEditClick(workspace, editUrl, onNavigate, () =>
+							editInForkDialog?.open()
+						),
 						unifiedSize: 'md',
 						startIcon: Pen,
 						variant: 'accent',
@@ -1218,8 +1216,9 @@
 						<div class="pt-4 flex flex-row gap-1 w-full justify-end items-center">
 							{#if !isHubScript}
 								<span class="text-2xs text-secondary">
-									Edited <TimeAgo date={script.created_at || ''} /> by {script.created_by ||
-										'unknown'}
+									Edited <TimeAgo date={script.created_at || ''} /> by {script.created_by
+										? personNameIn(workspace, script.created_by)
+										: 'unknown'}
 								</span>
 							{/if}
 							<div class="flex flex-row gap-x-2 flex-wrap items-center">

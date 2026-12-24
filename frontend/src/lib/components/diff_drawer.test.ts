@@ -8,6 +8,16 @@ describe('flow diff line counts', () => {
 
 		expect(countDiffLines(before.metadata, after.metadata)).toEqual({ added: 1, removed: 1 })
 	})
+
+	it('ignores step locks, which only the deployed side carries', () => {
+		const step = (content: string, lock?: string) => ({
+			path: 'f/a',
+			value: { modules: [{ id: 'a', value: { type: 'rawscript', content, lock } }] }
+		})
+		const before = prepareDiff(step('return 1', 'pg@8\npg-pool@3\n'), true)
+		const after = prepareDiff(step('return 2'), true)
+		expect(countDiffLines(before.metadata, after.metadata)).toEqual({ added: 1, removed: 1 })
+	})
 })
 
 describe('script diff line counts', () => {

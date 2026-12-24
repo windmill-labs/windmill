@@ -67,6 +67,13 @@
 	} from '$lib/utils/editInFork'
 	import EditInForkButton from './EditInForkButton.svelte'
 	import { isCloudHosted } from '$lib/cloud'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import {
+		EDIT_IN_FORK_LABEL,
+		editsInFork,
+		gitModelEditHref,
+		gitModelOn
+	} from '$lib/components/gitModel/editClick'
 
 	interface Props {
 		script: Script & {
@@ -153,6 +160,16 @@
 	const dlt: 'delete' = 'delete'
 	let versionsDrawerOpen: boolean = $state(false)
 	let wacExportDrawer: WacExportDrawer | undefined = $state(undefined)
+	// Under the Git model, Edit starts a fork through the item's page; today's forks have no branch.
+	const modelOn = $derived(gitModelOn(gitModelState($workspaceStore ?? undefined)))
+	const editHref = $derived(
+		gitModelEditHref(
+			$workspaceStore ?? undefined,
+			'script',
+			script.path,
+			`/scripts/edit/${script.path}`
+		)
+	)
 </script>
 
 {#if menuOpen}
@@ -243,18 +260,15 @@
 						>
 					{:else if script.canWrite && !script.archived}
 						<div>
-							<Button
-								variant="subtle"
-								unifiedSize="sm"
-								startIcon={{ icon: Pen }}
-								href="/scripts/edit/{script.path}"
-							>
-								Edit
+							<Button variant="subtle" unifiedSize="sm" startIcon={{ icon: Pen }} href={editHref}>
+								{editsInFork(gitModelState($workspaceStore ?? undefined))
+									? EDIT_IN_FORK_LABEL
+									: 'Edit'}
 							</Button>
 						</div>
 					{/if}
 				{/if}
-				{#if !isCloudHosted() && editInForkAllowed($workspaceStore, $userWorkspaces) && (!showEditButton || !script.canWrite)}
+				{#if !isCloudHosted() && !modelOn && editInForkAllowed($workspaceStore, $userWorkspaces) && (!showEditButton || !script.canWrite)}
 					<EditInForkButton itemType="script" path={script.path} />
 				{/if}
 			{/if}
@@ -378,6 +392,7 @@
 							hide:
 								!$roleCapabilities.code ||
 								isCloudHosted() ||
+								modelOn ||
 								!editInForkAllowed($workspaceStore, $userWorkspaces)
 						},
 						{

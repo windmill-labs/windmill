@@ -8409,6 +8409,40 @@ async fn clone_workspace_data(
 
     // Clone workspace dependencies
     clone_workspace_dependencies(tx, source_workspace_id, target_workspace_id).await?;
+    if is_git_model_live(tx, source_workspace_id).await? {
+        drop_archived_items(tx, target_workspace_id).await?;
+    }
+    Ok(())
+}
+
+/// A model fork starts from the repository's default branch, which holds no archived item. Kept,
+/// they would also stop a non-admin from creating again a folder they are the only items of.
+async fn drop_archived_items(tx: &mut Transaction<'_, Postgres>, fork: &str) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM script WHERE workspace_id = $1 AND path IN (
+             SELECT path FROM script WHERE workspace_id = $1
+             GROUP BY path HAVING bool_and(archived OR deleted))",
+    )
+    .bind(fork)
+    .execute(&mut **tx)
+    .await?;
+    let flows: Vec<String> =
+        sqlx::query_scalar("DELETE FROM flow WHERE workspace_id = $1 AND archived RETURNING path")
+            .bind(fork)
+            .fetch_all(&mut **tx)
+            .await?;
+    if !flows.is_empty() {
+        sqlx::query("DELETE FROM flow_version WHERE workspace_id = $1 AND path = ANY($2)")
+            .bind(fork)
+            .bind(&flows)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM flow_node WHERE workspace_id = $1 AND path = ANY($2)")
+            .bind(fork)
+            .bind(&flows)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(())
 }
 
@@ -9110,8 +9144,8 @@ async fn clone_variables(
     source_workspace_id: &str,
     target_workspace_id: &str,
 ) -> Result<()> {
-    // A model fork gets live's secret variables without their values (decision 17: secrets are
-    // never in Git): a fork job reads them through live's "In forks" rule, and any read that
+    // A model fork gets live's secret variables without their values, since secrets are
+    // never in Git: a fork job reads them through live's "In forks" rule, and any read that
     // misses the rule finds no value. No OAuth account either, whose refresh would write one.
     // The repository resource's own `$var:` references are the exception: the fork copies that
     // resource whole for its push job, which resolves them server-side, and the rule refuses

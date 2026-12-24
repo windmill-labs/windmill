@@ -55,6 +55,21 @@ pub(crate) async fn change_workspace_id(
         require_admin(authed.is_admin, &authed.username)?;
     }
 
+    // A branch, its pull request and live's history are keyed by these ids.
+    let in_git_model: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM git_model WHERE workspace_id = $1)
+             OR EXISTS (SELECT 1 FROM git_fork
+                        WHERE fork_workspace_id = $1 OR parent_workspace_id = $1)",
+    )
+    .bind(&old_id)
+    .fetch_one(&db)
+    .await?;
+    if in_git_model {
+        return Err(Error::BadRequest(
+            "This workspace is connected to Git with forks: its id cannot change.".to_string(),
+        ));
+    }
+
     // An isolating fork's objects live under a prefix derived from its id: under a new id it
     // would see none of them, and descendants would lose them from their read-through.
     let isolates_storage = sqlx::query_scalar!(
@@ -1234,6 +1249,7 @@ pub(crate) async fn delete_workspace(
     // The fork's `git_fork` row and review cascade with it: what to close on the host is read now.
     let git_model_teardown =
         windmill_common::git_host_oss::git_model_fork_teardown(&db, &w_id).await;
+    windmill_common::git_commit_index::copy_fork_activity(&mut *tx, &w_id).await?;
 
     delete_workspace_rows(&mut tx, &w_id).await?;
 
@@ -2605,6 +2621,11 @@ pub(crate) const KEPT_ON_DELETE: &[(&str, &str, &str)] = &[
         "git_deploy",
         "fork_workspace_id",
         "a merge stays in live's history after its fork is gone",
+    ),
+    (
+        "git_event",
+        "fork_workspace_id",
+        "live's Git activity keeps a fork's exchanges after the fork is gone",
     ),
 ];
 

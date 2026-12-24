@@ -11,6 +11,10 @@
 	import { getContext } from 'svelte'
 	import type { FlowEditorContext } from './types'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import GitItemHistory from '$lib/components/gitModel/GitItemHistory.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { editsInFork, gitModelOn } from '$lib/components/gitModel/editClick'
+	import { userStore } from '$lib/stores'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -24,6 +28,8 @@
 
 	const flowEditorContext = getContext<FlowEditorContext>('FlowEditorContext')
 	let opWs = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
+	// Live under the Git model changes through a review; a direct redeploy is an admin's bypass.
+	const liveUnderModel = $derived(editsInFork(gitModelState(opWs)))
 
 	let loading: boolean = $state(false)
 
@@ -96,6 +102,24 @@
 		selectedVersionIndex !== undefined ? versions.slice(selectedVersionIndex + 1) : []
 	)
 
+	function selectVersion(id: number) {
+		const versionIndex = versions.findIndex((v) => v.id === id)
+		if (versionIndex === -1) {
+			sendUserToast('This version is no longer kept', true)
+			return
+		}
+		selectedVersion = versions[versionIndex]
+		selectedVersionIndex = versionIndex
+		deploymentMsgUpdate = undefined
+		deploymentMsgUpdateMode = false
+	}
+
+	function versionsBefore(before: string | undefined): FlowVersion[] {
+		if (!before) return versions
+		const cutoff = new Date(before).getTime()
+		return versions.filter((v) => new Date(v.created_at).getTime() < cutoff)
+	}
+
 	function versionMeta(version: FlowVersion): string {
 		return [version.created_by, displayDate(version.created_at)].filter(Boolean).join(' · ')
 	}
@@ -105,39 +129,44 @@
 	<Pane size={20}>
 		<div class="flex flex-col gap-2 w-full px-2 py-2">
 			{#if !loading}
-				{#if versions.length > 0}
-					<div class="flex gap-2 flex-col">
-						{#each versions ?? [] as version (version.id)}
-							<!-- svelte-ignore a11y_click_events_have_key_events -->
-							<div
-								class={classNames(
-									'border flex gap-1 truncate justify-between flex-row w-full items-center p-2 rounded-md cursor-pointer hover:bg-surface-hover hover:text-primary',
-									selectedVersion?.id == version.id ? 'bg-surface-selected text-primary' : ''
-								)}
-								role="button"
-								tabindex="0"
-								onclick={() => {
-									const versionIndex = versions.findIndex((v) => v.id === version.id)
-									selectedVersion = version
-									selectedVersionIndex = versionIndex
-									deploymentMsgUpdate = undefined
-									deploymentMsgUpdateMode = false
-								}}
-							>
-								<div class="flex flex-col gap-0.5 truncate">
-									<span class="text-xs truncate">
-										{#if emptyString(version.deployment_msg)}Version {version.id}{:else}{version.deployment_msg}{/if}
-									</span>
-									<span class="text-2xs text-tertiary truncate" title={versionMeta(version)}>
-										{versionMeta(version)}
-									</span>
-								</div>
+				<GitItemHistory
+					workspace={opWs}
+					kind="flow"
+					{path}
+					selected={selectedVersion ? String(selectedVersion.id) : undefined}
+					onselect={(v) => selectVersion(Number(v))}
+				>
+					{#snippet older(before)}
+						{@const listed = versionsBefore(before)}
+						{#if listed.length > 0}
+							<div class="flex gap-2 flex-col">
+								{#each listed as version (version.id)}
+									<!-- svelte-ignore a11y_click_events_have_key_events -->
+									<div
+										class={classNames(
+											'border flex gap-1 truncate justify-between flex-row w-full items-center p-2 rounded-md cursor-pointer hover:bg-surface-hover hover:text-primary',
+											selectedVersion?.id == version.id ? 'bg-surface-selected text-primary' : ''
+										)}
+										role="button"
+										tabindex="0"
+										onclick={() => selectVersion(version.id)}
+									>
+										<div class="flex flex-col gap-0.5 truncate">
+											<span class="text-xs truncate">
+												{#if emptyString(version.deployment_msg)}Version {version.id}{:else}{version.deployment_msg}{/if}
+											</span>
+											<span class="text-2xs text-tertiary truncate" title={versionMeta(version)}>
+												{versionMeta(version)}
+											</span>
+										</div>
+									</div>
+								{/each}
 							</div>
-						{/each}
-					</div>
-				{:else}
-					<div class="text-sm text-primary">No items</div>
-				{/if}
+						{:else if !before}
+							<div class="text-sm text-primary">No items</div>
+						{/if}
+					{/snippet}
+				</GitItemHistory>
 			{:else}
 				<Skeleton layout={[[40], [40], [40], [40], [40]]} />
 			{/if}
@@ -209,7 +238,7 @@
 								{/if}
 							</span>
 							<div class="flex p-1 gap-2">
-								{#if allowFork}
+								{#if allowFork && !gitModelOn(gitModelState(opWs))}
 									<div class="flex">
 										<Button
 											size="sm"
@@ -222,11 +251,23 @@
 									</div>
 								{/if}
 
-								<div class="flex">
-									<Button size="sm" variant="accent" on:click={() => restoreVersion(selected)}
-										>Redeploy with that version
-									</Button>
-								</div>
+								{#if !liveUnderModel}
+									<div class="flex">
+										<Button size="sm" variant="accent" on:click={() => restoreVersion(selected)}
+											>Redeploy with that version
+										</Button>
+									</div>
+								{:else if $userStore?.is_admin}
+									<div class="flex">
+										<Button
+											unifiedSize="sm"
+											variant="default"
+											on:click={() => restoreVersion(selected)}
+											title="Deploys this version to live directly, as an admin, without a review"
+											>Deploy to live without review
+										</Button>
+									</div>
+								{/if}
 							</div>
 						</div>
 						{#await import('$lib/components/FlowViewer.svelte')}

@@ -1,5 +1,5 @@
 import { createSubscriber } from 'svelte/reactivity'
-import { GitModelService, type GetGitModelResponse, type GitModelPush } from '$lib/gen'
+import { GitModelService, UserService, type GetGitModelResponse, type GitModelPush } from '$lib/gen'
 
 export type GitModelState = GetGitModelResponse
 
@@ -47,6 +47,35 @@ export async function gitModelStateReady(workspace: string): Promise<GitModelSta
 	} catch {
 		return undefined
 	}
+}
+
+const names: Record<string, string> = $state({})
+const namesAsked = new Set<string>()
+
+/**
+ * The name of `username` where the Git model's screens show a person: in a workspace with the
+ * model on, or in one of its forks. Elsewhere, and until the name is read, the username.
+ */
+export function personNameIn(workspace: string | undefined, username: string): string {
+	const state = gitModelState(workspace)
+	if (!workspace || !username || !(state?.enabled || state?.fork)) return username
+	const key = `${workspace}/${username}`
+	if (!namesAsked.has(key)) {
+		namesAsked.add(key)
+		UserService.whois({ workspace, username }).then(
+			(u) => {
+				if (u.name?.trim()) names[key] = u.name.trim()
+			},
+			() => {}
+		)
+	}
+	return names[key] ?? username
+}
+
+/** A page of the GitHub repository behind `state`: `pull/12`, `commit/<sha>`, `tree/<branch>`. */
+export function repositoryUrl(state: GitModelState | undefined, page: string): string | undefined {
+	const repo = state?.repository
+	return repo ? `https://github.com/${repo.owner}/${repo.repo}/${page}` : undefined
 }
 
 /** Reads `workspace` again, after the model was turned on or off there. */
@@ -116,6 +145,23 @@ export function unsavedPushOf(
 	if (!path) return undefined
 	const last = list?.find((p) => p.items.some((i) => i.path === path))
 	return last?.state === 'failed' ? last : undefined
+}
+
+const DEPLOY_PUSH_WAIT_MS = 30000
+const deploysAwaitingPush: Record<string, { at: number; lastPushId: string | undefined }> = $state(
+	{}
+)
+
+/** Call when a deploy in the fork `workspace` succeeded: its push is written a few seconds later. */
+export function noteGitModelDeploy(workspace: string): void {
+	deploysAwaitingPush[workspace] = { at: Date.now(), lastPushId: pushes[workspace]?.[0]?.id }
+	setTimeout(() => loadPushes(workspace), 1500)
+}
+
+/** Whether a deploy noted by `noteGitModelDeploy` has no push in the list yet. */
+export function deployAwaitingPush(workspace: string, list: GitModelPush[] | undefined): boolean {
+	const d = deploysAwaitingPush[workspace]
+	return !!d && list?.[0]?.id === d.lastPushId && Date.now() - d.at < DEPLOY_PUSH_WAIT_MS
 }
 
 /** Pushes again the failed deploys `failed` (one request per push job they share). */

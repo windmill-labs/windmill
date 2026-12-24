@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { ExternalLink, Plus, Settings, GitBranch, Trash } from 'lucide-svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
@@ -347,6 +348,11 @@
 							Edit on a live item starts a fork with its own branch in this repository. Live changes
 							only when a review is merged, and no longer pulls new commits by itself.
 						</p>
+						{#if gitModelOn}
+							<a href="{base}/git_activity" class="text-2xs w-fit" data-testid="git-activity-link"
+								>See what was exchanged with Git</a
+							>
+						{/if}
 					</div>
 				{/if}
 

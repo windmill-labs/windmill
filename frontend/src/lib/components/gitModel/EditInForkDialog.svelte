@@ -40,9 +40,9 @@
 
 	const SHOWN_CONNECTIONS = 5
 	const forksGet: Record<GitModelConnection['mode'], string> = {
-		none: 'not available',
-		test: 'test value',
-		live: 'live value'
+		none: 'not available here, so steps that use it stop without sending',
+		test: 'test value: uses a test copy',
+		live: 'live value: uses the real one'
 	}
 
 	const repository = $derived(gitModelState(workspace)?.repository ?? undefined)

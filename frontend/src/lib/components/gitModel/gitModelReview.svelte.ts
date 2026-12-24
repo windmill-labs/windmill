@@ -76,6 +76,12 @@ export type ReviewStage = {
 /** Where a review stands, from asked to deployed in live, as one short label. */
 export function reviewStage(review: GitModelReview): ReviewStage {
 	switch (review.deploy?.state) {
+		case 'merging':
+			return { text: 'Merging', color: 'violet' }
+		case 'reverting':
+			return { text: 'Reverting', color: 'gray' }
+		case 'revert_failed':
+			return { text: 'Revert not recorded', color: 'red' }
 		case 'merged':
 		case 'deploying':
 			return { text: 'Merged, deploying', color: 'violet' }

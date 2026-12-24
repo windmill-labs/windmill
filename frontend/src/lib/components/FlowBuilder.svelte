@@ -131,6 +131,8 @@
 	import { ModulesTestStates } from './modulesTest.svelte'
 	import FlowAssetsHandler, { initFlowGraphAssetsCtx } from './flows/FlowAssetsHandler.svelte'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import { gitModelOn } from '$lib/components/gitModel/editClick'
 	import { isCloudHosted } from '$lib/cloud'
 	import { UserDraft } from '$lib/userDraft.svelte'
 	import { assertDraftSaved } from './sessions/pageDrawerSession'
@@ -1295,6 +1297,9 @@
 					: { label: 'Exit & see details', onClick: () => onDetails?.({ path: initialPath }) }
 			)
 		}
+
+		// Under the Git model these would be a second way into a fork, without a branch.
+		if (gitModelOn(gitModelState(opWorkspace))) return items
 
 		if (showForkItems) {
 			items.push({
