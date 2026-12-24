@@ -256,7 +256,9 @@ async fn test_agent_worker_token_and_ping(db: Pool<Postgres>) -> anyhow::Result<
 /// A `WORKER_SUFFIX` label is joined to the suffix with `_`, which base64url JWTs also
 /// contain: the server must not split the bearer at the first `_`.
 #[sqlx::test(fixtures("base"))]
-async fn test_agent_worker_labelled_suffix_authenticates(db: Pool<Postgres>) -> anyhow::Result<()> {
+async fn test_agent_worker_labelled_suffix_authenticates(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
     let (client, port, _server) = init_client_agent_mode(db.clone()).await;
     let token = create_agent_token(&client, "lbl-grp").await?;
     let base_url = format!("http://localhost:{port}");
@@ -375,11 +377,12 @@ async fn test_agent_worker_pre_normalization_name_is_adopted(
         "the legacy row is renamed and the ping lands on it"
     );
 
-    let worker =
-        sqlx::query_scalar::<_, Option<String>>("SELECT worker FROM v2_job_queue WHERE id = $1")
-            .bind(job_id)
-            .fetch_one(&db)
-            .await?;
+    let worker = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT worker FROM v2_job_queue WHERE id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&db)
+    .await?;
     assert_eq!(worker.as_deref(), Some(normalized));
 
     let resp = http_client
@@ -461,10 +464,7 @@ async fn test_agent_worker_pre_normalization_name_of_other_group_is_not_adopted(
 
     // The group-`x` miss above must not stop group `x-y`'s own agent from adopting its row.
     assert!(ping(&x_y).await?.status().is_success());
-    assert_eq!(
-        rows().await?,
-        vec![("ag-x-y-abc".to_string(), "x-y".to_string())]
-    );
+    assert_eq!(rows().await?, vec![("ag-x-y-abc".to_string(), "x-y".to_string())]);
     assert_eq!(job_worker().await?.as_deref(), Some("ag-x-y-abc"));
     let resp = ping_job(&x_y).await?;
     assert!(resp.status().is_success(), "{}", resp.status());
@@ -508,16 +508,14 @@ async fn test_agent_worker_pre_normalization_name_after_reregistration(
     .await?;
     assert_eq!(
         rows,
-        vec![(
-            "ag-rereg-grp-1EnsKC".to_string(),
-            "new-instance".to_string()
-        )]
+        vec![("ag-rereg-grp-1EnsKC".to_string(), "new-instance".to_string())]
     );
-    let worker =
-        sqlx::query_scalar::<_, Option<String>>("SELECT worker FROM v2_job_queue WHERE id = $1")
-            .bind(job_id)
-            .fetch_one(&db)
-            .await?;
+    let worker = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT worker FROM v2_job_queue WHERE id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&db)
+    .await?;
     assert_eq!(worker.as_deref(), Some("ag-rereg-grp-1EnsKC"));
 
     Ok(())
@@ -573,11 +571,12 @@ async fn test_agent_worker_old_agent_gets_decodable_trigger_kind(
         let pulled: serde_json::Value = resp.json().await?;
         assert_eq!(pulled["job"]["id"], json!(job_id), "{version}");
         assert_eq!(pulled["job"]["trigger_kind"], expected, "{version}");
-        let stored =
-            sqlx::query_scalar::<_, String>("SELECT trigger_kind::text FROM v2_job WHERE id = $1")
-                .bind(job_id)
-                .fetch_one(&db)
-                .await?;
+        let stored = sqlx::query_scalar::<_, String>(
+            "SELECT trigger_kind::text FROM v2_job WHERE id = $1",
+        )
+        .bind(job_id)
+        .fetch_one(&db)
+        .await?;
         assert_eq!(stored, "job", "the job row keeps its kind");
     }
     Ok(())
