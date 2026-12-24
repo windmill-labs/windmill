@@ -308,6 +308,10 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     {
         return ScopeAction::Read;
     }
+    // Reads a public page's title; a POST only to keep the page's URL out of request logs.
+    if method.eq_ignore_ascii_case("POST") && suffix == "link_preview" {
+        return ScopeAction::Read;
+    }
 
     match method.to_uppercase().as_str() {
         "GET" | "HEAD" | "OPTIONS" => ScopeAction::Read,
@@ -1511,6 +1515,9 @@ mod tests {
         assert!(check_read_only_for_route("/api/w/x/scripts/list", "GET").is_ok());
         assert!(check_read_only_for_route("/api/w/x/scripts/get/foo", "HEAD").is_ok());
         assert!(check_read_only_for_route("/api/w/x/anything", "OPTIONS").is_ok());
+
+        // A POST that only reads.
+        assert!(check_read_only_for_route("/api/w/x/link_preview", "POST").is_ok());
 
         // Mutating methods are rejected.
         assert!(check_read_only_for_route("/api/w/x/scripts/create", "POST").is_err());

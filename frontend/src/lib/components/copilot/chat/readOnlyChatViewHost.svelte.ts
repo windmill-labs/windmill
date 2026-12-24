@@ -72,6 +72,7 @@ export function readOnlyChatViewHost(options: {
 
 		isSessionChat: true,
 		untrustedTranscript: true,
+		showsLinkCards: false,
 		supportsModelSettings: false,
 		supportsMessageEditing: false,
 		supportsMessageAttachments: false,
