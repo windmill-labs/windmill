@@ -340,7 +340,14 @@ async fn list_search_resources(
     authed: ApiAuthed,
     Path(w_id): Path<String>,
     Extension(user_db): Extension<UserDB>,
+    Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<SearchResource>> {
+    // Values are searched in bulk here, where the "In forks" rule cannot be applied per item.
+    if authed.job_id.is_some() && git_fork_access::is_model_fork(&db, &w_id).await? {
+        return Err(Error::PermissionDenied(
+            "Searching resource values is not available to jobs in forks".to_string(),
+        ));
+    }
     let mut tx = user_db.begin(&authed).await?;
     let n = 1000;
 
@@ -670,7 +677,12 @@ async fn get_resource(
     if resource_o.is_none() {
         explain_resource_perm_error(&path, &w_id, &db, &authed).await?;
     }
-    let resource = not_found_if_none(resource_o, "Resource", path)?;
+    let mut resource = not_found_if_none(resource_o, "Resource", path)?;
+    match fork_override_for(&db, &w_id, ForkItemKind::Resource, path, Some(&authed)).await? {
+        Override::NotAFork => (),
+        Override::Refused(m) => return Err(Error::PermissionDenied(m)),
+        Override::Value(v) | Override::Live(v) => resource.value = Some(v),
+    }
     let overlay = maybe_overlay_draft(
         &db,
         &w_id,
@@ -716,6 +728,12 @@ async fn get_resource_value(
 ) -> JsonResult<Option<serde_json::Value>> {
     let path = path.to_path();
     check_scopes(&authed, || format!("resources:read:{}", path))?;
+
+    match fork_override_for(&db, &w_id, ForkItemKind::Resource, path, Some(&authed)).await? {
+        Override::NotAFork => (),
+        Override::Refused(m) => return Err(Error::PermissionDenied(m)),
+        Override::Value(v) | Override::Live(v) => return Ok(Json(Some(v))),
+    }
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -897,6 +915,35 @@ async fn interpolate_resource_value<'a>(
     budget: InterpolationBudget,
 ) -> Result<Option<serde_json::Value>> {
     refuse_custom_instance_db(path)?;
+    match fork_override_for(
+        db_with_opt_authed.db(),
+        workspace,
+        ForkItemKind::Resource,
+        path,
+        db_with_opt_authed.authed(),
+    )
+    .await?
+    {
+        Override::NotAFork => (),
+        Override::Refused(m) => return Err(Error::PermissionDenied(m)),
+        Override::Live(v) => return Ok(Some(v)),
+        Override::Value(v) => {
+            let used_job_context = std::sync::atomic::AtomicBool::new(false);
+            return transform_json_value_tracked(
+                db_with_opt_authed,
+                workspace,
+                v,
+                &job_id,
+                token_for_context,
+                0,
+                &used_job_context,
+                Some(path),
+                &budget,
+            )
+            .await
+            .map(Some);
+        }
+    }
     // A cached value may hold secrets resolved before the caller's role lost `code`.
     let allow_cache = allow_cache && !budget.refuses_secrets();
     // Scope the cache to the caller's full authorization identity (not just email): the
@@ -963,6 +1010,23 @@ async fn interpolate_resource_value<'a>(
 
 use windmill_common::workspaces::InterpolationBudget;
 pub use windmill_common::workspaces::MAX_RESOURCE_INTERPOLATION_DEPTH;
+
+use windmill_common::git_fork_access_oss::{self as git_fork_access, ForkItemKind, Override};
+
+/// The "In forks" rule of a Git model fork for a read by `authed`. Only a job's token is subject
+/// to it: a person browsing the fork reads the fork's own item.
+pub async fn fork_override_for(
+    db: &DB,
+    w_id: &str,
+    kind: ForkItemKind,
+    path: &str,
+    authed: Option<&ApiAuthed>,
+) -> Result<Override> {
+    let job = authed
+        .and_then(|a| a.job_id)
+        .map(|job_id| git_fork_access::JobContext { job_id });
+    git_fork_access::fork_override(db, w_id, kind, path, job).await
+}
 
 pub async fn transform_json_value(
     db_with_opt_authed: &DbWithOptAuthed<'_, ApiAuthed>,
@@ -1117,16 +1181,38 @@ pub async fn transform_json_value_tracked(
                 return Ok(v);
             }
             budget.enter(path)?;
-            let mut tx: Transaction<'_, Postgres> = db_with_opt_authed.begin().await?;
-            let v = sqlx::query_scalar!(
-                "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
+            let v = match fork_override_for(
+                db_with_opt_authed.db(),
+                workspace,
+                ForkItemKind::Resource,
                 path,
-                &workspace
+                db_with_opt_authed.authed(),
             )
-            .fetch_optional(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            let v = not_found_if_none(v, "Resource", path)?;
+            .await?
+            {
+                Override::NotAFork => None,
+                Override::Refused(m) => return Err(Error::PermissionDenied(m)),
+                Override::Live(v) => {
+                    budget.remember(path, &v);
+                    return Ok(v);
+                }
+                Override::Value(v) => Some(Some(v)),
+            };
+            let v = match v {
+                Some(v) => v,
+                None => {
+                    let mut tx: Transaction<'_, Postgres> = db_with_opt_authed.begin().await?;
+                    let v = sqlx::query_scalar!(
+                        "SELECT value from resource WHERE path = $1 AND workspace_id = $2",
+                        path,
+                        &workspace
+                    )
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    not_found_if_none(v, "Resource", path)?
+                }
+            };
             if let Some(v) = v {
                 let resolved = transform_json_value_tracked(
                     db_with_opt_authed,
