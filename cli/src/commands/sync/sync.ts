@@ -2133,6 +2133,35 @@ type WsSpecificFlag = {
 
 type Change = Added | Deleted | Edit | WsSpecificFlag;
 
+// The file extensions sync compares; a file with any other one is invisible
+// to it on both sides.
+const TRACKED_EXTENSIONS = [
+  "json",
+  "yaml",
+  "go",
+  "sh",
+  "ts",
+  "py",
+  "sql",
+  "gql",
+  "ps1",
+  "php",
+  "js",
+  "lock",
+  "rs",
+  "cs",
+  "yml",
+  "nu",
+  "java",
+  "rb",
+  "r",
+  // for related places search: ADD_NEW_LANG
+];
+
+function isTrackedExtension(p: string): boolean {
+  return TRACKED_EXTENSIONS.includes(p.split(".").pop() ?? "");
+}
+
 export async function elementsToMap(
   els: DynFSElement,
   ignore: (path: string, isDirectory: boolean) => boolean,
@@ -2188,30 +2217,7 @@ export async function elementsToMap(
       if (json && path.endsWith(".yaml")) continue;
       if (!json && path.endsWith(".json")) continue;
 
-      if (
-        ![
-          "json",
-          "yaml",
-          "go",
-          "sh",
-          "ts",
-          "py",
-          "sql",
-          "gql",
-          "ps1",
-          "php",
-          "js",
-          "lock",
-          "rs",
-          "cs",
-          "yml",
-          "nu",
-          "java",
-          "rb",
-          "r",
-          // for related places search: ADD_NEW_LANG
-        ].includes(path.split(".").pop() ?? "")
-      ) {
+      if (!isTrackedExtension(path)) {
         continue;
       }
     }
@@ -5039,9 +5045,14 @@ export async function checkoutInlineNames(
     flow?.value?.preprocessor_module,
   );
   // A reference that leaves the flow folder would render the remote step
-  // onto another item's path; such a step keeps its summary-derived name.
+  // onto another item's path, and one sync does not compare would hide an
+  // edit on either side: such a step keeps its summary-derived name.
   for (const [id, ref] of Object.entries(mapping)) {
-    if (path.isAbsolute(ref) || ref.split(/[\\/]/).includes("..")) {
+    if (
+      path.isAbsolute(ref) ||
+      ref.split(/[\\/]/).includes("..") ||
+      !isTrackedExtension(ref)
+    ) {
       delete mapping[id];
     }
   }
