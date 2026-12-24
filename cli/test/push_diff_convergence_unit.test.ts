@@ -153,7 +153,7 @@ test("push into a fork: a schedule the parent also has compares without `enabled
 
 const SUMMARY = "process one mail end-to-end (spam check, classify)";
 
-function remoteFlow(content: string) {
+function remoteFlow(content: string, language = "python3") {
   const zip = new JSZip();
   zip.file(
     "f/mail/flow_v2.flow.json",
@@ -169,7 +169,7 @@ function remoteFlow(content: string) {
               type: "rawscript",
               content,
               input_transforms: {},
-              language: "python3",
+              language,
             },
           },
         ],
@@ -182,18 +182,25 @@ function remoteFlow(content: string) {
   return zip;
 }
 
-function localFlow(content: string) {
+function localFlow(
+  content: string,
+  file = "process_mail.inline_script.py",
+  language = "python3",
+) {
   return local({
-    "f/mail/flow_v2.flow/flow.yaml": `summary: Flow V2\ndescription: ''\nvalue:\n  modules:\n    - id: a\n      summary: ${SUMMARY}\n      value:\n        type: rawscript\n        content: '!inline process_mail.inline_script.py'\n        input_transforms: {}\n        language: python3\nschema:\n  type: object\n  properties: {}\n`,
-    "f/mail/flow_v2.flow/process_mail.inline_script.py": content,
+    "f/mail/flow_v2.flow/flow.yaml": `summary: Flow V2\ndescription: ''\nvalue:\n  modules:\n    - id: a\n      summary: ${SUMMARY}\n      value:\n        type: rawscript\n        content: '!inline ${file}'\n        input_transforms: {}\n        language: ${language}\nschema:\n  type: object\n  properties: {}\n`,
+    [`f/mail/flow_v2.flow/${file}`]: content,
   });
 }
 
 // The checkout's `!inline` references, as `push` reads them from its flow.yaml.
 const checkoutNames = async (flowDir: string) =>
   slashPath(flowDir) === "f/mail/flow_v2.flow"
-    ? { a: "process_mail.inline_script.py" }
-    : {};
+    ? {
+        names: { a: "process_mail.inline_script.py" },
+        languages: { a: "python3" },
+      }
+    : { names: {}, languages: {} };
 
 test("push: an inline script the checkout names differently from the step summary is not a rename", async () => {
   const skips = { includeSchedules: false };
@@ -237,6 +244,38 @@ test("push: an inline script the checkout names differently from the step summar
       skips,
     ),
   ).toEqual(["edited f/mail/flow_v2.flow/process_mail.inline_script.py"]);
+});
+
+test("only a checkout name of the shape sync writes, for an unchanged language, is kept", async () => {
+  const skips = { includeSchedules: false };
+  const content = "export function main() {}\n";
+  const rowsFor = (file: string, remoteLanguage: string) =>
+    diff(
+      localFlow(content, file, "bun"),
+      ZipFSElement(
+        remoteFlow(content, remoteLanguage),
+        true,
+        "bun",
+        {},
+        {},
+        false,
+        true,
+        async () => ({ names: { a: file }, languages: { a: "bun" } }),
+      ) as any,
+      skips,
+    );
+  const summaryName =
+    "deleted f/mail/flow_v2.flow/process_one_mail_end-to-end_(spam_check,_classify).inline_script";
+
+  // A name sync wrote for an earlier summary is kept.
+  expect(await rowsFor("old_summary.inline_script.ts", "bun")).toEqual([]);
+  // A hand-picked name is not: the differ might not compare it.
+  expect(await rowsFor("handler.ts", "bun")).toContain(`${summaryName}.ts`);
+  expect(await rowsFor("handler.mjs", "bun")).toContain(`${summaryName}.ts`);
+  // Nor is one whose step changed language.
+  expect(await rowsFor("old_summary.inline_script.ts", "python3")).toContain(
+    `${summaryName}.py`,
+  );
 });
 
 test("push: a checkout name that collides with another step's summary-derived name keeps two files", async () => {
@@ -292,12 +331,12 @@ test("push: checkout inline names stay inside the flow folder", async () => {
     flowYaml,
     `summary: x\nvalue:\n  modules:\n    - id: a\n      value:\n        type: rawscript\n        content: '!inline a.inline_script.py'\n        language: python3\n    - id: b\n      value:\n        type: rawscript\n        content: '!inline ../shared/b.py'\n        language: python3\n    - id: c\n      value:\n        type: rawscript\n        content: '!inline /tmp/c.py'\n        language: python3\n`,
   );
-  expect(await checkoutInlineNames(flowYaml)).toEqual({
+  expect((await checkoutInlineNames(flowYaml)).names).toEqual({
     a: "a.inline_script.py",
   });
   expect(
     await checkoutInlineNames(join(process.cwd(), "missing.yaml")),
-  ).toEqual({});
+  ).toEqual({ names: {}, languages: {} });
 });
 
 // A push never applies the workspace's display name and applies its color only
