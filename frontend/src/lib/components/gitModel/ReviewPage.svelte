@@ -159,7 +159,7 @@
 				<div class="rounded-md border divide-y" data-testid="open-reviews">
 					{#each openReviews.current as r (r.fork_workspace_id)}
 						<a
-							href="/review?workspace={encodeURIComponent(r.fork_workspace_id)}"
+							href="/review?fork={encodeURIComponent(r.fork_workspace_id)}"
 							class="flex items-center gap-2 px-3 py-2 text-xs hover:bg-surface-hover"
 						>
 							<span class="text-emphasis font-medium">{r.title}</span>

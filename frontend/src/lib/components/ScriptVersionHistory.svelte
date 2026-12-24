@@ -12,6 +12,8 @@
 	import VersionListItem from './VersionListItem.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { isNewTabClick } from '$lib/navigation'
+	import { sendUserToast } from '$lib/toast'
+	import GitItemHistory from '$lib/components/gitModel/GitItemHistory.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -59,6 +61,33 @@
 
 	loadVersions()
 
+	function selectVersion(hash: string) {
+		const versionIndex = versions?.findIndex((v) => v.script_hash === hash) ?? -1
+		if (!versions || versionIndex === -1) {
+			sendUserToast('This version is no longer kept', true)
+			return
+		}
+		selectedVersion = versions[versionIndex]
+		selectedVersionIndex = versionIndex
+		if (showDiff && versionIndex === versions.length - 1) {
+			showDiff = false
+		}
+		const availableVersions = versions.slice(versionIndex + 1)
+		if (previousHash && !availableVersions.find((v) => v.script_hash === previousHash)) {
+			previousHash = availableVersions[0]?.script_hash
+		}
+		deploymentMsgUpdate = undefined
+		deploymentMsgUpdateMode = false
+	}
+
+	function versionsBefore(before: string | undefined): ScriptHistory[] {
+		if (!before) return versions ?? []
+		const cutoff = new Date(before).getTime()
+		return (versions ?? []).filter(
+			(v) => !v.created_at || new Date(v.created_at).getTime() < cutoff
+		)
+	}
+
 	function versionMeta(version: ScriptHistory): string {
 		return [version.created_by, displayDate(version.created_at)].filter(Boolean).join(' · ')
 	}
@@ -71,64 +100,56 @@
 	<Pane size={20}>
 		<div class="flex flex-col gap-2 px-2 pt-2 w-full">
 			{#if !loading}
-				{#if versions && versions.length > 0}
-					<div class="flex gap-2 flex-col">
-						{#each versions ?? [] as version, versionIndex}
-							<VersionListItem
-								selected={selectedVersion?.script_hash == version.script_hash}
-								onclick={() => {
-									selectedVersion = version
-									selectedVersionIndex = versionIndex
-
-									if (showDiff && versions && selectedVersionIndex === versions.length - 1) {
-										showDiff = false
-									}
-
-									const availableVersions = versions?.slice(selectedVersionIndex + 1)
-
-									if (
-										previousHash &&
-										!availableVersions?.find((v) => v.script_hash === previousHash)
-									) {
-										previousHash = availableVersions?.[0]?.script_hash
-									}
-
-									deploymentMsgUpdate = undefined
-									deploymentMsgUpdateMode = false
-								}}
-							>
-								<div class="flex flex-col gap-0.5 truncate">
-									<span class="text-xs truncate">
-										{#if emptyString(version.deployment_msg)}Version {version.script_hash}{:else}{version.deployment_msg}{/if}
-									</span>
-									<span class="text-2xs text-tertiary truncate" title={versionMeta(version)}>
-										{versionMeta(version)}
-									</span>
-								</div>
-								{#snippet action()}
-									{#if openDetails}
-										<Button
-											href={`/scripts/get/${version.script_hash}?workspace=${$operatingWorkspace}`}
-											onClick={(e) => {
-												if (e instanceof MouseEvent && isNewTabClick(e)) return
-												e?.preventDefault()
-												dispatch('openDetails', { version: version.script_hash })
-											}}
-											class="mr-2 shrink-0 inline-flex gap-1 text-xs items-center"
-											size="xs"
-											color="light"
-											variant="border"
-										>
-											Run page<ExternalLink size={14} />
-										</Button>
-									{/if}
-								{/snippet}
-							</VersionListItem>
-						{/each}
-					</div>
-				{:else}
-					<div class="text-sm text-primary">No items</div>
-				{/if}
+				<GitItemHistory
+					workspace={$operatingWorkspace}
+					kind="script"
+					path={scriptPath}
+					selected={selectedVersion?.script_hash}
+					onselect={selectVersion}
+				>
+					{#snippet older(before)}
+						{@const listed = versionsBefore(before)}
+						{#if listed.length > 0}
+							<div class="flex gap-2 flex-col">
+								{#each listed as version (version.script_hash)}
+									<VersionListItem
+										selected={selectedVersion?.script_hash == version.script_hash}
+										onclick={() => selectVersion(version.script_hash)}
+									>
+										<div class="flex flex-col gap-0.5 truncate">
+											<span class="text-xs truncate">
+												{#if emptyString(version.deployment_msg)}Version {version.script_hash}{:else}{version.deployment_msg}{/if}
+											</span>
+											<span class="text-2xs text-tertiary truncate" title={versionMeta(version)}>
+												{versionMeta(version)}
+											</span>
+										</div>
+										{#snippet action()}
+											{#if openDetails}
+												<Button
+													href={`/scripts/get/${version.script_hash}?workspace=${$operatingWorkspace}`}
+													onClick={(e) => {
+														if (e instanceof MouseEvent && isNewTabClick(e)) return
+														e?.preventDefault()
+														dispatch('openDetails', { version: version.script_hash })
+													}}
+													class="mr-2 shrink-0 inline-flex gap-1 text-xs items-center"
+													size="xs"
+													color="light"
+													variant="border"
+												>
+													Run page<ExternalLink size={14} />
+												</Button>
+											{/if}
+										{/snippet}
+									</VersionListItem>
+								{/each}
+							</div>
+						{:else if !before}
+							<div class="text-sm text-primary">No items</div>
+						{/if}
+					{/snippet}
+				</GitItemHistory>
 			{:else}
 				<Skeleton layout={[[40], [40], [40], [40], [40]]} />
 			{/if}

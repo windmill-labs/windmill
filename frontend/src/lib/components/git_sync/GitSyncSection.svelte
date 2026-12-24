@@ -347,6 +347,11 @@
 							Edit on a live item starts a fork with its own branch in this repository. Live changes
 							only when a review is merged, and no longer pulls new commits by itself.
 						</p>
+						{#if gitModelOn}
+							<a href="/git_activity" class="text-2xs w-fit" data-testid="git-activity-link"
+								>See what was exchanged with Git</a
+							>
+						{/if}
 					</div>
 				{/if}
 

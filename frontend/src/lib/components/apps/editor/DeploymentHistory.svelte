@@ -21,6 +21,8 @@
 	import Select from '$lib/components/select/Select.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
+	import GitItemHistory from '$lib/components/gitModel/GitItemHistory.svelte'
+	import { sendUserToast } from '$lib/toast'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -107,6 +109,25 @@
 		loadVersions()
 	}
 
+	function selectVersion(version: number) {
+		const versionIndex = versions.findIndex((v) => v.version === version)
+		if (versionIndex === -1) {
+			sendUserToast('This version is no longer kept', true)
+			return
+		}
+		selectedVersion = versions[versionIndex]
+		selectedVersionIndex = versionIndex
+		previousVersionId = versions[versionIndex + 1]?.version
+		deploymentMsgUpdateMode = false
+		deploymentMsgUpdate = undefined
+	}
+
+	function versionsBefore(before: string | undefined): AppHistory[] {
+		if (!before) return versions
+		const cutoff = new Date(before).getTime()
+		return versions.filter((v) => !v.created_at || new Date(v.created_at).getTime() < cutoff)
+	}
+
 	function toComparableVersionValue(app: HistoryApp): Value {
 		return app.value as Value
 	}
@@ -177,34 +198,43 @@
 	<Pane size={20}>
 		<PanelSection title="Past Deployments">
 			<div class="flex flex-col gap-2 w-full">
-				{#if !loading}
-					{#if versions.length > 0}
-						<div class="flex gap-2 flex-col">
-							{#each versions ?? [] as version, versionIndex}
-								<!-- svelte-ignore a11y_click_events_have_key_events -->
-								<!-- svelte-ignore a11y_no_static_element_interactions -->
-								<div
-									class={classNames(
-										'border flex gap-1 truncate justify-between flex-row w-full items-center p-2 rounded-md cursor-pointer hover:bg-blue-50 hover:text-blue-400',
-										selectedVersion?.version == version.version ? 'bg-blue-100 text-blue-600' : ''
-									)}
-									onclick={() => {
-										selectedVersion = version
-										selectedVersionIndex = versionIndex
-										previousVersionId = versions[versionIndex + 1]?.version
-										deploymentMsgUpdateMode = false
-										deploymentMsgUpdate = undefined
-									}}
-								>
-									<span class="text-xs truncate">
-										{toVersionLabel(version)}
-									</span>
+				{#if !loading && appPath}
+					<GitItemHistory
+						workspace={$operatingWorkspace}
+						kind="app"
+						path={appPath}
+						selected={selectedVersion ? String(selectedVersion.version) : undefined}
+						onselect={(v) => selectVersion(Number(v))}
+					>
+						{#snippet older(before)}
+							{@const listed = versionsBefore(before)}
+							{#if listed.length > 0}
+								<div class="flex gap-2 flex-col">
+									{#each listed as version (version.version)}
+										<!-- svelte-ignore a11y_click_events_have_key_events -->
+										<!-- svelte-ignore a11y_no_static_element_interactions -->
+										<div
+											class={classNames(
+												'border flex gap-1 truncate justify-between flex-row w-full items-center p-2 rounded-md cursor-pointer hover:bg-blue-50 hover:text-blue-400',
+												selectedVersion?.version == version.version
+													? 'bg-blue-100 text-blue-600'
+													: ''
+											)}
+											onclick={() => selectVersion(version.version)}
+										>
+											<span class="text-xs truncate">
+												{toVersionLabel(version)}
+											</span>
+										</div>
+									{/each}
 								</div>
-							{/each}
-						</div>
-					{:else}
-						<div class="text-sm text-primary">No items</div>
-					{/if}
+							{:else if !before}
+								<div class="text-sm text-primary">No items</div>
+							{/if}
+						{/snippet}
+					</GitItemHistory>
+				{:else if !loading}
+					<div class="text-sm text-primary">No items</div>
 				{:else}
 					<Skeleton layout={[[40], [40], [40], [40], [40]]} />
 				{/if}

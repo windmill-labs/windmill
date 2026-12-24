@@ -67,5 +67,8 @@
 		>
 			Retry
 		</Button>
+		<a href="/git_activity?failed_only=true" class="text-2xs" data-testid="git-save-activity"
+			>Details</a
+		>
 	{/if}
 </div>

@@ -108,6 +108,7 @@ pub mod git_model_message_ee;
 #[cfg(all(feature = "enterprise", feature = "private"))]
 pub mod git_fork_access_ee;
 pub mod git_fork_access_oss;
+pub mod git_commit_index;
 pub mod git_item_paths;
 pub mod item_digest;
 pub mod job_provenance;

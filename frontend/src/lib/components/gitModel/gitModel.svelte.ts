@@ -49,6 +49,12 @@ export async function gitModelStateReady(workspace: string): Promise<GitModelSta
 	}
 }
 
+/** A page of the GitHub repository behind `state`: `pull/12`, `commit/<sha>`, `tree/<branch>`. */
+export function repositoryUrl(state: GitModelState | undefined, page: string): string | undefined {
+	const repo = state?.repository
+	return repo ? `https://github.com/${repo.owner}/${repo.repo}/${page}` : undefined
+}
+
 /** Reads `workspace` again, after the model was turned on or off there. */
 export function refreshGitModel(workspace: string): Promise<GitModelState> {
 	return load(workspace)

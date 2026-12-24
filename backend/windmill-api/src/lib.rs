@@ -156,6 +156,9 @@ pub mod git_model_review_oss;
 #[cfg(all(feature = "enterprise", feature = "private"))]
 pub mod git_model_merge_ee;
 mod git_model_merge_oss;
+#[cfg(all(feature = "enterprise", feature = "private"))]
+pub mod git_model_history_ee;
+mod git_model_history_oss;
 #[cfg(all(feature = "parquet", feature = "private"))]
 pub mod job_helpers_ee;
 #[cfg(feature = "parquet")]

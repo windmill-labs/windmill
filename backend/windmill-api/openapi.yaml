@@ -4465,6 +4465,77 @@ paths:
                         type: string
                   required: [fork_workspace_id, title, number, url, state, requested_by_name, requested_at, reviewers]
 
+  /w/{workspace}/git_model/history:
+    get:
+      tags:
+        - Git Model
+      summary: The commits that touched an item
+      description: >-
+        In live, one row per arrival on the default branch that touched the
+        item (a merged review expands to its pull request's commits); in a
+        fork, the commits of its branch. Rows come only from items the caller
+        can read; other items of a commit are counted, not named.
+      operationId: getGitModelItemHistory
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: kind
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: the item's commits, latest first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelItemHistory"
+
+  /w/{workspace}/git_model/activity:
+    get:
+      tags:
+        - Git Model
+      summary: Every exchange between Windmill and the repository
+      description: >-
+        Newest first, 50 per page. In a fork, the fork's own exchanges. In
+        live, everything for an admin; for others, the exchanges of forks
+        they belong to and of items they can read.
+      operationId: listGitModelActivity
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: failed_only
+          in: query
+          required: false
+          schema:
+            type: boolean
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: person
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: one page of exchanges
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GitModelActivity"
+
   /w/{workspace}/git_model/connections:
     get:
       tags:
@@ -43549,6 +43620,127 @@ components:
         - kind
         - path
         - outcome
+
+    GitModelItemHistory:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        in_fork:
+          type: boolean
+        divider_at:
+          type: string
+          format: date-time
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              sha:
+                type: string
+              kind:
+                type: string
+                enum: [merge, commit]
+              subject:
+                type: string
+              message:
+                type: string
+              author_name:
+                type: string
+              author_email:
+                type: string
+              windmill_user:
+                type: string
+              approved_by:
+                type: array
+                items:
+                  type: string
+              pr_number:
+                type: integer
+              committed_at:
+                type: string
+                format: date-time
+              change:
+                type: string
+              version:
+                type: string
+              deploy_state:
+                type: string
+              review_title:
+                type: string
+              commits:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    sha:
+                      type: string
+                    author_name:
+                      type: string
+                    author_email:
+                      type: string
+                    subject:
+                      type: string
+                    committed_at:
+                      type: string
+                      format: date-time
+                  required: [sha, author_name, subject, committed_at]
+              hidden_items:
+                type: integer
+            required: [sha, kind, subject, message, author_name, approved_by, committed_at, change, commits, hidden_items]
+      required: [enabled, in_fork, rows]
+
+    GitModelActivity:
+      type: object
+      properties:
+        live:
+          type: string
+        has_more:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              at:
+                type: string
+                format: date-time
+              kind:
+                type: string
+              ok:
+                type: boolean
+              error:
+                type: string
+              actor_email:
+                type: string
+              actor_name:
+                type: string
+              fork:
+                type: string
+              items:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind:
+                      type: string
+                    path:
+                      type: string
+                    name:
+                      type: string
+                  required: [kind, path]
+              sha:
+                type: string
+              pr_number:
+                type: integer
+              branch:
+                type: string
+              job_id:
+                type: string
+              detail:
+                type: string
+            required: [at, kind, ok, items]
+      required: [live, has_more, events]
 
     GitModelPush:
       type: object
