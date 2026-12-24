@@ -45,10 +45,16 @@ what it got under live's "In forks" setting.
 		return names
 	})
 
+	/** `step` is the full path from the run (`loop/inner`); the innermost step names it. */
+	function stepName(step: string): string {
+		return stepNames[step.split('/').pop() ?? step] ?? ''
+	}
+
+	// Whether anything was sent depends on when the step asked; the step's error says which.
 	const outcomeText: Record<GitModelConnectionAccess['outcome'], string> = {
 		test: 'test value',
 		live: 'live value',
-		none: 'not available, nothing was sent'
+		none: 'not available'
 	}
 	const outcomeIcon = { test: FlaskConical, live: Share2, none: Ban }
 </script>
@@ -71,7 +77,7 @@ what it got under live's "In forks" setting.
 					{#if r.step}
 						<span class="text-primary">
 							<span class="font-mono text-2xs text-tertiary">{r.step}</span>
-							{stepNames[r.step] ?? ''}:
+							{stepName(r.step)}:
 						</span>
 					{/if}
 					<span class="font-mono text-2xs text-primary">{r.path}</span>

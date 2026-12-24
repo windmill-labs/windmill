@@ -59,6 +59,7 @@ use crate::var_resource_cache::{
 use lazy_static::lazy_static;
 use serde::Deserialize;
 use sqlx::{Acquire, Postgres, Transaction};
+use windmill_common::git_fork_access_oss::withheld_secret_error;
 use windmill_common::variables::encrypt;
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
 
@@ -418,13 +419,23 @@ async fn get_variable(
     }
     let decrypt_secret = q.decrypt_secret.unwrap_or(may_load_secret);
 
-    let fork_value = if variable.is_secret && authed.job_id.is_some() {
-        fork_variable_override(&db, &w_id, path, Some(&authed)).await?
+    let fork_value = if variable.is_secret && decrypt_secret && authed.job_id.is_some() {
+        match fork_variable_override(&db, &w_id, path, Some(&authed)).await? {
+            ForkVariable::Own => None,
+            ForkVariable::Value(v) => Some(v),
+            ForkVariable::Live { workspace, path, in_live } => {
+                let v = fetch_variable(&in_live, &workspace, &path, false).await?;
+                Some(decrypt_variable(&in_live, &workspace, v, None).await?)
+            }
+        }
     } else {
         None
     };
+    if fork_value.is_none() && is_withheld(variable.value.as_deref()) && authed.job_id.is_some() {
+        return Err(withheld_secret_error(path));
+    }
 
-    if variable.is_secret && decrypt_secret && fork_value.is_none() {
+    if variable.is_secret && decrypt_secret {
         audit_log(
             &mut *tx,
             &authed,
@@ -442,6 +453,8 @@ async fn get_variable(
 
     let r = if let Some(v) = fork_value {
         ListableVariable { value: Some(v), ..variable }
+    } else if is_withheld(variable.value.as_deref()) {
+        ListableVariable { value: None, ..variable }
     } else if variable.is_secret {
         let value = variable.value.unwrap_or_else(|| "".to_string());
         ListableVariable {
@@ -502,25 +515,53 @@ pub async fn caller_may_load_secrets(db: &DB, w_id: &str, authed: &ApiAuthed) ->
             .code)
 }
 
-/// A secret variable's value for a job of a Git model fork under live's "In forks" rule, `None`
-/// when the rule does not apply and the fork's own variable is read.
+enum ForkVariable {
+    /// The rule does not apply: the fork's own variable is read.
+    Own,
+    Value(String),
+    /// Read `path` in live as live reads it (decrypted, OAuth-refreshed, masked, audited there).
+    Live {
+        workspace: String,
+        path: String,
+        in_live: DbWithOptAuthed<'static, ApiAuthed>,
+    },
+}
+
+/// A secret variable's value for a job of a Git model fork under live's "In forks" rule. Called
+/// once the caller's read of the fork's variable has been allowed.
 async fn fork_variable_override(
     db: &DB,
     w_id: &str,
     path: &str,
     authed: Option<&ApiAuthed>,
-) -> Result<Option<String>> {
+) -> Result<ForkVariable> {
     use windmill_common::git_fork_access_oss::{ForkItemKind, Override};
     match crate::resources::fork_override_for(db, w_id, ForkItemKind::Variable, path, authed)
         .await?
     {
-        Override::NotAFork => Ok(None),
+        Override::NotAFork => Ok(ForkVariable::Own),
         Override::Refused(m) => Err(Error::PermissionDenied(m)),
-        Override::Value(v) | Override::Live(v) => Ok(Some(match v {
+        Override::Value(v) => Ok(ForkVariable::Value(match v {
             serde_json::Value::String(s) => s,
             v => v.to_string(),
         })),
+        Override::Live { workspace, path } => {
+            let Some(authed) = authed else {
+                return Err(Error::internal_err(
+                    "live value read without a job".to_string(),
+                ));
+            };
+            let in_live = DbWithOptAuthed::DB {
+                db: db.clone(),
+                audit_author: windmill_common::audit::AuditAuthor::from(authed),
+            };
+            Ok(ForkVariable::Live { workspace, path, in_live })
+        }
     }
+}
+
+fn is_withheld(value: Option<&str>) -> bool {
+    value == Some(windmill_common::git_fork_access_oss::WITHHELD_SECRET)
 }
 
 pub fn secret_load_refused(path: &str) -> Error {
@@ -1995,16 +2036,14 @@ pub async fn get_value_checked<'a>(
     allow_cache: bool,
     refuse_secret: bool,
 ) -> Result<String> {
-    if let Some(v) = fork_variable_override(
-        db_with_opt_authed.db(),
-        w_id,
-        path,
-        db_with_opt_authed.authed(),
-    )
-    .await?
-    {
-        return Ok(v);
-    }
+    // A fork job's read is decided by live's rule at the moment it reads.
+    let allow_cache = allow_cache
+        && !crate::resources::is_fork_job(
+            db_with_opt_authed.db(),
+            w_id,
+            db_with_opt_authed.authed(),
+        )
+        .await?;
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is the decrypted variable, resolved under this caller's RLS context.
     let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {
@@ -2032,6 +2071,53 @@ pub async fn get_value_checked<'a>(
         }
     }
 
+    let variable = fetch_variable(db_with_opt_authed, w_id, path, refuse_secret).await?;
+    if variable.is_secret {
+        match fork_variable_override(
+            db_with_opt_authed.db(),
+            w_id,
+            path,
+            db_with_opt_authed.authed(),
+        )
+        .await?
+        {
+            ForkVariable::Own => (),
+            ForkVariable::Value(v) => {
+                audit_decrypt_secret(db_with_opt_authed, &w_id, &variable.path).await?;
+                if !v.is_empty() {
+                    windmill_common::sensitive_log_masks::register_secret_for_all_running_jobs(&v);
+                }
+                return Ok(v);
+            }
+            ForkVariable::Live { workspace, path, in_live } => {
+                let variable = fetch_variable(&in_live, &workspace, &path, refuse_secret).await?;
+                return decrypt_variable(&in_live, &workspace, variable, None).await;
+            }
+        }
+    }
+    decrypt_variable(
+        db_with_opt_authed,
+        w_id,
+        variable,
+        cache_identity.as_deref(),
+    )
+    .await
+}
+
+struct StoredVariable {
+    value: String,
+    account: Option<i32>,
+    is_expired: Option<bool>,
+    is_secret: bool,
+    path: String,
+}
+
+async fn fetch_variable(
+    db_with_opt_authed: &DbWithOptAuthed<'_, ApiAuthed>,
+    w_id: &str,
+    path: &str,
+    refuse_secret: bool,
+) -> Result<StoredVariable> {
     let mut tx = db_with_opt_authed.begin().await?;
     let variable_o = sqlx::query!(
         "SELECT value::text AS \"value!\", account, (now() > account.expires_at) as is_expired, is_secret, path from variable
@@ -2042,8 +2128,14 @@ pub async fn get_value_checked<'a>(
     .await?;
     drop(tx);
 
-    let variable = if let Some(variable) = variable_o {
-        variable
+    let variable = if let Some(v) = variable_o {
+        StoredVariable {
+            value: v.value,
+            account: v.account,
+            is_expired: v.is_expired,
+            is_secret: v.is_secret,
+            path: v.path,
+        }
     } else {
         explain_variable_perm_error(
             path,
@@ -2054,14 +2146,26 @@ pub async fn get_value_checked<'a>(
         .await?;
         unreachable!()
     };
+    if variable.is_secret && refuse_secret {
+        return Err(secret_load_refused(path));
+    }
+    Ok(variable)
+}
 
+async fn decrypt_variable(
+    db_with_opt_authed: &DbWithOptAuthed<'_, ApiAuthed>,
+    w_id: &str,
+    variable: StoredVariable,
+    cache_identity: Option<&str>,
+) -> Result<String> {
+    let path = variable.path.as_str();
+    if is_withheld(Some(&variable.value)) {
+        return Err(withheld_secret_error(path));
+    }
     // A reference is resolved on every read, so Vault rotation and allow-list changes apply at once.
     let cacheable = !is_external_ref_value(&variable.value);
     let whole_secret_ref = is_external_ref_value(&variable.value)
         && parse_external_ref(&variable.value).is_ok_and(|r| r.key.is_none());
-    if variable.is_secret && refuse_secret {
-        return Err(secret_load_refused(path));
-    }
     let r = if variable.is_secret {
         audit_decrypt_secret(db_with_opt_authed, &w_id, &variable.path).await?;
 
@@ -2103,7 +2207,7 @@ pub async fn get_value_checked<'a>(
     // Cache the result when explicitly allowed. Secrets are cached too: their per-read side
     // effects (audit + running-job registration) are re-run on a hit (see the hit path above),
     // and `is_secret` is stored so the hit knows to do so.
-    if let Some(identity) = cache_identity.as_deref().filter(|_| cacheable) {
+    if let Some(identity) = cache_identity.filter(|_| cacheable) {
         cache_variable(
             &w_id,
             &path,

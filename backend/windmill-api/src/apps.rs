@@ -2119,6 +2119,14 @@ async fn mint_raw_app_sdk_token(
     // The minted scopes do not contain it: they only bound what the token reaches,
     // not the identity it carries without the job's provenance.
     forbid_elevated_job_token(db, &authed.email, job_id).await?;
+    // A token without the job's id escapes the "In forks" rule, which applies to job tokens.
+    if (job_id.is_some() || authed.job_id.is_some())
+        && windmill_common::git_fork_access_oss::is_model_fork(db, w_id).await?
+    {
+        return Err(Error::NotAuthorized(
+            "A job in a fork cannot mint an app SDK token".to_string(),
+        ));
+    }
     // An embed token represents untrusted app JS; it must not bootstrap a
     // broader SDK credential (same guard as `mint_app_embed_token`).
     if windmill_api_auth::scopes::has_app_embed_sentinel(authed.scopes.as_deref()) {

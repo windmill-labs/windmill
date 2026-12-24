@@ -27,7 +27,16 @@
 	let name = $state('')
 	let creating = $state(false)
 	let connections: GitModelConnection[] | undefined = $state(undefined)
+	let connectionsFailed = $state(false)
 	let showAllConnections = $state(false)
+	/** Short names given by more than one connection, shown as full paths instead. */
+	const sharedNames = $derived.by(() => {
+		const names = (connections ?? []).map((c) => shortName(c.path))
+		return names.filter((n, i) => names.indexOf(n) !== i)
+	})
+	function shortName(path: string): string {
+		return path.split('/').pop() ?? path
+	}
 
 	const SHOWN_CONNECTIONS = 5
 	const forksGet: Record<GitModelConnection['mode'], string> = {
@@ -45,10 +54,11 @@
 		creating = false
 		isOpen = true
 		connections = undefined
+		connectionsFailed = false
 		showAllConnections = false
 		GitModelService.listGitModelConnections({ workspace }).then(
 			(list) => (connections = list),
-			() => (connections = [])
+			() => (connectionsFailed = true)
 		)
 	}
 
@@ -115,7 +125,11 @@
 					<KeyRound size={14} class="shrink-0 mt-0.5" />
 					<div class="flex flex-col gap-1 min-w-0">
 						<span>Connections in forks, set by your admin:</span>
-						{#if connections === undefined}
+						{#if connectionsFailed}
+							<span data-testid="edit-in-fork-connections-failed">
+								The list of connections could not be loaded.
+							</span>
+						{:else if connections === undefined}
 							<Loader2 size={12} class="animate-spin" />
 						{:else if connections.length === 0}
 							<span>No connections in {workspaceName}.</span>
@@ -123,7 +137,9 @@
 							<ul class="flex flex-col gap-0.5">
 								{#each showAllConnections ? connections : connections.slice(0, SHOWN_CONNECTIONS) as c (`${c.kind}:${c.path}`)}
 									<li data-testid="edit-in-fork-connection" title={c.path}>
-										<span class="font-mono text-2xs text-primary">{c.path.split('/').pop()}</span>:
+										<span class="font-mono text-2xs text-primary"
+											>{sharedNames.includes(shortName(c.path)) ? c.path : shortName(c.path)}</span
+										>:
 										{forksGet[c.mode]}
 									</li>
 								{/each}

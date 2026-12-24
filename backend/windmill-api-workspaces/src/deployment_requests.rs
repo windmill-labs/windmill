@@ -147,6 +147,7 @@ async fn get_open_deployment_request(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<Option<DeploymentRequest>> {
+    refuse_git_model_fork(&db, &w_id).await?;
     let parent = parent_of_fork(&db, &w_id).await?;
 
     let req = sqlx::query!(
@@ -243,6 +244,7 @@ async fn create_deployment_request(
             "At least one assignee is required".to_string(),
         ));
     }
+    refuse_git_model_fork(&db, &w_id).await?;
 
     let parent = parent_of_fork(&db, &w_id).await?;
 
@@ -368,6 +370,7 @@ async fn cancel_deployment_request(
     Extension(db): Extension<DB>,
     Path((w_id, id)): Path<(String, i64)>,
 ) -> Result<String> {
+    refuse_git_model_fork(&db, &w_id).await?;
     let row = sqlx::query!(
         "SELECT requested_by, closed_at FROM workspace_fork_deployment_request WHERE id = $1 AND fork_workspace_id = $2",
         id,
@@ -446,6 +449,7 @@ async fn close_deployment_request_merged(
     Extension(db): Extension<DB>,
     Path((w_id, id)): Path<(String, i64)>,
 ) -> Result<String> {
+    refuse_git_model_fork(&db, &w_id).await?;
     let row = sqlx::query!(
         "SELECT source_workspace_id, requested_by, requested_by_email, closed_at FROM workspace_fork_deployment_request WHERE id = $1 AND fork_workspace_id = $2",
         id,
@@ -552,6 +556,7 @@ async fn create_deployment_request_comment(
     Path((w_id, id)): Path<(String, i64)>,
     Json(body): Json<CreateDeploymentRequestCommentBody>,
 ) -> JsonResult<DeploymentRequestComment> {
+    refuse_git_model_fork(&db, &w_id).await?;
     if body.body.trim().is_empty() {
         return Err(Error::BadRequest("Comment body is empty".to_string()));
     }
@@ -727,4 +732,18 @@ async fn parent_of_fork(db: &DB, w_id: &str) -> Result<String> {
         ))),
         Some(p) => Ok(p.id),
     }
+}
+
+/// A fork of the Git model is reviewed as a pull request and merged through it: a deployment
+/// request, whose merge writes the items into the parent, would bypass the repository.
+async fn refuse_git_model_fork(db: &DB, w_id: &str) -> Result<()> {
+    if windmill_common::git_host_oss::git_model_fork_branch(db, w_id)
+        .await?
+        .is_some()
+    {
+        return Err(Error::BadRequest(
+            "This fork is reviewed as a pull request: use Ask for review".to_string(),
+        ));
+    }
+    Ok(())
 }
