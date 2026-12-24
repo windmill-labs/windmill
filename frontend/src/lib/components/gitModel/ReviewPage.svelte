@@ -47,6 +47,9 @@
 		$state(undefined)
 	const archived = $derived(fork?.state === 'archived')
 	const toApply = $derived((review?.merge_items ?? []).filter((i) => i.action !== 'keep'))
+	const notCarried = $derived(
+		(review?.merge_items ?? []).filter((i) => i.action === 'keep' && i.note)
+	)
 
 	async function deployAction(kind: 'merge' | 'retry' | 'revert') {
 		if (!review) return
@@ -368,6 +371,11 @@
 							</Button>
 						</div>
 					{/if}
+					{#if !review.deploy && review.state === 'merged' && review.merge_blocked_reason}
+						<span class="text-2xs text-secondary pt-1 border-t" data-testid="review-merged-outside"
+							>{review.merge_blocked_reason}</span
+						>
+					{/if}
 					{#if !review.deploy && review.state === 'open'}
 						<div class="flex flex-col gap-1 pt-1 border-t">
 							<Button
@@ -398,6 +406,16 @@
 													: 'Changed'}
 											{item.kind}
 											{item.name}</span
+										>
+									{/each}
+								</div>
+							{/if}
+							{#if notCarried.length > 0}
+								<div class="flex flex-col gap-0.5 pt-1" data-testid="review-merge-not-carried">
+									<span class="text-2xs text-secondary">Not in this merge:</span>
+									{#each notCarried as item (item.kind + item.path)}
+										<span class="text-2xs text-primary" title={item.path}
+											>{item.name}: <span class="text-secondary">{item.note}</span></span
 										>
 									{/each}
 								</div>

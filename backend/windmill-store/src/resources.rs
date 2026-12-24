@@ -1742,6 +1742,14 @@ async fn create_resource(
         windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, &w_id, &resource.path)
             .await?;
     }
+    windmill_common::git_host_oss::record_fork_person_edit(
+        &mut *tx,
+        &w_id,
+        &resource.path,
+        authed.job_id,
+        &authed.username,
+    )
+    .await?;
     tx.commit().await?;
 
     let app_folder = [
@@ -1983,6 +1991,14 @@ async fn delete_resource(
         )
         .await?;
     }
+    windmill_common::git_host_oss::record_fork_person_edit(
+        &mut *tx,
+        &w_id,
+        path,
+        authed.job_id,
+        &authed.username,
+    )
+    .await?;
 
     tx.commit().await?;
 
@@ -2539,6 +2555,16 @@ async fn delete_resources_bulk(
         )
         .await?;
     }
+    for path in &deleted_paths {
+        windmill_common::git_host_oss::record_fork_person_edit(
+            &mut *tx,
+            &w_id,
+            path,
+            authed.job_id,
+            &authed.username,
+        )
+        .await?;
+    }
 
     tx.commit().await?;
 
@@ -2922,6 +2948,16 @@ async fn update_resource(
     if authed.is_admin && ns.value.is_some() {
         windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, &w_id, &npath).await?;
     }
+    for p in std::iter::once(npath.as_str()).chain((npath != path).then_some(path)) {
+        windmill_common::git_host_oss::record_fork_person_edit(
+            &mut *tx,
+            &w_id,
+            p,
+            authed.job_id,
+            &authed.username,
+        )
+        .await?;
+    }
     tx.commit().await?;
 
     // Detect if this was a rename operation
@@ -3283,6 +3319,14 @@ async fn set_resource_value(
     if authed.is_admin {
         windmill_common::git_sync_oss::approve_github_app_repo(&mut *tx, w_id, path).await?;
     }
+    windmill_common::git_host_oss::record_fork_person_edit(
+        &mut *tx,
+        w_id,
+        path,
+        authed.job_id,
+        &authed.username,
+    )
+    .await?;
     tx.commit().await?;
 
     note_resource_write(w_id, path, &resource_type);

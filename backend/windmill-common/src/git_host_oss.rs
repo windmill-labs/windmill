@@ -43,6 +43,35 @@ pub async fn git_model_repo(db: &DB, w_id: &str) -> Result<Option<String>> {
     .await?)
 }
 
+/// Records, in the caller's transaction and after its write, a person's write of the resource
+/// `path` in a Git model fork, with the value the write left (none for a delete): a merge carries
+/// a resource only through these. A job's write is never recorded. No-op outside model forks.
+pub async fn record_fork_person_edit(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    path: &str,
+    job_id: Option<uuid::Uuid>,
+    edited_by: &str,
+) -> Result<()> {
+    if job_id.is_some() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO git_fork_person_edit
+             (workspace_id, path, edited_by, deleted, value, description, resource_type)
+         SELECT f.fork_workspace_id, $2, $3, r.path IS NULL, r.value, r.description, r.resource_type
+         FROM git_fork f
+         LEFT JOIN resource r ON r.workspace_id = f.fork_workspace_id AND r.path = $2
+         WHERE f.fork_workspace_id = $1 AND f.state = 'active'",
+    )
+    .bind(w_id)
+    .bind(path)
+    .bind(edited_by)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The repository resource and branch of `w_id` when it is a fork made by the Git model.
 pub async fn git_model_fork_branch(db: &DB, w_id: &str) -> Result<Option<(String, String)>> {
     Ok(sqlx::query_as::<_, (String, String)>(

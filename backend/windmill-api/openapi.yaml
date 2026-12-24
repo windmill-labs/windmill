@@ -44006,9 +44006,10 @@ components:
       properties:
         state:
           type: string
-          enum: [merged, deploying, deployed, failed, reverted]
+          enum: [merging, merged, deploying, deployed, failed, reverting, revert_failed, reverted]
         merge_sha:
           type: string
+          nullable: true
         previous_live_sha:
           type: string
           nullable: true
@@ -44040,8 +44041,11 @@ components:
           nullable: true
         can_act:
           type: boolean
-          description: whether the caller may retry or revert a failed deploy
-      required: [state, merge_sha, items, attempts, live_name, by_name, started_at, can_act]
+          description: whether the caller may revert a failed deploy, or finish a revert
+        can_retry:
+          type: boolean
+          description: whether the caller may retry it (failed, and no later merge deployed)
+      required: [state, merge_sha, items, attempts, live_name, by_name, started_at, can_act, can_retry]
 
     GitModelReviewComment:
       type: object
