@@ -1529,6 +1529,34 @@ describe('AIChatManager queued messages', () => {
 		expect(cm.getSelectedContext()).toEqual([chipA])
 	})
 
+	it('a bare retry of a job auto-resume stays synthetic, an edit does not', async () => {
+		replyWith('done')
+		const manager = createManager(createInputMock())
+		const seed = () => {
+			manager.displayMessages = [
+				{
+					role: 'user',
+					content: 'A background job just finished.',
+					index: 0,
+					synthetic: true,
+					error: true
+				}
+			]
+			manager.messages = [{ role: 'user', content: 'A background job just finished.' }]
+		}
+		const resent = () => manager.displayMessages.find((m) => m.role === 'user' && !m.error)
+
+		seed()
+		manager.restartGeneration(0)
+		await vi.waitFor(() => expect(resent()).toBeDefined())
+		expect(resent()).toHaveProperty('synthetic', true)
+
+		seed()
+		manager.restartGeneration(0, 'my own words')
+		await vi.waitFor(() => expect(resent()?.content).toBe('my own words'))
+		expect(resent()).not.toHaveProperty('synthetic', true)
+	})
+
 	// The loop, not the send, owns the vision strip: it re-applies it per iteration
 	// for whatever model that iteration runs on, so a mid-loop switch in either
 	// direction sees the right view. A copy stripped at send time could never be

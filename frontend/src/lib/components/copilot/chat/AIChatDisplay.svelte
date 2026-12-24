@@ -833,27 +833,32 @@
 		return `This would ${verb} ${path}, outside ${scope}. Allow once, or allow writes in ${held.outOfScope.root}.`
 	})
 
-	// The turns sent in another scope than the turn before, with the scope they took.
 	// A failed turn that kept some output shows its failure after its last row, where the
 	// request failed, rather than under the user message above that output. Keyed by that
-	// last row's index, valued by the user message a retry restarts from.
+	// last row's index, valued by the user message a retry restarts from. Event rows are
+	// not the turn's output: a dropped line inserted after a failed turn must not take it.
 	const turnFailures = $derived.by(() => {
 		const failures = new Map<number, number>()
 		let failedUser = -1
-		const close = (end: number) => {
-			if (failedUser >= 0 && end > failedUser) failures.set(end, failedUser)
+		let lastRow = -1
+		const close = () => {
+			if (failedUser >= 0 && lastRow > failedUser) failures.set(lastRow, failedUser)
 			failedUser = -1
 		}
 		messages.forEach((m, i) => {
-			if (m.role !== 'user' && m.role !== 'summary') return
-			close(i - 1)
-			if (m.role === 'user' && m.error) failedUser = i
+			if (m.role === 'event') return
+			if (m.role === 'user' || m.role === 'summary') {
+				close()
+				if (m.role === 'user' && m.error) failedUser = i
+			}
+			lastRow = i
 		})
-		close(messages.length - 1)
+		close()
 		return failures
 	})
 	const failuresShownBelow = $derived(new Set(turnFailures.values()))
 
+	// The turns sent in another scope than the turn before, with the scope they took.
 	const scopeChanges = $derived.by(() => {
 		// The whole workspace (`null`) and no folders (`[]`) both have an empty scopeLabel.
 		const changes = new Map<number, string[] | null>()

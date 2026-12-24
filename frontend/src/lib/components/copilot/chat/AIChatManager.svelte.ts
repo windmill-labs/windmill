@@ -4976,7 +4976,9 @@ export class AIChatManager implements ChatViewHost {
 			// only a reference (content lives in the store), so nothing ever strips
 			// it the way providers strip image parts from history.
 			files: files ?? userMessage.files,
-			resendReservationKey
+			resendReservationKey,
+			// A bare Retry of a job auto-resume must stay a job line, not become a user bubble.
+			synthetic: newContent === undefined && userMessage.synthetic
 		})
 	}
 
