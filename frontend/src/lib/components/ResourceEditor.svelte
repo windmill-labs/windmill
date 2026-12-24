@@ -26,6 +26,7 @@
 	import { setLocalDraftHint } from '$lib/localDraftHints.svelte'
 	import { onUserInput } from '$lib/userDraftEditGate'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import InForksSetting from './gitModel/InForksSetting.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -788,6 +789,15 @@
 					actingUser={acting.in(selected) ?? null}
 				/>
 			{/key}
+		{/if}
+
+		{#if selected && deployedPath && existedInitially[selected]}
+			<InForksSetting
+				workspace={selected}
+				path={deployedPath}
+				schema={resourceSchema}
+				isAdmin={!!acting.in(selected)?.is_admin}
+			/>
 		{/if}
 	</div>
 </div>

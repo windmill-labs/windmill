@@ -134,6 +134,7 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import { useEditRights, useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { AGENT_STEP_ID } from '$lib/components/flows/conversations/agentEditorChat'
+	import ForkRunReach from '$lib/components/gitModel/ForkRunReach.svelte'
 
 	let {
 		id: runId,
@@ -1429,6 +1430,12 @@
 								(s) => s.type === 'WaitingForExecutor' && s.waiting_reason
 							)?.waiting_reason
 						: undefined}
+				/>
+				<ForkRunReach
+					workspace={job.workspace_id ?? workspaceId ?? ''}
+					jobId={job.id}
+					jobState={job.type}
+					flowValue={job.raw_flow}
 				/>
 			{/if}
 		</div>
