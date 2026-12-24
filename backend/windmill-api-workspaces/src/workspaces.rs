@@ -9008,8 +9008,70 @@ async fn clone_resources(
     )
     .execute(&mut **tx)
     .await?;
+    if is_git_model_live(tx, source_workspace_id).await? {
+        record_git_fork_origin(tx, source_workspace_id, target_workspace_id, "resource").await?;
+    }
 
     Ok(())
+}
+
+/// Whether `w_id` has the Git model on. Every fork of it is then a model fork: plain forks of it
+/// are refused (`refuse_plain_fork_of_git_model`).
+async fn is_git_model_live(tx: &mut Transaction<'_, Postgres>, w_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM git_model WHERE workspace_id = $1)",
+    )
+    .bind(w_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The live path each copied resource or secret variable came from: live's "In forks" rule
+/// follows the copy through renames in the fork (`git_fork_access_ee`).
+async fn record_git_fork_origin(
+    tx: &mut Transaction<'_, Postgres>,
+    source_workspace_id: &str,
+    target_workspace_id: &str,
+    kind: &str,
+) -> Result<()> {
+    let q = match kind {
+        "resource" => {
+            "INSERT INTO git_fork_origin (workspace_id, kind, path, live_path)
+             SELECT $2, 'resource', path, path FROM resource WHERE workspace_id = $1
+             ON CONFLICT DO NOTHING"
+        }
+        _ => {
+            "INSERT INTO git_fork_origin (workspace_id, kind, path, live_path)
+             SELECT $2, 'variable', path, path FROM variable WHERE workspace_id = $1 AND is_secret
+             ON CONFLICT DO NOTHING"
+        }
+    };
+    sqlx::query(q)
+        .bind(source_workspace_id)
+        .bind(target_workspace_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Forks of a workspace with the Git model on are made by Edit, each with its branch; a fork of a
+/// model fork is not made at all.
+async fn refuse_plain_fork_of_git_model(db: &DB, parent_workspace_id: &str) -> Result<()> {
+    let live: Option<String> = sqlx::query_scalar(
+        "SELECT w.name FROM workspace w
+         WHERE w.id = COALESCE(
+             (SELECT parent_workspace_id FROM git_fork WHERE fork_workspace_id = $1),
+             (SELECT workspace_id FROM git_model WHERE workspace_id = $1))",
+    )
+    .bind(parent_workspace_id)
+    .fetch_optional(db)
+    .await?;
+    match live {
+        Some(name) => Err(Error::BadRequest(format!(
+            "Use Edit on an item: forks of {name} are made with their branch."
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn clone_eval_datasets(
@@ -9048,6 +9110,42 @@ async fn clone_variables(
     source_workspace_id: &str,
     target_workspace_id: &str,
 ) -> Result<()> {
+    // A model fork gets live's secret variables without their values (decision 17: secrets are
+    // never in Git): a fork job reads them through live's "In forks" rule, and any read that
+    // misses the rule finds no value. No OAuth account either, whose refresh would write one.
+    // The repository resource's own `$var:` references are the exception: the fork copies that
+    // resource whole for its push job, which resolves them server-side, and the rule refuses
+    // them to every other job.
+    if is_git_model_live(tx, source_workspace_id).await? {
+        sqlx::query(
+            "WITH repo_vars AS (
+                 SELECT substr(s #>> '{}', 6) AS path
+                 FROM git_model g
+                 JOIN resource r ON r.workspace_id = g.workspace_id
+                     AND r.path = regexp_replace(g.repo_resource_path, '^\\$res:', '')
+                 CROSS JOIN LATERAL jsonb_path_query(r.value, 'lax $.**') AS s
+                 WHERE g.workspace_id = $1 AND jsonb_typeof(s) = 'string'
+                     AND starts_with(s #>> '{}', '$var:')
+             )
+             INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)
+             SELECT $2, v.path, CASE WHEN withheld THEN $3 ELSE value END, is_secret, description,
+                    extra_perms, CASE WHEN withheld THEN NULL ELSE account END, is_oauth,
+                    expires_at, value_valid_until, labels
+             FROM variable v
+             CROSS JOIN LATERAL (
+                 SELECT v.is_secret AND v.path NOT IN (SELECT path FROM repo_vars) AS withheld
+             ) w
+             WHERE workspace_id = $1",
+        )
+        .bind(source_workspace_id)
+        .bind(target_workspace_id)
+        .bind(windmill_common::git_fork_access_oss::WITHHELD_SECRET)
+        .execute(&mut **tx)
+        .await?;
+        return record_git_fork_origin(tx, source_workspace_id, target_workspace_id, "variable")
+            .await;
+    }
+
     // Dispatch markers are not copied, so the fork re-arms its own handler.
     sqlx::query!(
         "INSERT INTO variable (workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, value_valid_until, labels)
@@ -10211,6 +10309,7 @@ async fn create_workspace_fork_branch(
 ) -> JsonResult<Vec<Uuid>> {
     // Pre-check the fork guards before creating any git branch, so we don't leave orphaned branches
     // behind when the follow-up create_workspace_fork would be rejected anyway.
+    refuse_plain_fork_of_git_model(&db, &w_id).await?;
     enforce_fork_depth(&db, &w_id, 0).await?;
     #[cfg(feature = "cloud")]
     if *CLOUD_HOSTED {
@@ -10316,10 +10415,10 @@ pub async fn create_git_model_fork(
     id: &str,
     name: &str,
 ) -> Result<String> {
-    create_workspace_fork(
+    make_fork(
         authed,
-        Extension(db),
-        Path(parent_workspace_id),
+        db,
+        parent_workspace_id,
         Query(CreateWorkspaceForkQuery { background: None }),
         Json(git_model_fork_request(id, name)),
     )
@@ -10937,6 +11036,17 @@ async fn create_workspace_fork(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(parent_workspace_id): Path<String>,
+    q: Query<CreateWorkspaceForkQuery>,
+    nw: Json<CreateWorkspaceFork>,
+) -> Result<String> {
+    refuse_plain_fork_of_git_model(&db, &parent_workspace_id).await?;
+    make_fork(authed, db, parent_workspace_id, q, nw).await
+}
+
+async fn make_fork(
+    authed: ApiAuthed,
+    db: DB,
+    parent_workspace_id: String,
     Query(q): Query<CreateWorkspaceForkQuery>,
     Json(nw): Json<CreateWorkspaceFork>,
 ) -> Result<String> {
