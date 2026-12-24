@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.919.0](https://github.com/windmill-labs/windmill/compare/v1.918.0...v1.919.0) (2026-12-24)
+
+
+### Features
+
+* add a try/catch step to flows ([#13391](https://github.com/windmill-labs/windmill/issues/13391)) ([2e09f2a](https://github.com/windmill-labs/windmill/commit/2e09f2a808690b07c7567315b4181ea858e2cc0b))
+* azure workload identity for azure openai and foundry ([#13365](https://github.com/windmill-labs/windmill/issues/13365)) ([1b141ec](https://github.com/windmill-labs/windmill/commit/1b141ecf885a8ed17d8ecd7fca8d88acdcb0c111))
+* leave MCP servers to their own sharing, not the role MCP setting ([#13388](https://github.com/windmill-labs/windmill/issues/13388)) ([4737c41](https://github.com/windmill-labs/windmill/commit/4737c41a2a607e9a3b09759311031734ba5e2746))
+* let sandboxed full-code apps use file pickers and notifications ([#13398](https://github.com/windmill-labs/windmill/issues/13398)) ([1e454c9](https://github.com/windmill-labs/windmill/commit/1e454c911f9136290d7d50baf89ad28296f1a6b5))
+* let sandboxed full-code apps use the camera and microphone ([#13399](https://github.com/windmill-labs/windmill/issues/13399)) ([3e2c3c6](https://github.com/windmill-labs/windmill/commit/3e2c3c61a8888661d18d1dee3ab6c86bf01f761c))
+* limit the role MCP setting to Windmill MCP ([#13389](https://github.com/windmill-labs/windmill/issues/13389)) ([f76376b](https://github.com/windmill-labs/windmill/commit/f76376be8b4b409f00808467e346fc600fb01adb))
+* reuse the flow picker and script editor in full-code apps ([#13358](https://github.com/windmill-labs/windmill/issues/13358)) ([a3cd571](https://github.com/windmill-labs/windmill/commit/a3cd57171b6daa99858796c617334cc02ef65947))
+* serve open HTTP routes from the public app domain on cloud ([#13323](https://github.com/windmill-labs/windmill/issues/13323)) ([8c1c35e](https://github.com/windmill-labs/windmill/commit/8c1c35ebdd1f1f7bdbb4341f8e50833bee96da9b))
+* show favicons and hover cards for links in the AI chat ([#13295](https://github.com/windmill-labs/windmill/issues/13295)) ([89fd634](https://github.com/windmill-labs/windmill/commit/89fd634557bb80f3a82fa9f61f8e8ee674093e09))
+* simplify the MCP sign-in page and support single MCP servers ([#13207](https://github.com/windmill-labs/windmill/issues/13207)) ([de01daa](https://github.com/windmill-labs/windmill/commit/de01daa0a5a9673a7093eee5a7df9a165ee998cd))
+
+
+### Bug Fixes
+
+* accept a WORKER_SUFFIX label in an agent worker's static token ([#13419](https://github.com/windmill-labs/windmill/issues/13419)) ([f492a1a](https://github.com/windmill-labs/windmill/commit/f492a1aa8ccf5657c07d2c7b262c178a2e534756))
+* detect tag deadlocks through waited-on flows and across tags ([#13392](https://github.com/windmill-labs/windmill/issues/13392)) ([2c34195](https://github.com/windmill-labs/windmill/commit/2c34195b82e4aa57b8f3b66be024981953a76350))
+* follow the viewer's theme in sandboxed low-code apps ([#13379](https://github.com/windmill-labs/windmill/issues/13379)) ([401823b](https://github.com/windmill-labs/windmill/commit/401823bb5387fd340f8cf8d1a158fe46ada47f0c))
+* **frontend:** describe cron weekdays by schedule version ([#13378](https://github.com/windmill-labs/windmill/issues/13378)) ([f71cfe1](https://github.com/windmill-labs/windmill/commit/f71cfe1ffaeb5a7a18532c5d00329f71df80869c))
+* keep datetime args untouched until edited in the picker ([#13385](https://github.com/windmill-labs/windmill/issues/13385)) ([31b8a16](https://github.com/windmill-labs/windmill/commit/31b8a169d5bacacb03f08a1899edde5fed0ab7ed))
+* keep the running version when pruning script versions ([#13383](https://github.com/windmill-labs/windmill/issues/13383)) ([50ca546](https://github.com/windmill-labs/windmill/commit/50ca5461d0bbb9f2d4e3c4113974254fad9edbdf))
+* key bun bundles of nested flow steps on their relative imports ([#13380](https://github.com/windmill-labs/windmill/issues/13380)) ([ae38ad7](https://github.com/windmill-labs/windmill/commit/ae38ad707a452dea4383084c235a7f2a5beff238))
+* load sandboxed low-code apps behind cookie proxies in Safari ([#13402](https://github.com/windmill-labs/windmill/issues/13402)) ([510be02](https://github.com/windmill-labs/windmill/commit/510be02b591d330eeb34537fe7de9ff91b58255c))
+* **python-client:** accept an s3:// URI in sign_s3_object ([#13406](https://github.com/windmill-labs/windmill/issues/13406)) ([9bea99b](https://github.com/windmill-labs/windmill/commit/9bea99b600271f78bd9a8b09f5073808d9f9f406))
+* **python-client:** honor wait_job timeout during status requests ([#13377](https://github.com/windmill-labs/windmill/issues/13377)) ([9d65c5f](https://github.com/windmill-labs/windmill/commit/9d65c5f2f4cc755f7b512202f7a3ce768c6ac7a5))
+* stop background runs of users disabled on the instance ([#13381](https://github.com/windmill-labs/windmill/issues/13381)) ([8edb175](https://github.com/windmill-labs/windmill/commit/8edb1756b8b9a6bd9f449d263965e78aecbef25e))
+
 ## [1.918.0](https://github.com/windmill-labs/windmill/compare/v1.917.0...v1.918.0) (2026-12-21)
 
 
