@@ -239,6 +239,28 @@ test("push: an inline script the checkout names differently from the step summar
   ).toEqual(["edited f/mail/flow_v2.flow/process_mail.inline_script.py"]);
 });
 
+test("a checkout name with another language's extension is not kept", async () => {
+  // The checkout named the step's file for TypeScript; the remote step is Python.
+  const tsName = async () => ({ a: "process_mail.ts" });
+  const rows = await diff(
+    local({}),
+    ZipFSElement(
+      remoteFlow("def main():\n    return 1\n"),
+      true,
+      "bun",
+      {},
+      {},
+      true,
+      true,
+      tsName,
+    ) as any,
+    { includeSchedules: false },
+  );
+  expect(rows.filter((r) => !r.endsWith("flow.yaml"))).toEqual([
+    "deleted f/mail/flow_v2.flow/process_one_mail_end-to-end_(spam_check,_classify).inline_script.py",
+  ]);
+});
+
 test("push: a checkout name that collides with another step's summary-derived name keeps two files", async () => {
   const zip = new JSZip();
   zip.file(

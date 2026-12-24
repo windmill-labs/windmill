@@ -165,6 +165,7 @@ import {
   newPathAssigner,
   newRawAppPathAssigner,
   PathAssigner,
+  SupportedLanguage,
 } from "../../../windmill-utils-internal/src/path-utils/path-assigner.ts";
 import {
   extractInlineScripts as extractInlineScriptsForFlows,
@@ -1425,6 +1426,32 @@ export function ZipFSElement(
                 ? await localFlowInlineMapping(finalPath)
                 : {};
               let rendered = render(flow, inlineMapping);
+              // A step whose language changed drops the checkout's name, so
+              // its file never keeps the old language's extension.
+              const extOf = newPathAssigner(defaultTs, {
+                skipInlineScriptSuffix: getNonDottedPaths(),
+              });
+              const mismatched = new Set(
+                (rendered[1] as (InlineScript & {
+                  language: SupportedLanguage;
+                  is_lock: boolean;
+                })[])
+                  .filter(
+                    (s) =>
+                      !s.is_lock &&
+                      path.extname(s.path) !==
+                        path.extname(extOf.assignPath("x", s.language).join("")),
+                  )
+                  .map((s) => s.path.replaceAll(SEP, "/")),
+              );
+              const kept = Object.fromEntries(
+                Object.entries(inlineMapping).filter(
+                  ([, ref]) => !mismatched.has(ref.replaceAll("\\", "/")),
+                ),
+              );
+              if (Object.keys(kept).length !== Object.keys(inlineMapping).length) {
+                rendered = render(flow, kept);
+              }
               // The assigner keeps the names it hands out unique, not the
               // checkout's: one of those equal to another step's
               // summary-derived name would leave two files at one path, so
@@ -4114,9 +4141,13 @@ export async function pull(
     opts.includeDatatablePermissions,
   );
 
-  // The checkout is the working tree even for a stateful pull.
-  const localFlowInlineMapping = (flowDir: string) =>
-    checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
+  // Not for a stateful pull: it diffs against `.wmill`, whose names are the
+  // summary-derived ones, so a checkout name would come back as an "added"
+  // row and overwrite the working-tree file with no conflict check.
+  const localFlowInlineMapping = opts.stateful
+    ? undefined
+    : (flowDir: string) =>
+        checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
 
   const remote = ZipFSElement(
     zipFile!,
