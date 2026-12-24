@@ -144,6 +144,9 @@ mod apps_oss;
 pub mod git_sync_ee;
 #[cfg(feature = "enterprise")]
 mod git_sync_oss;
+#[cfg(all(feature = "enterprise", feature = "private"))]
+pub mod git_model_ee;
+mod git_model_oss;
 #[cfg(all(feature = "parquet", feature = "private"))]
 pub mod job_helpers_ee;
 #[cfg(feature = "parquet")]
@@ -1176,6 +1179,7 @@ pub async fn run_server(
                     #[cfg(not(feature = "enterprise"))]
                     Router::new()
                 })
+                .nest("/w/{workspace_id}/git_model", git_model_oss::workspaced_service())
                 .nest("/w/{workspace_id}/git_sync", {
                     #[cfg(feature = "enterprise")]
                     {
