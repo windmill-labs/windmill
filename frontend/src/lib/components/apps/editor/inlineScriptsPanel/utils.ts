@@ -73,9 +73,18 @@ export function computeFields(
 					JSON.stringify(newInput.selectOptions) !== JSON.stringify(oldInput.selectOptions))
 			) {
 				// Full-code apps derive their deployed input policy from the source. Refreshing
-				// a select's choices must never unlock a static value.
+				// a select's choices must never unlock a static value. A value of another type
+				// would only fail when a viewer runs the function, so it falls back to the default.
 				if (preserveSources && oldInput.type === 'static') {
-					result[key] = { ...newInput, type: 'static', value: oldInput.value }
+					const sameType =
+						fieldTypeToTsType(newInput.fieldType) === fieldTypeToTsType(oldInput.fieldType) &&
+						newInput.format === oldInput.format &&
+						newInput.subFieldType === oldInput.subFieldType
+					result[key] = {
+						...newInput,
+						type: 'static',
+						value: sameType ? oldInput.value : newInput.value
+					}
 				} else if (preserveSources && oldInput.type === 'user') {
 					result[key] = {
 						...newInput,
