@@ -1,5 +1,6 @@
 import type { FlowModule, OpenFlow, PathScript, RawScript, Script } from '$lib/gen'
 import { type Edge } from '@xyflow/svelte'
+import type { Snippet } from 'svelte'
 import { getAllModules, getDependeeAndDependentComponents } from '../flows/flowExplorer'
 import { dfsByModule } from '../flows/previousResults'
 import { defaultIfEmptyString } from '$lib/utils'
@@ -127,6 +128,7 @@ export type NodeLayout = {
 	parentIds?: string[]
 	data: {}
 	selectable?: boolean
+	focusable?: boolean
 } & FlowNode
 
 export type FlowNode =
@@ -319,6 +321,7 @@ export type NoBranchN = {
 export type TriggerN = {
 	type: 'trigger'
 	data: {
+		content?: Snippet
 		simplifiableFlow: SimplifiableFlow | undefined
 		path: string
 		newFlow: boolean
@@ -464,6 +467,7 @@ export function graphBuilder(
 		showJobStatus: boolean
 		flowHasChanged: boolean
 		chatInputEnabled: boolean
+		triggerContent?: Snippet
 		additionalAssetsMap?: Record<string, AssetWithAltAccessType[]>
 	},
 	failureModule: FlowModule | undefined,
@@ -693,7 +697,9 @@ export function graphBuilder(
 			triggerNode = {
 				id: 'Trigger',
 				type: 'trigger',
+				...(extra.triggerContent && { selectable: false, focusable: false }),
 				data: {
+					content: extra.triggerContent,
 					simplifiableFlow: simplifiableFlow,
 					path: flowPathForTriggerNode,
 					newFlow: extra.newFlow,

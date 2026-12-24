@@ -41,13 +41,17 @@
 			icon: Puzzle,
 			description: 'Browse integrations to send a message, upload a file or call an API.'
 		},
+		'Hub flows': {
+			icon: BarsStaggered as unknown as ComponentType,
+			description: 'Add a ready-made flow from the Hub.'
+		},
 		'New script': {
 			icon: Code,
-			description: 'Choose a language and write a script directly in this flow.'
+			description: 'Choose a language and write an inline script.'
 		},
 		Workspace: {
 			icon: Building,
-			description: 'Reuse a deployed step from this workspace.'
+			description: 'Reuse an item from this workspace.'
 		},
 		'Workspace scripts': {
 			icon: Code,

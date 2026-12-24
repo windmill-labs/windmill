@@ -5,7 +5,7 @@
 	import type { StepSource } from '../pickers/model'
 	import { quickAccess, quickPicks } from '../pickers/quickAccess'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
-	import { defaultScriptLanguages, processInlineLangs } from '$lib/scripts'
+	import { defaultScriptLanguages, inlineScriptChoices } from '$lib/scripts'
 	import { defaultScripts, enterpriseLicense } from '$lib/stores'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import type { SupportedLanguage } from '$lib/common'
@@ -38,6 +38,8 @@
 		selectedKind: HubScriptKind | 'preprocessor'
 		source: StepSource
 		app?: string
+		appMode: boolean
+		canAuthor: boolean
 		disableAi: boolean
 		hasHub: boolean
 		includeTriggers: boolean
@@ -47,6 +49,7 @@
 		showWorkspace: () => void
 		openIntegration: (app: string) => void
 		navigation?: Snippet<[{ hub: Snippet; inline: string }]>
+		hubFlows?: Snippet
 		onHighlight: (row: HTMLElement) => void
 		funcDesc: string
 		workspace: string
@@ -61,6 +64,8 @@
 		selectedKind,
 		source,
 		app,
+		appMode,
+		canAuthor,
 		disableAi,
 		hasHub,
 		includeTriggers,
@@ -70,6 +75,7 @@
 		showWorkspace,
 		openIntegration,
 		navigation,
+		hubFlows,
 		onHighlight,
 		funcDesc,
 		workspace,
@@ -81,7 +87,6 @@
 	}: Props = $props()
 
 	const roleCaps = useRoleCapabilities()
-	const composeOnlyFlows = $derived($roleCaps.flows === 'compose')
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 	const recent = $derived(quickAccess(workspace, actingUser?.username ?? ''))
@@ -100,7 +105,7 @@
 	$effect(() => {
 		loading = ((mixed || approvals) && workspaceLoading) || (hub && hubLoading)
 	})
-	const inline = $derived((source === 'inline' || source === 'quick') && !composeOnlyFlows)
+	const inline = $derived((source === 'inline' || source === 'quick') && canAuthor)
 	const integrationKinds = $derived.by(() => {
 		const kinds: HubScriptKind[] = []
 		if (includeTriggers) kinds.push('trigger')
@@ -142,7 +147,7 @@
 		if (kind == 'trigger') {
 			return canHaveTrigger(lang as SupportedLanguage)
 		} else if (kind == 'script') {
-			return true
+			return !appMode || lang !== 'docker'
 		} else if (kind == 'approval') {
 			return canHaveApproval(lang as SupportedLanguage)
 		} else if (kind == 'preprocessor') {
@@ -162,22 +167,14 @@
 	}
 
 	const enterpriseLangs = ['mssql', 'oracledb']
-	let langs = $derived(
-		processInlineLangs(undefined, $defaultScripts?.order ?? Object.keys(defaultScriptLanguages))
-			.map((l) => [defaultScriptLanguages[l], l])
-			.filter(
-				(x) => $defaultScripts?.hidden == undefined || !$defaultScripts.hidden.includes(x[1])
-			) as [string, SupportedLanguage | 'docker'][]
-	)
-
 	const inlineScripts = $derived(
-		composeOnlyFlows
-			? []
-			: langs.filter(
+		canAuthor
+			? inlineScriptChoices($defaultScripts).filter(
 					([, lang]) =>
 						(!customUi?.languages || customUi.languages.includes(lang)) &&
 						displayLang(lang, selectedKind)
 				)
+			: []
 	)
 	const availableScripts = $derived(
 		!inline
@@ -253,13 +250,14 @@
 	})
 
 	const aiSandboxRows = $derived(
-		mixed && inline && customUi?.aiSandbox !== false ? matchingAiSandboxes : []
+		mixed && inline && !appMode && customUi?.aiSandbox !== false ? matchingAiSandboxes : []
 	)
 </script>
 
 {#snippet language(label: string, lang: SupportedLanguage | 'docker', card = false)}
 	<FlowScriptPickerQuick
 		{card}
+		{appMode}
 		kind={selectedKind}
 		eeRestricted={!$enterpriseLicense && enterpriseLangs.includes(lang)}
 		selected={selected === lang}
@@ -347,7 +345,7 @@
 					<StepPickerRow
 						value={`app/${id}`}
 						label={name}
-						description="Browse prebuilt steps for {name}."
+						description="Browse prebuilt {appMode ? 'scripts' : 'steps'} for {name}."
 						page
 						card
 						selected={selected === `app/${id}`}
@@ -425,7 +423,9 @@
 		{@render workspaceResults()}
 	{/if}
 	{#if hub && selectedKind !== 'preprocessor'}
+		{@render hubFlows?.()}
 		<PickHubScriptQuick
+			{appMode}
 			aiLanguages={canGenerate && !mixed ? aiLanguages : []}
 			{onGenerate}
 			{integrationKinds}

@@ -1,10 +1,10 @@
 <script module lang="ts">
-	// Subtle uppercase variant for sidebar section titles (raw-app etc.).
-	export const SUBTLE_PANEL_TITLE = 'font-normal text-secondary text-2xs uppercase tracking-wider'
+	export const SUBTLE_PANEL_TITLE = 'font-normal text-hint text-2xs'
 </script>
 
 <script lang="ts">
 	import { untrack } from 'svelte'
+	import { Button } from '$lib/components/common'
 	import { classNames } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import { ChevronDown, ChevronRight } from 'lucide-svelte'
@@ -79,24 +79,28 @@
 				titlePadding
 			)}
 		>
-			<span class="truncate">
-				{title}
-			</span>
+			{#if collapsible}
+				<Button
+					type="button"
+					variant="subtle"
+					unifiedSize="2xs"
+					wrapperClasses="-ml-1"
+					btnClasses={twMerge('gap-1', textSize(), titleClass)}
+					endIcon={{ icon: collapsed ? ChevronRight : ChevronDown }}
+					aria-expanded={!collapsed}
+					onclick={() => (collapsed = !collapsed)}
+				>
+					{title}
+				</Button>
+			{:else}
+				<span class="truncate">{title}</span>
+			{/if}
 			{#if tooltip}
 				<Tooltip {documentationLink}>
 					{tooltip}
 				</Tooltip>
 			{/if}
 		</div>
-		{#if collapsible}
-			<button class="flex items-center gap-1" onclick={() => (collapsed = !collapsed)}>
-				{#if collapsed}
-					<ChevronRight size={16} />
-				{:else}
-					<ChevronDown size={16} />
-				{/if}
-			</button>
-		{/if}
 		{@render action?.()}
 	</div>
 	{#if !collapsed}

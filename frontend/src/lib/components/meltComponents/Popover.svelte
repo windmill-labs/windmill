@@ -17,6 +17,7 @@
 	import { debounce, pointerDownOutside } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import { createEventDispatcher, untrack } from 'svelte'
+	import { createAttachmentKey, fromAction } from 'svelte/attachments'
 	import {
 		getOverlayHost,
 		overlayHostActive,
@@ -81,6 +82,8 @@
 		 */
 		excludeSelectors?: string | undefined
 		isOpen?: boolean
+		/** A complete button in place of the default trigger. Spread the props on its interactive element. */
+		triggerButton?: import('svelte').Snippet<[Record<string, unknown>]>
 		trigger?: import('svelte').Snippet<[any]>
 		content?: import('svelte').Snippet<[any]>
 	}
@@ -115,6 +118,7 @@
 		targetId = undefined,
 		excludeSelectors = undefined,
 		isOpen = $bindable(false),
+		triggerButton,
 		trigger,
 		content
 	}: Props = $props()
@@ -238,28 +242,8 @@
 	$effect(() => {
 		$closeOnOutsideClickOption = usePointerDownOutside ? false : closeOnOutsideClick
 	})
-</script>
 
-<svelte:window onkeydown={(e) => isOpen && hostActive() && onKeyDown(e)} />
-
-<!-- aria-expanded and data-state are set here: melt derives them from `forceVisible`, which is
-always on, so its own values call a closed popover open. -->
-<button
-	class={className}
-	use:melt={$_trigger}
-	aria-label="Popup button"
-	aria-expanded={isOpen}
-	data-state={isOpen ? 'open' : 'closed'}
-	{...triggerAttrs}
-	disabled={disablePopup || disabled}
-	onmouseenter={() => {
-		if (openOnHover) {
-			open()
-			clearDebounceClose()
-		}
-	}}
-	onmouseleave={debounceClose}
-	use:pointerDownOutside={{
+	const outside = {
 		capture: true,
 		stopPropagation: false,
 		exclude: getMenuElements,
@@ -269,13 +253,47 @@ always on, so its own values call a closed popover open. -->
 				else close()
 			}
 		}
-	}}
-	data-popover
-	use:onCustomEvent={{ event: 'm-click', handler: handleClick }}
-	onclick={bubble('click')}
->
-	{@render trigger?.({ isOpen })}
-</button>
+	}
+	const clickEvent = { event: 'm-click', handler: handleClick }
+	// Melt derives these states from forceVisible, so override them with the actual open state.
+	const triggerProps = $derived({
+		'aria-label': 'Popup button',
+		'aria-expanded': isOpen,
+		'data-state': isOpen ? 'open' : 'closed',
+		...triggerAttrs,
+		disabled: disablePopup || disabled,
+		onmouseenter: () => {
+			if (openOnHover) {
+				open()
+				clearDebounceClose()
+			}
+		},
+		onmouseleave: debounceClose,
+		'data-popover': '',
+		onclick: bubble('click')
+	})
+	const triggerActions = $derived({
+		[createAttachmentKey()]: (node: HTMLElement) => _trigger(node).destroy,
+		[createAttachmentKey()]: fromAction(pointerDownOutside, () => outside),
+		[createAttachmentKey()]: fromAction(onCustomEvent, () => clickEvent)
+	})
+</script>
+
+<svelte:window onkeydown={(e) => isOpen && hostActive() && onKeyDown(e)} />
+
+{#if triggerButton}
+	{@render triggerButton({ ...$_trigger, ...triggerProps, ...triggerActions })}
+{:else}
+	<button
+		class={className}
+		use:melt={$_trigger}
+		{...triggerProps}
+		use:pointerDownOutside={outside}
+		use:onCustomEvent={clickEvent}
+	>
+		{@render trigger?.({ isOpen })}
+	</button>
+{/if}
 
 {#if fullScreen && isOpen && !disablePopup && shown()}
 	<div use:melt={$overlay} class="{fullScreenHost ? 'absolute' : 'fixed'} inset-0 z-10 bg-black/50"

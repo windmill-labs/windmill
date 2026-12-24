@@ -62,6 +62,7 @@
 		type?: string | undefined
 		oneOf?: SchemaProperty[] | undefined
 		required?: boolean
+		deferRequiredErrors?: boolean
 		pattern?: undefined | string
 		valid?: boolean
 		enum_?: EnumType
@@ -152,6 +153,7 @@
 		type = undefined,
 		oneOf = $bindable(undefined),
 		required = false,
+		deferRequiredErrors = false,
 		pattern = $bindable(undefined),
 		valid = $bindable(undefined), // Note : this should not exist, valid and error should be one coherent state
 		enum_ = $bindable(undefined),
@@ -265,6 +267,9 @@
 
 	let ignoreValueUndefined = $state(false)
 	let error: string = $state('')
+	let touched = $state(false)
+	const hideRequiredError = $derived(deferRequiredErrors && !touched && error === 'Required')
+	const visibleError = $derived(hideRequiredError ? '' : error)
 	// Parse error of the JSON editor below, which already displays it. Text that does not parse
 	// never reaches `value`, so without this the field would stay valid on its last parsed value.
 	let jsonError: string = $state('')
@@ -656,6 +661,7 @@
 						: ''
 	)}
 	data-schema-picker
+	onfocusout={deferRequiredErrors ? () => (touched = true) : undefined}
 >
 	{#if diffStatus && typeof diffStatus === 'object' && diffStatus.diff !== 'same'}
 		<div
@@ -773,7 +779,7 @@
 							max: extra['max'],
 							step: extra['step']
 						}}
-						{error}
+						error={visibleError}
 						bind:value
 					/>
 					<!-- <input
@@ -802,7 +808,7 @@
 						e?.stopPropagation()
 					}}
 					{disabled}
-					class={valid
+					class={valid || hideRequiredError
 						? ''
 						: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-30 bg-red-100'}
 					bind:checked={value}
@@ -888,6 +894,7 @@
 					<div class="px-4 pt-4 border rounded-md w-full">
 						<SchemaForm
 							lightHeaderFont
+							{deferRequiredErrors}
 							{fillNullableDefault}
 							{onlyMaskPassword}
 							{disablePortal}
@@ -990,7 +997,7 @@
 															dispatch('blur')
 														}}
 														{defaultValue}
-														valid={valid ?? true}
+														valid={hideRequiredError || (valid ?? true)}
 														{disabled}
 														{autofocus}
 														bind:value={value[i]}
@@ -1033,6 +1040,7 @@
 													<div class="p-8 border rounded-md w-full">
 														<SchemaForm
 															lightHeaderFont
+															{deferRequiredErrors}
 															{fillNullableDefault}
 															{onlyMaskPassword}
 															{disablePortal}
@@ -1251,6 +1259,7 @@
 									{:else}
 										<SchemaForm
 											lightHeaderFont
+											{deferRequiredErrors}
 											{fillNullableDefault}
 											{nestedClasses}
 											{onlyMaskPassword}
@@ -1373,6 +1382,7 @@
 					{:else}
 						<SchemaForm
 							lightHeaderFont
+							{deferRequiredErrors}
 							{fillNullableDefault}
 							{nestedClasses}
 							{onlyMaskPassword}
@@ -1449,7 +1459,7 @@
 					}}
 					create={extra['disableCreate'] != true}
 					{defaultValue}
-					valid={valid ?? true}
+					valid={hideRequiredError || (valid ?? true)}
 					{disabled}
 					bind:value
 					{enum_}
@@ -1551,7 +1561,7 @@
 				onblur={bubble('blur')}
 				{disabled}
 				type="email"
-				class={valid
+				class={valid || hideRequiredError
 					? ''
 					: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-3'}
 				placeholder={placeholder ?? defaultValue ?? ''}
@@ -1588,7 +1598,7 @@
 									rows: extra?.['minRows'] ? extra['minRows']?.toString() : '1'
 								}}
 								bind:value
-								{error}
+								error={visibleError}
 								unifiedHeight={false}
 								underlyingInputEl="textarea"
 							/>
@@ -1631,12 +1641,12 @@
 		{/if}
 	{/if}
 
-	{#if !compact || (error && error != '')}
+	{#if !compact || visibleError}
 		<div class="text-right text-xs leading-3 text-red-600 dark:text-red-400 mb-2">
-			{#if disabled || error === ''}
+			{#if disabled || !visibleError}
 				&nbsp;
 			{:else}
-				{error}
+				{visibleError}
 			{/if}
 		</div>
 	{:else if !noMargin}

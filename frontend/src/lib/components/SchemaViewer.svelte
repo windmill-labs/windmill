@@ -19,9 +19,10 @@
 
 	interface Props {
 		schema?: Schema | undefined | any
+		inputsLabel?: string
 	}
 
-	let { schema = emptySchema() }: Props = $props()
+	let { schema = emptySchema(), inputsLabel = 'Inputs' }: Props = $props()
 
 	function getProperties(schema: Schema) {
 		if (schema.properties) {
@@ -35,7 +36,7 @@
 
 <div class="w-full">
 	<Tabs selected="arguments">
-		<Tab value="arguments" label="Inputs" />
+		<Tab value="arguments" label={inputsLabel} />
 		<Tab value="json" label="JSON" />
 		{#snippet content()}
 			<div class="overflow-auto pt-2">

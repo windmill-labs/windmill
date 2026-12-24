@@ -38,7 +38,10 @@
 		/** Per-field warning, shown on hover of a warning icon next to the field name. */
 		schemaFieldWarnings?: Record<string, string>
 		args?: Record<string, any>
-		disabledArgs?: string[]
+		/** A map also explains why each argument is read-only beside its label. */
+		disabledArgs?: string[] | ReadonlyMap<string, string>
+		/** Delay required messages until blur. Set to false on submit to reveal them all. */
+		deferRequiredErrors?: boolean
 		disabled?: boolean
 		isValid?: boolean
 		autofocus?: boolean
@@ -95,6 +98,7 @@
 		schemaFieldWarnings = {},
 		args = $bindable(undefined),
 		disabledArgs = [],
+		deferRequiredErrors = false,
 		disabled = false,
 		isValid = $bindable(true),
 		autofocus = false,
@@ -340,6 +344,9 @@
 		{#each fields as item, i (item.id)}
 			{@const argName = item.value}
 			{@const prop = schema?.properties?.[argName]}
+			{@const argDisabled =
+				disabled ||
+				(Array.isArray(disabledArgs) ? disabledArgs.includes(argName) : disabledArgs.has(argName))}
 			<ResizeTransitionWrapper
 				vertical
 				class={twMerge(
@@ -380,7 +387,7 @@
 								order={formerProperty?.order}
 								nestedRequired={formerProperty?.required}
 								itemsType={formerProperty?.items}
-								disabled={disabledArgs.includes(argName) || disabled || formerProperty?.disabled}
+								disabled={argDisabled || formerProperty?.disabled}
 								{compact}
 								{variableEditor}
 								{itemPicker}
@@ -461,7 +468,8 @@
 								}
 								nestedRequired={prop?.required}
 								itemsType={prop?.items}
-								disabled={disabledArgs.includes(argName) || disabled || prop?.disabled}
+								disabled={argDisabled || prop?.disabled}
+								{deferRequiredErrors}
 								{compact}
 								{variableEditor}
 								{itemPicker}
@@ -490,6 +498,11 @@
 								{css}
 								{displayType}
 							>
+								{#snippet fieldHeaderActions()}
+									{#if !Array.isArray(disabledArgs) && disabledArgs.has(argName)}
+										<span class="text-2xs text-secondary">{disabledArgs.get(argName)}</span>
+									{/if}
+								{/snippet}
 								{#snippet actions()}
 									{@render actions_render?.({ item })}
 									{#if linkedSecretCandidates?.includes(argName)}

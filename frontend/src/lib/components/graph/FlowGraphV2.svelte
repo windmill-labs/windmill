@@ -160,9 +160,10 @@
 		moveManager?: MoveManager
 		// Download: display a top level button to open the graph in a new tab
 		download?: boolean
+		onExpand?: () => void
 		fullSize?: boolean
 		disableAi?: boolean
-		triggerNode?: boolean
+		triggerNode?: boolean | Snippet
 		workspace?: string
 		editMode?: boolean
 		allowSimplifiedPoll?: boolean
@@ -273,6 +274,7 @@
 		scroll = false,
 		moveManager = undefined,
 		download = false,
+		onExpand,
 		fullSize = false,
 		disableAi = false,
 		triggerNode = false,
@@ -436,7 +438,7 @@
 	}
 
 	onDestroy(() => {
-		if (isSimplifiable(modules)) {
+		if (allowSimplifiedPoll && isSimplifiable(modules)) {
 			triggerContext?.simplifiedPoll?.set(undefined)
 		}
 		diffManager.setDiffDrawer(undefined)
@@ -1066,6 +1068,7 @@
 				showJobStatus,
 				flowHasChanged,
 				chatInputEnabled,
+				triggerContent: typeof triggerNode === 'function' ? triggerNode : undefined,
 				additionalAssetsMap: flowGraphAssetsCtx?.val.additionalAssetsMap
 			},
 			untrack(() => effectiveFailureModule),
@@ -1363,6 +1366,18 @@
 						]
 	)
 
+	function openGraphInNewTab() {
+		try {
+			localStorage.setItem(
+				'svelvet',
+				encodeState({ modules, failureModule, preprocessorModule, notes, groups })
+			)
+		} catch (e) {
+			console.error('error interacting with local storage', e)
+		}
+		window.open('/view_graph', '_blank')
+	}
+
 	const modifierKey = isMac() ? 'Meta' : 'Control'
 </script>
 
@@ -1553,23 +1568,14 @@
 								</Tooltip>
 							</div>
 						{/if}
-						{#if download}
-							<ControlButton
-								onclick={() => {
-									try {
-										localStorage.setItem(
-											'svelvet',
-											encodeState({ modules, failureModule, preprocessorModule, notes, groups })
-										)
-									} catch (e) {
-										console.error('error interacting with local storage', e)
-									}
-									window.open('/view_graph', '_blank')
-								}}
-								class="!bg-surface"
-							>
-								<Expand size="14" />
-							</ControlButton>
+						{#if onExpand || download}
+							{@const label = onExpand ? 'Expand flow' : 'Open graph in new tab'}
+							<Tooltip>
+								<ControlButton onclick={onExpand ?? openGraphInNewTab} aria-label={label}>
+									<Expand size="14" />
+								</ControlButton>
+								{#snippet text()}{label}{/snippet}
+							</Tooltip>
 						{/if}
 						<FlowPanelPlacementPicker variant="control" placement="top-end" />
 					</Controls>
