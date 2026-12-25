@@ -9,6 +9,7 @@
 use std::{
     collections::HashMap,
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, SystemTime},
@@ -71,6 +72,10 @@ lazy_static::lazy_static! {
     };
 
     static ref NAME: regex::Regex = regex::Regex::new(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$").unwrap();
+
+    /// The command by its path, or called by name with an option, as in `claude -p`.
+    static ref CLAUDE_CALL: regex::Regex =
+        regex::Regex::new(r"/usr/bin/claude\b|(^|[\s;&|(`])claude[ \t]+-").unwrap();
 
     static ref EXACT_VERSION: regex::Regex =
         regex::Regex::new(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$").unwrap();
@@ -255,6 +260,31 @@ fn parse_annotations(
     Ok((binaries, unknown))
 }
 
+/// In Windmill's images this is `docker/claude.sh`, which runs the version named in its own `bin:`
+/// line. An image can have the real Claude Code there instead.
+const CLAUDE_COMMAND: &str = "/usr/bin/claude";
+
+/// The Claude Code that `code` needs without asking for it with `bin:`, because it was in the
+/// images once: the version `command` names, when it is Windmill's script.
+fn implied_claude(
+    code: &str,
+    requested: &[Binary],
+    command: &Path,
+    sources: &HashMap<String, Source>,
+) -> Option<Binary> {
+    if requested.iter().any(|b| b.name == "claude") || !CLAUDE_CALL.is_match(code) {
+        return None;
+    }
+    let mut start = vec![];
+    File::open(command)
+        .ok()?
+        .take(1024)
+        .read_to_end(&mut start)
+        .ok()?;
+    let (binaries, _) = parse_annotations(std::str::from_utf8(&start).ok()?, "#", sources).ok()?;
+    binaries.into_iter().find(|b| b.name == "claude")
+}
+
 /// The binaries installed for one job. Holding it keeps them from being removed.
 #[derive(Default)]
 pub(crate) struct JobBinaries {
@@ -302,7 +332,9 @@ pub(crate) async fn setup_binaries(
         )
         .await;
     }
-    for binary in binaries {
+    let implied = implied_claude(code, &binaries, Path::new(CLAUDE_COMMAND), sources);
+    let requested = binaries.len();
+    for (i, binary) in binaries.into_iter().chain(implied).enumerate() {
         let Some((spec, path)) = binary.resolve(&sources[&binary.name]) else {
             return Err(Error::ExecutionErr(format!(
                 "'bin: {}' is not available on this worker's platform ({} {})",
@@ -320,7 +352,7 @@ pub(crate) async fn setup_binaries(
         let in_use = lock_in_use(&entry).await?;
         let package = entry.join(PACKAGE_DIR);
         if !package.is_dir() {
-            install(
+            let installed = install(
                 &binary,
                 &spec,
                 &entry,
@@ -332,7 +364,15 @@ pub(crate) async fn setup_binaries(
                 occupancy_metrics,
             )
             .await
-            .map_err(|e| install_error(&binary, &spec, e))?;
+            .map_err(|e| install_error(&binary, &spec, e));
+            match installed {
+                // The script may only mention the command, which reports it when it does run.
+                Err(Error::ExecutionErr(e)) if i >= requested => {
+                    append_logs(&job.id, &job.workspace_id, format!("\n{e}\n"), conn).await;
+                    continue;
+                }
+                installed => installed?,
+            }
             tokio::task::spawn_blocking(|| evict(&CACHE_DIR, *BINARIES_MAX_MB << 20))
                 .await
                 .map_err(|e| Error::internal_err(format!("removing unused binaries: {e:#}")))?;
@@ -601,6 +641,31 @@ mod tests {
         for bad in ["latest", "^0.3.0", "0.3.358/../x", "1.2.3 || 2", ""] {
             assert!(parse(&format!("# bin: claude@{bad}"), "#").is_err());
         }
+    }
+
+    #[test]
+    fn scripts_calling_the_claude_command_get_the_version_it_names() {
+        let sources = parse_sources(BUILT_IN).unwrap();
+        let command = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/claude.sh");
+        let implied = |code: &str| implied_claude(code, &[], &command, &sources);
+        for code in [
+            r#"query({ options: { pathToClaudeCodeExecutable: "/usr/bin/claude" } })"#,
+            "x=1\nclaude -p 'hi'",
+            "out=$(claude --version)",
+        ] {
+            assert_eq!(implied(code).unwrap().name, "claude", "{code}");
+        }
+        for code in ["// volume: claude .claude", "model = 'claude-opus-5-6'"] {
+            assert_eq!(implied(code), None, "{code}");
+        }
+        let requested = Binary { name: "claude".into(), version: "1.2.3".into() };
+        assert_eq!(
+            implied_claude("claude -p hi", &[requested], &command, &sources),
+            None
+        );
+        // An image with the real binary there.
+        let binary = std::env::current_exe().unwrap();
+        assert_eq!(implied_claude("claude -p hi", &[], &binary, &sources), None);
     }
 
     #[test]
