@@ -44,7 +44,8 @@ by design.
 
 - A vault (`sealed_vault`) belongs to a folder (`f/<name>`) or a user (`u/<name>`) of a workspace,
   and every sealed variable under that path is encrypted to it. It is an X25519 key pair: the
-  public key is served to whoever can read the scope, and the private key exists only as copies
+  public key is served to any member of the workspace (so a CI token can seal without reading
+  the scope; the key reveals nothing), and the private key exists only as copies
   HPKE-sealed in a member's browser to each member's own key (`sealed_vault_member`).
 - A value is `$sealed:v1:<vault id>:<key version>:<base64url(HPKE enc ‖ ct)>`, HPKE-sealed to
   the vault's public key with the vault id and key version in the info. Sealing takes no private
