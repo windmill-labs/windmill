@@ -36,6 +36,12 @@ use crate::{
 lazy_static::lazy_static! {
     static ref AGENTS_DIR: PathBuf = Path::new(&*ROOT_CACHE_DIR).join("agents");
 
+    /// Agents the operator provides, for workers that cannot reach an npm registry: a derived
+    /// image or an init script unpacks each npm package into `<name>-<version>`. Never written to.
+    static ref BUNDLED_DIR: PathBuf = std::env::var("AGENT_BINARIES_BUNDLED_DIR")
+        .unwrap_or_else(|_| "/usr/local/agents".to_string())
+        .into();
+
     /// Past this, installing an agent removes the least recently used ones no job is using.
     static ref AGENT_BINARIES_MAX_MB: u64 = std::env::var("AGENT_BINARIES_MAX_MB")
         .ok()
@@ -179,6 +185,11 @@ pub(crate) async fn setup_agents(
                 std::env::consts::ARCH
             )));
         };
+        let bundled = BUNDLED_DIR.join(format!("{}-{}", agent.name(), agent.version));
+        if bundled.join(&binary).is_file() {
+            expose(&agent, &bundled, &binary, envs, mounts);
+            continue;
+        }
         // The platform is part of the name: workers of different ones can share the cache.
         let entry = AGENTS_DIR.join(format!(
             "{}-{}-{}-{}",
@@ -189,8 +200,8 @@ pub(crate) async fn setup_agents(
         ));
         tokio::fs::create_dir_all(&*AGENTS_DIR).await?;
         let in_use = lock_in_use(&entry).await?;
-        let binary = entry.join(PACKAGE_DIR).join(binary);
-        if !binary.is_file() {
+        let package = entry.join(PACKAGE_DIR);
+        if !package.join(&binary).is_file() {
             install(
                 &agent,
                 &spec,
@@ -202,8 +213,9 @@ pub(crate) async fn setup_agents(
                 worker_name,
                 occupancy_metrics,
             )
-            .await?;
-            if !binary.is_file() {
+            .await
+            .map_err(|e| install_error(&agent, &spec, e))?;
+            if !package.join(&binary).is_file() {
                 return Err(Error::ExecutionErr(format!(
                     "The package of {}@{} has no binary where one is expected",
                     agent.name(),
@@ -214,19 +226,40 @@ pub(crate) async fn setup_agents(
                 .await
                 .map_err(|e| Error::internal_err(format!("removing unused agents: {e:#}")))?;
         }
-        let package = entry.join(PACKAGE_DIR);
-        let package = nsjail_str(&package.to_string_lossy());
-        mounts.push_str(&format!(
-            "\nmount {{\n    src: {package}\n    dst: {package}\n    is_bind: true\n    rw: false\n}}\n"
-        ));
-        envs.insert(
-            agent.path_env().to_string(),
-            binary.to_string_lossy().into_owned(),
-        );
+        expose(&agent, &package, &binary, envs, mounts);
         job_agents.bun_caches.push(entry.join(BUN_CACHE));
         job_agents._in_use.push(in_use);
     }
     Ok(job_agents)
+}
+
+fn expose(
+    agent: &Agent,
+    package: &Path,
+    binary: &str,
+    envs: &mut HashMap<String, String>,
+    mounts: &mut String,
+) {
+    let path = package.join(binary).to_string_lossy().into_owned();
+    envs.insert(agent.path_env().to_string(), path);
+    let package = nsjail_str(&package.to_string_lossy());
+    mounts.push_str(&format!(
+        "\nmount {{\n    src: {package}\n    dst: {package}\n    is_bind: true\n    rw: false\n}}\n"
+    ));
+}
+
+fn install_error(agent: &Agent, spec: &str, e: Error) -> Error {
+    // A canceled or timed out job is not a failed download.
+    let Error::ExitStatus(..) = e else { return e };
+    let (name, version) = (agent.name(), &agent.version);
+    let package = spec.trim_start_matches("npm:");
+    Error::ExecutionErr(format!(
+        "Could not install the agent {name}@{version}: see the job's logs for npm's answer. \
+         If this worker cannot reach the npm registry, either set a registry that has {package} \
+         in the instance settings (Enterprise Edition), or unpack that npm package into {} on the worker, \
+         from its image or an init script.",
+        BUNDLED_DIR.join(format!("{name}-{version}")).display()
+    ))
 }
 
 fn lock_path(entry: &Path) -> PathBuf {

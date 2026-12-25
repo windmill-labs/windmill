@@ -1662,8 +1662,7 @@ async fn install_bun_lockfile_with_packages(
                     ],
                 )?;
                 if !npm_mode {
-                    let _ = fs::remove_dir_all(&jail_cache);
-                    fs::create_dir(format!("{copy}/{BUN_JAIL_CACHE}"))?;
+                    fs::rename(&jail_cache, format!("{copy}/{BUN_JAIL_CACHE}"))?;
                 }
                 install_mounts.push_str(&bind(&copy, job_dir, true));
                 npm_logs_dir = format!("{copy}/{NPM_LOGS_DIR}");
