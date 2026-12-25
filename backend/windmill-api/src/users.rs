@@ -651,7 +651,7 @@ async fn update_username_in_workpsace<'c>(
     w_id: &str,
 ) -> error::Result<()> {
     // ---- sealed secret vault ----
-    crate::offboarding::lock_scope_variables(
+    crate::offboarding::lock_scopes(
         &mut **tx,
         w_id,
         &[format!("u/{old_username}"), format!("u/{new_username}")],
