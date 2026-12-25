@@ -1392,3 +1392,93 @@ async fn test_name_reuse_refused_while_referenced(db: Pool<Postgres>) -> anyhow:
     assert_eq!(resp.status(), 200, "admin: {}", resp.text().await?);
     Ok(())
 }
+
+/// Without an instance role, a caller reads only the instance groups that affect one of their
+/// workspaces, and never a group's instance role, IdP id or mapping to someone else's workspace.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_instance_group_visibility(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO workspace (id, name, owner) VALUES ('other-ws', 'other-ws', 'x');
+        INSERT INTO workspace_settings (workspace_id) VALUES ('other-ws');
+        INSERT INTO instance_group (name, summary, instance_role, external_id) VALUES
+            ('attached', 's', 'devops', 'idp-1'), ('unrelated', 's', 'superadmin', 'idp-2'),
+            ('shadowing', 's', NULL, NULL), ('all', 's', NULL, NULL);
+        INSERT INTO email_to_igroup (email, igroup) VALUES
+            ('a@example.com', 'attached'), ('b@example.com', 'unrelated');
+        INSERT INTO group_ (workspace_id, name, extra_perms) VALUES
+            ('test-workspace', 'shadowing', '{}');
+        UPDATE workspace_settings SET auto_invite = '{"instance_groups": ["attached"]}'
+            WHERE workspace_id IN ('test-workspace', 'other-ws');
+        INSERT INTO password (email, password_hash, login_type, super_admin, verified, name)
+            VALUES ('none@windmill.dev', 'x', 'password', false, true, 'none');
+        INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin) VALUES
+            (encode(sha256('NO_WS_TOKEN'::bytea), 'hex'), 'NO_WS_TOKE', 'NO_WS_TOKEN',
+             'none@windmill.dev', 'none', false);
+        "#,
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!("http://localhost:{}/api/groups", server.addr.port());
+    let get = |token: &'static str, path: &str| {
+        client()
+            .get(format!("{base}/{path}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+    };
+    let names = |groups: &[serde_json::Value]| {
+        let mut names: Vec<String> = groups
+            .iter()
+            .map(|g| g["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+
+    for path in ["list", "list_with_workspaces"] {
+        let groups: Vec<serde_json::Value> = get("NO_WS_TOKEN", path).await?.json().await?;
+        assert!(groups.is_empty(), "{path}: {groups:?}");
+
+        let groups: Vec<serde_json::Value> = get("SECRET_TOKEN_2", path).await?.json().await?;
+        assert_eq!(names(&groups), ["attached", "shadowing"], "{path}");
+        let attached = groups.iter().find(|g| g["name"] == "attached").unwrap();
+        assert_eq!(attached["emails"], json!(["a@example.com"]));
+        assert!(attached["instance_role"].is_null() && attached["external_id"].is_null());
+    }
+
+    let attached: serde_json::Value = get("SECRET_TOKEN_2", "get/attached").await?.json().await?;
+    assert_eq!(attached["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(attached["workspaces"][0]["workspace_id"], "test-workspace");
+    assert!(attached["instance_role"].is_null() && attached["external_id"].is_null());
+    assert_eq!(get("SECRET_TOKEN_2", "get/unrelated").await?.status(), 404);
+
+    // A workspace admin needs every name to attach a group, but not who is in it.
+    sqlx::query("UPDATE usr SET is_admin = true WHERE email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let groups: Vec<serde_json::Value> = get("SECRET_TOKEN_2", "list").await?.json().await?;
+    assert_eq!(groups.len(), 4);
+    let unrelated = groups.iter().find(|g| g["name"] == "unrelated").unwrap();
+    assert!(unrelated.get("emails").is_none() && unrelated["instance_role"].is_null());
+    assert_eq!(get("SECRET_TOKEN_2", "get/unrelated").await?.status(), 404);
+
+    let full: serde_json::Value = get("SECRET_TOKEN", "get/attached").await?.json().await?;
+    assert_eq!(full["instance_role"], "devops");
+    assert_eq!(full["external_id"], "idp-1");
+    assert_eq!(full["workspaces"].as_array().unwrap().len(), 2);
+
+    // Being in a group is enough to read it, and the devops role to read them all.
+    sqlx::query("INSERT INTO email_to_igroup (email, igroup) VALUES ('none@windmill.dev', 'all')")
+        .execute(&db)
+        .await?;
+    let groups: Vec<serde_json::Value> = get("NO_WS_TOKEN", "list").await?.json().await?;
+    assert_eq!(names(&groups), ["all"]);
+    sqlx::query("UPDATE password SET devops = true WHERE email = 'none@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let full: serde_json::Value = get("NO_WS_TOKEN", "get/attached").await?.json().await?;
+    assert_eq!(full["instance_role"], "devops");
+    Ok(())
+}
