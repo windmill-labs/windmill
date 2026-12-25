@@ -66,6 +66,8 @@ pub mod memory_ee;
 pub mod memory_oss;
 #[cfg(feature = "mysql")]
 mod mysql_executor;
+#[cfg(unix)]
+mod node_modules_cache;
 mod nsjail_compat;
 #[cfg(feature = "nu")]
 mod nu_executor;

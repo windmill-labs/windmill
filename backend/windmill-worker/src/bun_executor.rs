@@ -1404,6 +1404,40 @@ pub async fn install_bun_lockfile(
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     quiet: bool,
 ) -> Result<()> {
+    install_bun_lockfile_reusing(
+        mem_peak,
+        canceled_by,
+        job_id,
+        w_id,
+        db,
+        job_dir,
+        worker_name,
+        common_bun_proc_envs,
+        npm_mode,
+        occupancy_metrics,
+        quiet,
+        false,
+    )
+    .await
+}
+
+/// [`install_bun_lockfile`], where `reuse_node_modules` lets node_modules come from
+/// [`crate::node_modules_cache`] and be kept there. Only for a job whose every later step is
+/// jailed: those files are shared with other jobs.
+async fn install_bun_lockfile_reusing(
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    job_id: &Uuid,
+    w_id: &str,
+    db: Option<&Connection>,
+    job_dir: &str,
+    worker_name: &str,
+    common_bun_proc_envs: HashMap<String, String>,
+    npm_mode: bool,
+    occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+    quiet: bool,
+    reuse_node_modules: bool,
+) -> Result<()> {
     let package_manager = if npm_mode { &*NPM_PATH } else { &*BUN_PATH };
     // The install runs the lifecycle scripts of dependencies (npm >= 12: those its allowScripts
     // policy covers; bun: its default trusted list and `trustedDependencies`), so when
@@ -1525,6 +1559,25 @@ pub async fn install_bun_lockfile(
     } else {
         gen_bunfig(job_dir, job_id, w_id, db).await?
     };
+
+    #[cfg(unix)]
+    let cache_key = if reuse_node_modules && sandboxed && !npm_mode && !no_cache {
+        crate::node_modules_cache::key(job_dir, w_id, &BUN_REGISTRY_FILES)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if let Some(key) = cache_key.as_ref() {
+        if crate::node_modules_cache::load(key, job_dir).await {
+            if let (Some(db), false) = (db, quiet) {
+                let msg = "\nnode_modules loaded from the worker's cache\n";
+                append_logs(job_id, w_id, msg, db).await;
+            }
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_node_modules;
 
     // The path in the jail: a copy of the job dir, when the install runs in one, is bound at
     // the job dir's path.
@@ -1772,6 +1825,11 @@ pub async fn install_bun_lockfile(
         }
         drop(staging);
         let _ = tokio::fs::remove_dir_all(&jail_cache).await;
+        // Only a staged install: the others also depend on files the key does not cover.
+        #[cfg(unix)]
+        if let Some(key) = cache_key.as_ref() {
+            crate::node_modules_cache::store(key, job_dir).await;
+        }
     } else if let Some(copy) = install_copy {
         for f in BUN_JOB_DIR_OUTPUTS {
             take_install_output(&format!("{copy}/{f}"), job_dir, f).await?;
@@ -3293,7 +3351,7 @@ pub async fn handle_bun_job(
                         write_lock(bun_lock, job_dir, is_binary).await?;
                     }
 
-                    install_bun_lockfile(
+                    install_bun_lockfile_reusing(
                         mem_peak,
                         canceled_by,
                         &job.id,
@@ -3305,6 +3363,7 @@ pub async fn handle_bun_job(
                         annotation.npm,
                         &mut Some(occupancy_metrics),
                         wac_replay_info.is_some(),
+                        jailed && (annotation.nobundling || *DISABLE_BUNDLING),
                     )
                     .await?;
                 }
