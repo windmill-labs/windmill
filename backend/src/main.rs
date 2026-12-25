@@ -2430,6 +2430,9 @@ pub async fn run_workers(
             .expect("could not create initial worker dir");
     }
 
+    #[cfg(unix)]
+    windmill_worker::trim_node_modules_cache();
+
     tracing::info!(
         "Starting {num_workers} workers and SLEEP_QUEUE={}ms",
         windmill_worker::sleep_queue()

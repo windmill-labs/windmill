@@ -68,6 +68,8 @@ pub mod memory_oss;
 mod mysql_executor;
 #[cfg(unix)]
 mod node_modules_cache;
+#[cfg(unix)]
+pub use node_modules_cache::trim_node_modules_cache;
 mod nsjail_compat;
 #[cfg(feature = "nu")]
 mod nu_executor;
