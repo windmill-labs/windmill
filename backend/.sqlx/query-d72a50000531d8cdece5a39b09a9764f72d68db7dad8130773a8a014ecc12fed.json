@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT ig.name FROM instance_group ig\n            WHERE EXISTS (SELECT 1 FROM email_to_igroup e WHERE e.igroup = ig.name AND e.email = $1)\n                OR EXISTS (SELECT 1 FROM workspace_settings ws\n                    WHERE ws.workspace_id = ANY($2) AND ws.auto_invite->'instance_groups' ? ig.name)\n                OR EXISTS (SELECT 1 FROM group_ g\n                    WHERE g.workspace_id = ANY($2) AND g.name = ig.name AND g.name <> 'all')\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d72a50000531d8cdece5a39b09a9764f72d68db7dad8130773a8a014ecc12fed"
+}
