@@ -248,7 +248,8 @@
 	let stepPreview = $state<StepPreview>()
 	const selected = $derived(active?.dataset.stepResult)
 	const preview = $derived.by(() => {
-		if (atStepHome) return
+		// Top-level rows explain themselves with a hint. The items of a group have none.
+		if (atStepHome && !active?.closest('[data-step-group]')) return
 		if (source === 'workspace') return workspacePicker?.getPreview()
 		if (active?.dataset.stepNode === 'leaf') return { data: active.dataset, row: active }
 	})
