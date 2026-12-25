@@ -7,7 +7,10 @@
  */
 
 use crate::utils::{content_plain, require_devops_role};
-use axum::{body::Body, extract::Query, response::Response, routing::get, Extension, Json, Router};
+use axum::{
+    body::Body, extract::Query, http::StatusCode, response::Response, routing::get, Extension,
+    Json, Router,
+};
 use serde::Serialize;
 
 use windmill_common::{
@@ -210,7 +213,23 @@ async fn get_log_file(
             return Err(Error::BadRequest("Invalid path".to_string()));
         }
         Ok(_) => {}
-        Err(_) => return Err(Error::NotFound(format!("File {path} not found"))),
+        // A listed file missing from a host directory this server does see was rotated
+        // away; without the directory, that host's logs are not on a volume it shares.
+        // The service logs page explains the two differently, from the status alone.
+        Err(_) => {
+            let host_dir_visible = match std::path::Path::new(&full_path).parent() {
+                Some(dir) => tokio::fs::metadata(dir).await.is_ok_and(|m| m.is_dir()),
+                None => false,
+            };
+            return Err(if host_dir_visible {
+                Error::Generic(
+                    StatusCode::GONE,
+                    format!("File {path} is no longer on disk"),
+                )
+            } else {
+                Error::NotFound(format!("File {path} not found"))
+            });
+        }
     }
     let file = tokio::fs::read(&full_path).await;
     if let Ok(bytes) = file {

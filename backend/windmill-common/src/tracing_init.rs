@@ -137,6 +137,7 @@ pub fn initialize_tracing(
     let file_appender = RollingFileAppender::builder()
         .rotation(Rotation::MINUTELY)
         .filename_prefix(format!("{}.log", hostname))
+        // Stated to users in ServiceLogsInner.svelte and in the service log retention setting.
         .max_log_files(20)
         .build(log_dir)
         .expect("Can build tracing file appender");
