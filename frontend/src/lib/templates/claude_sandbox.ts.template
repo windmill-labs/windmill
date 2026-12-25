@@ -1,8 +1,8 @@
 // sandbox
 // volume: claude .claude
-// agent: claude@0.3.358
+// bin: claude@0.3.358
 
-// The agent line has the worker install Claude Code, once for all scripts, and set
+// The bin line has the worker install Claude Code, once for all scripts, and set
 // WM_CLAUDE_PATH. To update, change the version there and in the import below.
 import { query, type SDKResultMessage } from "@anthropic-ai/claude-agent-sdk@0.3.358";
 import * as fs from "fs";

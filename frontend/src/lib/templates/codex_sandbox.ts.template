@@ -1,8 +1,8 @@
 // sandbox
 // volume: codex .codex
-// agent: codex@0.180.0
+// bin: codex@0.180.0
 
-// The agent line has the worker install Codex, once for all scripts, and set WM_CODEX_PATH.
+// The bin line has the worker install Codex, once for all scripts, and set WM_CODEX_PATH.
 // To update, change the version there and in the import below.
 import { Codex, type ThreadOptions, type Usage } from "@openai/codex-sdk@0.180.0";
 import * as fs from "fs";
