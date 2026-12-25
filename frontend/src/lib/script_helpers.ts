@@ -3,6 +3,7 @@ import { type Script } from './gen'
 import type { SupportedLanguage } from './common'
 
 import CLAUDE_SANDBOX_INIT_CODE from './templates/claude_sandbox.ts.template?raw'
+import CODEX_SANDBOX_INIT_CODE from './templates/codex_sandbox.ts.template?raw'
 import PI_SANDBOX_INIT_CODE from './templates/pi_sandbox.ts.template?raw'
 import WAC_PYTHON_INIT_CODE from './templates/wac_python.py.template?raw'
 import WAC_TYPESCRIPT_INIT_CODE from './templates/wac_typescript.ts.template?raw'
@@ -1506,6 +1507,9 @@ export const INITIAL_CODE = {
 	claudesandbox: {
 		script: CLAUDE_SANDBOX_INIT_CODE
 	},
+	codexsandbox: {
+		script: CODEX_SANDBOX_INIT_CODE
+	},
 	pisandbox: {
 		script: PI_SANDBOX_INIT_CODE
 	},
@@ -1572,6 +1576,7 @@ export function initialCode(
 		| 'powershell'
 		| 'bunnative'
 		| 'claudesandbox'
+		| 'codexsandbox'
 		| 'pisandbox'
 		| 'wac_python'
 		| 'wac_typescript'
@@ -1680,6 +1685,8 @@ export function initialCode(
 	} else if (language == 'bun' || language == 'bunnative') {
 		if (subkind === 'claudesandbox') {
 			return INITIAL_CODE.claudesandbox.script
+		} else if (subkind === 'codexsandbox') {
+			return INITIAL_CODE.codexsandbox.script
 		} else if (subkind === 'pisandbox') {
 			return INITIAL_CODE.pisandbox.script
 		} else if (kind == 'trigger') {
@@ -1723,6 +1730,7 @@ export function getResetCode(
 		| 'powershell'
 		| 'bunnative'
 		| 'claudesandbox'
+		| 'codexsandbox'
 		| 'pisandbox'
 		| 'wac_python'
 		| 'wac_typescript'

@@ -27,6 +27,7 @@
 	import RubyIcon from '$lib/components/icons/RubyIcon.svelte'
 	import RIcon from '$lib/components/icons/RIcon.svelte'
 	import ClaudeIcon from '$lib/components/icons/ClaudeIcon.svelte'
+	import OpenaiIcon from '$lib/components/icons/OpenaiIcon.svelte'
 	import DbtIcon from '$lib/components/icons/DbtIcon.svelte'
 	import { Pi } from 'lucide-svelte'
 
@@ -42,6 +43,7 @@
 			| 'powershell'
 			| 'bunnative'
 			| 'claudesandbox'
+			| 'codexsandbox'
 			| 'pisandbox'
 		width?: number
 		height?: number
@@ -61,6 +63,7 @@
 		| 'powershell'
 		| 'bunnative'
 		| 'claudesandbox'
+		| 'codexsandbox'
 		| 'pisandbox',
 		any
 	> = {
@@ -95,6 +98,7 @@
 		duckdb: DuckDbIcon,
 		dbt: DbtIcon,
 		claudesandbox: TypeScriptIcon,
+		codexsandbox: TypeScriptIcon,
 		pisandbox: TypeScriptIcon
 		// for related places search: ADD_NEW_LANG
 	}
@@ -144,6 +148,19 @@
 			<ClaudeIcon
 				width={width * scale * (subIconScale - 0.1)}
 				height={height * scale * (subIconScale - 0.1)}
+			/>
+		</div>
+	{/if}
+	{#if lang === 'codexsandbox'}
+		<div
+			class="absolute -top-1.5 -right-1.5 bg-surface rounded-full flex items-center justify-center"
+			style={`width: ${width * scale * subIconScale}px; height: ${
+				height * scale * subIconScale
+			}px;`}
+		>
+			<OpenaiIcon
+				width={`${width * scale * (subIconScale - 0.1)}px`}
+				height={`${height * scale * (subIconScale - 0.1)}px`}
 			/>
 		</div>
 	{/if}

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { aiSandboxes, isAiSandbox } from '$lib/components/aiSandboxes'
+	import { languageLabel } from '$lib/components/common/languageIcons/languageLabels'
 	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import DeployOnBehalfOfDialog from '$lib/components/itemSettings/DeployOnBehalfOfDialog.svelte'
@@ -749,6 +751,7 @@
 			| 'powershell'
 			| 'bunnative'
 			| 'claudesandbox'
+			| 'codexsandbox'
 			| 'pisandbox'
 			| 'wac_python'
 			| 'wac_typescript'
@@ -1885,12 +1888,10 @@
 														(lang == script.language &&
 															template != 'bunnative' &&
 															template != 'docker' &&
-															template != 'claudesandbox' &&
-															template != 'pisandbox') ||
+															!isAiSandbox(template)) ||
 														(template == 'bunnative' && lang == 'bunnative') ||
 														(template == 'docker' && lang == 'docker') ||
-														((template == 'claudesandbox' || template == 'pisandbox') &&
-															lang == 'bun')}
+														(isAiSandbox(template) && lang == 'bun')}
 													<Popover
 														disablePopup={!enterpriseLangs.includes(lang) || !!$enterpriseLicense}
 													>
@@ -1921,36 +1922,23 @@
 											</div>
 											<div class="flex items-center gap-2 mt-4 flex-wrap">
 												<span class="text-2xs text-secondary">Template</span>
-												<Button
-													unifiedSize="xs"
-													variant="default"
-													startIcon={{
-														icon: LanguageIcon,
-														props: { lang: 'claudesandbox', width: 16, height: 16 }
-													} as ButtonType.Icon}
-													onclick={() => {
-														template = 'claudesandbox'
-														script.language = 'bun'
-														initContent('bun', script.kind, template)
-													}}
-												>
-													Claude Sandbox
-												</Button>
-												<Button
-													unifiedSize="xs"
-													variant="default"
-													startIcon={{
-														icon: LanguageIcon,
-														props: { lang: 'pisandbox', width: 16, height: 16 }
-													} as ButtonType.Icon}
-													onclick={() => {
-														template = 'pisandbox'
-														script.language = 'bun'
-														initContent('bun', script.kind, template)
-													}}
-												>
-													Pi Sandbox
-												</Button>
+												{#each aiSandboxes as { subkind } (subkind)}
+													<Button
+														unifiedSize="xs"
+														variant="default"
+														startIcon={{
+															icon: LanguageIcon,
+															props: { lang: subkind, width: 16, height: 16 }
+														} as ButtonType.Icon}
+														onclick={() => {
+															template = subkind
+															script.language = 'bun'
+															initContent('bun', script.kind, template)
+														}}
+													>
+														{languageLabel[subkind]}
+													</Button>
+												{/each}
 												<span title="Workflow-as-Code">
 													<Button
 														unifiedSize="xs"

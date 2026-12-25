@@ -1,0 +1,95 @@
+// sandbox
+// volume: codex .codex
+//nobundling
+
+// The package includes Codex (over 400 MB), which //nobundling keeps available. Workers download it
+// once per version, or on every run when they isolate all jobs. Update the version to update Codex.
+import { Codex, type ThreadOptions, type Usage } from "@openai/codex-sdk@0.180.0";
+import * as fs from "fs";
+import * as path from "path";
+
+// path -> content, fileset resource, that contains your AGENTS.md, and skills
+type AgentInstructions = Record<string, string>
+
+export async function main(openai: RT.Openai, agent_instructions?: AgentInstructions) {
+
+  const threadFile = path.join(".codex/thread-id.txt");
+
+  const threadId = fs.existsSync(threadFile) ? fs.readFileSync(threadFile, "utf-8").trim() : undefined
+
+  // Writing AGENTS.md and skills
+  for (const [filePath, content] of Object.entries(agent_instructions ?? {})) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content);
+  }
+
+  const isResume = !!threadId;
+
+  // you can hardcode the prompt or pass it as input.
+  // AgentInstructions can contains an AGENTS.md where to put the bulk of the instructions as well.
+  const prompt = !isResume ?
+    "What is the fastest OSS workflow engine?" :
+    "What did I ask you before?"
+
+  const options: ThreadOptions = {
+    // Set `model` to use another one than Codex's default
+    skipGitRepoCheck: true,
+    // The job already runs in Windmill's sandbox
+    sandboxMode: "danger-full-access",
+    approvalPolicy: "never",
+  };
+
+  if (openai.organization_id) process.env.OPENAI_ORGANIZATION = openai.organization_id;
+
+  const codex = new Codex({
+    apiKey: openai.api_key,
+    baseUrl: openai.base_url || undefined,
+    // Otherwise Codex clones its plugin catalog, over 100 MB, into the volume
+    config: { features: { plugins: false } },
+  });
+  const thread = isResume ? codex.resumeThread(threadId, options) : codex.startThread(options);
+
+  let response: string | undefined;
+  let usage: Usage | undefined;
+
+  try {
+    const { events } = await thread.runStreamed(prompt);
+    for await (const event of events) {
+      if (event.type === "item.completed") {
+        const item = event.item;
+        if (item.type === "agent_message") {
+          console.log(item.text);
+          response = item.text;
+        }
+        if (item.type === "command_execution") console.log(`$ ${item.command}\n${item.aggregated_output}`);
+        if (item.type === "file_change") console.log(item.changes.map((c) => `${c.kind} ${c.path}`).join("\n"));
+      } else if (event.type === "turn.completed") {
+        usage = event.usage;
+      } else if (event.type === "turn.failed") {
+        throw new Error(`Codex did not answer: ${event.error.message}`);
+      }
+    }
+  } finally {
+    // Delete all files created from agent_instructions
+    for (const filePath of Object.keys(agent_instructions ?? {})) {
+      fs.rmSync(filePath, { force: true });
+    }
+  }
+
+  if (!usage) {
+    throw new Error("Codex stopped before finishing its answer");
+  }
+
+  if (thread.id) {
+    fs.writeFileSync(threadFile, thread.id);
+  }
+
+  return {
+    is_resume: isResume,
+    previous_thread_id: threadId ?? null,
+    new_thread_id: thread.id,
+    prompt,
+    response,
+    usage,
+  };
+}

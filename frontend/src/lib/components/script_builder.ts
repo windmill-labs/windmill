@@ -57,6 +57,7 @@ export interface ScriptBuilderProps {
 		| 'docker'
 		| 'bunnative'
 		| 'claudesandbox'
+		| 'codexsandbox'
 		| 'pisandbox'
 		| 'wac_python'
 		| 'wac_typescript'

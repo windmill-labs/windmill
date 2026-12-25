@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { aiSandboxes } from '$lib/components/aiSandboxes'
 	import { createEventDispatcher, getContext, type Component, type Snippet } from 'svelte'
 	import { Circle, ExternalLink } from 'lucide-svelte'
 
@@ -232,10 +233,6 @@
 			(selectedKind === 'script' || selectedKind === 'trigger')
 	)
 	const aiSandboxHeading = 'AI Sandbox'
-	const aiSandboxes = [
-		{ label: 'Claude Code', subkind: 'claudesandbox' },
-		{ label: 'Pi', subkind: 'pisandbox' }
-	] as const
 	// A query matching the heading keeps every sandbox, otherwise only the ones it names.
 	const matchingAiSandboxes = $derived.by(() => {
 		const matches = (term: string) => {

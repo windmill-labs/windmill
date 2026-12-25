@@ -1,4 +1,5 @@
 <script lang="ts" module>
+	import { aiSandboxes, type AiSandbox } from '$lib/components/aiSandboxes'
 	let refreshCount = $state({ val: 0 })
 </script>
 
@@ -483,7 +484,7 @@
 		logReusableAgentUsage('linked')
 		dispatch('new', { kind: 'aiagent', agentPath })
 	}
-	function newAiSandbox(subkind: 'claudesandbox' | 'pisandbox') {
+	function newAiSandbox(subkind: AiSandbox) {
 		dispatch('close')
 		dispatch('new', {
 			kind: 'script',
@@ -498,7 +499,7 @@
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
 		| { items: Entry[] }
-		| { sandbox: 'claudesandbox' | 'pisandbox' }
+		| { sandbox: AiSandbox }
 		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'trycatch' | 'aidecision' }
 		| {
 				tool:
@@ -521,11 +522,8 @@
 		customUi?.aiSandbox !== false && canAuthor
 			? {
 					label: 'AI Sandbox',
-					hint: 'Claude Code or Pi',
-					items: [
-						{ label: 'Claude Code', sandbox: 'claudesandbox' },
-						{ label: 'Pi', sandbox: 'pisandbox' }
-					]
+					hint: aiSandboxes.map((s) => s.label).join(', '),
+					items: aiSandboxes.map(({ label, subkind }) => ({ label, sandbox: subkind }))
 				}
 			: undefined
 	)
