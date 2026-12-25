@@ -22,11 +22,13 @@ We regularly run frontier AI models over the whole codebase, so an unverified fi
 
 We set the final rating. Issues that require an account on the instance are unlikely to be rated above medium, unless they let the user gain privileges, cross a workspace boundary, escape a sandbox or read others' secrets.
 
-## CVEs and advisories
+## Credit, CVEs and advisories
+
+**What to expect.** In the vast majority of cases, a valid report leads to a fix with the reporter credited in its commit message, and no CVE or advisory. Tell us if you'd rather not be named. When a fix is under embargo, we leave the credit out of the commit, since it would point to the issue, and give it once the embargo ends.
 
 **Low and medium.** We fix these as normal bugs, in regular releases. We don't request a CVE or publish an advisory for them, so please don't report an issue only to get one.
 
-**High and critical.** We decide case by case whether to request a CVE and publish an advisory, with credit to the reporter.
+**High and critical.** We decide case by case whether to request a CVE and publish an advisory, which also credits the reporter.
 
 We may still publish an advisory at any severity when users need to take action.
 
