@@ -1,7 +1,7 @@
 // sandbox
 // volume: claude .claude
 
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { query, type SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -15,11 +15,10 @@ export async function main(anthropic: RT.Anthropic, agent_instructions?: AgentIn
   let sessionId = fs.existsSync(sessionFile) ? fs.readFileSync(sessionFile, "utf-8").trim() : undefined
 
   // Writing claude.md and skills to .claude/
-  for (const [filePath, content] of Object.entries(agent_instructions ?? {})) {const fullPath = path.join(filePath);
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, content);
+  for (const [filePath, content] of Object.entries(agent_instructions ?? {})) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content);
   }
-
 
   const isResume = !!sessionId;
 
@@ -31,48 +30,44 @@ export async function main(anthropic: RT.Anthropic, agent_instructions?: AgentIn
 
   process.env.ANTHROPIC_API_KEY = anthropic.apiKey;
 
-  let response = "";
   let newSessionId: string | undefined;
-  let tokenCount = 0
-  const seenIds = new Set<string>();
+  let result: SDKResultMessage | undefined;
 
-  for await (const msg of query({
-    prompt,
-    options: {
-      model: "opus",
-      pathToClaudeCodeExecutable: "/usr/bin/claude",
-      permissionMode: 'bypassPermissions',
-      allowDangerouslySkipPermissions: true,
-      ...(isResume ? { resume: sessionId } : {}),
-    },
-  })) {
-
-
-    if (msg.type === "system" && msg.subtype === "init") {
-      newSessionId = msg.session_id;
-    }
-    if (msg.type === "assistant") {
-      const msgId = msg.message.id;
-      if (!seenIds.has(msgId)) {
-        seenIds.add(msgId);
-        tokenCount += msg.message.usage.input_tokens + msg.message.usage.output_tokens;
-        console.log(`${tokenCount} tokens`)
+  try {
+    for await (const msg of query({
+      prompt,
+      options: {
+        model: "opus",
+        pathToClaudeCodeExecutable: "/usr/bin/claude",
+        permissionMode: "bypassPermissions",
+        allowDangerouslySkipPermissions: true,
+        ...(isResume ? { resume: sessionId } : {}),
+      },
+    })) {
+      if (msg.type === "system" && msg.subtype === "init") {
+        newSessionId = msg.session_id;
+      } else if (msg.type === "assistant") {
+        for (const block of msg.message.content) {
+          if (block.type === "text") console.log(block.text);
+          if (block.type === "tool_use") console.log(`${block.name} ${JSON.stringify(block.input)}`);
+        }
+      } else if (msg.type === "result") {
+        result = msg;
       }
-
-      response += msg.message.content
-        .filter((b: any) => b.type === "text")
-        .map((b: any) => b.text)
-        .join("");
     }
+  } finally {
+    // Delete all files created from agent_instructions
+    for (const filePath of Object.keys(agent_instructions ?? {})) {
+      fs.rmSync(filePath, { force: true });
+    }
+  }
+
+  if (result?.subtype !== "success" || result.is_error) {
+    throw new Error(`Claude did not answer: ${JSON.stringify(result)}`);
   }
 
   if (newSessionId) {
     fs.writeFileSync(sessionFile, newSessionId);
-  }
-
-  // Delete all files created from agent_instructions
-  for (const filePath of Object.keys(agent_instructions ?? {})) {
-      fs.unlinkSync(path.join(filePath));
   }
 
   return {
@@ -80,6 +75,9 @@ export async function main(anthropic: RT.Anthropic, agent_instructions?: AgentIn
     previous_session_id: sessionId ?? null,
     new_session_id: newSessionId,
     prompt,
-    response,
+    response: result.result,
+    // Recent Claude Code versions count the conversation's earlier runs in both.
+    usage: result.modelUsage,
+    cost_usd: result.total_cost_usd,
   };
 }
