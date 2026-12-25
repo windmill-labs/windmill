@@ -1,0 +1,119 @@
+// sandbox
+// volume: opencode .opencode-data
+// bin: opencode@1.19.6
+
+// The bin line has the worker install OpenCode, once for all scripts, and set WM_OPENCODE_PATH.
+import { spawn } from "child_process";
+import * as fs from "fs";
+import * as path from "path";
+import * as readline from "readline";
+
+// path -> content, fileset resource, that contains your AGENTS.md, and skills in .agents/skills
+type AgentInstructions = Record<string, string>
+
+export async function main(anthropic: RT.Anthropic, agent_instructions?: AgentInstructions) {
+  // OpenCode works with most providers: change the resource type above, and the model and API key
+  // here. For DeepSeek: "deepseek/deepseek-v4-pro" and DEEPSEEK_API_KEY.
+  const model = "anthropic/claude-opus-5-6";
+  const apiKey = { ANTHROPIC_API_KEY: anthropic.apiKey };
+
+  // Lets this version of OpenCode run models released after it
+  const [provider, ...modelId] = model.split("/");
+  const config = { provider: { [provider]: { models: { [modelId.join("/")]: {} } } } };
+
+  const dataDir = path.resolve(".opencode-data");
+  const sessionFile = path.join(dataDir, "session-id.txt");
+
+  const sessionId = fs.existsSync(sessionFile) ? fs.readFileSync(sessionFile, "utf-8").trim() : undefined
+
+  // Writing AGENTS.md and skills
+  for (const [filePath, content] of Object.entries(agent_instructions ?? {})) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content);
+  }
+
+  const isResume = !!sessionId;
+
+  // you can hardcode the prompt or pass it as input.
+  // AgentInstructions can contains an AGENTS.md where to put the bulk of the instructions as well.
+  const prompt = !isResume ?
+    "What is the fastest OSS workflow engine?" :
+    "What did I ask you before?"
+
+  const opencode = spawn(process.env.WM_OPENCODE_PATH!, [
+    "run", "--format", "json", "--model", model,
+    // The job already runs in Windmill's sandbox
+    "--auto",
+    // Some errors are only explained in the logs
+    "--print-logs", "--log-level", "ERROR",
+    ...(isResume ? ["--session", sessionId] : []),
+    "--", prompt,
+  ], {
+    stdio: ["ignore", "pipe", "inherit"],
+    env: {
+      ...process.env,
+      ...apiKey,
+      XDG_DATA_HOME: dataDir,
+      OPENCODE_DISABLE_AUTOUPDATE: "1",
+      OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+    },
+  });
+  const exited = new Promise<number | null>((resolve, reject) => {
+    opencode.on("error", reject);
+    opencode.on("close", resolve);
+  });
+
+  let newSessionId: string | undefined;
+  let response: string | undefined;
+  let error: string | undefined;
+  let finished = false;
+  const usage = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+
+  for await (const line of readline.createInterface({ input: opencode.stdout })) {
+    if (!line.startsWith("{")) {
+      console.log(line);
+      continue;
+    }
+    const event = JSON.parse(line);
+    newSessionId = event.sessionID ?? newSessionId;
+    if (event.type === "text") {
+      console.log(event.part.text);
+      response = event.part.text;
+    } else if (event.type === "tool_use") {
+      const { input, output, error } = event.part.state;
+      console.log(`${event.part.tool} ${JSON.stringify(input)}\n${output ?? error ?? ""}`);
+    } else if (event.type === "step_finish") {
+      const { tokens, reason } = event.part;
+      usage.input += tokens.input;
+      usage.output += tokens.output;
+      usage.cache_read += tokens.cache.read;
+      usage.cache_write += tokens.cache.write;
+      finished = reason === "stop";
+    } else if (event.type === "error") {
+      error = event.error.data?.message ?? event.error.name;
+    }
+  }
+  const exitCode = await exited;
+
+  // Delete all files created from agent_instructions
+  for (const filePath of Object.keys(agent_instructions ?? {})) {
+    fs.rmSync(filePath, { force: true });
+  }
+
+  if (error || exitCode !== 0 || !finished) {
+    throw new Error(`OpenCode did not answer: ${error ?? `it stopped with exit code ${exitCode}`}. See the logs above.`);
+  }
+
+  if (newSessionId) {
+    fs.writeFileSync(sessionFile, newSessionId);
+  }
+
+  return {
+    is_resume: isResume,
+    previous_session_id: sessionId ?? null,
+    new_session_id: newSessionId,
+    prompt,
+    response,
+    usage,
+  };
+}

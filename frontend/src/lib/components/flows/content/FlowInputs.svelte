@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { aiSandboxes } from '$lib/components/aiSandboxes'
 	import { Alert } from '$lib/components/common'
 	import ToggleHubWorkspace from '$lib/components/ToggleHubWorkspace.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
@@ -289,30 +290,20 @@
 			{#if !failureModule && !preprocessorModule && customUi?.aiSandbox != false}
 				<h3 class="pb-2 pt-4">AI Sandbox</h3>
 				<div class="flex flex-row flex-wrap gap-2">
-					<FlowScriptPicker
-						label="Claude Code"
-						lang="claudesandbox"
-						on:click={() => {
-							dispatch('new', {
-								language: 'bun',
-								kind,
-								subkind: 'claudesandbox',
-								summary
-							})
-						}}
-					/>
-					<FlowScriptPicker
-						label="Pi"
-						lang="pisandbox"
-						on:click={() => {
-							dispatch('new', {
-								language: 'bun',
-								kind,
-								subkind: 'pisandbox',
-								summary
-							})
-						}}
-					/>
+					{#each aiSandboxes as { label, subkind } (subkind)}
+						<FlowScriptPicker
+							{label}
+							lang={subkind}
+							on:click={() => {
+								dispatch('new', {
+									language: 'bun',
+									kind,
+									subkind,
+									summary
+								})
+							}}
+						/>
+					{/each}
 				</div>
 			{/if}
 		{/if}

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { type AiSandbox } from '$lib/components/aiSandboxes'
 	import type { SupportedLanguage } from '$lib/common'
 	import Popover from '$lib/components/Popover.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
@@ -8,7 +9,7 @@
 	interface Props {
 		disabled?: boolean
 		label: string
-		lang?: SupportedLanguage | 'docker' | 'javascript' | 'claudesandbox' | 'pisandbox' | undefined
+		lang?: SupportedLanguage | 'docker' | 'javascript' | AiSandbox | undefined
 		id?: string | undefined
 	}
 

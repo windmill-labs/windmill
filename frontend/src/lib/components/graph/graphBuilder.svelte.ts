@@ -1,3 +1,4 @@
+import { type AiSandbox } from '$lib/components/aiSandboxes'
 import type { FlowModule, OpenFlow, PathScript, RawScript, Script } from '$lib/gen'
 import { type Edge } from '@xyflow/svelte'
 import type { Snippet } from 'svelte'
@@ -41,7 +42,7 @@ export type InsertKind =
 export type InlineScript = {
 	language: RawScript['language']
 	kind: Script['kind']
-	subkind: 'pgsql' | 'flow' | 'claudesandbox' | 'pisandbox'
+	subkind: 'pgsql' | 'flow' | AiSandbox
 	summary?: string
 	instructions?: string
 }

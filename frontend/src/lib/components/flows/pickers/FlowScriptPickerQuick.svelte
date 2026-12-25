@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { isAiSandbox, type AiSandbox } from '$lib/components/aiSandboxes'
 	import type { SupportedLanguage } from '$lib/common'
 	import StepPickerRow from './StepPickerRow.svelte'
 	import LanguageIcon from '$lib/components/common/languageIcons/LanguageIcon.svelte'
@@ -10,7 +11,7 @@
 		card?: boolean
 		appMode?: boolean
 		kind?: string
-		lang: SupportedLanguage | 'docker' | 'javascript' | 'claudesandbox' | 'pisandbox'
+		lang: SupportedLanguage | 'docker' | 'javascript' | AiSandbox
 		selected?: boolean
 		eeRestricted: boolean
 		enterpriseLangs?: string[]
@@ -31,13 +32,13 @@
 	const previewKind = $derived.by(() => {
 		if (kind === 'approval') return 'Suspend template'
 		if (kind === 'trigger') return 'New trigger script'
-		if (lang === 'claudesandbox' || lang === 'pisandbox') return 'AI Sandbox'
+		if (isAiSandbox(lang)) return 'AI Sandbox'
 		return 'New script'
 	})
 	const description = $derived.by(() => {
 		if (eeRestricted) return 'This language requires Windmill Enterprise Edition.'
 		if (appMode) return `Write a ${label} script and call it from your app’s frontend.`
-		if (lang === 'claudesandbox' || lang === 'pisandbox')
+		if (isAiSandbox(lang))
 			return `Run ${label} in a sandbox with the files and instructions you provide.`
 		switch (kind) {
 			case 'trigger':

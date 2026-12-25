@@ -124,6 +124,16 @@
 			iconClass: 'text-ai',
 			description: 'Run Claude Code in a sandbox with your own instructions and skills.'
 		},
+		Codex: {
+			icon: BotIcon,
+			iconClass: 'text-ai',
+			description: 'Run OpenAI Codex in a sandbox with your own instructions and skills.'
+		},
+		OpenCode: {
+			icon: BotIcon,
+			iconClass: 'text-ai',
+			description: 'Run OpenCode in a sandbox with your own instructions and skills.'
+		},
 		Pi: {
 			icon: BotIcon,
 			iconClass: 'text-ai',

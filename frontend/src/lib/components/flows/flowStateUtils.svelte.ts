@@ -1,3 +1,4 @@
+import { type AiSandbox } from '$lib/components/aiSandboxes'
 import { DEFAULT_AGENT_MEMORY } from './agentFormFields'
 import type { Schema } from '$lib/common'
 import {
@@ -110,7 +111,7 @@ export async function pickFlow(
 export async function createInlineScriptModule(
 	language: RawScript['language'],
 	kind: Script['kind'],
-	subkind: 'pgsql' | 'flow' | 'claudesandbox' | 'pisandbox' | undefined,
+	subkind: 'pgsql' | 'flow' | AiSandbox | undefined,
 	id: string,
 	summary?: string
 ): Promise<[FlowModule, FlowModuleState]> {
