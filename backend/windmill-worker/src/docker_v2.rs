@@ -324,7 +324,7 @@ async fn render_etc_mounts(job_dir: &str) -> String {
     block
 }
 
-/// Refuses a mount (a volume, an agent) whose destination the image's tree would steer: they
+/// Refuses a mount (a volume, a binary) whose destination the image's tree would steer: they
 /// are placed after the rootfs binds, so each is walked like [`result_mount_dst`]'s.
 ///
 /// Reads the mounts nsjail is given, never the script's annotations again: a second reading

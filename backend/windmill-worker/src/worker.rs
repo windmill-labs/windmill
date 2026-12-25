@@ -7492,8 +7492,8 @@ mount {{
         _ => "",
     };
 
-    // Held until the job ends, so that its agents are not removed under it.
-    let agents = Box::pin(crate::agent_binaries::setup_agents(
+    // Held until the job ends, so that its binaries are not removed under it.
+    let binaries = Box::pin(crate::binaries::setup_binaries(
         &code,
         comment_prefix,
         job,
@@ -7708,7 +7708,7 @@ mount {{
                 precomputed_agent_info,
                 has_stream,
                 modules,
-                &agents.bun_caches,
+                &binaries.bun_caches,
             ))
             .await
         }
