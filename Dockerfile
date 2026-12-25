@@ -385,7 +385,7 @@ RUN addgroup --gid 1000 windmill && \
 RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/.cache && chmod 777 /tmp/.cache
 
 # Make directories world-accessible for any UID
-# (cache files already have 666 from umask copy above, cache_nomount is read-only)
+# (the runtime installs above already made their files a+rw, cache_nomount is read-only)
 RUN find ${APP} /tmp/windmill -type d -exec chmod 777 {} +
 
 EXPOSE 8000
