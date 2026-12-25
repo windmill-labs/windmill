@@ -13,7 +13,7 @@
 		Tabs
 	} from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
-	import { OauthService, VariableService, WorkspaceService } from '$lib/gen'
+	import { OauthService, UserService, VariableService, WorkspaceService } from '$lib/gen'
 	import ContextualVariableEditor from '$lib/components/ContextualVariableEditor.svelte'
 	import DeployWorkspaceDrawer from '$lib/components/DeployWorkspaceDrawer.svelte'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
@@ -256,6 +256,12 @@
 	}
 	getDeployUiSettings()
 
+	// A build without `private` serves no sealed-secret route.
+	let sealedSecretsServed = $state(false)
+	UserService.getEncryptionKeys()
+		.then(() => (sealedSecretsServed = true))
+		.catch((e) => (sealedSecretsServed = (e as { status?: number })?.status != 404))
+
 	async function loadContextualVariables(): Promise<void> {
 		const isLatest = contextualLoads.start()
 		const result = await VariableService.listContextualVariables({
@@ -353,7 +359,7 @@
 							New&nbsp;contextual&nbsp;variable
 						</Button>
 					{:else}
-						{#if $enterpriseLicense}
+						{#if sealedSecretsServed}
 							<Button
 								unifiedSize="md"
 								variant="default"
