@@ -179,7 +179,14 @@ pub(crate) async fn setup_agents(
                 std::env::consts::ARCH
             )));
         };
-        let entry = AGENTS_DIR.join(format!("{}-{}", agent.name(), agent.version));
+        // The platform is part of the name: workers of different ones can share the cache.
+        let entry = AGENTS_DIR.join(format!(
+            "{}-{}-{}-{}",
+            agent.name(),
+            agent.version,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
         tokio::fs::create_dir_all(&*AGENTS_DIR).await?;
         let in_use = lock_in_use(&entry).await?;
         let binary = entry.join(PACKAGE_DIR).join(binary);
@@ -389,8 +396,14 @@ fn evict(dir: &Path, max: u64) {
         if !matches!(FileExt::try_lock_exclusive(&lock), Ok(true)) {
             continue;
         }
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => total -= size,
+        // Renamed first: a removal cut short would leave an entry that looks installed. What is
+        // left of a staging directory is removed by a later eviction.
+        let removed = dir.join(format!(".staging-{}", uuid::Uuid::new_v4()));
+        match std::fs::rename(&path, &removed) {
+            Ok(()) => {
+                total -= size;
+                let _ = std::fs::remove_dir_all(&removed);
+            }
             Err(e) => tracing::warn!("Could not remove agent {}: {e:#}", path.display()),
         }
     }

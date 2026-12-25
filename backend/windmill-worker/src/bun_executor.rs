@@ -1044,6 +1044,7 @@ fn new_empty_dir(path: &str) -> std::io::Result<()> {
 
 /// Copy the regular files and directories of `src` into the existing directory `dst`,
 /// leaving out the entries of `src` named in `skip`. A symlink is left out, never followed.
+/// Directories already in `dst` are merged into: two bun caches can both hold a `.tmp`.
 fn copy_for_install(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -1056,7 +1057,7 @@ fn copy_for_install(
             continue;
         }
         if typ.is_dir() {
-            fs::create_dir(dst.join(&name))?;
+            fs::create_dir_all(dst.join(&name))?;
             copy_for_install(&entry.path(), &dst.join(name), &[])?;
         } else if typ.is_file() {
             fs::copy(entry.path(), dst.join(name))?;
@@ -6350,6 +6351,22 @@ pub(crate) async fn dedicated_bun_command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caches_sharing_a_directory_are_merged() {
+        let root = std::env::temp_dir().join(format!("wm-caches-{}", Uuid::new_v4()));
+        for name in ["claude", "codex"] {
+            fs::create_dir_all(root.join(name).join(".tmp")).unwrap();
+            fs::write(root.join(name).join(".tmp").join(name), name).unwrap();
+        }
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        for name in ["claude", "codex"] {
+            copy_for_install(&root.join(name), &dst, &[]).unwrap();
+            assert!(dst.join(".tmp").join(name).is_file());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn aot_skips_scripts_that_read_their_own_location() {
