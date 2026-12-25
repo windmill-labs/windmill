@@ -24,6 +24,9 @@ test("deployItem: carries labels for variables, resources and folders", async ()
         extra_perms: {},
         labels,
       }),
+      listUsers: async () => [],
+      listGroups: async () => [],
+      listGroupNames: async () => [],
       ...Object.fromEntries(
         [
           "createVariable",
@@ -139,6 +142,9 @@ test("deployItem: clears a folder's labels when the source has none", async () =
       existsFolder: async () => true,
       // A folder with cleared labels reads back without the field at all.
       getFolder: async () => ({ name: "x", owners: [], extra_perms: {} }),
+      listUsers: async () => [],
+      listGroups: async () => [],
+      listGroupNames: async () => [],
       updateFolder: async (p: any) => void (body = p.requestBody),
     } as any,
     "folder",
