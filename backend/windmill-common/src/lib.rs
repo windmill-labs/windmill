@@ -149,6 +149,7 @@ pub mod schema;
 pub mod slack_binding;
 pub mod scopes;
 pub mod scripts;
+pub mod sealed_secrets;
 pub mod secret_backend;
 pub mod sensitive_log_masks;
 pub mod server;

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM sealed_vault WHERE workspace_id = $1 AND scope = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de97c528c81dcdd0d864ce5485d09514d57bbf5fbcc36002ac6cd5b280266e72"
+}

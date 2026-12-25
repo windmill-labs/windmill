@@ -8831,6 +8831,152 @@ paths:
               schema:
                 type: string
 
+  /w/{workspace}/variables/sealed/vault/{path}:
+    get:
+      summary: get the vault of a folder (f/<name>) or user (u/<name>), its members and the caller's copy of its key
+      operationId: getSealedVault
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: the vault, absent when the scope has none yet
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SealedVault"
+    post:
+      summary: set up the vault of a folder or user, with the caller as its first member
+      operationId: createSealedVault
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                vault_id:
+                  type: string
+                public_key:
+                  type: string
+                  description: unpadded base64url
+                wrapped_key:
+                  type: string
+                  description: The vault key pair HPKE-encrypted to the caller, unpadded base64url
+              required: [vault_id, public_key, wrapped_key]
+      responses:
+        "200":
+          description: created
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/variables/sealed/vault_public_key/{path}:
+    get:
+      summary: the public key sealing a value under a folder or user takes, for any member of the workspace
+      operationId: getSealedVaultPublicKey
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      responses:
+        "200":
+          description: the vault's public key, null when the scope has no vault
+          content:
+            application/json:
+              schema:
+                type: object
+                nullable: true
+                properties:
+                  vault_id: {type: string}
+                  key_version: {type: integer}
+                  public_key: {type: string}
+                required: [vault_id, key_version, public_key]
+
+  /w/{workspace}/variables/sealed/vault_members/{path}:
+    post:
+      summary: give the vault key to more members who can read its scope (members only)
+      operationId: addSealedVaultMembers
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key_version:
+                  type: integer
+                copies:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/SealedVaultCopy"
+              required: [key_version, copies]
+      responses:
+        "200":
+          description: added
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/variables/sealed/vault_rotate/{path}:
+    post:
+      summary: replace a vault's key, its members and every sealed value under it at once (members with write access only)
+      operationId: rotateSealedVault
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                key_version:
+                  type: integer
+                public_key:
+                  type: string
+                copies:
+                  type: array
+                  description: every member under the new key; members left out are removed
+                  items:
+                    $ref: "#/components/schemas/SealedVaultCopy"
+                values:
+                  type: object
+                  description: every sealed variable of the scope, sealed again to the new key
+                  additionalProperties:
+                    type: string
+                previous:
+                  type: object
+                  description: the stored value each of `values` was opened from; a value written since refuses the rotation
+                  additionalProperties:
+                    type: string
+              required: [key_version, public_key, copies, values, previous]
+      responses:
+        "200":
+          description: rotated
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /w/{workspace}/variables/external_secret_prefixes:
     get:
       summary: list the external secret prefixes allowed for this workspace (admin only)
@@ -32503,6 +32649,64 @@ components:
         - algorithm
         - name
         - created_at
+    SealedVaultCopy:
+      type: object
+      properties:
+        email:
+          type: string
+        wrapped_key:
+          type: string
+          description: The vault key pair, HPKE-encrypted to the member's public key, unpadded base64url
+      required: [email, wrapped_key]
+
+    SealedVault:
+      type: object
+      properties:
+        scope:
+          type: string
+        vault:
+          type: object
+          properties:
+            vault_id: {type: string}
+            key_version: {type: integer}
+            public_key: {type: string}
+            created_by: {type: string}
+            created_at: {type: string, format: date-time}
+          required: [vault_id, key_version, public_key, created_by, created_at]
+        wrapped_key:
+          type: string
+          description: The vault key encrypted to the caller, when they are a member
+        can_write:
+          type: boolean
+        members:
+          type: array
+          items:
+            type: object
+            properties:
+              email: {type: string}
+              public_key: {type: string}
+              has_access:
+                type: boolean
+                description: Whether they can still read the scope; one who cannot keeps what the key opens until a rotation
+              added_by: {type: string}
+              created_at: {type: string, format: date-time}
+            required: [email, public_key, has_access, added_by, created_at]
+        pending:
+          type: array
+          description: who can read the scope and has keys but no copy of the vault key
+          items:
+            type: object
+            properties:
+              email: {type: string}
+              username: {type: string}
+              public_key: {type: string}
+            required: [email, username, public_key]
+        sealed_paths:
+          type: array
+          items:
+            type: string
+      required: [scope, can_write, members, pending, sealed_paths]
+
     NewEncryptionPasskey:
       type: object
       description: binary fields are base64url

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sealed_vault SET scope = 'u/' || $1 WHERE scope = 'u/' || $2 AND workspace_id = $3\n         AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE workspace_id = $3 AND scope = 'u/' || $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb96c63b7400c6a3ed5a550a1630131f92cd7ed3398d4eb5f57f90536719d665"
+}

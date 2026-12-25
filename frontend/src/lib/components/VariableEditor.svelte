@@ -32,6 +32,7 @@
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { isExternalRef } from '$lib/externalSecretRef'
+	import { isSealed } from '$lib/sealedSecrets/secret'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -101,6 +102,8 @@
 	let existedInitially: Record<string, boolean> = $state({})
 	let extraPerms: Record<string, Record<string, boolean>> = $state({})
 	let oauthLinked: Record<string, boolean> = $state({})
+	// A sealed secret is edited only in its own drawer: this editor drafts values to the server.
+	let sealedIn: Record<string, boolean> = $state({})
 	let selected: string | undefined = $state(undefined)
 	let pathError = $state('')
 	const acting = useActingUser(() => selected)
@@ -342,6 +345,8 @@
 				decryptSecret: false,
 				getDraft: true
 			}).then((v) => {
+				sealedIn[ws] = v.is_secret && isSealed(v.value)
+				if (sealedIn[ws]) return
 				// `.draft` already holds the editor's `VariableState` shape.
 				const savedDraftState = (v as any).draft as VariableState | undefined
 				// Deployed baseline as the dirty-check reference, so the banner
@@ -383,6 +388,7 @@
 		existedInitially = {}
 		extraPerms = {}
 		oauthLinked = {}
+		sealedIn = {}
 		pathError = ''
 		acting.forgetFailures()
 	}
@@ -585,7 +591,12 @@
 
 			<!-- Held back until there is a verdict: rendering the form against a pending `can_write`
 			would flash read-only controls at someone who can in fact write. -->
-			{#if current && can_write !== undefined}
+			{#if selected && sealedIn[selected]}
+				<Alert type="info" title="Sealed secret">
+					It is encrypted to the members who hold it, and is opened, edited and shared from the
+					Variables page.
+				</Alert>
+			{:else if current && can_write !== undefined}
 				{#key current}
 					<VariableForm
 						bind:this={form}

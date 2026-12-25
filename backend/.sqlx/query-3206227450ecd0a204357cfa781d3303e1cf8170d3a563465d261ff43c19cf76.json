@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sealed_vault_member (workspace_id, scope, email, key_version, wrapped_key, added_by)\n         SELECT $1, $2, e, $3, k, $6 FROM unnest($4::text[], $5::bytea[]) AS s(e, k)\n         ON CONFLICT (workspace_id, scope, email) DO UPDATE\n            SET key_version = EXCLUDED.key_version, wrapped_key = EXCLUDED.wrapped_key,\n                added_by = EXCLUDED.added_by, created_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Int4",
+        "TextArray",
+        "ByteaArray",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3206227450ecd0a204357cfa781d3303e1cf8170d3a563465d261ff43c19cf76"
+}

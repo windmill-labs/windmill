@@ -32,3 +32,25 @@ describe('hpke', () => {
 		expect(toHex(opened)).toBe(V.pt)
 	})
 })
+
+describe('sealed values', () => {
+	it('opens through a member copy of the vault key, and only under that key', async () => {
+		const { generateX25519, b64urlEncode } = await import('./crypto')
+		const secret = await import('./secret')
+		const id = await generateX25519()
+		const vk = await secret.newVaultKey('6f1c1f6e-6a43-4d2b-9a07-6a3c2b1d0e9f', 1)
+		const pub = secret.publicVault(vk)
+		const value = await secret.sealValue('hunter2', pub)
+		const copy = await secret.wrapVaultKey(vk, {
+			email: 'a@x',
+			public_key: b64urlEncode(id.publicKey)
+		})
+		const opened = await secret.unwrapVaultKey(id, pub, copy.wrapped_key)
+		expect(await secret.openValue(value, opened)).toBe('hunter2')
+		await expect(
+			secret.unwrapVaultKey(id, { ...pub, key_version: 2 }, copy.wrapped_key)
+		).rejects.toThrow()
+		const next = await secret.newVaultKey(vk.vaultId, 2)
+		await expect(secret.openValue(value, next)).rejects.toThrow()
+	})
+})

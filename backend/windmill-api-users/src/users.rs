@@ -5436,17 +5436,20 @@ async fn export_global_users() -> JsonResult<String> {
 }
 
 #[cfg(feature = "enterprise")]
-const SEALED_KEYS_SNAPSHOT: [&str; 3] = [
-    "LOCK TABLE user_encryption_key, user_passkey IN EXCLUSIVE MODE",
+const SEALED_KEYS_SNAPSHOT: [&str; 4] = [
+    "LOCK TABLE user_encryption_key, user_passkey, sealed_vault_member IN EXCLUSIVE MODE",
     "CREATE TEMP TABLE keep_user_encryption_key ON COMMIT DROP AS
      SELECT email, public_key, recovery_wrapped_private_key, created_at FROM user_encryption_key",
     "CREATE TEMP TABLE keep_user_passkey ON COMMIT DROP AS
      SELECT id, email, credential_id, public_key, algorithm, prf_salt, wrapped_private_key, name,
             created_at FROM user_passkey",
+    "CREATE TEMP TABLE keep_sealed_vault_member ON COMMIT DROP AS
+     SELECT workspace_id, scope, email, key_version, wrapped_key, added_by, created_at
+     FROM sealed_vault_member",
 ];
 
 #[cfg(feature = "enterprise")]
-const SEALED_KEYS_RESTORE: [&str; 2] = [
+const SEALED_KEYS_RESTORE: [&str; 3] = [
     "INSERT INTO user_encryption_key (email, public_key, recovery_wrapped_private_key, created_at)
      SELECT k.email, k.public_key, k.recovery_wrapped_private_key, k.created_at
      FROM keep_user_encryption_key k JOIN password p ON p.email = k.email",
@@ -5455,6 +5458,10 @@ const SEALED_KEYS_RESTORE: [&str; 2] = [
      SELECT id, email, credential_id, public_key, algorithm, prf_salt, wrapped_private_key, name,
             created_at
      FROM keep_user_passkey WHERE email IN (SELECT email FROM user_encryption_key)",
+    "INSERT INTO sealed_vault_member (workspace_id, scope, email, key_version, wrapped_key,
+                                      added_by, created_at)
+     SELECT workspace_id, scope, email, key_version, wrapped_key, added_by, created_at
+     FROM keep_sealed_vault_member WHERE email IN (SELECT email FROM user_encryption_key)",
 ];
 
 #[cfg(feature = "enterprise")]
@@ -5481,9 +5488,9 @@ async fn overwrite_global_users(
     )
     .fetch_optional(&mut *tx)
     .await?;
-    // Sealed-secret keys cascade from `password`: lost, they leave every member's sealed secrets
-    // readable by no one. They are kept like the TOTP secrets, with writes to them blocked until
-    // the restore commits.
+    // Sealed-secret keys cascade from `password`, and every vault copy from the keys: lost, they
+    // leave every sealed secret on the instance readable by no one. They are kept like the TOTP secrets,
+    // with writes to them blocked until the restore commits.
     for stmt in SEALED_KEYS_SNAPSHOT {
         sqlx::query(stmt).execute(&mut *tx).await?;
     }

@@ -15,10 +15,12 @@ use windmill_common::workspaces::{check_deploy_rules, operator_can_draft, RuleCh
 
 use crate::deploy_rules::check_runtime_write_deploy_rules;
 use crate::secret_backend_ext::{
-    check_external_ref, delete_secret_from_backend, get_secret_value, http_store_rename_error,
-    is_external_ref_value, is_http_store_stored_value, is_vault_stored_value, parse_external_ref,
-    rename_vault_secret, resolves_externally, store_managed_secret_value, store_secret_value,
+    check_external_ref, delete_secret_from_backend, get_secret_backend, get_secret_value,
+    http_store_rename_error, is_external_ref_value, is_http_store_stored_value,
+    is_vault_backend_configured, is_vault_stored_value, parse_external_ref, rename_vault_secret,
+    resolves_externally, store_managed_secret_value, store_secret_value,
 };
+use windmill_common::sealed_secrets::is_sealed_value;
 use windmill_common::utils::{
     check_proper_path, escape_ilike_pattern, sanitize_db_error, BulkDeleteRequest,
 };
@@ -82,6 +84,7 @@ pub fn workspaced_service() -> Router {
             "/external_secret_prefixes",
             get(list_external_secret_prefixes),
         )
+        .nest("/sealed", crate::sealed_secrets::service())
 }
 
 async fn list_contextual_variables(
@@ -161,7 +164,7 @@ async fn list_variables(
             "variable.workspace_id",
             "variable.path",
             // An `$external:` reference names where the secret lives, not the secret.
-            "CASE WHEN is_secret IS TRUE AND variable.value NOT LIKE '$external:%' THEN null ELSE variable.value::text END as value",
+            "CASE WHEN is_secret IS TRUE AND variable.value NOT LIKE '$external:%' AND variable.value NOT LIKE '$sealed:%' THEN null ELSE variable.value::text END as value",
             "is_secret",
             "variable.description",
             "variable.extra_perms",
@@ -411,12 +414,14 @@ async fn get_variable(
         unreachable!()
     };
 
+    // A sealed value is returned as stored: only a holder's browser can open it.
+    let sealed = variable.is_secret && variable.value.as_deref().is_some_and(is_sealed_value);
     // Unasked, a caller who may not load secrets gets the variable without its value: readers
     // that never asked for it (the CLI's `variable get`, page lookups) keep working.
-    if variable.is_secret && q.decrypt_secret == Some(true) && !may_load_secret {
+    if variable.is_secret && !sealed && q.decrypt_secret == Some(true) && !may_load_secret {
         return Err(secret_load_refused(path));
     }
-    let decrypt_secret = q.decrypt_secret.unwrap_or(may_load_secret);
+    let decrypt_secret = !sealed && q.decrypt_secret.unwrap_or(may_load_secret);
 
     if variable.is_secret && decrypt_secret {
         audit_log(
@@ -459,7 +464,10 @@ async fn get_variable(
             } else if !value.is_empty() && decrypt_secret {
                 // Use secret backend for decryption (supports both DB and Vault)
                 Some(get_secret_value(&db, &w_id, &variable.path, &value).await?)
-            } else if q.include_encrypted.unwrap_or(false) || is_external_ref_value(&value) {
+            } else if q.include_encrypted.unwrap_or(false)
+                || is_external_ref_value(&value)
+                || is_sealed_value(&value)
+            {
                 Some(value)
             } else {
                 None
@@ -744,6 +752,12 @@ fn validate_already_encrypted_secret(path: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A read-only store holds nothing Windmill wrote, and has nothing to delete.
+async fn writes_to_secret_backend(db: &DB) -> Result<bool> {
+    Ok(is_vault_backend_configured(db).await?
+        && get_secret_backend(db).await?.backend_name() != "http_store")
+}
+
 /// Creating, repointing or removing an `$external:` reference takes a workspace
 /// admin. Every reference resolves with the instance's one store identity, so
 /// the allow-list cannot tell users apart: any writer could point a variable at
@@ -933,6 +947,12 @@ pub async fn replace_variable_account(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotAuthorized(format!("You cannot write the variable at {path}")))?;
+    // A token would overwrite the sealed value with one the server can read.
+    if is_sealed_value(&old.value) {
+        return Err(Error::BadRequest(format!(
+            "Variable {path} is a sealed secret: replace its value before connecting an account"
+        )));
+    }
     let old_ref = is_external_ref_value(&old.value).then_some(old.value.as_str());
     let value = secret_value_to_store(
         db,
@@ -1042,6 +1062,12 @@ pub async fn create_variable_with_account(
     let authed = maybe_refresh_folders(&variable.path, &w_id, authed, &db).await;
 
     check_path_conflict(&db, &w_id, &variable.path).await?;
+    let sealed = is_sealed_value(&variable.value);
+    if sealed && account.is_some() {
+        return Err(Error::BadRequest(
+            "A sealed secret cannot be refreshed through an OAuth account".to_string(),
+        ));
+    }
     // A secret is inserted empty and stored once the row is in: the insert is what shows the
     // caller may write the path and holds it until commit, and a secret backend stores by path.
     let (value, secret_value) = if variable.is_secret {
@@ -1077,19 +1103,35 @@ pub async fn create_variable_with_account(
     .await
     .map_err(sanitize_db_error)?;
 
-    if let Some(secret_value) = secret_value {
-        let value = secret_value_to_store(
-            &db,
+    if sealed {
+        crate::sealed_secrets::check_write(
+            &mut tx,
             &w_id,
             &variable.path,
-            secret_value,
-            already_encrypted,
-            "create",
-            authed.is_admin,
             None,
-            account_id.is_some(),
+            secret_value.as_deref().unwrap_or(&value),
+            variable.is_secret,
+            &authed,
         )
         .await?;
+    }
+    if let Some(secret_value) = secret_value {
+        let value = if sealed {
+            secret_value
+        } else {
+            secret_value_to_store(
+                &db,
+                &w_id,
+                &variable.path,
+                secret_value,
+                already_encrypted,
+                "create",
+                authed.is_admin,
+                None,
+                account_id.is_some(),
+            )
+            .await?
+        };
         sqlx::query!(
             "UPDATE variable SET value = $3 WHERE workspace_id = $1 AND path = $2",
             &w_id,
@@ -1595,7 +1637,7 @@ async fn update_variable(
     // the caller may write it; the lock also keeps a refresh of an account this update unlinks
     // from landing its token after this one (see `replace_variable_account`).
     let old = sqlx::query!(
-        "SELECT value::text AS \"value!\", is_secret FROM variable
+        "SELECT value::text AS \"value!\", is_secret, account FROM variable
          WHERE path = $1 AND workspace_id = $2 FOR UPDATE",
         path,
         w_id
@@ -1641,12 +1683,81 @@ async fn update_variable(
 
     // Determine the target path for storing secrets (use new path if provided)
     let target_path = ns.path.as_deref().unwrap_or(path);
-    if let Some(nvalue) = ns.value.clone() {
+    // A sync push carries the stored envelope back unchanged: that is no write of the value.
+    let unchanged_sealed = old.is_secret
+        && is_sealed_value(&old.value)
+        && ns.value.as_deref() == Some(old.value.as_str())
+        && ns.is_secret != Some(false);
+    // A sealed value is encrypted to its folder's or user's vault, so moving it keeps it there.
+    if old.is_secret
+        && is_sealed_value(&old.value)
+        && (ns.value.is_none() || unchanged_sealed)
+        && target_path != path
+    {
+        crate::sealed_secrets::check_write(
+            &mut tx,
+            &w_id,
+            target_path,
+            Some(old.value.as_str()),
+            &old.value,
+            true,
+            &authed,
+        )
+        .await?;
+    }
+    // Sealing a secret an external backend held leaves its plaintext there: it is deleted under
+    // the row lock before the seal commits.
+    let mut sealed_over_backend_entry = false;
+    if let Some(nvalue) = ns.value.clone().filter(|_| !unchanged_sealed) {
         let is_secret = ns.is_secret.unwrap_or(old.is_secret);
         let old_ref =
             (old.is_secret && is_external_ref_value(&old.value)).then_some(old.value.as_str());
 
-        let value = if is_secret {
+        let old_sealed = old.is_secret && is_sealed_value(&old.value);
+        let new_sealed = is_sealed_value(&nvalue);
+        if old_sealed || new_sealed {
+            if new_sealed {
+                // Replacing a reference is an admin's call, whatever replaces it.
+                check_external_ref_change(authed.is_admin, old_ref, None)?;
+                // A refresh would write its token over the sealed value.
+                if old.account.is_some() && !ns.unlink_account {
+                    return Err(Error::BadRequest(format!(
+                        "Variable {path} is refreshed through an OAuth account: unlink it to seal \
+                         the variable"
+                    )));
+                }
+                // A secret migrated to a backend keeps its database value, so the entry is
+                // looked for whatever the old value was, unless it was never Windmill's.
+                if old.is_secret
+                    && !old_sealed
+                    && old_ref.is_none()
+                    && !is_http_store_stored_value(&old.value)
+                    && writes_to_secret_backend(&db).await?
+                {
+                    // The entry is deleted under this path's row lock, which a rename gives up:
+                    // a new variable at the old path could own the entry by then.
+                    if ns.path.as_deref().is_some_and(|np| np != path) {
+                        return Err(Error::BadRequest(format!(
+                            "Seal {path} and rename it in separate updates"
+                        )));
+                    }
+                    sealed_over_backend_entry = true;
+                }
+            }
+            crate::sealed_secrets::check_write(
+                &mut tx,
+                &w_id,
+                target_path,
+                old.is_secret.then_some(old.value.as_str()),
+                &nvalue,
+                is_secret,
+                &authed,
+            )
+            .await?;
+        }
+        let value = if new_sealed {
+            nvalue
+        } else if is_secret {
             // Stored at target_path (the new path when renaming)
             secret_value_to_store(
                 &db,
@@ -1858,6 +1969,11 @@ async fn update_variable(
     )
     .await?;
 
+    // Deleted while the row is still locked, and before the seal commits: a failure leaves the
+    // plaintext where it was and the update undone, never a sealed value beside it.
+    if sealed_over_backend_entry {
+        delete_secret_from_backend(&db, &w_id, path).await?;
+    }
     tx.commit().await?;
     delete_unlinked_account(&db, &w_id, unlinked_account).await;
 
