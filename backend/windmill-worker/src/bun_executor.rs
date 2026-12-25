@@ -41,7 +41,7 @@ use windmill_common::{
     min_version::MIN_VERSION_SUPPORTS_BUN_LOCKFILE_V2,
     scripts::{id_to_codebase_info, CodebaseInfo, ScriptHash, ScriptLang},
     utils::WarnAfterExt,
-    workspace_dependencies::{clean_lock_from_annotations, WorkspaceDependenciesPrefetched},
+    workspace_dependencies::WorkspaceDependenciesPrefetched,
 };
 use windmill_types::s3::BundleFormat;
 
@@ -437,6 +437,15 @@ for await (const line of Readline.createInterface({{ input: process.stdin }})) {
 }}
 "#
     )
+}
+
+/// The `package.json` of a stored lock without the `// workspace-dependencies` lines before it.
+/// bun reads past them, but npm refuses them, and so does [`bun_install_can_stage`].
+fn without_workspace_dependencies_header(mut package_json: &str) -> &str {
+    while package_json.starts_with("// workspace-dependencies") {
+        package_json = package_json.split_once('\n').map_or("", |(_, rest)| rest);
+    }
+    package_json
 }
 
 /// Returns (package.json, bun.lock(b), is_empty, is_binary)
@@ -3412,17 +3421,11 @@ pub async fn handle_bun_job(
                     ));
                 }
 
-                if annotation.npm {
-                    // The stored lock leads with `// workspace-dependencies` header lines: bun
-                    // reads package.json leniently, npm refuses it as invalid JSON.
-                    write_file(
-                        job_dir,
-                        "package.json",
-                        &clean_lock_from_annotations(package_json, ScriptLang::Bun),
-                    )?;
-                } else {
-                    write_file(job_dir, "package.json", package_json)?;
-                }
+                write_file(
+                    job_dir,
+                    "package.json",
+                    without_workspace_dependencies_header(package_json),
+                )?;
 
                 let bun_lock = if annotation.npm {
                     ""
@@ -6590,6 +6593,14 @@ mod tests {
         assert!(block.contains("src: \"/job/.wm-npm-cache\"\n    dst: \"/home/w/.npm\""));
         assert!(!block.contains("src: \"/home/w/.npm\""));
         assert!(!block.contains("src: \"/home/w/.cache/node-gyp\""));
+    }
+
+    #[test]
+    fn a_stored_lock_with_workspace_dependencies_can_stage() {
+        let lock = "// workspace-dependencies-mode: manual\n// workspace-dependencies: a:b\n{\n}\n";
+        let package_json = without_workspace_dependencies_header(lock);
+        assert_eq!(package_json, "{\n}\n");
+        assert!(bun_install_can_stage(package_json, None));
     }
 
     #[test]
