@@ -16791,6 +16791,7 @@ dependencies = [
  "windmill-parser-sql-asset",
  "windmill-parser-ts",
  "windmill-types",
+ "x25519-dalek",
 ]
 
 [[package]]

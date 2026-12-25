@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sealed_secret_request r SET status = 'denied', response = NULL\n         FROM v2_job_queue q\n         WHERE r.job_id = $1 AND q.id = r.job_id AND r.status IN ('pending', 'approved')\n           AND r.created_at < q.started_at\n         RETURNING r.path",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "80f8d3fe0ec453ced923c3a730f26f6d9c1e9724c98ad3486fa297255eb034ba"
+}

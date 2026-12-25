@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sealed_secret_request\n         SET status = 'approved', decided_by = $2, decided_at = now(), response = $3\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Varchar",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d7140c1f0166f580e427b2fd4cf2a941ca2987411df1e3babea1dc94ba996320"
+}

@@ -126,6 +126,7 @@ spki = { workspace = true }
 pkcs1 = { workspace = true }
 aes-gcm.workspace = true
 hkdf.workspace = true
+x25519-dalek.workspace = true
 
 semver.workspace = true
 croner.workspace = true

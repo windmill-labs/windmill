@@ -278,7 +278,17 @@ pub fn register_secret_and_fields_for_all_running_jobs(secret: &str) {
     }
 }
 
-/// Every string inside `secret` when it is a JSON object or array.
+/// [`register_secret_for_job`], and each string of a JSON object or array, which `$jsonvar:`
+/// hands the job parsed. For a value the job alone was given, such as an opened sealed secret.
+pub fn register_secret_and_fields_for_job(job_id: Uuid, secret: &str) {
+    register_secret_for_job(job_id, secret);
+    for field in json_strings(secret) {
+        register_secret_for_job(job_id, &field);
+    }
+}
+
+/// Every string inside `secret` when it is a JSON document, a bare JSON string included:
+/// argument resolution hands the script the decoded value, without its quotes.
 fn json_strings(secret: &str) -> Vec<String> {
     fn walk(v: serde_json::Value, out: &mut Vec<String>) {
         match v {
@@ -289,7 +299,7 @@ fn json_strings(secret: &str) -> Vec<String> {
         }
     }
     let mut out = vec![];
-    if secret.trim_start().starts_with(['{', '[']) {
+    if secret.trim_start().starts_with(['{', '[', '"']) {
         if let Ok(v) = serde_json::from_str(secret) {
             walk(v, &mut out);
         }
@@ -351,11 +361,28 @@ mod tests {
     }
 
     #[test]
+    fn masks_each_field_of_a_secret_given_to_one_job() {
+        let (job_id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        register_running_job(job_id);
+        register_running_job(other);
+        register_secret_and_fields_for_job(job_id, r#"{"password":"secret-value-123"}"#);
+        let line = "password is secret-value-123";
+        assert!(!snapshot(&job_id)
+            .unwrap()
+            .mask(line)
+            .contains("secret-value-123"));
+        assert!(snapshot(&other).is_none_or(|s| s.mask(line) == line));
+        unregister_running_job(job_id);
+        unregister_running_job(other);
+    }
+
+    #[test]
     fn finds_each_string_of_a_whole_secret() {
         assert_eq!(
             json_strings(r#"{"a":"secretvalue1","b":["secretvalue2"],"n":12345678}"#),
             ["secretvalue1", "secretvalue2"]
         );
+        assert_eq!(json_strings(r#""secretvalue3""#), ["secretvalue3"]);
         assert!(json_strings("not json").is_empty());
     }
 

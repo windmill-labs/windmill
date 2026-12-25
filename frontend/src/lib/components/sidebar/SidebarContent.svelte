@@ -31,13 +31,15 @@
 		Database,
 		MailIcon,
 		Plug,
-		Zap
+		Zap,
+		KeyRound
 	} from 'lucide-svelte'
 	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
 	import UserMenu from './UserMenu.svelte'
 	import DiscordIcon from '../icons/brands/Discord.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { page } from '$app/state'
+	import { VariableService } from '$lib/gen'
 	import SideBarNotification from './SideBarNotification.svelte'
 	import KafkaIcon from '../icons/triggers/KafkaIcon.svelte'
 	import NatsIcon from '../icons/triggers/NatsIcon.svelte'
@@ -194,6 +196,23 @@
 			}))
 			.filter((l) => !excludeMainLabels.includes(l.label))
 	)
+	// Jobs waiting on a vault the user is a member of: the link shows only while some do.
+	let sealedRequestCount = $state(0)
+	$effect(() => {
+		const workspace = $workspaceStore
+		if (!workspace || !$enterpriseLicense) {
+			sealedRequestCount = 0
+			return
+		}
+		const poll = () =>
+			document.visibilityState == 'visible' &&
+			VariableService.listSealedRequests({ workspace })
+				.then((r) => (sealedRequestCount = r.length))
+				.catch(() => (sealedRequestCount = 0))
+		poll()
+		const timer = setInterval(poll, 30_000)
+		return () => clearInterval(timer)
+	})
 	// Main-menu pages listed in a collapsible Data section of their own, as Triggers.
 	const DATA_LABELS = ['Variables', 'Resources', 'Assets']
 	let ungroupedMainLinks = $derived(mainMenuLinks.filter((l) => !DATA_LABELS.includes(l.label)))
@@ -422,7 +441,7 @@
 			</div>
 		{/if}
 		{#if showMain}
-			{#if dataLinks.length > 0}
+			{#if dataLinks.length > 0 || sealedRequestCount > 0}
 				<!-- 8px: the layout's 2px gap above this nav makes it 10 under Runs. -->
 				<div class="mt-2">
 					<SidebarSection
@@ -442,6 +461,16 @@
 										item={menu?.item}
 									/>
 								{/each}
+								{#if sealedRequestCount > 0}
+									<MenuLink
+										class="!text-xs"
+										label="Secret requests ({sealedRequestCount})"
+										href="/sealed_requests"
+										icon={KeyRound}
+										isCollapsed={isCollapsed && !inPopover}
+										item={menu?.item}
+									/>
+								{/if}
 							</div>
 						{/snippet}
 					</SidebarSection>

@@ -8977,6 +8977,137 @@ paths:
               schema:
                 type: string
 
+  /w/{workspace}/variables/sealed/request/{path}:
+    post:
+      summary: ask the members of a sealed variable's vault to approve this job reading it (job tokens only)
+      operationId: createSealedRequest
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - $ref: "#/components/parameters/Path"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ephemeral_public_key:
+                  type: string
+                  description: the job's one-time X25519 public key, unpadded base64url
+              required: [ephemeral_public_key]
+      responses:
+        "200":
+          description: the request
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string, format: uuid}
+                  expires_at: {type: string, format: date-time}
+                required: [id, expires_at]
+
+  /w/{workspace}/variables/sealed/request_wait/{id}:
+    get:
+      summary: wait up to 15 seconds for a request to be decided (the asking job only); an approval's response is given out once
+      operationId: waitSealedRequest
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: the request's state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [pending, approved, denied, expired, canceled]
+                  decided_by: {type: string, nullable: true}
+                  response:
+                    type: string
+                    nullable: true
+                    description: the value sealed to the job's one-time key
+                required: [status]
+
+  /w/{workspace}/variables/sealed/requests:
+    get:
+      summary: the pending requests of jobs to read sealed secrets that the caller, a member of their vault, can decide
+      operationId: listSealedRequests
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: pending requests
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/SealedRequest"
+
+  /w/{workspace}/variables/sealed/request_approve/{id}:
+    post:
+      summary: approve a job reading a sealed secret, with the value sealed in the browser to the job's one-time key (vault members only)
+      operationId: approveSealedRequest
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                response:
+                  type: string
+                  description: the value, HPKE-sealed to the job's one-time key, unpadded base64url
+              required: [response]
+      responses:
+        "200":
+          description: approved
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/variables/sealed/request_deny/{id}:
+    post:
+      summary: deny a job reading a sealed secret (vault members only)
+      operationId: denySealedRequest
+      tags:
+        - variable
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: denied
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /w/{workspace}/variables/external_secret_prefixes:
     get:
       summary: list the external secret prefixes allowed for this workspace (admin only)
@@ -32658,6 +32789,27 @@ components:
           type: string
           description: The vault key pair, HPKE-encrypted to the member's public key, unpadded base64url
       required: [email, wrapped_key]
+
+    SealedRequest:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        path: {type: string}
+        scope: {type: string}
+        job_id: {type: string, format: uuid}
+        runnable:
+          type: string
+          description: the job's script or flow path, or its kind when it runs none
+        run_as: {type: string}
+        ephemeral_public_key: {type: string}
+        fingerprint: {type: string}
+        value:
+          type: string
+          nullable: true
+          description: the variable's sealed value as it is now
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+      required: [id, path, scope, job_id, runnable, run_as, ephemeral_public_key, fingerprint, created_at, expires_at]
 
     SealedVault:
       type: object

@@ -64,8 +64,9 @@ Open-source platform for internal tools, workflows, API integrations, background
   users, tokens or sessions.
 - **Sealed secrets**: `docs/sealed-secrets.md` — secret variables encrypted to the vault of their
   folder or user, readable only through a vault member's passkey: what the server holds and never
-  holds, a member's keys, who may hold a vault and how a member is removed, the HPKE suite
-  everything that seals or opens a value must share, and testing with a virtual passkey.
+  holds, a member's keys, who may hold a vault and how a member is removed, how a job asks a
+  member to approve reading one and holds its worker meanwhile, the HPKE suite everything that
+  seals or opens a value must share, and testing with a virtual passkey.
 - **Dynamic select approval**: `docs/dynamic-select-approval.md` — why a viewer approves each
   deployed version before its dropdown code runs as them, who is exempt, and what holds anyway.
 - **Viewer-mode app approval**: `docs/viewer-mode-app-approval.md` — what a viewer approves before

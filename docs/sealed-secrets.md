@@ -94,12 +94,43 @@ by design.
 - The UI has its own drawer (`variables/SealedSecretDrawer.svelte`) rather than the variable
   editor, whose drafts are saved to the server.
 
+## Jobs reading a sealed secret (`variables/sealed/request*`)
+
+- The server's refusal to decrypt carries `SEALED_REFUSAL`. On it, a worker resolving `$var:` or
+  `$jsonvar:` in a job's arguments makes a one-time X25519 key pair in memory (`JobKey`), posts a
+  request with its public key, logs the approval link with that key's fingerprint, and
+  long-polls the request. A member's browser opens the value with the vault key, seals the
+  plaintext to the job's key (info `windmill/sealed-secrets/v1/request\0<request id>`), and posts
+  that. The worker opens it, registers it for log masking, and goes on. The server only ever
+  holds the value sealed to a key it does not have, and clears it once the job collects it.
+- Only a job may ask, with a token that can read the variable, and as its run-as user, who
+  must still read it. Only the asking job waits on a request; only a member of the vault who can
+  still read its scope approves or denies, and only while the request is pending and unexpired
+  (10 minutes). Approving needs an EE build, not a valid license, as revealing does.
+- The waiting job keeps its worker: one job at a time on that worker until it is answered, denied,
+  expires or is canceled. Each wait call holds 15 s, under the worker HTTP client's 20 s timeout,
+  and refreshes the job's ping, so the zombie sweep leaves it alone; a cancel ends the wait and
+  marks the request denied.
+- The approval page (`/sealed_requests`) computes each job key's fingerprint itself rather than
+  trusting the server's, so a server swapping the key shows a fingerprint that does not match the
+  job's log. The sidebar shows a "Secret requests" link while requests are pending; with SMTP set
+  up, the vault's members who could decide it (still eligible for the vault) are mailed when a
+  request is made.
+- A flow's `flow_env` is resolved again at every step, so a sealed `$var:` in it is left as the
+  reference: a step given it through an input transform asks for it once, as its own argument,
+  and a denial fails that step. An expression computing on the entry sees the reference string.
+- A job restarted after its worker died keeps its id: its new request replaces the one made
+  before the restart, whose key died with that worker, without mailing the vault again.
+- Not covered yet: `wmill.getVariable` from inside a script, a sealed `$var:` inside a resource,
+  and workflows as code suspending rather than holding the worker while they wait.
+
 ## Cryptography
 
 - HPKE is RFC 9180 base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM. The browser
   implements it on WebCrypto (`sealedSecrets/crypto.ts`, tested against the RFC's A.1.1 vector),
-  with the info strings of `sealedSecrets/secret.ts`. Anything else that seals or opens a value
-  must use the same suite and info.
+  with the info strings of `sealedSecrets/secret.ts`; the worker opens a job's response with
+  `windmill-common`'s `sealed_secrets::JobKey`, tested against the same vector. Anything else that
+  seals or opens a value must use the same suite and info.
 - Fingerprints are the first 10 bytes of the SHA-256 of a public key, in hex groups.
 
 ## Testing locally

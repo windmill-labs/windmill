@@ -9,6 +9,7 @@ mod snowflake_executor;
 mod agent_workers;
 #[cfg(feature = "python")]
 mod ansible_executor;
+mod sealed_secrets;
 mod bash_executor;
 mod pwsh_executor;
 

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE v2_job_runtime r SET ping = now() FROM v2_job_queue q\n         WHERE r.id = $1 AND q.id = r.id RETURNING q.canceled_by IS NOT NULL AS \"canceled!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "canceled!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "021d3c51688f2277521baaa672dfdfce08b73ce8ea6db94123018e96fcffc674"
+}
