@@ -111,7 +111,8 @@ by design.
 - The approval page (`/sealed_requests`) computes each job key's fingerprint itself rather than
   trusting the server's, so a server swapping the key shows a fingerprint that does not match the
   job's log. The sidebar shows a "Secret requests" link while requests are pending; with SMTP set
-  up, the vault's members are mailed when a request is made.
+  up, the vault's members who could decide it (still eligible for the vault) are mailed when a
+  request is made.
 - Not covered yet: `wmill.getVariable` from inside a script, a sealed `$var:` inside a resource,
   and workflows as code suspending rather than holding the worker while they wait.
 
