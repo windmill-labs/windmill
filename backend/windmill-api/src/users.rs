@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::db::{ApiAuthed, OptJobAuthed};
 use crate::secret_backend_ext::{
-    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix,
+    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix, ExternalSecretMoves,
 };
 use argon2::Argon2;
 use axum::{
@@ -382,20 +382,7 @@ async fn rename_user(
     .fetch_all(&mut *tx)
     .await?;
 
-    // Before any workspace is renamed: each moves its external secrets as it goes, which a refusal
-    // in a later workspace could not undo.
-    for w_u in &workspace_usernames {
-        if ru.new_username != w_u.username {
-            refuse_sealed_rename_conflict(
-                &mut *tx,
-                &w_u.workspace_id,
-                &w_u.username,
-                &ru.new_username,
-            )
-            .await?;
-        }
-    }
-
+    let mut moves = ExternalSecretMoves::new(&db);
     for w_u in workspace_usernames {
         if ru.new_username == w_u.username {
             continue;
@@ -403,6 +390,7 @@ async fn rename_user(
         update_username_in_workpsace(
             &mut tx,
             &db,
+            &mut moves,
             &user_email,
             &w_u.username,
             &ru.new_username,
@@ -422,6 +410,7 @@ async fn rename_user(
     )
     .await?;
     tx.commit().await?;
+    moves.committed().await;
     Ok(format!(
         "updated username of user {} to {}",
         &user_email, &ru.new_username
@@ -656,6 +645,7 @@ async fn refuse_sealed_rename_conflict(
 async fn update_username_in_workpsace<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
     db: &DB,
+    moves: &mut ExternalSecretMoves,
     email: &str,
     old_username: &str,
     new_username: &str,
@@ -663,9 +653,7 @@ async fn update_username_in_workpsace<'c>(
 ) -> error::Result<()> {
     // ---- sealed secret vault ----
     // A sealed value is bound to its vault, not its path: the vault moves with the variables.
-    // A vault left under the new name by an earlier user goes if nothing is sealed to it. Decided
-    // before this workspace's external secrets are renamed, which a refusal could not undo;
-    // `rename_user` checks every workspace first for the same reason.
+    // A vault left under the new name by an earlier user goes if nothing is sealed to it.
     sqlx::query!(
         "DELETE FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2
          AND NOT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1
@@ -925,7 +913,8 @@ async fn update_username_in_workpsace<'c>(
 
     // Rename secrets in Vault and get the new values
     let vault_updates =
-        rename_vault_secrets_with_prefix(db, w_id, &old_prefix, &new_prefix, vault_secrets).await?;
+        rename_vault_secrets_with_prefix(db, w_id, &old_prefix, &new_prefix, vault_secrets, moves)
+            .await?;
 
     // Update the values in the DB for renamed Vault secrets (using OLD path, before path update)
     for (old_path, new_value) in vault_updates {

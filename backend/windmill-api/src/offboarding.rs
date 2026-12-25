@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::db::{ApiAuthed, OptJobAuthed};
 use crate::secret_backend_ext::{
-    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix,
+    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix, ExternalSecretMoves,
 };
 use axum::{
     extract::{Extension, Path},
@@ -477,10 +477,12 @@ pub(crate) async fn offboard_workspace_user(
     })?;
 
     let mut tx = db.begin().await?;
+    let mut moves = ExternalSecretMoves::new(&db);
 
     let summary = offboard_user_from_workspace(
         &mut tx,
         &db,
+        &mut moves,
         &w_id,
         &username,
         &req.reassign_to,
@@ -504,6 +506,7 @@ pub(crate) async fn offboard_workspace_user(
     }
 
     tx.commit().await?;
+    moves.committed().await;
 
     if req.delete_user {
         handle_deployment_metadata(
@@ -606,19 +609,7 @@ pub(crate) async fn offboard_global_user(
     }
 
     let mut tx = db.begin().await?;
-    // Before any workspace is offboarded: each moves its external secrets as it goes, which a
-    // refusal in a later workspace could not undo.
-    for ws in &workspaces {
-        if let Some(reassignment) = req.reassignments.get(&ws.workspace_id) {
-            refuse_sealed_vault_conflict(
-                &mut *tx,
-                &ws.workspace_id,
-                &ws.username,
-                &reassignment.reassign_to,
-            )
-            .await?;
-        }
-    }
+    let mut moves = ExternalSecretMoves::new(&db);
 
     let mut total_summary = OffboardSummary {
         scripts_reassigned: 0,
@@ -642,6 +633,7 @@ pub(crate) async fn offboard_global_user(
             let ws_summary = offboard_user_from_workspace(
                 &mut tx,
                 &db,
+                &mut moves,
                 &ws.workspace_id,
                 &ws.username,
                 &reassignment.reassign_to,
@@ -702,6 +694,7 @@ pub(crate) async fn offboard_global_user(
     .await?;
 
     tx.commit().await?;
+    moves.committed().await;
 
     Ok(Json(OffboardResponse::done(total_summary)))
 }
@@ -914,6 +907,7 @@ async fn check_path_conflicts(
 async fn offboard_user_from_workspace<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
     db: &DB,
+    moves: &mut ExternalSecretMoves,
     w_id: &str,
     username: &str,
     reassign_to: &str,
@@ -1144,9 +1138,7 @@ async fn offboard_user_from_workspace<'c>(
     reject_http_store_refs_under_prefix(&mut **tx, w_id, &old_var_prefix).await?;
 
     // A sealed value is bound to its vault, not its path: the vault moves with the variables,
-    // which a target that has its own vault could not open. Decided before this workspace's
-    // external secrets are renamed, which a refusal could not undo; global offboarding checks
-    // every workspace first for the same reason.
+    // which a target that has its own vault could not open.
     let vault_moved = sqlx::query!(
         "UPDATE sealed_vault SET scope = $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
          AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE scope = $1 AND workspace_id = $3)",
@@ -1186,8 +1178,15 @@ async fn offboard_user_from_workspace<'c>(
     .collect();
 
     let vault_updates =
-        rename_vault_secrets_with_prefix(db, w_id, &old_var_prefix, &new_var_prefix, vault_secrets)
-            .await?;
+        rename_vault_secrets_with_prefix(
+            db,
+            w_id,
+            &old_var_prefix,
+            &new_var_prefix,
+            vault_secrets,
+            moves,
+        )
+        .await?;
 
     for (old_path, new_value) in vault_updates {
         sqlx::query!(

@@ -54,6 +54,71 @@ use windmill_common::{
     },
 };
 
+/// External secrets copied to new paths inside a database transaction. The old copies are deleted
+/// only once it commits ([`Self::committed`]) and the new ones if it does not (on drop), so a
+/// rename rolled back after its secrets were copied leaves every reference reading its secret.
+pub struct ExternalSecretMoves {
+    db: DB,
+    /// (workspace_id, old_path, new_path)
+    moves: Vec<(String, String, String)>,
+}
+
+impl ExternalSecretMoves {
+    pub fn new(db: &DB) -> Self {
+        Self { db: db.clone(), moves: vec![] }
+    }
+
+    /// Call right after the transaction that took the new paths commits.
+    pub async fn committed(mut self) {
+        let moves = std::mem::take(&mut self.moves);
+        delete_external_secrets(&self.db, moves.into_iter().map(|(w, old, _)| (w, old))).await;
+    }
+}
+
+impl Drop for ExternalSecretMoves {
+    fn drop(&mut self) {
+        if self.moves.is_empty() {
+            return;
+        }
+        let db = self.db.clone();
+        let copies: Vec<_> = std::mem::take(&mut self.moves)
+            .into_iter()
+            .map(|(w, _, new)| (w, new))
+            .collect();
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move { delete_external_secrets(&db, copies.into_iter()).await });
+            }
+            Err(_) => tracing::error!(
+                "Could not delete the external secret copies of a rolled back rename: {copies:?}"
+            ),
+        }
+    }
+}
+
+#[cfg(not(all(feature = "private", feature = "enterprise")))]
+async fn delete_external_secrets(_db: &DB, _paths: impl Iterator<Item = (String, String)>) {}
+
+#[cfg(all(feature = "private", feature = "enterprise"))]
+async fn delete_external_secrets(db: &DB, paths: impl Iterator<Item = (String, String)>) {
+    let paths: Vec<_> = paths.collect();
+    if paths.is_empty() {
+        return;
+    }
+    let backend = match get_secret_backend(db).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("Could not delete external secrets {paths:?}: {e}");
+            return;
+        }
+    };
+    for (w_id, path) in paths {
+        if let Err(e) = backend.delete_secret(&w_id, &path).await {
+            tracing::warn!("Failed to delete external secret at {path} in {w_id}: {e}");
+        }
+    }
+}
+
 /// Bulk rename secrets in Vault when a path prefix changes (e.g., user rename)
 /// EE only feature.
 ///
@@ -66,6 +131,7 @@ pub async fn rename_vault_secrets_with_prefix(
     _old_prefix: &str,
     _new_prefix: &str,
     _variables: Vec<(String, String)>,
+    _moves: &mut ExternalSecretMoves,
 ) -> Result<Vec<(String, String)>> {
     // OSS: No Vault support, return empty
     Ok(vec![])
@@ -78,6 +144,7 @@ pub async fn rename_vault_secrets_with_prefix(
     old_prefix: &str,
     new_prefix: &str,
     variables: Vec<(String, String)>, // (path, value) pairs
+    moves: &mut ExternalSecretMoves,
 ) -> Result<Vec<(String, String)>> {
     // Only process if an external secret backend is configured
     if !is_vault_backend_configured(db).await? {
@@ -140,16 +207,10 @@ pub async fn rename_vault_secrets_with_prefix(
             continue;
         }
 
-        // Delete from old path
-        if let Err(e) = backend.delete_secret(workspace_id, &old_path).await {
-            tracing::warn!(
-                "Failed to delete old secret at {} after rename: {}",
-                old_path,
-                e
-            );
-        }
-
-        updates.push((old_path, format!("{}{}", marker_prefix, new_path)));
+        updates.push((old_path.clone(), format!("{}{}", marker_prefix, new_path)));
+        moves
+            .moves
+            .push((workspace_id.to_string(), old_path, new_path));
     }
 
     Ok(updates)
