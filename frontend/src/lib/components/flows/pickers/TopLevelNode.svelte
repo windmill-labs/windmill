@@ -25,10 +25,12 @@
 		selected?: boolean
 		hint?: string | Snippet
 		chevron?: boolean
+		expanded?: boolean
+		nested?: boolean
 		onSelect: () => void
 	}
 
-	let { label, selected, hint, chevron, onSelect }: Props = $props()
+	let { label, selected, hint, chevron, expanded, nested, onSelect }: Props = $props()
 
 	interface IconConfig {
 		icon: ComponentType
@@ -148,6 +150,8 @@
 	{selected}
 	{onSelect}
 	page={chevron}
+	{expanded}
+	{nested}
 	description={config?.description}
 	icon={{ icon: config?.icon, classes: config?.iconClass }}
 />

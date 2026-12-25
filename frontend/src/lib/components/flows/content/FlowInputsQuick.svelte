@@ -15,7 +15,6 @@
 	import GenAiQuick from './GenAiQuick.svelte'
 	import FlowScriptPickerQuick from '../pickers/FlowScriptPickerQuick.svelte'
 	import StepPickerRow from '../pickers/StepPickerRow.svelte'
-	import HubApproval from '../pickers/HubApproval.svelte'
 	import QuickAccessRow from '../pickers/QuickAccessRow.svelte'
 	import WorkspaceScriptPickerQuick, {
 		type WorkspaceAgents
@@ -282,7 +281,6 @@
 {#snippet integrationIcons()}
 	{@const total = catalog.defaultNames.length}
 	{#if total}
-		<HubApproval compact />
 		<span class="sr-only">{integrationSummary}</span>
 		<span
 			aria-hidden="true"

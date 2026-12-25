@@ -55,7 +55,6 @@
 	import StepPickerRow from './StepPickerRow.svelte'
 	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
 	import HubScriptSuggestion from './HubScriptSuggestion.svelte'
-	import HubApproval from './HubApproval.svelte'
 	import HubTextSearchNotice from './HubTextSearchNotice.svelte'
 	import { Circle, ExternalLink } from 'lucide-svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
@@ -265,13 +264,8 @@
 
 {#if browsing || (!app && query && matches.length)}
 	{#if approvalHome || !browsing || (showCatalogStatus && visibleApps.length)}
-		<h3
-			class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-secondary"
-		>
+		<h3 class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-secondary">
 			{browsing ? 'Integrations' : 'Matching integrations'}
-			{#if showCatalogStatus && visibleApps.length}
-				<HubApproval compact={appMode} />
-			{/if}
 		</h3>
 	{/if}
 	{#each visibleApps as { name, title } (name)}
@@ -308,19 +302,16 @@
 	{/if}
 {/if}
 {#if !browsing}
-	{#if searchText && results.status === 'ok' && (!mixed || items.length)}
+	{#if searchText && results.value && (!mixed || items.length)}
 		<HubTextSearchNotice class="h-6 shrink-0 px-3" />
 	{/if}
-	{#each groups as group, i (group.kind)}
+	{#each groups as group (group.kind)}
 		{@const grouped = groups.length > 1 || group.kind !== kind}
 		{#if grouped || (!app && query)}
 			<div
-				class="h-6 shrink-0 px-3 flex items-center justify-between text-xs font-normal text-secondary [@media(max-height:544px)]:h-4"
+				class="h-6 shrink-0 px-3 flex items-center text-xs font-normal text-secondary [@media(max-height:544px)]:h-4"
 			>
 				{grouped ? headings[group.kind] : `Integration ${resultKind}`}
-				{#if showCatalogStatus && !visibleApps.length && i === 0}
-					<HubApproval compact={appMode} />
-				{/if}
 			</div>
 		{/if}
 		{@render rows(group)}
