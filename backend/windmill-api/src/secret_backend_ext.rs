@@ -54,13 +54,23 @@ use windmill_common::{
     },
 };
 
-/// External secrets copied to new paths inside a database transaction. The old copies are deleted
-/// only once it commits ([`Self::committed`]) and the new ones if it does not (on drop), so a
-/// rename rolled back after its secrets were copied leaves every reference reading its secret.
+/// External secrets a bulk path move (user rename, offboarding) carries along. They are recorded
+/// while the transaction updates their references and moved by [`Self::apply`], its last step
+/// before commit: a refusal earlier in the transaction leaves the backend untouched, and since
+/// the transaction then holds both paths' rows, a variable created at either path meanwhile waits
+/// for the commit and stores its own secret only after this move is done.
 pub struct ExternalSecretMoves {
     db: DB,
-    /// (workspace_id, old_path, new_path)
-    moves: Vec<(String, String, String)>,
+    moves: Vec<ExternalSecretMove>,
+}
+
+#[cfg_attr(not(all(feature = "private", feature = "enterprise")), allow(dead_code))]
+struct ExternalSecretMove {
+    workspace_id: String,
+    old_path: String,
+    new_path: String,
+    /// The reference before the move, put back if the secret cannot be moved.
+    old_value: String,
 }
 
 impl ExternalSecretMoves {
@@ -68,62 +78,57 @@ impl ExternalSecretMoves {
         Self { db: db.clone(), moves: vec![] }
     }
 
-    /// Call right after the transaction that took the new paths commits.
-    pub async fn committed(mut self) {
-        let moves = std::mem::take(&mut self.moves);
-        delete_external_secrets(&self.db, moves.into_iter().map(|(w, old, _)| (w, old))).await;
+    /// Copies each secret to its new path and deletes the old one. Call last before commit, on
+    /// the transaction that moved the variables.
+    #[cfg(not(all(feature = "private", feature = "enterprise")))]
+    pub async fn apply(self, _tx: &mut sqlx::PgConnection) -> Result<()> {
+        Ok(())
     }
-}
 
-impl Drop for ExternalSecretMoves {
-    fn drop(&mut self) {
+    #[cfg(all(feature = "private", feature = "enterprise"))]
+    pub async fn apply(self, tx: &mut sqlx::PgConnection) -> Result<()> {
         if self.moves.is_empty() {
-            return;
+            return Ok(());
         }
-        let db = self.db.clone();
-        let copies: Vec<_> = std::mem::take(&mut self.moves)
-            .into_iter()
-            .map(|(w, _, new)| (w, new))
-            .collect();
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => {
-                rt.spawn(async move { delete_external_secrets(&db, copies.into_iter()).await });
+        let backend = get_secret_backend(&self.db).await?;
+        for m in self.moves {
+            let copied = match backend.get_secret(&m.workspace_id, &m.old_path).await {
+                // Nothing stored: only the reference moves.
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => Err(e),
+                Ok(v) => backend.set_secret(&m.workspace_id, &m.new_path, &v).await,
+            };
+            if let Err(e) = copied {
+                tracing::error!(
+                    "Failed to move the external secret {} to {} in {}: {e}",
+                    m.old_path,
+                    m.new_path,
+                    m.workspace_id
+                );
+                sqlx::query("UPDATE variable SET value = $1 WHERE workspace_id = $2 AND path = $3")
+                    .bind(&m.old_value)
+                    .bind(&m.workspace_id)
+                    .bind(&m.new_path)
+                    .execute(&mut *tx)
+                    .await?;
+                continue;
             }
-            Err(_) => tracing::error!(
-                "Could not delete the external secret copies of a rolled back rename: {copies:?}"
-            ),
+            if let Err(e) = backend.delete_secret(&m.workspace_id, &m.old_path).await {
+                tracing::warn!(
+                    "Failed to delete old secret at {} after rename: {e}",
+                    m.old_path
+                );
+            }
         }
-    }
-}
-
-#[cfg(not(all(feature = "private", feature = "enterprise")))]
-async fn delete_external_secrets(_db: &DB, _paths: impl Iterator<Item = (String, String)>) {}
-
-#[cfg(all(feature = "private", feature = "enterprise"))]
-async fn delete_external_secrets(db: &DB, paths: impl Iterator<Item = (String, String)>) {
-    let paths: Vec<_> = paths.collect();
-    if paths.is_empty() {
-        return;
-    }
-    let backend = match get_secret_backend(db).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::error!("Could not delete external secrets {paths:?}: {e}");
-            return;
-        }
-    };
-    for (w_id, path) in paths {
-        if let Err(e) = backend.delete_secret(&w_id, &path).await {
-            tracing::warn!("Failed to delete external secret at {path} in {w_id}: {e}");
-        }
+        Ok(())
     }
 }
 
 /// Bulk rename secrets in Vault when a path prefix changes (e.g., user rename)
 /// EE only feature.
 ///
-/// This is used when renaming users where many secrets need their paths updated.
-/// Returns a list of (old_path, new_value) pairs for updating the database.
+/// Records each move in `moves`, applied before commit, and returns the (old_path, new_value)
+/// pairs to write to the database.
 #[cfg(not(all(feature = "private", feature = "enterprise")))]
 pub async fn rename_vault_secrets_with_prefix(
     _db: &DB,
@@ -151,7 +156,6 @@ pub async fn rename_vault_secrets_with_prefix(
         return Ok(vec![]);
     }
 
-    let backend = get_secret_backend(db).await?;
     let mut updates = Vec::new();
 
     for (old_path, value) in variables {
@@ -176,41 +180,13 @@ pub async fn rename_vault_secrets_with_prefix(
             continue; // Path doesn't match prefix, skip
         };
 
-        // Read from old path
-        let secret_value = match backend.get_secret(workspace_id, &old_path).await {
-            Ok(v) => v,
-            Err(Error::NotFound(_)) => {
-                // Just update DB reference
-                updates.push((old_path, format!("{}{}", marker_prefix, new_path)));
-                continue;
-            }
-            Err(e) => {
-                tracing::error!(
-                    "Failed to read secret at {} during bulk rename: {}",
-                    old_path,
-                    e
-                );
-                continue;
-            }
-        };
-
-        // Write to new path
-        if let Err(e) = backend
-            .set_secret(workspace_id, &new_path, &secret_value)
-            .await
-        {
-            tracing::error!(
-                "Failed to write secret to {} during bulk rename: {}",
-                new_path,
-                e
-            );
-            continue;
-        }
-
         updates.push((old_path.clone(), format!("{}{}", marker_prefix, new_path)));
-        moves
-            .moves
-            .push((workspace_id.to_string(), old_path, new_path));
+        moves.moves.push(ExternalSecretMove {
+            workspace_id: workspace_id.to_string(),
+            old_path,
+            new_path,
+            old_value: value,
+        });
     }
 
     Ok(updates)
