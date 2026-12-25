@@ -521,6 +521,7 @@ pub async fn gen_bun_lockfile(
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     temp_script_refs: &Option<HashMap<String, String>>,
     quiet: bool,
+    package_caches: &[std::path::PathBuf],
 ) -> Result<Option<String>> {
     let common_bun_proc_envs: HashMap<String, String> = get_common_bun_proc_envs(None).await;
 
@@ -623,7 +624,7 @@ pub async fn gen_bun_lockfile(
         if !npm_mode && !MIN_VERSION_SUPPORTS_BUN_LOCKFILE_V2.met_conservatively() {
             seed_v1_bun_lockfile(job_dir).await?;
         }
-        install_bun_lockfile(
+        install_bun_lockfile_with_packages(
             mem_peak,
             canceled_by,
             job_id,
@@ -635,6 +636,7 @@ pub async fn gen_bun_lockfile(
             npm_mode,
             occupancy_metrics,
             quiet,
+            package_caches,
         )
         .await?;
     } else {
@@ -1404,6 +1406,39 @@ pub async fn install_bun_lockfile(
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     quiet: bool,
 ) -> Result<()> {
+    install_bun_lockfile_with_packages(
+        mem_peak,
+        canceled_by,
+        job_id,
+        w_id,
+        db,
+        job_dir,
+        worker_name,
+        common_bun_proc_envs,
+        npm_mode,
+        occupancy_metrics,
+        quiet,
+        &[],
+    )
+    .await
+}
+
+/// `package_caches` are bun caches whose packages a jailed install, which starts from an empty
+/// cache, need not download.
+async fn install_bun_lockfile_with_packages(
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    job_id: &Uuid,
+    w_id: &str,
+    db: Option<&Connection>,
+    job_dir: &str,
+    worker_name: &str,
+    common_bun_proc_envs: HashMap<String, String>,
+    npm_mode: bool,
+    occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+    quiet: bool,
+    package_caches: &[std::path::PathBuf],
+) -> Result<()> {
     let package_manager = if npm_mode { &*NPM_PATH } else { &*BUN_PATH };
     // The install runs the lifecycle scripts of dependencies (npm >= 12: those its allowScripts
     // policy covers; bun: its default trusted list and `trustedDependencies`), so when
@@ -1581,6 +1616,13 @@ pub async fn install_bun_lockfile(
             new_empty_dir(&format!("{job_dir}/{INSTALL_NPM_CACHE}"))?;
         } else {
             new_empty_dir(&jail_cache)?;
+            // Copied, not linked: the install's package scripts can write to this cache.
+            for cache in package_caches {
+                let (cache, jail_cache) = (cache.clone(), std::path::PathBuf::from(&jail_cache));
+                tokio::task::spawn_blocking(move || copy_for_install(&cache, &jail_cache, &[]))
+                    .await
+                    .map_err(|e| error::Error::internal_err(format!("copying packages: {e:#}")))??;
+            }
             staging = bun_staging_dir(&jail_cache, job_dir);
         }
         let install_dir = staging.as_ref().map_or(job_dir, |s| s.path.as_str());
@@ -3072,6 +3114,7 @@ pub async fn handle_bun_job(
     precomputed_agent_info: Option<PrecomputedAgentInfo>,
     has_stream: &mut bool,
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
+    package_caches: &[std::path::PathBuf],
 ) -> error::Result<Box<RawValue>> {
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
     let node_env = match &precomputed_agent_info {
@@ -3293,7 +3336,7 @@ pub async fn handle_bun_job(
                         write_lock(bun_lock, job_dir, is_binary).await?;
                     }
 
-                    install_bun_lockfile(
+                    install_bun_lockfile_with_packages(
                         mem_peak,
                         canceled_by,
                         &job.id,
@@ -3305,6 +3348,7 @@ pub async fn handle_bun_job(
                         annotation.npm,
                         &mut Some(occupancy_metrics),
                         wac_replay_info.is_some(),
+                        package_caches,
                     )
                     .await?;
                 }
@@ -3332,6 +3376,7 @@ pub async fn handle_bun_job(
                     &mut Some(occupancy_metrics),
                     &temp_script_refs,
                     wac_replay_info.is_some(),
+                    package_caches,
                 )
                 .await?;
 
@@ -6130,6 +6175,7 @@ pub async fn start_worker(
             &mut None,
             &None,
             false,
+            &[],
         )
         .await?;
     }

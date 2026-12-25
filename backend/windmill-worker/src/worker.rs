@@ -7395,7 +7395,6 @@ pub async fn run_language_executor(
     // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
     let mounts_shared =
         job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
-    #[allow(unused_mut)]
     let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
@@ -7423,7 +7422,6 @@ mount {{
 
     // println!("handle lang job {:?}",  SystemTime::now());
 
-    #[allow(unused_mut)]
     let mut envs = build_envs(envs.as_ref())?;
     // `get_reserved_variables` keeps the workspace's env vars off the process that execs
     // nsjail: they go, overriding the script's own, to the jailed child only.
@@ -7478,24 +7476,40 @@ mount {{
         }
     }
 
+    let comment_prefix = match language {
+        ScriptLang::Python3
+        | ScriptLang::Bash
+        | ScriptLang::Powershell
+        | ScriptLang::Ansible
+        | ScriptLang::Ruby
+        | ScriptLang::Rlang => "#",
+        ScriptLang::Deno
+        | ScriptLang::Bun
+        | ScriptLang::Bunnative
+        | ScriptLang::Nativets
+        | ScriptLang::Go
+        | ScriptLang::Php => "//",
+        _ => "",
+    };
+
+    // Held until the job ends, so that its agents are not removed under it.
+    let agents = Box::pin(crate::agent_binaries::setup_agents(
+        &code,
+        comment_prefix,
+        job,
+        conn,
+        mem_peak,
+        canceled_by,
+        worker_name,
+        occupancy_metrics,
+        &mut envs,
+        &mut shared_mount,
+    ))
+    .await?;
+
     // Volume mount setup (requires workspace S3 storage; CE has file count/size limits)
     #[cfg(feature = "parquet")]
     let volume_mounts = {
-        let comment_prefix = match language {
-            ScriptLang::Python3
-            | ScriptLang::Bash
-            | ScriptLang::Powershell
-            | ScriptLang::Ansible
-            | ScriptLang::Ruby
-            | ScriptLang::Rlang => "#",
-            ScriptLang::Deno
-            | ScriptLang::Bun
-            | ScriptLang::Bunnative
-            | ScriptLang::Nativets
-            | ScriptLang::Go
-            | ScriptLang::Php => "//",
-            _ => "",
-        };
         let raw_mounts = windmill_worker_volumes::parse_volume_annotations(&code, comment_prefix);
         let args_ref = job.args.as_ref().map(|a| &**a);
         let mut interpolated = Vec::new();
@@ -7694,6 +7708,7 @@ mount {{
                 precomputed_agent_info,
                 has_stream,
                 modules,
+                &agents.bun_caches,
             ))
             .await
         }
