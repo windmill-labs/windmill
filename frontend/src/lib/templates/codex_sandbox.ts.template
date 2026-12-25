@@ -1,9 +1,9 @@
 // sandbox
 // volume: codex .codex
-//nobundling
+// agent: codex@0.180.0
 
-// The package includes Codex (over 400 MB), which //nobundling keeps available. Workers download it
-// once and keep it for the next runs. Update the version to update Codex.
+// The agent line has the worker install Codex, once for all scripts, and set WM_CODEX_PATH.
+// To update, change the version there and in the import below.
 import { Codex, type ThreadOptions, type Usage } from "@openai/codex-sdk@0.180.0";
 import * as fs from "fs";
 import * as path from "path";
@@ -42,6 +42,7 @@ export async function main(openai: RT.Openai, agent_instructions?: AgentInstruct
   if (openai.organization_id) process.env.OPENAI_ORGANIZATION = openai.organization_id;
 
   const codex = new Codex({
+    codexPathOverride: process.env.WM_CODEX_PATH,
     apiKey: openai.api_key,
     baseUrl: openai.base_url || undefined,
     // Otherwise Codex clones its plugin catalog, over 100 MB, into the volume
