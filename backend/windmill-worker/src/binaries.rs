@@ -80,11 +80,11 @@ lazy_static::lazy_static! {
 /// `x86_64-unknown-linux-musl`.
 const BUILT_IN: &str = r#"{
     "claude": {
-        "package": "@anthropic-ai/claude-agent-sdk-{os}-{arch}@{version}",
+        "npm": "@anthropic-ai/claude-agent-sdk-{os}-{arch}@{version}",
         "path": "claude"
     },
     "codex": {
-        "package": "@openai/codex@{version}-{os}-{arch}",
+        "npm": "@openai/codex@{version}-{os}-{arch}",
         "path": "vendor/{target}/bin/codex"
     }
 }"#;
@@ -103,7 +103,7 @@ const STAGING_MAX_AGE: Duration = Duration::from_secs(3600);
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Source {
-    package: String,
+    npm: String,
     path: String,
 }
 
@@ -119,8 +119,8 @@ fn parse_sources(json: &str) -> Result<HashMap<String, Source>, String> {
             ));
         }
         // Without it, every version a script asks for would be the same package.
-        if !source.package.contains("{version}") {
-            return Err(format!("the package of '{name}' has no {{version}}"));
+        if !source.npm.contains("{version}") {
+            return Err(format!("the npm package of '{name}' has no {{version}}"));
         }
         let in_package = Path::new(&source.path)
             .components()
@@ -159,7 +159,7 @@ impl Binary {
                 .replace("{arch}", arch)
                 .replace("{target}", &target)
         };
-        Some((fill(&source.package), fill(&source.path)))
+        Some((fill(&source.npm), fill(&source.path)))
     }
 
     fn bundled_package(&self, path: &str) -> Option<PathBuf> {
@@ -583,7 +583,7 @@ mod tests {
     fn listed_binaries_are_checked() {
         let one = |name: &str, package: &str, path: &str| {
             parse_sources(
-                &serde_json::json!({ name: { "package": package, "path": path } }).to_string(),
+                &serde_json::json!({ name: { "npm": package, "path": path } }).to_string(),
             )
         };
         assert!(one(
