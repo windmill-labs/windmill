@@ -522,6 +522,49 @@ pub async fn gen_bun_lockfile(
     temp_script_refs: &Option<HashMap<String, String>>,
     quiet: bool,
 ) -> Result<Option<String>> {
+    gen_bun_lockfile_reusing(
+        mem_peak,
+        canceled_by,
+        job_id,
+        w_id,
+        db,
+        token,
+        script_path,
+        job_dir,
+        base_internal_url,
+        worker_name,
+        export_pkg,
+        workspace_dependencies,
+        npm_mode,
+        occupancy_metrics,
+        temp_script_refs,
+        quiet,
+        false,
+    )
+    .await
+}
+
+/// [`gen_bun_lockfile`], where `reuse_node_modules` has the conditions of
+/// [`BunInstallMode::ReuseNodeModules`] but for the lockfile, which is resolved here.
+async fn gen_bun_lockfile_reusing(
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    job_id: &Uuid,
+    w_id: &str,
+    db: Option<&Connection>,
+    token: &str,
+    script_path: &str,
+    job_dir: &str,
+    base_internal_url: &str,
+    worker_name: &str,
+    export_pkg: bool,
+    workspace_dependencies: &WorkspaceDependenciesPrefetched,
+    npm_mode: bool,
+    occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+    temp_script_refs: &Option<HashMap<String, String>>,
+    quiet: bool,
+    reuse_node_modules: bool,
+) -> Result<Option<String>> {
     let common_bun_proc_envs: HashMap<String, String> = get_common_bun_proc_envs(None).await;
 
     let mut empty_deps = false;
@@ -623,20 +666,31 @@ pub async fn gen_bun_lockfile(
         if !npm_mode && !MIN_VERSION_SUPPORTS_BUN_LOCKFILE_V2.met_conservatively() {
             seed_v1_bun_lockfile(job_dir).await?;
         }
-        install_bun_lockfile(
-            mem_peak,
-            canceled_by,
-            job_id,
-            w_id,
-            db,
-            job_dir,
-            worker_name,
-            common_bun_proc_envs,
-            npm_mode,
-            occupancy_metrics,
-            quiet,
-        )
-        .await?;
+        let modes: &[_] = if reuse_node_modules && keeps_node_modules(npm_mode) {
+            &[
+                BunInstallMode::LockfileOnly,
+                BunInstallMode::ReuseNodeModules,
+            ]
+        } else {
+            &[BunInstallMode::Install]
+        };
+        for mode in modes {
+            install_bun_lockfile_with_mode(
+                mem_peak,
+                canceled_by,
+                job_id,
+                w_id,
+                db,
+                job_dir,
+                worker_name,
+                common_bun_proc_envs.clone(),
+                npm_mode,
+                occupancy_metrics,
+                quiet,
+                *mode,
+            )
+            .await?;
+        }
     } else {
         if !quiet {
             if let Some(db) = db {
@@ -1404,7 +1458,7 @@ pub async fn install_bun_lockfile(
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     quiet: bool,
 ) -> Result<()> {
-    install_bun_lockfile_reusing(
+    install_bun_lockfile_with_mode(
         mem_peak,
         canceled_by,
         job_id,
@@ -1416,15 +1470,36 @@ pub async fn install_bun_lockfile(
         npm_mode,
         occupancy_metrics,
         quiet,
-        false,
+        BunInstallMode::Install,
     )
     .await
 }
 
-/// [`install_bun_lockfile`], where `reuse_node_modules` lets node_modules come from
-/// [`crate::node_modules_cache`] and be kept there. Only for a job whose every later step is
-/// jailed: those files are shared with other jobs.
-async fn install_bun_lockfile_reusing(
+#[derive(Clone, Copy, PartialEq)]
+enum BunInstallMode {
+    Install,
+    /// node_modules may come from [`crate::node_modules_cache`] and be kept there. Only for a
+    /// job whose every later step is jailed, since those files are shared with other jobs, and
+    /// whose lockfile is resolved: a stale entry would be found otherwise.
+    ReuseNodeModules,
+    /// Only write the lockfile, downloading no package.
+    LockfileOnly,
+}
+
+/// Whether this worker keeps the node_modules of bun installs.
+fn keeps_node_modules(npm_mode: bool) -> bool {
+    #[cfg(unix)]
+    let enabled = crate::node_modules_cache::is_enabled();
+    #[cfg(not(unix))]
+    let enabled = false;
+    enabled
+        && is_sandboxing_enabled()
+        && !*DISABLE_BUN_INSTALL_SANDBOX
+        && !npm_mode
+        && !*BUN_NO_CACHE
+}
+
+async fn install_bun_lockfile_with_mode(
     mem_peak: &mut i32,
     canceled_by: &mut Option<CanceledBy>,
     job_id: &Uuid,
@@ -1436,7 +1511,7 @@ async fn install_bun_lockfile_reusing(
     npm_mode: bool,
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     quiet: bool,
-    reuse_node_modules: bool,
+    mode: BunInstallMode,
 ) -> Result<()> {
     let package_manager = if npm_mode { &*NPM_PATH } else { &*BUN_PATH };
     // The install runs the lifecycle scripts of dependencies (npm >= 12: those its allowScripts
@@ -1467,6 +1542,10 @@ async fn install_bun_lockfile_reusing(
         args.push("--save-text-lockfile");
     } else {
         args.push(&npm_logs_dir_flag);
+    }
+
+    if mode == BunInstallMode::LockfileOnly {
+        args.push("--lockfile-only");
     }
 
     let no_cache = !npm_mode && *BUN_NO_CACHE;
@@ -1601,7 +1680,7 @@ async fn install_bun_lockfile_reusing(
         .collect();
 
     #[cfg(unix)]
-    let cache_key = if reuse_node_modules && sandboxed && !npm_mode && !no_cache {
+    let cache_key = if mode == BunInstallMode::ReuseNodeModules && keeps_node_modules(npm_mode) {
         let config_files = [
             format!("{job_dir}/{BUN_CONFIG_FILE}"),
             format!("{job_dir}/{BUN_NPMRC_FILE}"),
@@ -1622,9 +1701,6 @@ async fn install_bun_lockfile_reusing(
             return Ok(());
         }
     }
-    #[cfg(not(unix))]
-    let _ = reuse_node_modules;
-
     let mut staging = None;
     let mut install_copy = None;
     if sandboxed {
@@ -3170,6 +3246,8 @@ pub async fn handle_bun_job(
         ));
     }
     let jailed = is_sandboxing_enabled() || annotation.sandbox;
+    // Bundled scripts install once per version.
+    let reuse_node_modules = jailed && (annotation.nobundling || *DISABLE_BUNDLING);
     // Native scripts take their network away inside the isolate instead.
     let jail_no_network = annotation.no_network && !annotation.native;
     check_no_network_jailed(jail_no_network, jailed)?;
@@ -3357,7 +3435,7 @@ pub async fn handle_bun_job(
                         write_lock(bun_lock, job_dir, is_binary).await?;
                     }
 
-                    install_bun_lockfile_reusing(
+                    install_bun_lockfile_with_mode(
                         mem_peak,
                         canceled_by,
                         &job.id,
@@ -3369,7 +3447,11 @@ pub async fn handle_bun_job(
                         annotation.npm,
                         &mut Some(occupancy_metrics),
                         wac_replay_info.is_some(),
-                        jailed && (annotation.nobundling || *DISABLE_BUNDLING),
+                        if reuse_node_modules {
+                            BunInstallMode::ReuseNodeModules
+                        } else {
+                            BunInstallMode::Install
+                        },
                     )
                     .await?;
                 }
@@ -3380,7 +3462,7 @@ pub async fn handle_bun_job(
                     let logs1 = "\n\n--- BUN INSTALL ---\n".to_string();
                     append_logs(&job.id, &job.workspace_id, logs1, conn).await;
                 }
-                gen_bun_lockfile(
+                gen_bun_lockfile_reusing(
                     mem_peak,
                     canceled_by,
                     &job.id,
@@ -3397,6 +3479,7 @@ pub async fn handle_bun_job(
                     &mut Some(occupancy_metrics),
                     &temp_script_refs,
                     wac_replay_info.is_some(),
+                    reuse_node_modules,
                 )
                 .await?;
 
