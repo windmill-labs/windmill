@@ -238,13 +238,22 @@ async fn test_mcp_token_not_sent_for_role_without_code(db: Pool<Postgres>) -> an
     )
     .execute(&db)
     .await?;
+    // A token of its own: the auth cache is process-wide and keyed by token, and the other tests
+    // of this binary resolve SECRET_TOKEN_3 as a developer concurrently.
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('OPERATOR_TOKEN_3'::bytea), 'hex'), 'OPERATOR_T', 'OPERATOR_TOKEN_3',
+                 'test3@windmill.dev', 'operator token 3', false)",
+    )
+    .execute(&db)
+    .await?;
 
     let server = ApiServer::start(db.clone()).await?;
     let base = format!(
         "http://localhost:{}/api/w/test-workspace/resources/mcp_tools",
         server.addr.port()
     );
-    let (status, body) = list_tools(&base, RESOURCE_PATH, "SECRET_TOKEN_3").await;
+    let (status, body) = list_tools(&base, RESOURCE_PATH, "OPERATOR_TOKEN_3").await;
     assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("cannot load secret values"), "{body}");
     assert!(!body.contains(SECRET_VALUE), "{body}");
