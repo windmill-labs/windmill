@@ -149,4 +149,5 @@ await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
 
 Chrome allows one `internal` authenticator per browser; add a second passkey with
 `transport: 'usb'`. With several, a prompt that allows every passkey is answered by the newest
-authenticator. The backend must run with `enterprise,private`.
+authenticator. The backend must run with `private`; add `enterprise` and a license to test
+several key holders.

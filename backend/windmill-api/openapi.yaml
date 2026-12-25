@@ -984,7 +984,7 @@ paths:
 
   /users/encryption_keys:
     get:
-      summary: get the current user's sealed secret keys, with the private key only in encrypted form (enterprise)
+      summary: get the current user's sealed secret keys, with the private key only in encrypted form
       operationId: getEncryptionKeys
       tags:
         - user
@@ -998,7 +998,7 @@ paths:
 
   /users/encryption_keys/setup:
     post:
-      summary: set up the current user's sealed secret keys and first passkey (enterprise)
+      summary: set up the current user's sealed secret keys and first passkey
       operationId: setupEncryptionKeys
       tags:
         - user
@@ -1032,7 +1032,7 @@ paths:
 
   /users/encryption_keys/passkeys:
     post:
-      summary: add a passkey that unlocks the current user's sealed secret keys (enterprise)
+      summary: add a passkey that unlocks the current user's sealed secret keys
       operationId: addEncryptionPasskey
       tags:
         - user
@@ -1061,7 +1061,7 @@ paths:
 
   /users/encryption_keys/passkeys/{id}:
     delete:
-      summary: remove a passkey of the current user's sealed secret keys (enterprise)
+      summary: remove a passkey of the current user's sealed secret keys
       operationId: removeEncryptionPasskey
       tags:
         - user
@@ -1082,7 +1082,7 @@ paths:
 
   /users/encryption_keys/recovery:
     post:
-      summary: replace the recovery code of the current user's sealed secret keys (enterprise)
+      summary: replace the recovery code of the current user's sealed secret keys
       operationId: replaceEncryptionRecovery
       tags:
         - user
@@ -1111,7 +1111,7 @@ paths:
 
   /users/encryption_keys/reset:
     post:
-      summary: delete the current user's sealed secret keys, losing access to every sealed secret shared with them (enterprise)
+      summary: delete the current user's sealed secret keys, losing access to every sealed secret shared with them
       operationId: resetEncryptionKeys
       tags:
         - user

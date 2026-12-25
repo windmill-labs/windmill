@@ -208,9 +208,13 @@
 			document.visibilityState == 'visible' &&
 			VariableService.listSealedRequests({ workspace })
 				.then((r) => (sealedRequestCount = r.length))
-				.catch(() => (sealedRequestCount = 0))
-		poll()
+				.catch((e) => {
+					sealedRequestCount = 0
+					// A build without `private` serves no sealed-secret route.
+					if ((e as { status?: number })?.status == 404) clearInterval(timer)
+				})
 		const timer = setInterval(poll, 30_000)
+		poll()
 		return () => clearInterval(timer)
 	})
 	// Main-menu pages listed in a collapsible Data section of their own, as Triggers.
