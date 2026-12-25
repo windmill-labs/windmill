@@ -287,7 +287,8 @@ pub fn register_secret_and_fields_for_job(job_id: Uuid, secret: &str) {
     }
 }
 
-/// Every string inside `secret` when it is a JSON object or array.
+/// Every string inside `secret` when it is a JSON document, a bare JSON string included:
+/// argument resolution hands the script the decoded value, without its quotes.
 fn json_strings(secret: &str) -> Vec<String> {
     fn walk(v: serde_json::Value, out: &mut Vec<String>) {
         match v {
@@ -298,7 +299,7 @@ fn json_strings(secret: &str) -> Vec<String> {
         }
     }
     let mut out = vec![];
-    if secret.trim_start().starts_with(['{', '[']) {
+    if secret.trim_start().starts_with(['{', '[', '"']) {
         if let Ok(v) = serde_json::from_str(secret) {
             walk(v, &mut out);
         }
@@ -381,6 +382,7 @@ mod tests {
             json_strings(r#"{"a":"secretvalue1","b":["secretvalue2"],"n":12345678}"#),
             ["secretvalue1", "secretvalue2"]
         );
+        assert_eq!(json_strings(r#""secretvalue3""#), ["secretvalue3"]);
         assert!(json_strings("not json").is_empty());
     }
 
