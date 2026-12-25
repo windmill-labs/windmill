@@ -6,6 +6,7 @@ import {
   formatValidationError,
   runLint,
 } from "../src/commands/lint/lint.ts";
+import { yamlCommentWarnings } from "../src/commands/lint/yaml_comments.ts";
 
 async function withTempDir(
   fn: (tempDir: string) => Promise<void>,
@@ -582,4 +583,14 @@ value:
     // Warnings alone do not fail lint unless --fail-on-warn is set.
     expect(report.exitCode).toBe(0);
   });
+});
+
+test("lint: a comment after a comma or below a value cut nothing", () => {
+  expect(yamlCommentWarnings("a: [foo, # why foo\n  bar]\n")).toEqual([
+    "comment on line 1: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
+  ]);
+  expect(yamlCommentWarnings("summary: Notify #channel\n  # below\n")).toEqual([
+    'line 1: the value is "Notify" and "#channel" is a comment, which sync drops; quote the value to keep it',
+    "comment on line 2: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
+  ]);
 });
