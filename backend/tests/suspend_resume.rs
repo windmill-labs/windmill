@@ -387,6 +387,217 @@ mod suspend_resume {
         Ok(())
     }
 
+    /// Three trivial steps, `a` and `b` each waiting for `required_events` approvals.
+    #[cfg(feature = "deno_core")]
+    fn two_approvals_flow(required_events: u16) -> JobPayload {
+        let step = |id: &str| {
+            json!({
+                "id": id,
+                "value": {
+                    "type": "rawscript",
+                    "language": "bun",
+                    "content": format!("export function main() {{ return '{id}' }}"),
+                },
+            })
+        };
+        let (mut a, mut b) = (step("a"), step("b"));
+        for approval in [&mut a, &mut b] {
+            // Continuing on a timeout is what would let a misrouted denial approve a step.
+            approval["suspend"] = json!({
+                "required_events": required_events,
+                "continue_on_disapprove_timeout": true,
+            });
+        }
+        let value = serde_json::from_value(json!({ "modules": [a, b, step("c")] })).unwrap();
+        JobPayload::RawFlow { value, path: None, restarted_from: None }
+    }
+
+    /// Answer through the signed link of `job`, which is a step's job or the flow itself.
+    #[cfg(feature = "deno_core")]
+    async fn answer_link(
+        port: u16,
+        op: &str,
+        job: Uuid,
+        resume_id: u32,
+        token: Option<&str>,
+        approver: Option<&str>,
+    ) -> reqwest::StatusCode {
+        let base = format!("http://localhost:{port}/api/w/test-workspace");
+        let approver: Vec<_> = approver.map(|a| ("approver", a)).into_iter().collect();
+        let client = reqwest::Client::new();
+        let secret = client
+            .get(format!("{base}/jobs/job_signature/{job}/{resume_id}"))
+            .query(&approver)
+            .bearer_auth("SECRET_TOKEN")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let mut request = client
+            .post(format!("{base}/jobs_u/{op}/{job}/{resume_id}/{secret}"))
+            .query(&approver)
+            .json(&json!({}));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send().await.unwrap().status()
+    }
+
+    /// The pending approval of a flow: its `suspend` counter, and the job it waits on.
+    #[cfg(feature = "deno_core")]
+    async fn pending_approval(db: &Pool<Postgres>, flow: Uuid) -> (i32, Option<String>) {
+        sqlx::query_as(
+            "SELECT q.suspend,
+                    s.flow_status->'modules'->((s.flow_status->>'step')::int)->>'job'
+             FROM v2_job_queue q JOIN v2_job_status s USING (id) WHERE q.id = $1",
+        )
+        .bind(flow)
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    /// Each answer recorded on the finished flow's steps, in step order.
+    #[cfg(feature = "deno_core")]
+    async fn recorded_answers(db: &Pool<Postgres>, flow: Uuid) -> Vec<Option<bool>> {
+        sqlx::query_scalar(
+            "SELECT (a->>'approved')::bool FROM v2_job_completed,
+                    jsonb_path_query(flow_status, '$.modules[*].approvers[*]') a WHERE id = $1",
+        )
+        .bind(flow)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    #[cfg(feature = "deno_core")]
+    #[sqlx::test(fixtures("base"))]
+    async fn step_link_is_refused_once_its_step_has_passed(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+
+        let flow = RunJob::from(two_approvals_flow(1)).push(&db).await;
+        let mut completed = listen_for_completed_jobs(&db).await;
+        let queue = listen_for_queue(&db).await;
+        let db_ = db.clone();
+        in_test_worker(
+            &db,
+            async move {
+                let db = db_;
+                wait_until_flow_suspends(flow, queue, &db).await;
+                let a = completed.next().await.unwrap();
+                assert_eq!(201, answer_link(port, "resume", a, 1, None, None).await);
+
+                let b = completed.next().await.unwrap();
+                let waiting_on_b = (1, Some(b.to_string()));
+                while pending_approval(&db, flow).await != waiting_on_b {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                assert_eq!(400, answer_link(port, "cancel", a, 2, None, None).await);
+                assert_eq!(400, answer_link(port, "resume", a, 3, None, None).await);
+                assert_eq!(waiting_on_b, pending_approval(&db, flow).await);
+
+                assert_eq!(201, answer_link(port, "cancel", b, 1, None, None).await);
+                completed.find(&flow).await.unwrap();
+            },
+            port,
+        )
+        .await;
+        server.close().await.unwrap();
+
+        assert_eq!(
+            vec![Some(true), Some(false)],
+            recorded_answers(&db, flow).await
+        );
+        Ok(())
+    }
+
+    /// A pre-approval is for the run: it counts for each of its approval steps.
+    #[cfg(feature = "deno_core")]
+    #[sqlx::test(fixtures("base"))]
+    async fn flow_level_approval_counts_for_every_step(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+
+        let flow = RunJob::from(two_approvals_flow(1)).push(&db).await;
+        assert_eq!(201, answer_link(port, "resume", flow, 1, None, None).await);
+        let completed = listen_for_completed_jobs(&db).await;
+        in_test_worker(
+            &db,
+            async move {
+                completed.find(&flow).await.unwrap();
+            },
+            port,
+        )
+        .await;
+        server.close().await.unwrap();
+
+        assert_eq!(
+            vec![Some(true), Some(true)],
+            recorded_answers(&db, flow).await
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "deno_core")]
+    #[sqlx::test(fixtures("base"))]
+    async fn one_user_counts_once_toward_required_events(db: Pool<Postgres>) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+
+        let flow = RunJob::from(two_approvals_flow(3)).push(&db).await;
+        let mut completed = listen_for_completed_jobs(&db).await;
+        let queue = listen_for_queue(&db).await;
+        let db_ = db.clone();
+        in_test_worker(
+            &db,
+            async move {
+                let db = db_;
+                wait_until_flow_suspends(flow, queue, &db).await;
+                let a = completed.next().await.unwrap();
+
+                let approve = || async {
+                    reqwest::Client::new()
+                        .post(format!(
+                            "http://localhost:{port}/api/w/test-workspace/jobs_u/flow/resume_suspended/{flow}"
+                        ))
+                        .bearer_auth("SECRET_TOKEN")
+                        .json(&json!({}))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                };
+                assert_eq!(201, approve().await);
+                assert_eq!(409, approve().await);
+                for job in [a, flow] {
+                    let status =
+                        answer_link(port, "resume", job, 1, Some("SECRET_TOKEN"), None).await;
+                    assert_eq!(409, status);
+                }
+                assert_eq!((2, Some(a.to_string())), pending_approval(&db, flow).await);
+                // A link naming its approver counts for that person, whoever relays it.
+                let status =
+                    answer_link(port, "resume", a, 2, Some("SECRET_TOKEN"), Some("bob")).await;
+                assert_eq!(201, status);
+                assert_eq!((1, Some(a.to_string())), pending_approval(&db, flow).await);
+            },
+            port,
+        )
+        .await;
+        server.close().await.unwrap();
+        Ok(())
+    }
+
     /// Test that self-approval is blocked when self_approval_disabled is true.
     ///
     /// This test verifies that when a flow has an approval step with self_approval_disabled=true,
