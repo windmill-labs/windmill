@@ -73,10 +73,7 @@ lazy_static::lazy_static! {
 
     static ref NAME: regex::Regex = regex::Regex::new(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$").unwrap();
 
-    /// The command by its path, or called by name with an option, as in `claude -p` or
-    /// `["claude", "-p"]`.
-    static ref CLAUDE_CALL: regex::Regex =
-        regex::Regex::new(r#"/usr/bin/claude\b|(^|[\s;&|(`"'])claude["']?[\s,\[]+["']?-[a-z-]"#).unwrap();
+    static ref CLAUDE_BEHIND_COMMAND: Option<Binary> = claude_behind(Path::new(CLAUDE_COMMAND));
 
     static ref EXACT_VERSION: regex::Regex =
         regex::Regex::new(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$").unwrap();
@@ -162,7 +159,7 @@ fn parse_sources(json: &str) -> Result<HashMap<String, Source>, String> {
     Ok(sources)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Binary {
     name: String,
     version: String,
@@ -261,28 +258,21 @@ fn parse_annotations(
     Ok((binaries, unknown))
 }
 
-/// In Windmill's images this is `docker/claude.sh`, which runs the version named in its own `bin:`
-/// line. An image can have the real Claude Code there instead.
+/// In Windmill's images this is `docker/claude.sh`, which downloads the version named in its own
+/// `bin:` line when a job does not have it. In a jail that is lost with the job, so scripts naming
+/// this path, as the Claude Code template once did, get it as if they had that line.
 const CLAUDE_COMMAND: &str = "/usr/bin/claude";
 
-/// The Claude Code that `code` needs without asking for it with `bin:`, because it was in the
-/// images once: the version `command` names, when it is Windmill's script.
-fn implied_claude(
-    code: &str,
-    requested: &[Binary],
-    command: &Path,
-    sources: &HashMap<String, Source>,
-) -> Option<Binary> {
-    if requested.iter().any(|b| b.name == "claude") || !CLAUDE_CALL.is_match(code) {
-        return None;
-    }
+/// The version `command` runs, unless an image has the real Claude Code there.
+fn claude_behind(command: &Path) -> Option<Binary> {
     let mut start = vec![];
     File::open(command)
         .ok()?
         .take(1024)
         .read_to_end(&mut start)
         .ok()?;
-    let (binaries, _) = parse_annotations(std::str::from_utf8(&start).ok()?, "#", sources).ok()?;
+    let start = std::str::from_utf8(&start).ok()?;
+    let (binaries, _) = parse_annotations(start, "#", &SOURCES.0).ok()?;
     binaries.into_iter().find(|b| b.name == "claude")
 }
 
@@ -300,6 +290,7 @@ pub(crate) struct JobBinaries {
 pub(crate) async fn setup_binaries(
     code: &str,
     comment_prefix: &str,
+    jailed: bool,
     job: &MiniPulledJob,
     conn: &Connection,
     mem_peak: &mut i32,
@@ -333,9 +324,11 @@ pub(crate) async fn setup_binaries(
         )
         .await;
     }
-    let implied = implied_claude(code, &binaries, Path::new(CLAUDE_COMMAND), sources);
+    let implied = CLAUDE_BEHIND_COMMAND.as_ref().filter(|claude| {
+        jailed && code.contains(CLAUDE_COMMAND) && !binaries.iter().any(|b| b.name == claude.name)
+    });
     let requested = binaries.len();
-    for (i, binary) in binaries.into_iter().chain(implied).enumerate() {
+    for (i, binary) in binaries.iter().chain(implied).enumerate() {
         let Some((spec, path)) = binary.resolve(&sources[&binary.name]) else {
             return Err(Error::ExecutionErr(format!(
                 "'bin: {}' is not available on this worker's platform ({} {})",
@@ -345,7 +338,7 @@ pub(crate) async fn setup_binaries(
             )));
         };
         if let Some(bundled) = binary.bundled_package(&path) {
-            expose(&binary, &bundled, &path, envs, mounts);
+            expose(binary, &bundled, &path, envs, mounts);
             continue;
         }
         let entry = binary.cache_entry(&spec);
@@ -354,7 +347,7 @@ pub(crate) async fn setup_binaries(
         let package = entry.join(PACKAGE_DIR);
         if !package.is_dir() {
             let installed = install(
-                &binary,
+                binary,
                 &spec,
                 &entry,
                 job,
@@ -368,11 +361,11 @@ pub(crate) async fn setup_binaries(
             match installed {
                 // The script may only mention the command, which reports it when it does run.
                 Err(e @ Error::ExitStatus(..)) if i >= requested => {
-                    let e = install_error(&binary, &spec, e);
+                    let e = install_error(binary, &spec, e);
                     append_logs(&job.id, &job.workspace_id, format!("\n{e}\n"), conn).await;
                     continue;
                 }
-                installed => installed.map_err(|e| install_error(&binary, &spec, e))?,
+                installed => installed.map_err(|e| install_error(binary, &spec, e))?,
             }
             tokio::task::spawn_blocking(|| evict(&CACHE_DIR, *BINARIES_MAX_MB << 20))
                 .await
@@ -384,7 +377,7 @@ pub(crate) async fn setup_binaries(
                 binary.name
             )));
         }
-        expose(&binary, &package, &path, envs, mounts);
+        expose(binary, &package, &path, envs, mounts);
         job_binaries.bun_caches.push(entry.join(BUN_CACHE));
         job_binaries._in_use.push(in_use);
     }
@@ -645,35 +638,11 @@ mod tests {
     }
 
     #[test]
-    fn scripts_calling_the_claude_command_get_the_version_it_names() {
-        let sources = parse_sources(BUILT_IN).unwrap();
+    fn the_claude_command_names_the_version_it_runs() {
         let command = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/claude.sh");
-        let implied = |code: &str| implied_claude(code, &[], &command, &sources);
-        for code in [
-            r#"query({ options: { pathToClaudeCodeExecutable: "/usr/bin/claude" } })"#,
-            "x=1\nclaude -p 'hi'",
-            "out=$(claude --version)",
-            r#"execSync("claude -p hi")"#,
-            r#"spawn("claude", ["-p", prompt])"#,
-            "subprocess.run(['claude', '-p', prompt])",
-        ] {
-            assert_eq!(implied(code).unwrap().name, "claude", "{code}");
-        }
-        for code in [
-            "// volume: claude .claude",
-            "model = 'claude-opus-5-6'",
-            r#"["claude", "codex"]"#,
-        ] {
-            assert_eq!(implied(code), None, "{code}");
-        }
-        let requested = Binary { name: "claude".into(), version: "1.2.3".into() };
-        assert_eq!(
-            implied_claude("claude -p hi", &[requested], &command, &sources),
-            None
-        );
+        assert_eq!(claude_behind(&command).unwrap().name, "claude");
         // An image with the real binary there.
-        let binary = std::env::current_exe().unwrap();
-        assert_eq!(implied_claude("claude -p hi", &[], &binary, &sources), None);
+        assert_eq!(claude_behind(&std::env::current_exe().unwrap()), None);
     }
 
     #[test]

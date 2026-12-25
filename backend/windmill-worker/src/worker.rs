@@ -1214,6 +1214,7 @@ pub fn asks_for_sandbox(language: Option<ScriptLang>, content: &str) -> bool {
         Some(ScriptLang::Python3) => {
             windmill_common::worker::PythonAnnotations::parse(content).sandbox
         }
+        Some(ScriptLang::Bash) => windmill_common::worker::BashAnnotations::parse(content).sandbox,
         _ => windmill_common::worker::TypeScriptAnnotations::parse(content).sandbox,
     }
 }
@@ -7496,6 +7497,7 @@ mount {{
     let binaries = Box::pin(crate::binaries::setup_binaries(
         &code,
         comment_prefix,
+        is_sandboxing_enabled() || asks_for_sandbox(Some(language), &code),
         job,
         conn,
         mem_peak,
