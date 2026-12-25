@@ -56,6 +56,7 @@
 	import StepPickerSkeleton from './StepPickerSkeleton.svelte'
 	import HubScriptSuggestion from './HubScriptSuggestion.svelte'
 	import HubApproval from './HubApproval.svelte'
+	import HubTextSearchNotice from './HubTextSearchNotice.svelte'
 	import { Circle, ExternalLink } from 'lucide-svelte'
 	import { usePromise } from '$lib/svelte5Utils.svelte'
 	import { hubBaseUrlStore, superadmin, userStore } from '$lib/stores'
@@ -288,7 +289,7 @@
 			<StepPickerSkeleton label="Loading integrations" compact={approvalHome} />
 		{:else if browsing && catalog.status === 'ok'}
 			<div class="text-xs text-secondary p-2">
-				No integrations available {catalog.picks.allowed ? 'for your role' : 'on the Hub'}.
+				No {resultKind} available {catalog.picks.allowed ? 'for your role' : 'on the Hub'}.
 			</div>
 		{/if}
 	{/each}
@@ -307,6 +308,9 @@
 	{/if}
 {/if}
 {#if !browsing}
+	{#if searchText && results.status === 'ok' && (!mixed || items.length)}
+		<HubTextSearchNotice class="h-6 shrink-0 px-3" />
+	{/if}
 	{#each groups as group, i (group.kind)}
 		{@const grouped = groups.length > 1 || group.kind !== kind}
 		{#if grouped || (!app && query)}

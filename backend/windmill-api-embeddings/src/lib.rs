@@ -96,10 +96,17 @@ pub struct HubScriptResult {
     score: f32,
 }
 
+/// Tells the pickers which search answered, so they can say when it only matched words. Read by
+/// `hubSearchMode.ts` in the frontend.
+const HUB_SEARCH_HEADER: &str = "x-windmill-hub-search";
+
 async fn query_hub_scripts(
     Extension(db): Extension<DB>,
     Query(query): Query<HubScriptsQuery>,
-) -> JsonResult<Vec<HubScriptResult>> {
+) -> windmill_common::error::Result<(
+    [(&'static str, &'static str); 1],
+    Json<Vec<HubScriptResult>>,
+)> {
     let allowed = query
         .allowed
         .map(|a| {
@@ -115,20 +122,15 @@ async fn query_hub_scripts(
     #[cfg(feature = "embedding")]
     if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
         if embeddings_db.scripts_hub.as_ref() == Some(&**HUB_BASE_URL.load()) {
-            return Ok(Json(
-                embeddings_db
-                    .query_hub_scripts(&query.text, query.limit, filter)
-                    .await?,
-            ));
+            let results = embeddings_db
+                .query_hub_scripts(&query.text, query.limit, filter)
+                .await?;
+            return Ok(([(HUB_SEARCH_HEADER, "semantic")], Json(results)));
         }
     }
     let scripts = list_hub_scripts(&db).await?;
-    Ok(Json(match_hub_scripts_by_text(
-        &scripts,
-        &query.text,
-        query.limit,
-        &filter,
-    )))
+    let results = match_hub_scripts_by_text(&scripts, &query.text, query.limit, &filter);
+    Ok(([(HUB_SEARCH_HEADER, "text")], Json(results)))
 }
 
 #[derive(Deserialize)]
