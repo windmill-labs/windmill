@@ -110,7 +110,9 @@ async fn read_sealed(
                 let value = key.open(&request_info(created.id), &[], &sealed)?;
                 let value = String::from_utf8(value)
                     .map_err(|_| Error::ExecutionErr(format!("The value of {path} is not text")))?;
-                windmill_common::sensitive_log_masks::register_secret_for_job(job.id, &value);
+                windmill_common::sensitive_log_masks::register_secret_and_fields_for_job(
+                    job.id, &value,
+                );
                 append_logs(
                     &job.id,
                     &job.workspace_id,
