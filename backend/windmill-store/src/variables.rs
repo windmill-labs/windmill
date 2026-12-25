@@ -947,7 +947,7 @@ pub async fn replace_variable_account(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| Error::NotAuthorized(format!("You cannot write the variable at {path}")))?;
-    // A token would replace the value without the holders' shares going with it.
+    // A token would overwrite the sealed value with one the server can read.
     if is_sealed_value(&old.value) {
         return Err(Error::BadRequest(format!(
             "Variable {path} is a sealed secret: replace its value before connecting an account"
