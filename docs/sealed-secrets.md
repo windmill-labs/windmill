@@ -71,8 +71,10 @@ by design.
   job. Moving a sealed variable to another scope is refused: it would need sealing again.
   Renaming a user, and offboarding one onto a path with no vault, move the `u/` vault with its
   variables instead; offboarding onto a path that has its own vault is refused while sealed
-  values remain, and drops the user's vault when none do. Both decide this before renaming any
-  external-backend secret, which a refusal could not undo. Renaming a resource into another
+  values remain, and drops the user's vault when none do. A refusal can come after other
+  workspaces moved their external-backend secrets: those are copied to their new paths and the
+  old entries deleted only once the transaction commits (`ExternalSecretMoves`), the copies when
+  it does not. Renaming a resource into another
   scope is refused while it owns a sealed variable.
 - A vault with no sealed value under its scope is replaced by the next one created there: its
   members may all have left or reset their keys, and nothing is lost. A username rename deletes
