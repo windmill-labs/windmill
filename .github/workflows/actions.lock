@@ -130,6 +130,7 @@ workflows:
     '.github/workflows/docker-image.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v4.4.0'
+        - 'actions/download-artifact@v4.3.0'
         - 'actions/upload-artifact@v4.6.2'
         - 'depot/bake-action@v1.13.0'
         - 'depot/build-push-action@v1.19.0'
@@ -137,10 +138,8 @@ workflows:
         - 'docker/login-action@v3.7.0'
         - 'docker/metadata-action@v5.10.0'
         - 'docker/scout-action@v1.28.0'
-        - 'docker/setup-buildx-action@v2.10.0'
         - 'github/codeql-action@v4.39.3'
         - 'reggionick/s3-deploy@v4.0.0'
-        - 'shrink/actions-docker-extract@v3.1.0'
         - 'sigstore/cosign-installer@v4.1.2'
         - 'softprops/action-gh-release@v2.6.2'
     '.github/workflows/frontend-check.yml':
@@ -399,11 +398,6 @@ dependencies:
         commit: 'sha1-4bbf17a9da65a7b5497361bb407e88cc9548f69c'
         owner_id: 5429470
         repo_id: 607129616
-    'docker/setup-buildx-action@v2.10.0':
-        ref: 'v2.10.0'
-        commit: 'sha1-885d1462b80bc1c1c7f0b00334ad271f09369c55'
-        owner_id: 5429470
-        repo_id: 288485773
     'docker/setup-buildx-action@v3.12.0':
         ref: 'v3.12.0'
         commit: 'sha1-8d2750c68a42422c14e847fe6c8ac0403b4cbd6f'

@@ -147,6 +147,12 @@ RUN objcopy --only-keep-debug /windmill/target/release/windmill /windmill/target
 FROM scratch AS debuginfo
 COPY --from=builder /windmill/target/release/windmill.debug /windmill.debug
 
+# The frontend build, for the release job to upload to S3. The binary embeds it, so
+# the image does not carry a second copy.
+# Build with: docker build --target frontend_export --output type=local,dest=./out .
+FROM scratch AS frontend_export
+COPY --from=frontend /frontend/build /
+
 FROM ${DEBIAN_IMAGE}
 
 ARG TARGETPLATFORM
@@ -332,7 +338,6 @@ ENV GOCACHE=/tmp/windmill/cache/go
 
 ENV TZ=Etc/UTC
 
-COPY --from=builder /frontend/build /static_frontend
 COPY --from=builder /windmill/target/release/windmill ${APP}/windmill
 # DuckDB jobs run in this binary, which the worker looks for next to its own.
 COPY --from=windmill_duckdb_ffi_internal_builder /windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner ${APP}/windmill_duckdb_runner

@@ -34,3 +34,13 @@ target "debuginfo" {
   target   = "debuginfo"
   output   = ["type=local,dest=./debuginfo"]
 }
+
+# Writes ./frontend_export/: the frontend build the binary embeds, for the
+# windmill-frontend bucket behind app.windmill.dev. It is the same on every
+# arch, so one platform is built.
+target "frontend" {
+  inherits  = ["_ee"]
+  target    = "frontend_export"
+  platforms = ["linux/amd64"]
+  output    = ["type=local,dest=./frontend_export"]
+}
