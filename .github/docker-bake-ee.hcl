@@ -37,10 +37,12 @@ target "debuginfo" {
 
 # Writes ./frontend_export/: the frontend build the binary embeds, for the
 # windmill-frontend bucket behind app.windmill.dev. It is the same on every
-# arch, so one platform is built.
+# arch, so one platform is built. Every file in the output is uploaded, so no
+# attestation file may be written beside the build.
 target "frontend" {
   inherits  = ["_ee"]
   target    = "frontend_export"
   platforms = ["linux/amd64"]
   output    = ["type=local,dest=./frontend_export"]
+  attest    = ["type=provenance,disabled=true", "type=sbom,disabled=true"]
 }
