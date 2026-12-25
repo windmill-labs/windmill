@@ -344,12 +344,8 @@ COPY --from=oven/bun:1.5.0 /usr/local/bin/bun /usr/bin/bun
 RUN bun install -g windmill-cli \
     && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
 
-# Install Claude Code CLI (used by claude sandbox scripts)
-# The installer puts the binary in ~/.local/bin/claude (symlink to ~/.local/share/claude/versions/*)
-# Move it to /usr/bin/claude so it's accessible inside nsjail sandbox (which mounts /usr but not /root)
-RUN curl -fsSL https://claude.ai/install.sh | bash \
-    && mv /root/.local/share/claude/versions/* /usr/bin/claude \
-    && rm -rf /root/.local/share/claude /root/.local/bin/claude
+# Stands in for Claude Code, which it runs from the worker's cache or downloads
+COPY --chmod=755 docker/claude.sh /usr/bin/claude
 
 # add the docker client to call docker from a worker if enabled
 COPY --from=docker:29-dind /usr/local/bin/docker /usr/local/bin/
