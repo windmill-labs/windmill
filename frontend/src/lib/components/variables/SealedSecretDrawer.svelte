@@ -204,7 +204,14 @@
 			const previous: Record<string, string> = {}
 			for (const p of vault!.sealed_paths) {
 				previous[p] = await storedValue(p)
-				values[p] = await sealValue(await openValue(previous[p], vk), pub)
+				// Any writer can store a value that does not open: name it, so it can be fixed.
+				let opened: string
+				try {
+					opened = await openValue(previous[p], vk)
+				} catch {
+					throw new Error(`${p} does not open with the vault key: replace or delete it, then rotate`)
+				}
+				values[p] = await sealValue(opened, pub)
 			}
 			const remaining = vault!.members.filter((m) => m.has_access && !remove.includes(m.email))
 			await VariableService.rotateSealedVault({
