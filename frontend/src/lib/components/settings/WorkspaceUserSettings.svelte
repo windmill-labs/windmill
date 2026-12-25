@@ -275,6 +275,8 @@
 		sendUserToast('Instance group settings saved')
 		// Refresh user list to show newly auto-added users
 		listUsers()
+		// A group's members are only readable once it is attached to the workspace
+		loadInstanceGroups()
 	}
 
 	async function addInstanceGroup(): Promise<void> {

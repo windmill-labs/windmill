@@ -1,7 +1,7 @@
 openapi: "3.0.3"
 
 info:
-  version: 1.919.1
+  version: 1.920.0
   title: Windmill API
 
   contact:
@@ -11817,7 +11817,7 @@ paths:
 
   /embeddings/query_hub_scripts:
     get:
-      summary: query hub scripts by similarity
+      summary: query hub scripts by similarity, or by matching words without embeddings
       operationId: queryHubScripts
       tags:
         - script
@@ -11855,6 +11855,14 @@ paths:
       responses:
         "200":
           description: script details
+          headers:
+            x-windmill-hub-search:
+              description: >-
+                How the scripts were matched: "semantic" with embeddings, "text" by words when the
+                server has no embeddings of the Hub's scripts.
+              schema:
+                type: string
+                enum: [semantic, text]
           content:
             application/json:
               schema:
@@ -26231,6 +26239,10 @@ paths:
   /groups/list:
     get:
       summary: list instance groups
+      description: >-
+        Superadmins and devops read every group. Other callers read the groups they are in and
+        those affecting one of their workspaces, without the instance role and the IdP group;
+        a workspace admin also gets the name and summary of the remaining groups.
       operationId: listInstanceGroups
       tags:
         - group
@@ -26246,6 +26258,10 @@ paths:
   /groups/list_with_workspaces:
     get:
       summary: list instance groups with workspace information
+      description: >-
+        Superadmins and devops read every group. Other callers read the groups they are in and
+        those affecting one of their workspaces, without the instance role and the IdP group,
+        and only see their own workspaces listed.
       operationId: listInstanceGroupsWithWorkspaces
       tags:
         - group
@@ -26262,6 +26278,10 @@ paths:
   /groups/get/{name}:
     get:
       summary: get instance group
+      description: >-
+        Superadmins and devops read every group. Other callers read the groups they are in and
+        those affecting one of their workspaces, without the instance role and the IdP group,
+        and only see their own workspaces listed. Any other group is reported as not found.
       operationId: getInstanceGroup
       tags:
         - group

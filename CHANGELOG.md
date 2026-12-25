@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.920.0](https://github.com/windmill-labs/windmill/compare/v1.919.1...v1.920.0) (2026-12-25)
+
+
+### Features
+
+* **cli:** warn in wmill lint about YAML comments sync drops ([#13425](https://github.com/windmill-labs/windmill/issues/13425)) ([cd60695](https://github.com/windmill-labs/windmill/commit/cd6069587f06f874dc2ab51175248ad8504657e3))
+* reorder flow insert menu and expand short submenus ([#13431](https://github.com/windmill-labs/windmill/issues/13431)) ([3c2af3a](https://github.com/windmill-labs/windmill/commit/3c2af3a6d46ddfe57c9ab33957a3268440fb429f))
+
+
+### Bug Fixes
+
+* **cli:** keep the checkout's inline script names on sync pull ([#13420](https://github.com/windmill-labs/windmill/issues/13420)) ([be4474b](https://github.com/windmill-labs/windmill/commit/be4474ba0ac5627ffdffb0f00ed9a887121ded23))
+* **cli:** leave a fork's custom-path files to its parent ([#13428](https://github.com/windmill-labs/windmill/issues/13428)) ([1f84a39](https://github.com/windmill-labs/windmill/commit/1f84a39708b339d1e2d2955261e95151bd2c30a7))
+* search hub scripts by text when embeddings are unavailable ([#13430](https://github.com/windmill-labs/windmill/issues/13430)) ([edad25e](https://github.com/windmill-labs/windmill/commit/edad25e7f8c1c26f6ab03a4ed5519fedfa87113e))
+
 ## [1.919.1](https://github.com/windmill-labs/windmill/compare/v1.919.0...v1.919.1) (2026-12-24)
 
 
