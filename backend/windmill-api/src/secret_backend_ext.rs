@@ -55,7 +55,7 @@ use windmill_common::{
 };
 
 /// External secrets a bulk path move (user rename, offboarding) carries along. They are recorded
-/// while the transaction updates their references and moved by [`Self::apply`], its last step
+/// while the transaction updates their references and moved by [`Self::commit`], its last step
 /// before commit: a refusal earlier in the transaction leaves the backend untouched, and since
 /// the transaction then holds both paths' rows, a variable created at either path meanwhile waits
 /// for the commit and stores its own secret only after this move is done.
@@ -78,15 +78,28 @@ impl ExternalSecretMoves {
         Self { db: db.clone(), moves: vec![] }
     }
 
-    /// Copies each secret to its new path and deletes the old one. Call last before commit, on
-    /// the transaction that moved the variables.
+    /// Moves each secret, then commits the transaction that moved the variables. The two run in
+    /// a task of their own: once an old secret is deleted only the commit keeps its reference
+    /// readable, so a caller hanging up must not cancel one without the other.
+    pub async fn commit(self, mut tx: sqlx::Transaction<'static, sqlx::Postgres>) -> Result<()> {
+        tokio::spawn(async move {
+            self.apply(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            windmill_common::error::Error::InternalErr(format!("Moving external secrets: {e}"))
+        })?
+    }
+
     #[cfg(not(all(feature = "private", feature = "enterprise")))]
-    pub async fn apply(self, _tx: &mut sqlx::PgConnection) -> Result<()> {
+    async fn apply(self, _tx: &mut sqlx::PgConnection) -> Result<()> {
         Ok(())
     }
 
     #[cfg(all(feature = "private", feature = "enterprise"))]
-    pub async fn apply(self, tx: &mut sqlx::PgConnection) -> Result<()> {
+    async fn apply(self, tx: &mut sqlx::PgConnection) -> Result<()> {
         if self.moves.is_empty() {
             return Ok(());
         }

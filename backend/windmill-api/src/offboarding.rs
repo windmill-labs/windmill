@@ -505,8 +505,7 @@ pub(crate) async fn offboard_workspace_user(
         .await?;
     }
 
-    moves.apply(&mut *tx).await?;
-    tx.commit().await?;
+    moves.commit(tx).await?;
 
     if req.delete_user {
         handle_deployment_metadata(
@@ -693,8 +692,7 @@ pub(crate) async fn offboard_global_user(
     )
     .await?;
 
-    moves.apply(&mut *tx).await?;
-    tx.commit().await?;
+    moves.commit(tx).await?;
 
     Ok(Json(OffboardResponse::done(total_summary)))
 }
