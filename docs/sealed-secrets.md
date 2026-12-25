@@ -2,10 +2,13 @@
 
 A sealed secret is a secret variable the server cannot decrypt. Its value is encrypted to the
 vault of its folder or user, and only the vault's members can read it, each time approving the
-read with a passkey. Enterprise only: a CE build serves none of its routes. A lapsed license
-freezes sealed secrets rather than locking anyone out: setting up keys, adding passkeys, sealing
-and adding members are refused, while members still reveal, unseal, remove members and reset
-their keys.
+read with a passkey. Its code is in the `*_ee.rs` files, which CE images compile too (`private`
+without `enterprise`); only a build without `private` serves none of its routes. Without a valid
+license, sealed secrets are for one user of the instance, as SSO is limited in CE
+(`ensure_licensed`): setting up keys, adding passkeys, sealing and adding members are refused
+once another account holds keys. A license that lapses over several key holders therefore
+freezes sealed secrets rather than locking anyone out: members still reveal, unseal, remove
+members and reset their keys.
 
 ## What the server holds, and what it never does
 
@@ -105,7 +108,7 @@ by design.
 - Only a job may ask, with a token that can read the variable, and as its run-as user, who
   must still read it. Only the asking job waits on a request; only a member of the vault who can
   still read its scope approves or denies, and only while the request is pending and unexpired
-  (10 minutes). Approving needs an EE build, not a valid license, as revealing does.
+  (10 minutes). Approving needs no license, as revealing does not.
 - The waiting job keeps its worker: one job at a time on that worker until it is answered, denied,
   expires or is canceled. Each wait call holds 15 s, under the worker HTTP client's 20 s timeout,
   and refreshes the job's ping, so the zombie sweep leaves it alone; a cancel ends the wait and

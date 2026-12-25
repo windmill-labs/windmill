@@ -353,16 +353,14 @@
 							New&nbsp;contextual&nbsp;variable
 						</Button>
 					{:else}
-						{#if $enterpriseLicense}
-							<Button
-								unifiedSize="md"
-								variant="default"
-								startIcon={{ icon: Lock }}
-								on:click={() => sealedDrawer?.initNew()}
-							>
-								New&nbsp;sealed&nbsp;secret
-							</Button>
-						{/if}
+						<Button
+							unifiedSize="md"
+							variant="default"
+							startIcon={{ icon: Lock }}
+							on:click={() => sealedDrawer?.initNew()}
+						>
+							New&nbsp;sealed&nbsp;secret
+						</Button>
 						<Button
 							unifiedSize="md"
 							variant="accent"

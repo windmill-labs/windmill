@@ -200,7 +200,7 @@
 	let sealedRequestCount = $state(0)
 	$effect(() => {
 		const workspace = $workspaceStore
-		if (!workspace || !$enterpriseLicense) {
+		if (!workspace) {
 			sealedRequestCount = 0
 			return
 		}
