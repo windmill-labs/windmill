@@ -324,26 +324,35 @@ async fn render_etc_mounts(job_dir: &str) -> String {
     block
 }
 
-/// Refuses a `# volume` target that the image's tree would steer: a volume is mounted after
-/// the rootfs binds, so its destination is walked like [`result_mount_dst`]'s. A relative target
-/// sits under `/tmp`, which is the jail's own and never comes from the image.
-async fn check_volume_destinations(job_dir: &str, content: &str) -> Result<(), Error> {
+/// Refuses a `# volume` target or an agent's mount that the image's tree would steer: both are
+/// mounted after the rootfs binds, so each destination is walked like [`result_mount_dst`]'s.
+async fn check_mount_destinations(job_dir: &str, content: &str) -> Result<(), Error> {
     for volume in windmill_worker_volumes::parse_volume_annotations(content, "#") {
-        let components: Vec<&str> = volume
-            .target
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect();
-        if !volume.target.starts_with('/') || components.first() == Some(&"tmp") {
-            continue;
+        // A relative target sits under `/tmp`.
+        if volume.target.starts_with('/') {
+            check_mount_destination(job_dir, "Volume target", &volume.target).await?;
         }
-        if components.contains(&"..") || !rootfs_path_is_plain(job_dir, &components).await {
-            return Err(Error::ExecutionErr(format!(
-                "Volume target '{}' cannot be mounted in this image: a component of it is a \
-                 symlink in the image",
-                volume.target
-            )));
-        }
+    }
+    for agent in crate::agent_binaries::mount_points(content, "#") {
+        check_mount_destination(job_dir, "The agent folder", &agent.to_string_lossy()).await?;
+    }
+    Ok(())
+}
+
+async fn check_mount_destination(job_dir: &str, what: &str, target: &str) -> Result<(), Error> {
+    let components: Vec<&str> = target
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    // `/tmp` is the jail's own and never comes from the image.
+    if components.first() == Some(&"tmp") && !components.contains(&"..") {
+        return Ok(());
+    }
+    if components.contains(&"..") || !rootfs_path_is_plain(job_dir, &components).await {
+        return Err(Error::ExecutionErr(format!(
+            "{what} '{target}' cannot be mounted in this image: a component of it is a \
+             symlink in the image"
+        )));
     }
     Ok(())
 }
@@ -1348,7 +1357,7 @@ pub async fn handle_docker_v2_job(
     // Render the nsjail profile: dynamic per-entry rootfs binds + image WorkingDir.
     let nsjail_timeout = resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
     let rootfs_mounts = generate_rootfs_mounts(&rootfs).await?;
-    check_volume_destinations(job_dir, content).await?;
+    check_mount_destinations(job_dir, content).await?;
     // Bind source for `./result.json` inside the container; empty means "no result".
     write_file(job_dir, "result.json", "")?;
     let result_dst = result_mount_dst(job_dir, working_dir).await;
@@ -1524,6 +1533,22 @@ mod tests {
 
     // The rootfs symlinks this plants have no Windows equivalent; the runtime is
     // Linux-only (nsjail) anyway.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mount_destinations_through_an_image_symlink_are_refused() {
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+        std::fs::create_dir_all(format!("{job_dir}/rootfs/usr/local")).unwrap();
+        let agents = format!("{job_dir}/rootfs/usr/local/agents");
+        let check = |dst: &'static str| super::check_mount_destination(job_dir, "Mount", dst);
+
+        assert!(check("/usr/local/agents/claude-1.2.3").await.is_ok());
+        std::os::unix::fs::symlink("/etc", agents).unwrap();
+        assert!(check("/usr/local/agents/claude-1.2.3").await.is_err());
+        assert!(check("/tmp/windmill/cache/agents/claude-1.2.3").await.is_ok());
+        assert!(check("/tmp/../usr/local/agents").await.is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn result_mount_dst_rejects_escapes() {

@@ -104,6 +104,22 @@ impl Agent {
         }
     }
 
+    fn bundled_package(&self, binary: &str) -> Option<PathBuf> {
+        let package = BUNDLED_DIR.join(format!("{}-{}", self.name(), self.version));
+        package.join(binary).is_file().then_some(package)
+    }
+
+    /// The platform is part of the name: workers of different ones can share the cache.
+    fn cache_entry(&self) -> PathBuf {
+        AGENTS_DIR.join(format!(
+            "{}-{}-{}-{}",
+            self.name(),
+            self.version,
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    }
+
     /// The variable telling the script where the binary is.
     fn path_env(&self) -> &'static str {
         match self.kind {
@@ -152,6 +168,22 @@ fn parse_annotations(code: &str, comment_prefix: &str) -> Result<Vec<Agent>, Str
     Ok(agents)
 }
 
+/// Where the packages of the agents `code` asks for are mounted in its jail.
+pub(crate) fn mount_points(code: &str, comment_prefix: &str) -> Vec<PathBuf> {
+    parse_annotations(code, comment_prefix)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|agent| {
+            let (_, binary) = agent.package()?;
+            Some(
+                agent
+                    .bundled_package(&binary)
+                    .unwrap_or_else(|| agent.cache_entry().join(PACKAGE_DIR)),
+            )
+        })
+        .collect()
+}
+
 /// The agents installed for one job. Holding it keeps them from being removed.
 #[derive(Default)]
 pub(crate) struct JobAgents {
@@ -185,19 +217,11 @@ pub(crate) async fn setup_agents(
                 std::env::consts::ARCH
             )));
         };
-        let bundled = BUNDLED_DIR.join(format!("{}-{}", agent.name(), agent.version));
-        if bundled.join(&binary).is_file() {
+        if let Some(bundled) = agent.bundled_package(&binary) {
             expose(&agent, &bundled, &binary, envs, mounts);
             continue;
         }
-        // The platform is part of the name: workers of different ones can share the cache.
-        let entry = AGENTS_DIR.join(format!(
-            "{}-{}-{}-{}",
-            agent.name(),
-            agent.version,
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
+        let entry = agent.cache_entry();
         tokio::fs::create_dir_all(&*AGENTS_DIR).await?;
         let in_use = lock_in_use(&entry).await?;
         let package = entry.join(PACKAGE_DIR);
