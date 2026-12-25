@@ -73,9 +73,10 @@ lazy_static::lazy_static! {
 
     static ref NAME: regex::Regex = regex::Regex::new(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$").unwrap();
 
-    /// The command by its path, or called by name with an option, as in `claude -p`.
+    /// The command by its path, or called by name with an option, as in `claude -p` or
+    /// `["claude", "-p"]`.
     static ref CLAUDE_CALL: regex::Regex =
-        regex::Regex::new(r"/usr/bin/claude\b|(^|[\s;&|(`])claude[ \t]+-").unwrap();
+        regex::Regex::new(r#"/usr/bin/claude\b|(^|[\s;&|(`"'])claude["']?[\s,\[]+["']?-[a-z-]"#).unwrap();
 
     static ref EXACT_VERSION: regex::Regex =
         regex::Regex::new(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$").unwrap();
@@ -363,15 +364,15 @@ pub(crate) async fn setup_binaries(
                 worker_name,
                 occupancy_metrics,
             )
-            .await
-            .map_err(|e| install_error(&binary, &spec, e));
+            .await;
             match installed {
                 // The script may only mention the command, which reports it when it does run.
-                Err(Error::ExecutionErr(e)) if i >= requested => {
+                Err(e @ Error::ExitStatus(..)) if i >= requested => {
+                    let e = install_error(&binary, &spec, e);
                     append_logs(&job.id, &job.workspace_id, format!("\n{e}\n"), conn).await;
                     continue;
                 }
-                installed => installed?,
+                installed => installed.map_err(|e| install_error(&binary, &spec, e))?,
             }
             tokio::task::spawn_blocking(|| evict(&CACHE_DIR, *BINARIES_MAX_MB << 20))
                 .await
@@ -652,10 +653,17 @@ mod tests {
             r#"query({ options: { pathToClaudeCodeExecutable: "/usr/bin/claude" } })"#,
             "x=1\nclaude -p 'hi'",
             "out=$(claude --version)",
+            r#"execSync("claude -p hi")"#,
+            r#"spawn("claude", ["-p", prompt])"#,
+            "subprocess.run(['claude', '-p', prompt])",
         ] {
             assert_eq!(implied(code).unwrap().name, "claude", "{code}");
         }
-        for code in ["// volume: claude .claude", "model = 'claude-opus-5-6'"] {
+        for code in [
+            "// volume: claude .claude",
+            "model = 'claude-opus-5-6'",
+            r#"["claude", "codex"]"#,
+        ] {
             assert_eq!(implied(code), None, "{code}");
         }
         let requested = Binary { name: "claude".into(), version: "1.2.3".into() };
