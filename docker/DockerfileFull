@@ -54,7 +54,9 @@ RUN curl -fLo /tmp/coursier-launcher https://github.com/coursier/coursier/releas
 RUN apt-get install -y ruby ruby-bundler
 
 # R
-RUN apt-get install -y r-base-dev \
+# r-base-core's recommends would bring a Mesa/Vulkan graphics stack (libLLVM, gallium, about 300 MB)
+# that headless R never loads: plots render through cairo. r-recommended is the one recommend kept.
+RUN apt-get install -y --no-install-recommends r-base-dev r-recommended \
     && Rscript -e 'install.packages("renv", lib="/usr/lib/R/library", repos="https://cloud.r-project.org")'
 
 # dbt
