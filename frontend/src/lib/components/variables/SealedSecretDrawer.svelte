@@ -21,6 +21,7 @@
 		newVaultKey,
 		openValue,
 		publicVault,
+		parseEnvelope,
 		sealValue,
 		unwrapVaultKey,
 		vaultScope,
@@ -209,7 +210,12 @@
 				try {
 					opened = await openValue(previous[p], vk)
 				} catch {
-					throw new Error(`${p} does not open with the vault key: replace or delete it, then rotate`)
+					const { vaultId, keyVersion } = parseEnvelope(previous[p])
+					throw new Error(
+						vaultId == vk.vaultId && keyVersion > vk.keyVersion
+							? `The vault of ${scope} was rotated meanwhile: reopen it and try again`
+							: `${p} does not open with the vault key: replace or delete it, then rotate`
+					)
 				}
 				values[p] = await sealValue(opened, pub)
 			}
