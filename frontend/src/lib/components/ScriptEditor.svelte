@@ -155,6 +155,7 @@
 			| 'bunnative'
 			| 'claudesandbox'
 			| 'codexsandbox'
+			| 'opencodesandbox'
 			| 'pisandbox'
 			| 'wac_python'
 			| 'wac_typescript'

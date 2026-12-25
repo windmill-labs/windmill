@@ -79,13 +79,37 @@ lazy_static::lazy_static! {
 /// `{os}`, `{arch}` and `{target}` are the worker's, as in `linux`, `x64` and
 /// `x86_64-unknown-linux-musl`.
 const BUILT_IN: &str = r#"{
+    "amp": {
+        "npm": "@ampcode/cli-{os}-{arch}@{version}",
+        "path": "amp"
+    },
     "claude": {
         "npm": "@anthropic-ai/claude-agent-sdk-{os}-{arch}@{version}",
         "path": "claude"
     },
+    "cline": {
+        "npm": "@cline/cli-{os}-{arch}@{version}",
+        "path": "bin/cline"
+    },
     "codex": {
         "npm": "@openai/codex@{version}-{os}-{arch}",
         "path": "vendor/{target}/bin/codex"
+    },
+    "copilot": {
+        "npm": "@github/copilot-{os}-{arch}@{version}",
+        "path": "copilot"
+    },
+    "droid": {
+        "npm": "@factory/cli-{os}-{arch}@{version}",
+        "path": "bin/droid"
+    },
+    "kilo": {
+        "npm": "@kilocode/cli-{os}-{arch}@{version}",
+        "path": "bin/kilo"
+    },
+    "opencode": {
+        "npm": "opencode-{os}-{arch}@{version}",
+        "path": "bin/opencode"
     }
 }"#;
 

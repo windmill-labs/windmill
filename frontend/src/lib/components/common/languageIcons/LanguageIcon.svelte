@@ -28,6 +28,7 @@
 	import RIcon from '$lib/components/icons/RIcon.svelte'
 	import ClaudeIcon from '$lib/components/icons/ClaudeIcon.svelte'
 	import OpenaiIcon from '$lib/components/icons/OpenaiIcon.svelte'
+	import OpenCodeIcon from '$lib/components/icons/OpenCodeIcon.svelte'
 	import DbtIcon from '$lib/components/icons/DbtIcon.svelte'
 	import { Pi } from 'lucide-svelte'
 
@@ -44,6 +45,7 @@
 			| 'bunnative'
 			| 'claudesandbox'
 			| 'codexsandbox'
+			| 'opencodesandbox'
 			| 'pisandbox'
 		width?: number
 		height?: number
@@ -64,6 +66,7 @@
 		| 'bunnative'
 		| 'claudesandbox'
 		| 'codexsandbox'
+		| 'opencodesandbox'
 		| 'pisandbox',
 		any
 	> = {
@@ -99,6 +102,7 @@
 		dbt: DbtIcon,
 		claudesandbox: TypeScriptIcon,
 		codexsandbox: TypeScriptIcon,
+		opencodesandbox: TypeScriptIcon,
 		pisandbox: TypeScriptIcon
 		// for related places search: ADD_NEW_LANG
 	}
@@ -159,6 +163,19 @@
 			}px;`}
 		>
 			<OpenaiIcon
+				width={`${width * scale * (subIconScale - 0.1)}px`}
+				height={`${height * scale * (subIconScale - 0.1)}px`}
+			/>
+		</div>
+	{/if}
+	{#if lang === 'opencodesandbox'}
+		<div
+			class="absolute -top-1.5 -right-1.5 bg-surface rounded-full flex items-center justify-center text-primary"
+			style={`width: ${width * scale * subIconScale}px; height: ${
+				height * scale * subIconScale
+			}px;`}
+		>
+			<OpenCodeIcon
 				width={`${width * scale * (subIconScale - 0.1)}px`}
 				height={`${height * scale * (subIconScale - 0.1)}px`}
 			/>

@@ -32,6 +32,7 @@ export const languageLabel: Record<LabelledLanguage, string> = {
 	dbt: 'dbt',
 	claudesandbox: 'Claude Sandbox',
 	codexsandbox: 'Codex Sandbox',
+	opencodesandbox: 'OpenCode Sandbox',
 	pisandbox: 'Pi Sandbox'
 	// for related places search: ADD_NEW_LANG
 }
@@ -66,6 +67,7 @@ export const languageShortLabel: Record<LabelledLanguage, string> = {
 	dbt: 'dbt',
 	claudesandbox: 'AI',
 	codexsandbox: 'AI',
+	opencodesandbox: 'AI',
 	pisandbox: 'AI'
 	// for related places search: ADD_NEW_LANG
 }
