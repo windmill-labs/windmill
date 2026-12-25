@@ -316,7 +316,9 @@ impl IntoResponse for Error {
         // A refused turn is as expected as a miss: the chat follows the turn that refused it.
         if matches!(
             status,
-            axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::CONFLICT
+            axum::http::StatusCode::NOT_FOUND
+                | axum::http::StatusCode::GONE
+                | axum::http::StatusCode::CONFLICT
         ) {
             tracing::warn!(message = e.to_string());
         } else {
