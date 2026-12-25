@@ -3792,6 +3792,7 @@ async fn capture_dependency_job(
                 &mut Some(occupancy_metrics),
                 temp_script_refs,
                 false,
+                &[],
             )
             .await?
             {
