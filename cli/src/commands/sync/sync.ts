@@ -94,7 +94,7 @@ import {
   getEffectiveSettings,
   inferWsNameFromProfile,
   inferWsNameFromForkBranch,
-  getWorkspaceNames,
+  isOwnWorkspaceEntry,
   resolveWsNameForConfigFromFlags,
   mergeConfigWithConfigFile,
   parseSyncBehavior,
@@ -4059,10 +4059,11 @@ export async function pull(
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromProfile(opts, workspace);
   }
-  // The deprecated --branch flag falls back to a name with no entry behind it.
-  const hasOwnEntry =
-    wsNameForConfig !== undefined &&
-    getWorkspaceNames(opts.workspaces).includes(wsNameForConfig);
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
@@ -5205,10 +5206,11 @@ export async function push(
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromProfile(opts, workspace);
   }
-  // The deprecated --branch flag falls back to a name with no entry behind it.
-  const hasOwnEntry =
-    wsNameForConfig !== undefined &&
-    getWorkspaceNames(opts.workspaces).includes(wsNameForConfig);
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
