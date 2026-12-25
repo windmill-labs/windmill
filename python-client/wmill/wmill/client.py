@@ -331,7 +331,7 @@ class Windmill:
             except httpx.HTTPStatusError as err:
                 error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
                 logger.error(error)
-                raise Exception(error)
+                raise Exception(error) from err
         return resp
 
     def post(self, endpoint, raise_for_status=True, **kwargs) -> httpx.Response:
@@ -1019,7 +1019,8 @@ class Windmill:
                     f"/w/{self.workspace}/resources/get_value/{path}"
                 ).json()
         except Exception as e:
-            if none_if_undefined:
+            cause = e.__cause__
+            if none_if_undefined and isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404:
                 return None
             logger.error(e)
             raise e

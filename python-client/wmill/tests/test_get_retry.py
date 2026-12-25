@@ -54,3 +54,12 @@ def test_slack_approval_request_is_not_repeated(monkeypatch):
     with pytest.raises(Exception):
         client.request_interactive_slack_approval("u/a/slack", "C1")
     assert (len(sent), sleeps) == (1, [])
+
+
+@pytest.mark.parametrize("interpolated", [True, False])
+def test_none_if_undefined_only_hides_not_found(interpolated, monkeypatch):
+    client, _, _ = _client([(404, {}), (500, {}), (401, {})], monkeypatch)
+    assert client.get_resource("u/a/state", True, interpolated) is None
+    for status in (500, 401):
+        with pytest.raises(Exception, match=f": {status}, "):
+            client.get_resource("u/a/state", True, interpolated)
