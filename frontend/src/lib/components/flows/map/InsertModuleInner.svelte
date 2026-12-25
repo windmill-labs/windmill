@@ -13,6 +13,7 @@
 		type ComponentProps,
 		type Snippet
 	} from 'svelte'
+	import { SvelteSet } from 'svelte/reactivity'
 	import { integrationDisplayName } from '$lib/components/resourceTypeDisplay'
 	import { overlayStack } from '$lib/components/common/overlayHost.svelte'
 	import { randomUUID } from '$lib/utils/uuid'
@@ -25,7 +26,6 @@
 	import type { FlowBuilderWhitelabelCustomUi } from '$lib/components/custom_ui'
 	import WorkspaceScriptPickerQuick from '../pickers/WorkspaceScriptPickerQuick.svelte'
 	import StepPickerRow from '../pickers/StepPickerRow.svelte'
-	import HubApproval from '../pickers/HubApproval.svelte'
 	import StepPickerSkeleton from '../pickers/StepPickerSkeleton.svelte'
 	import StepPreview from '../pickers/StepPreview.svelte'
 	import TopLevelNode from '../pickers/TopLevelNode.svelte'
@@ -52,7 +52,6 @@
 	let ws = $derived(flowEditorContext?.opWorkspace?.() ?? $operatingWorkspace)
 	const roleCaps = useRoleCapabilities()
 	const hubPicks = useHubPicks()
-	const approvalId = $props.id()
 
 	const dispatch = createEventDispatcher()
 	interface Props {
@@ -91,13 +90,10 @@
 		| 'hubflows'
 		| 'inline'
 		| 'workspace'
-		| 'loops'
-		| 'branches'
 		| 'trigger'
 		| 'preprocessor'
 		| 'approval'
 		| 'failure'
-		| 'aisandbox'
 		| 'aiagent'
 	interface Page {
 		name: PageName
@@ -125,7 +121,7 @@
 	const hubEnabled = $derived($hubPicks.hub && customUi?.hub !== false)
 	const hasHub = $derived(hubEnabled && selectedKind !== 'preprocessor')
 	const source = $derived.by((): StepSource => {
-		if (groupEntries || ['home', 'aiagent', 'aisandbox'].includes(page.name)) return 'quick'
+		if (page.name === 'home' || page.name === 'aiagent') return 'quick'
 		if (page.name === 'approval' && !page.tab && (hasHub || canAuthor)) return 'quick'
 		if (page.name === 'workspace' || page.tab === 'workspace') return 'workspace'
 		if ((page.name === 'inline' || page.tab === 'inline') && canAuthor) return 'inline'
@@ -252,7 +248,8 @@
 	let stepPreview = $state<StepPreview>()
 	const selected = $derived(active?.dataset.stepResult)
 	const preview = $derived.by(() => {
-		if (atStepHome) return
+		// Top-level rows explain themselves with a hint. The items of a group have none.
+		if (atStepHome && !active?.closest('[data-step-group]')) return
 		if (source === 'workspace') return workspacePicker?.getPreview()
 		if (active?.dataset.stepNode === 'leaf') return { data: active.dataset, row: active }
 	})
@@ -413,7 +410,19 @@
 			}
 			return
 		}
-		if (!funcDesc && event.key === 'ArrowRight' && active?.dataset.stepNode === 'page') {
+		const group = active?.closest<HTMLElement>('[data-step-group]')?.dataset.stepGroup
+		if (!funcDesc && event.key === 'ArrowLeft' && group && expandedGroups.has(group)) {
+			event.preventDefault()
+			event.stopPropagation()
+			toggleGroup(group)
+			return
+		}
+		if (
+			!funcDesc &&
+			event.key === 'ArrowRight' &&
+			(active?.dataset.stepNode === 'page' ||
+				(active?.dataset.stepNode === 'group' && group && !expandedGroups.has(group)))
+		) {
 			event.preventDefault()
 			event.stopPropagation()
 			active.click()
@@ -485,17 +494,11 @@
 			}
 		})
 	}
-	const aiSandboxes = [
-		{ label: 'Claude Code', subkind: 'claudesandbox' },
-		{ label: 'Pi', subkind: 'pisandbox' }
-	] as const
-
-	const filteredSandboxes = $derived(
-		aiSandboxes.filter(({ label }) => label.toLowerCase().includes(funcDesc.toLowerCase()))
-	)
 
 	type Entry = { label: string; hint?: string } & (
 		| { page: PageName }
+		| { items: Entry[] }
+		| { sandbox: 'claudesandbox' | 'pisandbox' }
 		| { insert: 'forloop' | 'whileloop' | 'branchone' | 'branchall' | 'trycatch' | 'aidecision' }
 		| {
 				tool:
@@ -516,33 +519,54 @@
 	]
 	const sandboxEntry = $derived<Entry | undefined>(
 		customUi?.aiSandbox !== false && canAuthor
-			? { label: 'AI Sandbox', page: 'aisandbox' }
+			? {
+					label: 'AI Sandbox',
+					hint: 'Claude Code or Pi',
+					items: [
+						{ label: 'Claude Code', sandbox: 'claudesandbox' },
+						{ label: 'Pi', sandbox: 'pisandbox' }
+					]
+				}
 			: undefined
 	)
 	const decisionEntry = $derived<Entry | undefined>(
 		customUi?.aiAgent !== false ? { label: 'AI Decision', insert: 'aidecision' } : undefined
 	)
-	const groupEntries = $derived.by(() => {
-		if (page.name === 'loops') return loopEntries
-		if (page.name === 'branches')
-			return decisionEntry ? [...branchEntries, decisionEntry] : branchEntries
-	})
+	const expandedGroups = new SvelteSet<string>()
+	async function toggleGroup(label: string) {
+		const row = Array.from(
+			picker?.querySelectorAll<HTMLElement>('[data-step-node="group"]') ?? []
+		).find((row) => row.dataset.stepResult === label)
+		if (row) inspect(row)
+		const expand = !expandedGroups.has(label)
+		if (expand) expandedGroups.add(label)
+		else expandedGroups.delete(label)
+		// Arrow keys only work from the search field, and a click moved focus to the row.
+		input?.focus()
+		if (!expand) return
+		await tick()
+		row
+			?.closest('[data-step-group]')
+			?.querySelector('[role=group]')
+			?.scrollIntoView({ block: 'nearest' })
+	}
 	const homeSections = $derived.by(() => {
 		const actions: Entry[] = []
-		if (hubEnabled) actions.push({ label: 'Integrations', page: 'hub' })
-		if (showHubFlows)
-			actions.push({ label: 'Hub flows', page: 'hubflows', hint: 'Search by name or integration' })
+		if (canAuthor) actions.push({ label: 'New script', page: 'inline' })
 		actions.push({
 			label: 'Workspace',
 			hint: ['Scripts', showFlows && 'flows', showAgents && 'AI agents'].filter(Boolean).join(', '),
 			page: 'workspace'
 		})
-		if (canAuthor) actions.push({ label: 'New script', page: 'inline' })
+		if (hubEnabled) actions.push({ label: 'Integrations', page: 'hub' })
+		if (showHubFlows)
+			actions.push({ label: 'Hub flows', page: 'hubflows', hint: 'Search by name or integration' })
 		if (appMode) return [{ label: 'Add to backend', items: actions }]
 		if (!toolMode) {
 			if (customUi?.aiAgent !== false)
 				actions.push({ label: 'AI Agent', hint: 'Blank or saved', page: 'aiagent' })
-			if (sandboxEntry) actions.push({ ...sandboxEntry, hint: 'Claude Code or Pi' })
+			// A search lists the sandboxes in their own section of the results.
+			if (!query && sandboxEntry) actions.push(sandboxEntry)
 		}
 		const entries: Entry[] = []
 		if (toolMode) {
@@ -559,9 +583,9 @@
 				{
 					label: 'Branches',
 					hint: decisionEntry ? 'One, all or AI decision' : 'Run one or all',
-					page: 'branches'
+					items: decisionEntry ? [...branchEntries, decisionEntry] : branchEntries
 				},
-				{ label: 'Loops', hint: 'For each or while', page: 'loops' },
+				{ label: 'Loops', hint: 'For each or while', items: loopEntries },
 				{
 					label: 'Suspend & approval',
 					hint: 'Resumed by a person or an API call',
@@ -581,15 +605,19 @@
 		]
 	})
 	const entries = $derived.by(() => {
-		const items = groupEntries ?? homeSections.flatMap((section) => section.items)
+		const items = homeSections.flatMap((section) => section.items)
 		if (!query) return items
-		if (atRoot && browseSteps) {
-			if (includeTriggers)
-				items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
-			items.push(...loopEntries, ...branchEntries)
-			if (decisionEntry) items.push(decisionEntry)
-		}
-		return items.filter((item) => {
+		if (includeTriggers)
+			items.push({ label: 'Triggers', hint: 'Poll for new items', page: 'trigger' })
+		// A search lists the items of a group directly, all of them when it names the group.
+		const candidates = items.flatMap((item) => {
+			if (!('items' in item)) return [item]
+			return item.label.toLowerCase().startsWith(query)
+				? item.items.map((child) => ({ ...child, inNamedGroup: true }))
+				: item.items
+		})
+		return candidates.filter((item) => {
+			if ('inNamedGroup' in item) return true
 			if ('page' in item && item.page === 'approval') {
 				return [
 					item.label.toLowerCase(),
@@ -625,6 +653,8 @@
 
 	function choose(entry: Entry) {
 		if ('page' in entry) open({ name: entry.page })
+		else if ('items' in entry) toggleGroup(entry.label)
+		else if ('sandbox' in entry) newAiSandbox(entry.sandbox)
 		else if ('tool' in entry) {
 			dispatch(entry.tool)
 			dispatch('close')
@@ -644,14 +674,8 @@
 				return 'New script'
 			case 'workspace':
 				return 'Workspace'
-			case 'loops':
-				return 'Loops'
-			case 'branches':
-				return 'Branches'
 			case 'aiagent':
 				return 'AI Agent'
-			case 'aisandbox':
-				return 'AI Sandbox'
 			case 'approval':
 				return source === 'workspace' ? 'Workspace approvals' : 'Suspend & approval'
 			case 'trigger':
@@ -679,9 +703,7 @@
 			if (selectedKind === 'failure') return `Search ${title} error handlers`
 			return `Search ${title} ${selectedKind === 'trigger' ? 'triggers' : 'steps'}`
 		}
-		if (page.name === 'loops' || page.name === 'branches') return `Search ${page.name}`
 		if (page.name === 'aiagent') return 'Search saved agents'
-		if (page.name === 'aisandbox') return 'Search AI sandboxes'
 		if (source === 'workspace') {
 			if (workspaceFilter === 'trigger') return 'Search workspace triggers'
 			if (workspaceFilter === 'approval') return 'Search workspace approval scripts'
@@ -698,18 +720,37 @@
 </script>
 
 {#snippet navigation(hints: Partial<Record<PageName, Snippet | string>> = {})}
-	{#snippet rows(items: Entry[])}
+	{#snippet rows(items: Entry[], nested = false)}
 		{#each items as entry (entry.label)}
-			<TopLevelNode
-				label={entry.label}
-				hint={('page' in entry && hints[entry.page]) || entry.hint}
-				chevron={'page' in entry}
-				selected={selected === entry.label}
-				onSelect={() => choose(entry)}
-			/>
-		{:else}
-			{#if !atRoot}
-				<div class="text-xs text-secondary py-3 px-2" role="status">No matching steps.</div>
+			{#if 'items' in entry}
+				{@const expanded = expandedGroups.has(entry.label)}
+				<div data-step-group={entry.label} class="contents">
+					<TopLevelNode
+						label={entry.label}
+						hint={expanded ? undefined : entry.hint}
+						{expanded}
+						selected={selected === entry.label}
+						onSelect={() => choose(entry)}
+					/>
+					{#if expanded}
+						<div
+							role="group"
+							aria-label={entry.label}
+							class="flex shrink-0 flex-col gap-1 [@media(max-height:544px)]:gap-0"
+						>
+							{@render rows(entry.items, true)}
+						</div>
+					{/if}
+				</div>
+			{:else}
+				<TopLevelNode
+					label={entry.label}
+					hint={('page' in entry && hints[entry.page]) || entry.hint}
+					chevron={'page' in entry}
+					{nested}
+					selected={selected === entry.label}
+					onSelect={() => choose(entry)}
+				/>
 			{/if}
 		{/each}
 	{/snippet}
@@ -858,7 +899,6 @@
 	{#if previous.length || folder || showSourceTabs}
 		<div class="flex h-6 shrink-0 items-center justify-between gap-1">
 			{#if previous.length || folder}
-				{@const hubPage = source === 'hub' && !showSourceTabs}
 				<Button
 					data-step-back
 					variant="subtle"
@@ -874,14 +914,10 @@
 					}}
 					title={breadcrumb}
 					aria-label={`Back from ${folder?.label ?? title}`}
-					aria-describedby={hubPage ? approvalId : undefined}
 				>
 					<span class="truncate text-left" dir={folder ? 'rtl' : 'ltr'}>
 						<span dir="ltr">{breadcrumb}</span>
 					</span>
-					{#if hubPage}
-						<span class="ml-auto flex" id={approvalId}><HubApproval compact={appMode} /></span>
-					{/if}
 				</Button>
 			{:else}
 				<span class="truncate px-1 text-xs font-medium">{title}</span>
@@ -969,13 +1005,6 @@
 			>
 				{@render flowResults()}
 			</div>
-		{:else if groupEntries}
-			<div
-				data-step-list
-				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
-			>
-				{@render navigation()}
-			</div>
 		{:else if page.name === 'aiagent'}
 			<div
 				data-step-list
@@ -1015,21 +1044,6 @@
 							: 'No saved agent in this workspace yet. Configure a blank one, then Save as reusable agent to reuse it.'}
 					</div>
 				{/if}
-			</div>
-		{:else if page.name === 'aisandbox'}
-			<div
-				data-step-list
-				class="min-h-0 overflow-auto grow min-w-0 py-1 px-0.5 gap-1 flex flex-col"
-			>
-				{#each filteredSandboxes as sandbox (sandbox.subkind)}
-					<TopLevelNode
-						label={sandbox.label}
-						selected={selected === sandbox.label}
-						onSelect={() => newAiSandbox(sandbox.subkind)}
-					/>
-				{:else}
-					<div class="p-2 text-xs text-secondary">No matching AI sandboxes.</div>
-				{/each}
 			</div>
 		{:else}
 			<div class="flex flex-col grow min-h-0 min-w-0">
