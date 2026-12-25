@@ -409,8 +409,7 @@ async fn rename_user(
         None,
     )
     .await?;
-    moves.apply(&mut *tx).await?;
-    tx.commit().await?;
+    moves.commit(tx).await?;
     Ok(format!(
         "updated username of user {} to {}",
         &user_email, &ru.new_username
