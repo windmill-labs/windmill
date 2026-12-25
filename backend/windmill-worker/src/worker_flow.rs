@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::common::{cached_result_path, get_root_job_id, save_in_cache, transform_json};
+use crate::common::{cached_result_path, get_root_job_id, save_in_cache, transform_flow_env};
 use crate::failed_only_restart::FailedOnlySlots;
 use crate::js_eval::{eval_timeout, eval_within, IdContext};
 use crate::worker_utils::get_tag_and_concurrency;
@@ -3026,7 +3026,7 @@ async fn fetch_root_flow_id(db: &DB, flow_id: Uuid) -> Uuid {
 // Resolve the flow_env to use for predicate evaluations in
 // `update_flow_status_after_job_completion_internal`: take the current flow's
 // `flow_env` if present, otherwise inherit from the root flow, then interpolate
-// any `$var:`/`$res:` references via `transform_json`.
+// any `$var:`/`$res:` references via `transform_flow_env` (a sealed `$var:` stays a reference).
 //
 // Returns `Some((env, is_cacheable))`. `is_cacheable` is `false` only when the
 // returned env is a partially-resolved fallback after a transient error (e.g.
@@ -3093,7 +3093,7 @@ async fn resolve_flow_env_for_status_update(
             }
         },
     };
-    match transform_json(
+    match transform_flow_env(
         client,
         workspace_id,
         &env,
@@ -3531,7 +3531,7 @@ pub async fn handle_flow(
     // freeze a partial resolution into the cache.
     let resolved_env;
     let (flow_env, is_cacheable) = if let Some(env) = env_source {
-        match transform_json(
+        match transform_flow_env(
             client,
             &flow_job.workspace_id,
             env,

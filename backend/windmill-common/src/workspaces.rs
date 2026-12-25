@@ -4249,6 +4249,7 @@ pub struct InterpolationBudget {
     /// Sealed values a vault member approved, so a path used twice is asked for once.
     sealed_opened: std::sync::Mutex<std::collections::HashMap<String, String>>,
     refuse_secrets: bool,
+    defer_sealed: bool,
 }
 
 impl InterpolationBudget {
@@ -4264,6 +4265,16 @@ impl InterpolationBudget {
 
     pub fn refuses_secrets(&self) -> bool {
         self.refuse_secrets
+    }
+
+    /// For an interpolation that resolves references ahead of the job that uses them (a flow's
+    /// `flow_env`): a sealed `$var:` stays a reference, for the step that reads it to ask for.
+    pub fn deferring_sealed() -> Self {
+        Self { defer_sealed: true, ..Self::default() }
+    }
+
+    pub fn defers_sealed(&self) -> bool {
+        self.defer_sealed
     }
 
     pub fn sealed_opened(&self, path: &str) -> Option<String> {

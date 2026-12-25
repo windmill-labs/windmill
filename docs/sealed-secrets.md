@@ -115,6 +115,11 @@ by design.
   job's log. The sidebar shows a "Secret requests" link while requests are pending; with SMTP set
   up, the vault's members who could decide it (still eligible for the vault) are mailed when a
   request is made.
+- A flow's `flow_env` is resolved again at every step, so a sealed `$var:` in it is left as the
+  reference: a step given it through an input transform asks for it once, as its own argument,
+  and a denial fails that step. An expression computing on the entry sees the reference string.
+- A job restarted after its worker died keeps its id: its new request replaces the one made
+  before the restart, whose key died with that worker, without mailing the vault again.
 - Not covered yet: `wmill.getVariable` from inside a script, a sealed `$var:` inside a resource,
   and workflows as code suspending rather than holding the worker while they wait.
 

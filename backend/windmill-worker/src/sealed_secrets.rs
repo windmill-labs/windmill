@@ -14,7 +14,8 @@ use windmill_common::{
 };
 use windmill_queue::{append_logs, MiniPulledJob};
 
-/// A variable's value for `name`, asking a vault member for it when it is sealed.
+/// A variable's value for `name`, asking a vault member for it when it is sealed. `None` when it
+/// is sealed and `budget` defers sealed values to the job that reads them.
 pub async fn get_variable_value(
     client: &AuthedClient,
     path: &str,
@@ -22,16 +23,19 @@ pub async fn get_variable_value(
     job: &MiniPulledJob,
     conn: &Connection,
     budget: &InterpolationBudget,
-) -> Result<String> {
+) -> Result<Option<String>> {
     if let Some(v) = budget.sealed_opened(path) {
-        return Ok(v);
+        return Ok(Some(v));
     }
     match client.get_variable_value(path).await {
-        Ok(v) => Ok(v),
+        Ok(v) => Ok(Some(v)),
         Err(e) if format!("{e:#}").contains(SEALED_REFUSAL) => {
+            if budget.defers_sealed() {
+                return Ok(None);
+            }
             let v = read_sealed(client, path, job, conn).await?;
             budget.remember_sealed_opened(path, &v);
-            Ok(v)
+            Ok(Some(v))
         }
         Err(e) => Err(Error::NotFound(format!(
             "Variable {path} not found for `{name}`: {e:#}"
