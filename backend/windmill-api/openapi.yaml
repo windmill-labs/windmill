@@ -11817,7 +11817,7 @@ paths:
 
   /embeddings/query_hub_scripts:
     get:
-      summary: query hub scripts by similarity
+      summary: query hub scripts by similarity, or by matching words without embeddings
       operationId: queryHubScripts
       tags:
         - script
@@ -11855,6 +11855,14 @@ paths:
       responses:
         "200":
           description: script details
+          headers:
+            x-windmill-hub-search:
+              description: >-
+                How the scripts were matched: "semantic" with embeddings, "text" by words when the
+                server has no embeddings of the Hub's scripts.
+              schema:
+                type: string
+                enum: [semantic, text]
           content:
             application/json:
               schema:
