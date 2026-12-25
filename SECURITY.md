@@ -24,7 +24,7 @@ We set the final rating. Issues that require an account on the instance are unli
 
 ## Credit, CVEs and advisories
 
-**What to expect.** In the vast majority of cases, a valid report leads to a fix with the reporter credited in its commit message, and no CVE or advisory. Tell us if you'd rather not be named. When a fix is under embargo, we leave the credit out of the commit, since it would point to the issue, and give it once the embargo ends.
+**What to expect.** In the vast majority of cases, a valid report leads to a fix with the reporter credited in its commit message, and no CVE or advisory. Tell us if you'd rather not be named. When a fix is under embargo, we leave the credit out of the commit, since it would point to the issue, and add it to the pull request once the embargo ends.
 
 **Low and medium.** We fix these as normal bugs, in regular releases. We don't request a CVE or publish an advisory for them, so please don't report an issue only to get one.
 
