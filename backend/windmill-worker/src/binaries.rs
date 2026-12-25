@@ -693,6 +693,8 @@ mod tests {
         }
     }
 
+    // Nothing is installed on Windows, where files opened for appending cannot be locked.
+    #[cfg(unix)]
     #[test]
     fn eviction_spares_binaries_in_use() {
         let dir = std::env::temp_dir().join(format!("wm-binaries-{}", uuid::Uuid::new_v4()));
