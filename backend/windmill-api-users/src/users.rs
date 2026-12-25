@@ -3301,6 +3301,11 @@ async fn refresh_token(
     authed: ApiAuthed,
     cookies: Cookies,
 ) -> Result<String> {
+    // In `--no-auth` mode there is no session to renew (see `login`).
+    if windmill_api_auth::is_no_auth() {
+        return Ok("no_auth".to_string());
+    }
+
     // The session token minted below is database-backed and carries no job provenance,
     // so a job token that exchanged itself for one would shed the `job_id` every
     // `$WM_TOKEN` cap keys off (GHSA-hfh4-cx4h-3fcr). Only a browser session refreshes.
