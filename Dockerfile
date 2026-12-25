@@ -345,9 +345,10 @@ RUN bun install -g windmill-cli \
 
 # Install Claude Code CLI (used by claude sandbox scripts)
 # The installer puts the binary in ~/.local/bin/claude (symlink to ~/.local/share/claude/versions/*)
-# Copy it to /usr/bin/claude so it's accessible inside nsjail sandbox (which mounts /usr but not /root)
+# Move it to /usr/bin/claude so it's accessible inside nsjail sandbox (which mounts /usr but not /root)
 RUN curl -fsSL https://claude.ai/install.sh | bash \
-    && cp /root/.local/share/claude/versions/* /usr/bin/claude
+    && mv /root/.local/share/claude/versions/* /usr/bin/claude \
+    && rm -rf /root/.local/share/claude /root/.local/bin/claude
 
 # add the docker client to call docker from a worker if enabled
 COPY --from=docker:29-dind /usr/local/bin/docker /usr/local/bin/
