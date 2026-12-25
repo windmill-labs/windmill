@@ -6,6 +6,7 @@ import {
   formatValidationError,
   runLint,
 } from "../src/commands/lint/lint.ts";
+import { yamlCommentWarnings } from "../src/commands/lint/yaml_comments.ts";
 
 async function withTempDir(
   fn: (tempDir: string) => Promise<void>,
@@ -549,4 +550,47 @@ test("lint: reports a flow with malformed collections instead of aborting the ru
     ]);
     expect(report.exitCode).toEqual(1);
   });
+});
+
+test("lint: warns about YAML comments sync would drop", async () => {
+  await withTempDir(async (tempDir) => {
+    await mkdir(`${tempDir}/f/my_flow.flow`, { recursive: true });
+    await writeFile(
+      `${tempDir}/f/my_flow.flow/flow.yaml`,
+      `summary: Notify #channel
+# kept by hand
+description: 'Posts to #general'
+value:
+  modules:
+    - id: a
+      value:
+        type: rawscript
+        content: |
+          # a script comment is script content
+          def main(): pass
+        language: python3
+        input_transforms: {}
+  same_worker: false # not a string: quoting it would change its type
+`,
+      "utf-8",
+    );
+
+    const report = await runLint({} as any, tempDir);
+    expect(report.warnings.map((w) => w.message)).toEqual([
+      'line 1: the value is "Notify" and "#channel" is a comment, which sync drops; quote the value to keep it',
+      "comments on lines 2, 14: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
+    ]);
+    // Warnings alone do not fail lint unless --fail-on-warn is set.
+    expect(report.exitCode).toBe(0);
+  });
+});
+
+test("lint: a comment after a comma or below a value cut nothing", () => {
+  expect(yamlCommentWarnings("a: [foo, # why foo\n  bar]\n")).toEqual([
+    "comment on line 1: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
+  ]);
+  expect(yamlCommentWarnings("summary: Notify #channel\n  # below\n")).toEqual([
+    'line 1: the value is "Notify" and "#channel" is a comment, which sync drops; quote the value to keep it',
+    "comment on line 2: Windmill does not store YAML comments, so sync drops them the next time it writes this file",
+  ]);
 });
