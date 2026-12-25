@@ -1560,25 +1560,6 @@ async fn install_bun_lockfile_reusing(
         gen_bunfig(job_dir, job_id, w_id, db).await?
     };
 
-    #[cfg(unix)]
-    let cache_key = if reuse_node_modules && sandboxed && !npm_mode && !no_cache {
-        crate::node_modules_cache::key(job_dir, w_id, &BUN_REGISTRY_FILES)
-    } else {
-        None
-    };
-    #[cfg(unix)]
-    if let Some(key) = cache_key.as_ref() {
-        if crate::node_modules_cache::load(key, job_dir).await {
-            if let (Some(db), false) = (db, quiet) {
-                let msg = "\nnode_modules loaded from the worker's cache\n";
-                append_logs(job_id, w_id, msg, db).await;
-            }
-            return Ok(());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = reuse_node_modules;
-
     // The path in the jail: a copy of the job dir, when the install runs in one, is bound at
     // the job dir's path.
     let jail_cache = format!("{job_dir}/{BUN_JAIL_CACHE}");
@@ -1618,6 +1599,31 @@ async fn install_bun_lockfile_reusing(
         .get_envs()
         .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
         .collect();
+
+    #[cfg(unix)]
+    let cache_key = if reuse_node_modules && sandboxed && !npm_mode && !no_cache {
+        let config_files = [
+            format!("{job_dir}/{BUN_CONFIG_FILE}"),
+            format!("{job_dir}/{BUN_NPMRC_FILE}"),
+            format!("{home}/.bunfig.toml"),
+            format!("{home}/.npmrc"),
+        ];
+        crate::node_modules_cache::key(job_dir, w_id, &config_files, &install_envs)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if let Some(key) = cache_key.as_ref() {
+        if crate::node_modules_cache::load(key, job_dir).await {
+            if let (Some(db), false) = (db, quiet) {
+                let msg = "\nnode_modules loaded from the worker's cache\n";
+                append_logs(job_id, w_id, msg, db).await;
+            }
+            return Ok(());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_node_modules;
 
     let mut staging = None;
     let mut install_copy = None;
