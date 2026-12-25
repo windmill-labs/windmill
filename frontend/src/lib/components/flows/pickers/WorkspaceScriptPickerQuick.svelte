@@ -1,6 +1,6 @@
 <script module lang="ts">
 	import { FlowService, ScriptService, type HubScriptKind } from '$lib/gen'
-	import { createCache } from '$lib/utils'
+	import { createCache, pluralize } from '$lib/utils'
 	import type { WorkspaceItem } from '$lib/components/workspacePicker'
 
 	type ScriptKind = HubScriptKind | 'preprocessor'
@@ -44,7 +44,7 @@
 
 <script lang="ts">
 	import { createEventDispatcher } from 'svelte'
-	import { Bot, Building, Code2, Zap } from 'lucide-svelte'
+	import { Bot, Building, Code2, Users, Zap } from 'lucide-svelte'
 	import DrillPicker from '../../DrillPicker.svelte'
 	import {
 		scopeChain,
@@ -194,6 +194,25 @@
 		branch.children = [...branch.children, ...nested]
 	}
 
+	/** Like the home tree: the user's own space, then everyone else's behind one row, then folders. */
+	function groupOtherUsers(roots: DrillNode<StepItem>[]): DrillNode<StepItem>[] {
+		const own = roots.filter((node) => node.label === `u/${username}`)
+		const others = roots.filter((node) => node.label.startsWith('u/') && !own.includes(node))
+		if (!others.length) return roots
+		return [
+			...own,
+			{
+				type: 'branch',
+				key: 'other-users',
+				label: 'Other users',
+				icon: Users,
+				badge: pluralize(others.length, 'user'),
+				children: others
+			},
+			...roots.filter((node) => !node.label.startsWith('u/'))
+		]
+	}
+
 	const tree = $derived.by(() => {
 		const folders = buildWorkspaceTree({
 			loaded: { ...items.value, agent: agentItems },
@@ -202,7 +221,7 @@
 		})
 		prepareRows(folders)
 		for (const folder of folders) if (folder.type === 'branch') listNestedItems(folder)
-		return folders
+		return groupOtherUsers(folders)
 	})
 	let scope = $state<string[]>([])
 	const allItems = $derived(
