@@ -59,6 +59,7 @@ use windmill_common::{
 /// before commit: a refusal earlier in the transaction leaves the backend untouched, and since
 /// the transaction then holds both paths' rows, a variable created at either path meanwhile waits
 /// for the commit and stores its own secret only after this move is done.
+#[cfg_attr(not(all(feature = "private", feature = "enterprise")), allow(dead_code))]
 pub struct ExternalSecretMoves {
     db: DB,
     moves: Vec<ExternalSecretMove>,

@@ -22,6 +22,8 @@
 	let loaded = $state(false)
 	let busy = $state(false)
 	let error = $state('')
+	// Kept apart from `error` so a later successful reload clears it without hiding an approval's.
+	let loadError = $state('')
 	// Vault keys opened on this page, by scope: one passkey prompt covers every request.
 	const vaultKeys = new Map<string, VaultKey>()
 
@@ -39,8 +41,9 @@
 				}))
 			)
 			loaded = true
+			loadError = ''
 		} catch (e) {
-			error = e?.body ?? e?.message ?? String(e)
+			loadError = e?.body ?? e?.message ?? String(e)
 		}
 	}
 
@@ -73,22 +76,33 @@
 		busy = true
 		error = ''
 		let approved = 0
+		const failed: string[] = []
 		try {
 			for (const r of rs) {
-				if (!r.value) throw new Error(`${r.path} no longer exists`)
-				const value = await openValue(r.value, await vaultKey(workspace, r.scope, r.value))
-				const response = await sealForJob(value, r.id, r.ephemeral_public_key)
-				await VariableService.approveSealedRequest({
-					workspace,
-					id: r.id,
-					requestBody: { response }
-				})
-				approved++
+				if (!r.value) {
+					failed.push(`${r.path} no longer exists`)
+					continue
+				}
+				// Unlocking stops the loop: a cancelled passkey prompt means stop, not skip.
+				const key = await vaultKey(workspace, r.scope, r.value)
+				try {
+					const value = await openValue(r.value, key)
+					const response = await sealForJob(value, r.id, r.ephemeral_public_key)
+					await VariableService.approveSealedRequest({
+						workspace,
+						id: r.id,
+						requestBody: { response }
+					})
+					approved++
+				} catch (e) {
+					failed.push(`${r.path}: ${e?.body ?? e?.message ?? String(e)}`)
+				}
 			}
-			sendUserToast(approved == 1 ? `Approved` : `Approved ${approved} requests`)
 		} catch (e) {
-			error = e?.body ?? e?.message ?? String(e)
+			failed.push(e?.body ?? e?.message ?? String(e))
 		} finally {
+			if (approved > 0) sendUserToast(approved == 1 ? `Approved` : `Approved ${approved} requests`)
+			error = failed.join('\n')
 			busy = false
 			load()
 		}
@@ -121,7 +135,12 @@
 			</Alert>
 		{/if}
 		{#if error}
-			<Alert type="error" title="Could not complete" size="xs">{error}</Alert>
+			<Alert type="error" title="Could not complete" size="xs">
+				<span class="whitespace-pre-line">{error}</span>
+			</Alert>
+		{/if}
+		{#if loadError}
+			<Alert type="error" title="Could not load the requests" size="xs">{loadError}</Alert>
 		{/if}
 		{#if loaded && requests.length == 0}
 			<span class="text-sm text-secondary">No job is waiting on a vault you are a member of.</span>
