@@ -6,6 +6,7 @@ import { join, sep } from "node:path";
 import {
   checkoutInlineNames,
   compareDynFSElement,
+  skipForkCustomPaths,
   ZipFSElement,
 } from "../src/commands/sync/sync.ts";
 import { changedCustomPath } from "../src/commands/app/app.ts";
@@ -416,11 +417,17 @@ async function rendered(el: Mock): Promise<Record<string, string>> {
 }
 
 // Workspace-named as push and pull name it, without any specificItems.
-async function diffIn(ws: string, localEl: Mock, remoteEl: Mock, pull: boolean) {
+async function diffIn(
+  ws: string,
+  localEl: Mock,
+  remoteEl: Mock,
+  pull: boolean,
+  ignore = noIgnore,
+) {
   const { changes } = await compareDynFSElement(
     (pull ? remoteEl : localEl) as any,
     (pull ? localEl : remoteEl) as any,
-    noIgnore,
+    ignore,
     false,
     {} as any,
     !pull,
@@ -522,6 +529,9 @@ test("an in-file custom path converges on push", async () => {
     "edited f/test/myapp.raw_app/raw_app.yaml",
     "added f/test/myapp.custom_path.yaml",
   ]);
+  // Lifted only where custom-path files are synced: not into a parent's fork.
+  const fork = skipForkCustomPaths(noIgnore, "wm-fork-x", false);
+  expect(await diffIn("prod", inFile("other"), remoteRawApp("my-dashboard"), false, fork)).toEqual([]);
 });
 
 test("push: an unchanged custom_path is not sent", () => {

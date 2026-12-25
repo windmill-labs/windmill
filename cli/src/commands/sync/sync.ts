@@ -94,6 +94,7 @@ import {
   getEffectiveSettings,
   inferWsNameFromProfile,
   inferWsNameFromForkBranch,
+  isOwnWorkspaceEntry,
   resolveWsNameForConfigFromFlags,
   mergeConfigWithConfigFile,
   parseSyncBehavior,
@@ -2816,6 +2817,7 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
 function liftInFileCustomPaths(
   localMap: Record<string, string>,
   json: boolean,
+  ignore: (path: string, isDirectory: boolean) => boolean,
 ): void {
   for (const key of Object.keys(localMap)) {
     const normalized = key.replaceAll(SEP, "/");
@@ -2845,7 +2847,7 @@ function liftInFileCustomPaths(
     const fileKey =
       appPath.replaceAll("/", SEP) +
       (json ? ".custom_path.json" : ".custom_path.yaml");
-    if (customPath && !(fileKey in localMap)) {
+    if (customPath && !(fileKey in localMap) && !ignore(fileKey, false)) {
       const file = { custom_path: customPath };
       localMap[fileKey] = json
         ? JSON.stringify(file, null, 2)
@@ -2982,7 +2984,7 @@ export async function compareDynFSElement(
   }
 
   if (isEls1Remote === false) {
-    liftInFileCustomPaths(m1, json);
+    liftInFileCustomPaths(m1, json, ignore);
     // `custom_path: ''` clears the deployed one, after which the export has
     // no file to match it: an empty value with nothing deployed is in sync.
     for (const [k, v] of Object.entries(m1)) {
@@ -4055,9 +4057,15 @@ export async function pull(
   // If wsNameForConfig wasn't set from flags, infer from the resolved profile,
   // then (for a fork) from the parent's entry
   if (!wsNameForConfig) {
-    wsNameForConfig =
-      inferWsNameFromProfile(opts, workspace) ??
-      inferWsNameFromForkBranch(opts, workspace.workspaceId);
+    wsNameForConfig = inferWsNameFromProfile(opts, workspace);
+  }
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
+  if (!wsNameForConfig) {
+    wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
 
   // Resolve effective sync options with workspace awareness
@@ -4168,7 +4176,11 @@ export async function pull(
   const { changes, localMap } = await compareDynFSElement(
     remote,
     local,
-    await ignoreF(opts),
+    skipForkCustomPaths(
+      await ignoreF(opts),
+      workspace.workspaceId,
+      hasOwnEntry,
+    ),
     opts.json ?? false,
     opts,
     false,
@@ -5070,6 +5082,19 @@ export async function checkoutInlineNames(
   return { names: mapping, languages: inlineStepLanguages(flow?.value) };
 }
 
+// A `wm-fork-` fork without its own entry names its files after its parent,
+// but its custom path is never the parent's: leave the files out so it
+// neither rewrites nor deletes the parent's, and its own never reaches git.
+export function skipForkCustomPaths(
+  ignore: (path: string, isDirectory: boolean) => boolean,
+  workspaceId: string,
+  hasOwnEntry: boolean,
+): (path: string, isDirectory: boolean) => boolean {
+  if (hasOwnEntry || !isForkWorkspace(workspaceId)) return ignore;
+  return (p, isDirectory) =>
+    (!isDirectory && isCustomPathFile(p)) || ignore(p, isDirectory);
+}
+
 // For a path the parent also has, a fork's export writes the parent's
 // `enabled` and the backend refuses to enable the fork's copy: the file's flag
 // is the parent's. A parent that cannot be listed (a fork-scoped job token)
@@ -5179,9 +5204,15 @@ export async function push(
   // If wsNameForConfig wasn't set from flags, infer from the resolved profile,
   // then (for a fork) from the parent's entry
   if (!wsNameForConfig) {
-    wsNameForConfig =
-      inferWsNameFromProfile(opts, workspace) ??
-      inferWsNameFromForkBranch(opts, workspace.workspaceId);
+    wsNameForConfig = inferWsNameFromProfile(opts, workspace);
+  }
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
+  if (!wsNameForConfig) {
+    wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
 
   // Resolve effective sync options with workspace awareness
@@ -5325,7 +5356,11 @@ export async function push(
   const { changes, localMap } = await compareDynFSElement(
     local,
     remote,
-    await ignoreF(opts),
+    skipForkCustomPaths(
+      await ignoreF(opts),
+      workspace.workspaceId,
+      hasOwnEntry,
+    ),
     opts.json ?? false,
     opts,
     true,

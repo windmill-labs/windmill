@@ -814,6 +814,24 @@ export function getEffectiveWorkspaceId(
   return config.workspaceId ?? workspaceName;
 }
 
+/**
+ * Whether `name` is a wmill.yaml entry for `workspaceId` itself. The deprecated
+ * --branch flag can name a branch with no entry, or the parent's entry while
+ * the target is a fork.
+ */
+export function isOwnWorkspaceEntry(
+  workspaces: WorkspacesConfig | undefined,
+  name: string | undefined,
+  workspaceId: string,
+): boolean {
+  const entry = name !== undefined ? workspaces?.[name] : undefined;
+  return (
+    !!entry &&
+    getWorkspaceNames(workspaces).includes(name!) &&
+    getEffectiveWorkspaceId(name!, entry as WorkspaceEntryConfig) === workspaceId
+  );
+}
+
 /** Get the effective git branch for a workspace entry (defaults to workspace name). */
 export function getEffectiveGitBranch(
   workspaceName: string,
