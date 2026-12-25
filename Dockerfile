@@ -231,16 +231,18 @@ RUN if [ "$WITH_POWERSHELL" = "true" ]; then \
 
 RUN if [ "$WITH_HELM" = "true" ]; then \
     arch="$(dpkg --print-architecture)"; arch="${arch##*-}"; \
-    wget "https://get.helm.sh/helm-v${HELM_VERSION}-linux-$arch.tar.gz" && \
-    tar -zxvf "helm-v${HELM_VERSION}-linux-$arch.tar.gz"  && \
-    mv linux-$arch/helm /usr/local/bin/helm &&\
-    chmod +x /usr/local/bin/helm; \
+    wget -O /tmp/helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-$arch.tar.gz" && \
+    tar -zxf /tmp/helm.tar.gz -C /tmp && \
+    mv /tmp/linux-$arch/helm /usr/local/bin/helm && \
+    chmod +x /usr/local/bin/helm && \
+    rm -rf /tmp/helm.tar.gz /tmp/linux-$arch; \
     else echo 'Building the image without helm'; fi
 
 RUN if [ "$WITH_KUBECTL" = "true" ]; then \
     arch="$(dpkg --print-architecture)"; arch="${arch##*-}"; \
-    curl -LO "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/$arch/kubectl" && \
-    install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl; \
+    curl -fL -o /tmp/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/$arch/kubectl" && \
+    install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl && \
+    rm /tmp/kubectl; \
     else echo 'Building the image without kubectl'; fi
 
 # The official bundle, not Debian's awscli: that package lags upstream by years and pulls in
@@ -286,17 +288,18 @@ ENV GO_PATH=/usr/local/go/bin/go
 # Install UV
 RUN curl --proto '=https' --tlsv1.2 -LsSf https://github.com/astral-sh/uv/releases/download/0.13.8/uv-installer.sh | sh && mv /root/.local/bin/uv /usr/local/bin/uv
 
-# Preinstall python runtimes to temp build location (will copy with world-writable perms later)
 # --compile-bytecode precompiles the stdlib to .pyc so jobs don't recompile it on every run
-# under the read-only nsjail runtime mount (uv >= 0.9.25). The copy below MUST preserve
-# timestamps or Python's mtime-based .pyc invalidation discards these compiled files.
-RUN UV_CACHE_DIR=/tmp/build_cache/uv UV_PYTHON_INSTALL_DIR=/tmp/build_cache/py_runtime uv python install 3.11 --compile-bytecode
-RUN UV_CACHE_DIR=/tmp/build_cache/uv UV_PYTHON_INSTALL_DIR=/tmp/build_cache/py_runtime uv python install $LATEST_STABLE_PY --compile-bytecode
-RUN UV_CACHE_DIR=/tmp/build_cache/uv UV_PYTHON_INSTALL_DIR=/tmp/build_cache/py_runtime uv python install $NEW_INSTANCE_PY --compile-bytecode
+# under the read-only nsjail runtime mount (uv >= 0.9.25).
+# Any UID must be able to write the runtimes, and the chmod has to run in the layer that
+# installs them: a chmod in a later layer stores a second copy of every file it touches.
+RUN UV_CACHE_DIR=/tmp/uv-build-cache uv python install 3.11 $LATEST_STABLE_PY $NEW_INSTANCE_PY --compile-bytecode \
+    && rm -rf /tmp/uv-build-cache \
+    && chmod -R a+rw /tmp/windmill/cache
 
-
-RUN curl -sL https://deb.nodesource.com/setup_${NODE_VERSION%%.*}.x | bash -
-RUN apt-get -y update && apt-get install -y --no-install-recommends curl procps nodejs=${NODE_VERSION}-1nodesource1 && apt-get clean \
+# The setup script runs apt-get update: the package lists it fetches are removed in the same layer.
+RUN curl -sL https://deb.nodesource.com/setup_${NODE_VERSION%%.*}.x | bash - \
+    && apt-get install -y --no-install-recommends curl procps nodejs=${NODE_VERSION}-1nodesource1 \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # The npm bundled with nodejs is replaced by a pinned one: it is what `//npm` scripts install with
@@ -313,23 +316,16 @@ RUN d="$(npm root -g)/npm/node_modules/undici" \
 
 # go build is slower the first time it is ran, so we prewarm it in the build
 # This mirrors Windmill's Go wrapper structure: main.go imports inner package, uses encoding/json, os, fmt
-RUN export GOCACHE=/tmp/build_cache/go && \
+RUN export GOCACHE=/tmp/windmill/cache/go && \
     mkdir -p /tmp/gobuildwarm/inner && \
     cd /tmp/gobuildwarm && \
     go mod init mymod && \
     printf 'package main\nimport (\n\t"encoding/json"\n\t"os"\n\t"fmt"\n\t"mymod/inner"\n)\nfunc main() {\n\tdat, _ := os.ReadFile("args.json")\n\tvar req inner.Req\n\tjson.Unmarshal(dat, &req)\n\tres, _ := inner.Run(req)\n\tres_json, _ := json.Marshal(res)\n\tfmt.Println(string(res_json))\n}' > main.go && \
     printf 'package inner\ntype Req struct {\n\tX int `json:"x"`\n}\nfunc Run(req Req) (interface{}, error) {\n\treturn main(req.X)\n}\nfunc main(x int) (interface{}, error) {\n\treturn x, nil\n}' > inner/inner.go && \
     go build -x . && \
-    rm -rf /tmp/gobuildwarm
-
-# Copy build caches to final location, then add write permissions for any UID
-# chmod a+rw adds read+write WITHOUT removing execute bits (755->777, 644->666)
-# Note: uv python install only creates py_runtime, not uv cache - we create uv/go dirs for runtime
-RUN mkdir -p /tmp/windmill/cache && \
-    cp -r --preserve=timestamps /tmp/build_cache/* /tmp/windmill/cache/ && \
-    chmod -R a+rw /tmp/windmill/cache && \
-    rm -rf /tmp/build_cache && \
-    mkdir -p -m 777 /tmp/windmill/cache/uv /tmp/windmill/cache/go /tmp/windmill/cache/rustup /tmp/windmill/cache/cargo
+    rm -rf /tmp/gobuildwarm && \
+    chmod -R a+rw /tmp/windmill/cache/go && \
+    mkdir -p -m 777 /tmp/windmill/cache/uv /tmp/windmill/cache/rustup /tmp/windmill/cache/cargo
 
 # Runtime cache locations
 ENV UV_CACHE_DIR=/tmp/windmill/cache/uv
@@ -389,7 +385,7 @@ RUN addgroup --gid 1000 windmill && \
 RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/.cache && chmod 777 /tmp/.cache
 
 # Make directories world-accessible for any UID
-# (cache files already have 666 from umask copy above, cache_nomount is read-only)
+# (the runtime installs above already made their files a+rw, cache_nomount is read-only)
 RUN find ${APP} /tmp/windmill -type d -exec chmod 777 {} +
 
 EXPOSE 8000
