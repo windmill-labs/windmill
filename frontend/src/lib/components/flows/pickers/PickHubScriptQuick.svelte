@@ -110,8 +110,13 @@
 	const suggestIntegration = $derived(browsing && (kind === 'script' || kind === 'trigger'))
 	// Windmill's own scripts are not tied to one outside app, so a plain step's Integrations page
 	// leaves Windmill out. Approval and error handler pickers list it: there its scripts (resume
-	// endpoints, error logging) are the usual choice.
-	const appNames = $derived(query || kind !== 'script' ? catalog.names : catalog.defaultNames)
+	// endpoints, error logging) are the usual choice. So does a private hub that files all its
+	// scripts under it, which would otherwise read as empty.
+	const appNames = $derived(
+		query || kind !== 'script' || !catalog.defaultNames.length
+			? catalog.names
+			: catalog.defaultNames
+	)
 	const apps = $derived(
 		appNames.map((name) => {
 			const title = integrationDisplayName(name)
@@ -282,7 +287,9 @@
 		{#if browsing && pending}
 			<StepPickerSkeleton label="Loading integrations" compact={approvalHome} />
 		{:else if browsing && catalog.status === 'ok'}
-			<div class="text-xs text-secondary p-2">No matching integrations.</div>
+			<div class="text-xs text-secondary p-2">
+				No integrations available {catalog.picks.allowed ? 'for your role' : 'on the Hub'}.
+			</div>
 		{/if}
 	{/each}
 	{#if suggestIntegration && !pending && customUi?.suggestIntegration !== false}
