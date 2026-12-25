@@ -3,7 +3,7 @@
 //nobundling
 
 // The package includes Codex (over 400 MB), which //nobundling keeps available. Workers download it
-// once per version, or on every run when they isolate all jobs. Update the version to update Codex.
+// once and keep it for the next runs. Update the version to update Codex.
 import { Codex, type ThreadOptions, type Usage } from "@openai/codex-sdk@0.180.0";
 import * as fs from "fs";
 import * as path from "path";
