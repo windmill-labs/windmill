@@ -43,10 +43,9 @@ test("a fork branch resolves to its parent's workspace entry", async () => {
 test("a fork without its own entry leaves custom-path files out of the diff", () => {
   const none = () => false;
   const file = "f/web/dash.cpar.custom_path.yaml";
-  expect(skipForkCustomPaths(none, "wm-fork-x", undefined, false)(file, false)).toBe(true);
-  expect(skipForkCustomPaths(none, "dev", "prod", false)(file, false)).toBe(true);
-  expect(skipForkCustomPaths(none, "wm-fork-x", undefined, false)("f/web/dash.app/app.yaml", false)).toBe(false);
-  // A fork with its own wmill.yaml entry (a dev environment) owns its URL.
-  expect(skipForkCustomPaths(none, "wm-fork-x", undefined, true)(file, false)).toBe(false);
-  expect(skipForkCustomPaths(none, "cpar", undefined, false)(file, false)).toBe(false);
+  expect(skipForkCustomPaths(none, "wm-fork-x", false)(file, false)).toBe(true);
+  expect(skipForkCustomPaths(none, "wm-fork-x", false)("f/web/dash.app/app.yaml", false)).toBe(false);
+  // A dev workspace, or a fork with its own wmill.yaml entry, owns its URL.
+  expect(skipForkCustomPaths(none, "dev", false)(file, false)).toBe(false);
+  expect(skipForkCustomPaths(none, "wm-fork-x", true)(file, false)).toBe(false);
 });

@@ -94,6 +94,7 @@ import {
   getEffectiveSettings,
   inferWsNameFromProfile,
   inferWsNameFromForkBranch,
+  getWorkspaceNames,
   resolveWsNameForConfigFromFlags,
   mergeConfigWithConfigFile,
   parseSyncBehavior,
@@ -2816,6 +2817,7 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
 function liftInFileCustomPaths(
   localMap: Record<string, string>,
   json: boolean,
+  ignore: (path: string, isDirectory: boolean) => boolean,
 ): void {
   for (const key of Object.keys(localMap)) {
     const normalized = key.replaceAll(SEP, "/");
@@ -2845,7 +2847,7 @@ function liftInFileCustomPaths(
     const fileKey =
       appPath.replaceAll("/", SEP) +
       (json ? ".custom_path.json" : ".custom_path.yaml");
-    if (customPath && !(fileKey in localMap)) {
+    if (customPath && !(fileKey in localMap) && !ignore(fileKey, false)) {
       const file = { custom_path: customPath };
       localMap[fileKey] = json
         ? JSON.stringify(file, null, 2)
@@ -2982,7 +2984,7 @@ export async function compareDynFSElement(
   }
 
   if (isEls1Remote === false) {
-    liftInFileCustomPaths(m1, json);
+    liftInFileCustomPaths(m1, json, ignore);
     // `custom_path: ''` clears the deployed one, after which the export has
     // no file to match it: an empty value with nothing deployed is in sync.
     for (const [k, v] of Object.entries(m1)) {
@@ -4057,7 +4059,10 @@ export async function pull(
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromProfile(opts, workspace);
   }
-  const hasOwnEntry = wsNameForConfig !== undefined;
+  // The deprecated --branch flag falls back to a name with no entry behind it.
+  const hasOwnEntry =
+    wsNameForConfig !== undefined &&
+    getWorkspaceNames(opts.workspaces).includes(wsNameForConfig);
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
@@ -4173,7 +4178,6 @@ export async function pull(
     skipForkCustomPaths(
       await ignoreF(opts),
       workspace.workspaceId,
-      opts.parentWorkspaceId,
       hasOwnEntry,
     ),
     opts.json ?? false,
@@ -5077,21 +5081,15 @@ export async function checkoutInlineNames(
   return { names: mapping, languages: inlineStepLanguages(flow?.value) };
 }
 
-// A fork with no wmill.yaml entry of its own names its workspace-specific
-// files after its parent (or after its throwaway id), but an app's custom path
-// is never the parent's: forking drops it unless paths are scoped per
-// workspace, and a fork's own value cannot be promoted. Its custom-path files
-// are left out of the diff, so the fork neither deletes nor rewrites the
-// parent's, and its own never reaches git.
+// A `wm-fork-` fork without its own entry names its files after its parent,
+// but its custom path is never the parent's: leave the files out so it
+// neither rewrites nor deletes the parent's, and its own never reaches git.
 export function skipForkCustomPaths(
   ignore: (path: string, isDirectory: boolean) => boolean,
   workspaceId: string,
-  parentWorkspaceId: string | undefined,
   hasOwnEntry: boolean,
 ): (path: string, isDirectory: boolean) => boolean {
-  if (hasOwnEntry || !isForkWorkspace(workspaceId, parentWorkspaceId)) {
-    return ignore;
-  }
+  if (hasOwnEntry || !isForkWorkspace(workspaceId)) return ignore;
   return (p, isDirectory) =>
     (!isDirectory && isCustomPathFile(p)) || ignore(p, isDirectory);
 }
@@ -5207,7 +5205,10 @@ export async function push(
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromProfile(opts, workspace);
   }
-  const hasOwnEntry = wsNameForConfig !== undefined;
+  // The deprecated --branch flag falls back to a name with no entry behind it.
+  const hasOwnEntry =
+    wsNameForConfig !== undefined &&
+    getWorkspaceNames(opts.workspaces).includes(wsNameForConfig);
   if (!wsNameForConfig) {
     wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
@@ -5356,7 +5357,6 @@ export async function push(
     skipForkCustomPaths(
       await ignoreF(opts),
       workspace.workspaceId,
-      undefined,
       hasOwnEntry,
     ),
     opts.json ?? false,
