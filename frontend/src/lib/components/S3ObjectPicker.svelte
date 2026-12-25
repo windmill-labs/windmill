@@ -59,7 +59,7 @@
 
 <div class="flex flex-col w-full gap-1">
 	<Toggle
-		class="flex justify-end"
+		class="self-end"
 		bind:checked={s3FileUploadRawMode}
 		size="xs"
 		options={{ left: 'Raw S3 object input' }}
