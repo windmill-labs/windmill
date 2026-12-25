@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.921.0](https://github.com/windmill-labs/windmill/compare/v1.920.0...v1.921.0) (2026-12-25)
+
+
+### Features
+
+* Codex and OpenCode templates, and more agents for bin: ([#13433](https://github.com/windmill-labs/windmill/issues/13433)) ([dd6f72a](https://github.com/windmill-labs/windmill/commit/dd6f72a8da592c69d2115a2cab8a799d5e1a14ac))
+* install command-line tools once per worker with bin: ([#13440](https://github.com/windmill-labs/windmill/issues/13440)) ([9df4eb0](https://github.com/windmill-labs/windmill/commit/9df4eb0afe205f50a74203f909fcd464e58a3671))
+
+
+### Bug Fixes
+
+* group other users' spaces in the flow workspace picker ([#13437](https://github.com/windmill-labs/windmill/issues/13437)) ([bcc461e](https://github.com/windmill-labs/windmill/commit/bcc461e773c4bf8eee5bbbb55bc447a53b13df07))
+* list instance groups relevant to the caller's workspaces ([#13438](https://github.com/windmill-labs/windmill/issues/13438)) ([d494154](https://github.com/windmill-labs/windmill/commit/d49415428082ef154872d0bd8b70caa9e5875860))
+* tell an expired service log file from an unreachable host ([#13434](https://github.com/windmill-labs/windmill/issues/13434)) ([154d534](https://github.com/windmill-labs/windmill/commit/154d5346cb8c3a16f34ec30c7406997b44dcf717))
+
 ## [1.920.0](https://github.com/windmill-labs/windmill/compare/v1.919.1...v1.920.0) (2026-12-25)
 
 
