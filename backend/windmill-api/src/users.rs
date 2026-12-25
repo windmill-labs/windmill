@@ -651,6 +651,12 @@ async fn update_username_in_workpsace<'c>(
     w_id: &str,
 ) -> error::Result<()> {
     // ---- sealed secret vault ----
+    crate::offboarding::lock_scope_variables(
+        &mut **tx,
+        w_id,
+        &[format!("u/{old_username}"), format!("u/{new_username}")],
+    )
+    .await?;
     // A sealed value is bound to its vault, not its path: the vault moves with the variables.
     // A vault left under the new name by an earlier user goes if nothing is sealed to it.
     sqlx::query!(

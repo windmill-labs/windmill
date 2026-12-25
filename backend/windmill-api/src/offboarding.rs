@@ -803,6 +803,26 @@ async fn resolve_new_permissioned_as(
 
 /// Offboarding onto a target with its own vault would take `u/<username>`'s sealed values out of
 /// theirs, where no one could open them.
+/// Locks the variables under each scope in path order, before a vault of those scopes is
+/// changed: a write to a sealed value and a rotation lock its variables before the vault, and
+/// the opposite order deadlocks with them.
+pub(crate) async fn lock_scope_variables(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    scopes: &[String],
+) -> Result<()> {
+    sqlx::query!(
+        "SELECT path FROM variable WHERE workspace_id = $1
+         AND EXISTS (SELECT 1 FROM unnest($2::text[]) s WHERE starts_with(path, s || '/'))
+         ORDER BY path FOR UPDATE",
+        w_id,
+        scopes
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 async fn refuse_sealed_vault_conflict(
     conn: &mut sqlx::PgConnection,
     w_id: &str,
@@ -1135,6 +1155,8 @@ async fn offboard_user_from_workspace<'c>(
     let new_var_prefix = format!("{}/", reassign_to);
     reject_http_store_refs_under_prefix(&mut **tx, w_id, &old_var_prefix).await?;
 
+    lock_scope_variables(&mut **tx, w_id, &[format!("u/{username}"), reassign_to.to_string()])
+        .await?;
     // A sealed value is bound to its vault, not its path: the vault moves with the variables,
     // which a target that has its own vault could not open.
     let vault_moved = sqlx::query!(
