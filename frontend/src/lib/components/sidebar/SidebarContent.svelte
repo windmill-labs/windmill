@@ -441,7 +441,7 @@
 			</div>
 		{/if}
 		{#if showMain}
-			{#if dataLinks.length > 0}
+			{#if dataLinks.length > 0 || sealedRequestCount > 0}
 				<!-- 8px: the layout's 2px gap above this nav makes it 10 under Runs. -->
 				<div class="mt-2">
 					<SidebarSection

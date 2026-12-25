@@ -1188,7 +1188,14 @@ pub fn check_workspace_bound_token_for_global_route(
 /// (GET/HEAD/OPTIONS) are allowed. Run actions and mutating methods are
 /// rejected. Independent of `scopes`.
 pub fn check_read_only_for_route(route_path: &str, http_method: &str) -> Result<()> {
-    if map_http_method_to_action(http_method, route_path) == ScopeAction::Read {
+    // Read for scopes, but answering a request changes what a waiting job gets: approving seals
+    // a value of the caller's choosing to it, without a passkey.
+    let answers_sealed_request = http_method.eq_ignore_ascii_case("POST")
+        && workspaced_route_suffix(route_path).is_some_and(|s| {
+            s.starts_with("variables/sealed/request_approve/")
+                || s.starts_with("variables/sealed/request_deny/")
+        });
+    if !answers_sealed_request && map_http_method_to_action(http_method, route_path) == ScopeAction::Read {
         Ok(())
     } else {
         Err(Error::PermissionDenied(
@@ -1547,6 +1554,11 @@ mod tests {
         assert!(
             check_read_only_for_route("/api/mcp/gateway/oauth/server/approve", "POST").is_err()
         );
+
+        // Answering a sealed secret request is a read for scopes, not for a read-only token.
+        let id = "/api/w/x/variables/sealed/request_approve/00000000-0000-0000-0000-000000000000";
+        assert!(check_read_only_for_route(id, "POST").is_err());
+        assert!(check_read_only_for_route(&id.replace("approve", "deny"), "POST").is_err());
     }
 
     #[test]
