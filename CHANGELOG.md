@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.921.1](https://github.com/windmill-labs/windmill/compare/v1.921.0...v1.921.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* install Claude Code on first use instead of shipping it ([#13446](https://github.com/windmill-labs/windmill/issues/13446)) ([250ac8b](https://github.com/windmill-labs/windmill/commit/250ac8bb1ea598a6fbef68566ca7612586b5600e))
+
 ## [1.921.0](https://github.com/windmill-labs/windmill/compare/v1.920.0...v1.921.0) (2026-12-25)
 
 
