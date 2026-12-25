@@ -168,22 +168,6 @@ fn parse_annotations(code: &str, comment_prefix: &str) -> Result<Vec<Agent>, Str
     Ok(agents)
 }
 
-/// Where the packages of the agents `code` asks for are mounted in its jail.
-pub(crate) fn mount_points(code: &str, comment_prefix: &str) -> Vec<PathBuf> {
-    parse_annotations(code, comment_prefix)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|agent| {
-            let (_, binary) = agent.package()?;
-            Some(
-                agent
-                    .bundled_package(&binary)
-                    .unwrap_or_else(|| agent.cache_entry().join(PACKAGE_DIR)),
-            )
-        })
-        .collect()
-}
-
 /// The agents installed for one job. Holding it keeps them from being removed.
 #[derive(Default)]
 pub(crate) struct JobAgents {
