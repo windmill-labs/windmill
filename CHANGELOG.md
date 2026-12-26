@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.921.2](https://github.com/windmill-labs/windmill/compare/v1.921.1...v1.921.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* drop R's graphics recommends and node's unused headers from the images ([#13453](https://github.com/windmill-labs/windmill/issues/13453)) ([77ece9e](https://github.com/windmill-labs/windmill/commit/77ece9ee445992a5cb7496247583439890de63fa))
+* **python-client:** only return None from get_state when the state is not found ([#13452](https://github.com/windmill-labs/windmill/issues/13452)) ([375a45e](https://github.com/windmill-labs/windmill/commit/375a45e40440b202dcf8c7fa06bd6051ac94aff9))
+* skip the session refresh in no-auth mode ([#13448](https://github.com/windmill-labs/windmill/issues/13448)) ([a82d6ee](https://github.com/windmill-labs/windmill/commit/a82d6eea0d688587bc7b678848b2c4c4055c8994))
+
 ## [1.921.1](https://github.com/windmill-labs/windmill/compare/v1.921.0...v1.921.1) (2026-12-25)
 
 
