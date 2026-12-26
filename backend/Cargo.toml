@@ -122,6 +122,7 @@ opt-level = 3
 lto = "thin"
 debug = "line-tables-only"
 strip = "none"
+codegen-units = 1
 
 [features]
 default = []
