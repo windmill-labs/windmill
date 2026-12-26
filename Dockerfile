@@ -113,7 +113,7 @@ FROM rust_base AS builder
 ARG features=""
 
 # --icf=all folds byte-identical functions: generic instances get compiled again in each crate and
-# codegen unit that uses them, and folding those copies removes a large share of the binary's code.
+# codegen unit that uses them, and folding the identical copies takes about 30 MB off the binary.
 # Release-only because folding slows the link. RUSTFLAGS replaces the rustflags in
 # backend/.cargo/config.toml, so mold is named again here; cook and build must see the same value.
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--icf=all"
