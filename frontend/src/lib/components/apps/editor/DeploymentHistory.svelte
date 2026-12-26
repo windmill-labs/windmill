@@ -19,10 +19,14 @@
 	import { createEventDispatcher, untrack } from 'svelte'
 	import { Pencil, ArrowRight, X, Loader2 } from 'lucide-svelte'
 	import Select from '$lib/components/select/Select.svelte'
-	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import {
+		useOperatingWorkspace,
+		useOperatingWorkspaceHref
+	} from '$lib/components/operatingWorkspace.svelte'
 	import { consentToSeed, seedKey } from '$lib/components/apps/seedConsent'
 
 	const operatingWorkspace = useOperatingWorkspace()
+	const operatingHref = useOperatingWorkspaceHref()
 
 	interface Props {
 		appPath: string | undefined
@@ -279,7 +283,9 @@
 						<div class="flex p-1 gap-2">
 							<Button
 								size="xs"
-								href={`${selected?.raw_app ? '/apps_raw' : '/apps'}/add?template_id=${selectedVersion?.version}`}
+								href={operatingHref(
+									`${selected?.raw_app ? '/apps_raw' : '/apps'}/add?template_id=${selectedVersion?.version}`
+								)}
 								target="_blank"
 								onClick={() =>
 									consentToSeed(
