@@ -22,6 +22,7 @@
 	import { useWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
 	import { childWorkspaceNoun } from '$lib/utils/devWorkspaceLabel'
 	import { diffActionableInDirection } from '$lib/utils_workspace_deploy'
+	import { gitModelState } from './gitModel/gitModel.svelte'
 
 	let loading = $state(false)
 	let comparison: WorkspaceComparison | undefined = $state(undefined)
@@ -49,7 +50,10 @@
 		return !!user && !!ws && user.workspace_id === ws
 	}
 	let isNotOperator = $derived(isUserFor($userStore, $workspaceStore) && $roleCapabilities.code)
-	let showBanner = $derived(isFork && isNotOperator)
+	// A Git model fork carries the fork strip on every page instead, and is reviewed as a pull
+	// request rather than through the compare page this band leads to.
+	let isGitModelFork = $derived(!!gitModelState($workspaceStore ?? undefined)?.fork)
+	let showBanner = $derived(isFork && isNotOperator && !isGitModelFork)
 
 	// Drafts in this fork. When the fork is otherwise in sync with its parent, a
 	// user with only pending drafts should still get the draft CTA (mirrors the

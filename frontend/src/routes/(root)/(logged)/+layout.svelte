@@ -132,6 +132,7 @@
 	import DraftMigrationErrorModal from '$lib/components/DraftMigrationErrorModal.svelte'
 	import AppLinksModal from '$lib/components/itemSettings/AppLinksModal.svelte'
 	import InstanceBanner from '$lib/components/InstanceBanner.svelte'
+	import GitModelForkStrip from '$lib/components/gitModel/GitModelForkStrip.svelte'
 	import InstanceUiSync from '$lib/components/InstanceUiSync.svelte'
 	import { onDestroy, onMount, setContext, tick, untrack } from 'svelte'
 	import { cubicOut } from 'svelte/easing'
@@ -1771,6 +1772,9 @@ links its own, which installs that app alone. -->
 				     skipped when the menu is hidden — that is an embed or an OAuth callback,
 				     where the announcement would land inside someone else's page. -->
 				<InstanceBanner />
+			{/if}
+			{#if !menuHidden}
+				<GitModelForkStrip leftInset={contentInset} />
 			{/if}
 			{#if $userStore?.is_service_account}
 				<div

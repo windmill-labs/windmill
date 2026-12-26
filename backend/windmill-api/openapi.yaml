@@ -3985,6 +3985,141 @@ paths:
                 items:
                   $ref: "#/components/schemas/ForkRepoPullRequests"
 
+  /w/{workspace}/git_model:
+    get:
+      tags:
+        - Git Model
+      summary: Read the Git model state of a workspace
+      description: >-
+        Whether the Git model is on, the repository it works through, and, for
+        a fork made by the model, its parent, branch, base commit and state.
+      operationId: getGitModel
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the Git model state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled:
+                    type: boolean
+                  repository:
+                    type: object
+                    nullable: true
+                    properties:
+                      owner:
+                        type: string
+                      repo:
+                        type: string
+                    required: [owner, repo]
+                  fork:
+                    type: object
+                    nullable: true
+                    properties:
+                      parent_workspace_id:
+                        type: string
+                      branch:
+                        type: string
+                      base_sha:
+                        type: string
+                      state:
+                        type: string
+                      title:
+                        type: string
+                    required: [parent_workspace_id, branch, base_sha, state, title]
+                required: [enabled]
+
+  /w/{workspace}/git_model/enable:
+    post:
+      tags:
+        - Git Model
+      summary: Turn the Git model on
+      description: >-
+        Turns the Git model on with one of the workspace's Git sync
+        repositories, after checking its token reads the default branch.
+        Requires workspace admin.
+      operationId: enableGitModel
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                repo_resource_path:
+                  type: string
+              required: [repo_resource_path]
+      responses:
+        "200":
+          description: the Git model is on
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/git_model/disable:
+    post:
+      tags:
+        - Git Model
+      summary: Turn the Git model off
+      description: Requires workspace admin.
+      operationId: disableGitModel
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the Git model is off
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/git_model/edit:
+    post:
+      tags:
+        - Git Model
+      summary: Edit an item in a new fork
+      description: >-
+        Creates a branch from the default branch's head, then a fork of the
+        workspace linked to it. The branch is deleted again if the fork cannot
+        be created. Allowed to whoever may fork the workspace.
+      operationId: editInGitModelFork
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                item_kind:
+                  type: string
+                  enum: [flow, script]
+                item_path:
+                  type: string
+              required: [title, item_kind, item_path]
+      responses:
+        "200":
+          description: the fork and its branch
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fork_workspace_id:
+                    type: string
+                  branch:
+                    type: string
+                required: [fork_workspace_id, branch]
+
   /w/{workspace}/git_sync/delete_fork_branch:
     post:
       tags:

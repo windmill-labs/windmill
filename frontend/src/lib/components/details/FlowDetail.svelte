@@ -100,6 +100,8 @@
 		openEditInFork
 	} from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
+	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 
 	let {
@@ -396,6 +398,13 @@
 	let canAuthorFlow = $derived(editRights.roleCanAuthor('flow'))
 	const caps = $derived(editRights.capabilities)
 
+	let editInForkDialog: EditInForkDialog | undefined = $state()
+	// Under the Git model, live is changed only through a review: Edit starts a fork.
+	const editsInFork = $derived.by(() => {
+		const state = gitModelState(workspace)
+		return !!state?.enabled && !state.fork
+	})
+
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
 	let runForm: RunForm | undefined = $state()
@@ -513,8 +522,10 @@
 		buttons.push({
 			label: 'Edit',
 			buttonProps: {
-				href: operatingHref(`/flows/edit/${path}`),
-				onClick: interceptNav(onNavigate, `/flows/edit/${path}`),
+				href: editsInFork ? undefined : operatingHref(`/flows/edit/${path}`),
+				onClick: editsInFork
+					? () => editInForkDialog?.open()
+					: interceptNav(onNavigate, `/flows/edit/${path}`),
 				variant: 'accent',
 				unifiedSize: 'md',
 				disabled: !can_write || !showEditButtons,
@@ -684,6 +695,16 @@
 />
 {#if flow}
 	<FlowHistory bind:this={flowHistory} path={flow.path} onHistoryRestore={loadFlow} />
+	{#if editsInFork && workspace}
+		<EditInForkDialog
+			bind:this={editInForkDialog}
+			{workspace}
+			workspaceName={$userWorkspaces.find((w) => w.id === workspace)?.name ?? workspace}
+			itemKind="flow"
+			itemPath={flow.path}
+			itemLabel={flow.summary || flow.path.split('/').pop() || flow.path}
+		/>
+	{/if}
 {/if}
 
 <DetailPageLayout
