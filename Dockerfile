@@ -297,10 +297,12 @@ RUN UV_CACHE_DIR=/tmp/uv-build-cache uv python install 3.11 $LATEST_STABLE_PY $N
     && chmod -R a+rw /tmp/windmill/cache
 
 # The setup script runs apt-get update: the package lists it fetches are removed in the same layer.
+# /usr/include/node (67 MB) is never read: this node build has use_prefix_to_find_headers off, so
+# node-gyp downloads the headers matching its version instead of using the packaged ones.
 RUN curl -sL https://deb.nodesource.com/setup_${NODE_VERSION%%.*}.x | bash - \
     && apt-get install -y --no-install-recommends curl procps nodejs=${NODE_VERSION}-1nodesource1 \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /usr/include/node
 
 # The npm bundled with nodejs is replaced by a pinned one: it is what `//npm` scripts install with
 # (NPM_PATH=/usr/bin/npm). npm 12 skips dependency install scripts not covered by an allowScripts
