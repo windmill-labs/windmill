@@ -16,15 +16,15 @@ use bytes::Bytes;
 #[cfg(feature = "parquet")]
 use chrono::{DateTime, Utc};
 #[cfg(feature = "parquet")]
-use datafusion::arrow::array::{RecordBatch, RecordBatchWriter};
+use arrow::array::{RecordBatch, RecordBatchWriter};
 #[cfg(feature = "parquet")]
-use datafusion::arrow::error::ArrowError;
+use arrow::error::ArrowError;
 #[cfg(feature = "parquet")]
-use datafusion::arrow::json::writer::JsonArray;
+use arrow::json::writer::JsonArray;
 #[cfg(feature = "parquet")]
-use datafusion::arrow::{csv, json};
+use arrow::{csv, json};
 #[cfg(feature = "parquet")]
-use datafusion::parquet::arrow::ArrowWriter;
+use parquet::arrow::ArrowWriter;
 #[cfg(feature = "parquet")]
 use futures::TryStreamExt;
 #[cfg(feature = "parquet")]
@@ -44,7 +44,7 @@ use reqwest::header::HeaderMap;
 #[cfg(feature = "parquet")]
 use std::io::Write;
 #[cfg(feature = "parquet")]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(feature = "parquet")]
 use tokio::sync::RwLock;
 #[cfg(feature = "parquet")]
@@ -1604,9 +1604,12 @@ impl RecordBatchWriter for RecordBatchWriterEnum {
     }
 }
 
+#[cfg(feature = "parquet")]
+const SCHEMA_INFER_MAX_RECORDS: usize = 1000;
+
 /// Infer the Arrow schema of a newline-delimited JSON file.
 ///
-/// Inference only looks at the first `DEFAULT_SCHEMA_INFER_MAX_RECORD` rows, and a column
+/// Inference only looks at the first `SCHEMA_INFER_MAX_RECORDS` rows, and a column
 /// that holds nothing but JSON `null` across that sample is typed `DataType::Null`, which
 /// makes the reader reject the first real value further down the file. When a longer file
 /// leaves such a column behind, re-infer over all of it so the column's type comes from
@@ -1615,10 +1618,9 @@ impl RecordBatchWriter for RecordBatchWriterEnum {
 fn infer_ndjson_schema(
     path: &std::path::Path,
     row_count: u64,
-) -> anyhow::Result<datafusion::arrow::datatypes::Schema> {
-    use datafusion::arrow::datatypes::{DataType, Schema};
-    use datafusion::arrow::json::reader::infer_json_schema;
-    use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD;
+) -> anyhow::Result<arrow::datatypes::Schema> {
+    use arrow::datatypes::{DataType, Schema};
+    use arrow::json::reader::infer_json_schema;
 
     fn is_untyped(data_type: &DataType) -> bool {
         match data_type {
@@ -1634,8 +1636,8 @@ fn infer_ndjson_schema(
         Ok(infer_json_schema(reader, max_records).map_err(to_anyhow)?.0)
     };
 
-    let schema = infer(Some(DEFAULT_SCHEMA_INFER_MAX_RECORD))?;
-    if row_count > DEFAULT_SCHEMA_INFER_MAX_RECORD as u64
+    let schema = infer(Some(SCHEMA_INFER_MAX_RECORDS))?;
+    if row_count > SCHEMA_INFER_MAX_RECORDS as u64
         && schema.fields().iter().any(|f| is_untyped(f.data_type()))
     {
         return infer(None);
@@ -1724,8 +1726,8 @@ where
     const MAX_MPSC_SIZE: usize = 1000;
     const WRITE_BUF_CAPACITY: usize = 256 * 1024;
     const PROGRESS_INTERVAL_SECS: u64 = 10;
+    const BATCH_SIZE: usize = 8192;
 
-    use datafusion::{execution::context::SessionContext, prelude::NdJsonReadOptions};
     use futures::StreamExt;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -1733,10 +1735,6 @@ where
 
     let mut path = PathBuf::from(std::env::temp_dir());
     path.push(format!("{}.json", rd_string(8)));
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Invalid path"))?;
-
     let file: tokio::fs::File = tokio::fs::File::create(&path).await.map_err(to_anyhow)?;
     let mut file = tokio::io::BufWriter::with_capacity(WRITE_BUF_CAPACITY, file);
 
@@ -1816,91 +1814,42 @@ where
             .map_err(to_anyhow)??
     };
 
-    let ctx = SessionContext::new();
-    ctx.register_json(
-        "my_table",
-        path_str,
-        NdJsonReadOptions::default().schema(&inferred_schema),
-    )
-    .await
-    .map_err(to_anyhow)?;
-
-    let df = ctx.sql("SELECT * FROM my_table").await.map_err(to_anyhow)?;
-    let schema = df.schema().clone().into();
-    let mut datafusion_stream = df.execute_stream().await.map_err(to_anyhow)?;
-
+    let schema = Arc::new(inferred_schema);
     let (tx, rx) = tokio::sync::mpsc::channel(MAX_MPSC_SIZE);
-    let writer: Arc<Mutex<Option<RecordBatchWriterEnum>>> =
-        Arc::new(Mutex::new(Some(match output_format {
-            S3ModeFormat::Parquet => RecordBatchWriterEnum::Parquet(
-                ArrowWriter::try_new(ChannelWriter { sender: tx.clone() }, Arc::new(schema), None)
-                    .map_err(to_anyhow)?,
-            ),
-
-            S3ModeFormat::Csv => {
-                RecordBatchWriterEnum::Csv(csv::Writer::new(ChannelWriter { sender: tx.clone() }))
-            }
-            S3ModeFormat::Json => {
-                RecordBatchWriterEnum::Json(json::Writer::<_, JsonArray>::new(ChannelWriter {
-                    sender: tx.clone(),
-                }))
-            }
-        })));
-
-    task::spawn(async move {
-        while let Some(batch_result) = datafusion_stream.next().await {
-            let batch: RecordBatch = match batch_result {
-                Ok(batch) => batch,
-                Err(e) => {
-                    tracing::error!("Error in datafusion stream: {:?}", &e);
-                    match tx.send(Err(e.into())).await {
-                        Ok(_) => {}
-                        Err(e) => tracing::error!("Failed to write error to channel: {:?}", &e),
-                    }
-                    break;
-                }
-            };
-            let writer = writer.clone();
-            let write_result = task::spawn_blocking(move || {
-                writer.lock().unwrap().as_mut().unwrap().write(&batch)
-            })
-            .await;
-            match write_result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    tracing::error!("Error writing batch: {:?}", &e);
-                    match tx.send(Err(e.into())).await {
-                        Ok(_) => {}
-                        Err(e) => tracing::error!("Failed to write error to channel: {:?}", &e),
-                    }
-                }
-                Err(e) => tracing::error!("Error in blocking task: {:?}", &e),
-            };
+    let mut writer = match output_format {
+        S3ModeFormat::Parquet => RecordBatchWriterEnum::Parquet(
+            ArrowWriter::try_new(ChannelWriter { sender: tx.clone() }, schema.clone(), None)
+                .map_err(to_anyhow)?,
+        ),
+        S3ModeFormat::Csv => {
+            RecordBatchWriterEnum::Csv(csv::Writer::new(ChannelWriter { sender: tx.clone() }))
         }
-        let close_result = task::spawn_blocking(move || {
-            writer.lock().unwrap().take().unwrap().close()?;
-            drop(writer);
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-        match close_result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::error!("Error closing S3 stream writer: {:?}", e);
-                let _ = tx.send(Err(e)).await;
-            }
-            Err(e) => {
-                tracing::error!("S3 stream writer close task panicked: {:?}", e);
-                let _ = tx
-                    .send(Err(anyhow::anyhow!("writer close task panicked: {e}")))
-                    .await;
-            }
+        S3ModeFormat::Json => {
+            RecordBatchWriterEnum::Json(json::Writer::<_, JsonArray>::new(ChannelWriter {
+                sender: tx.clone(),
+            }))
         }
-        drop(ctx);
-        if let Err(e) = tokio::fs::remove_file(&path).await {
+    };
+
+    task::spawn_blocking(move || {
+        let convert = || -> anyhow::Result<()> {
+            let file = std::io::BufReader::new(std::fs::File::open(&path)?);
+            let reader = arrow::json::ReaderBuilder::new(schema)
+                .with_batch_size(BATCH_SIZE)
+                .build(file)?;
+            for batch in reader {
+                writer.write(&batch?)?;
+            }
+            writer.close()?;
+            Ok(())
+        };
+        if let Err(e) = convert() {
+            tracing::error!("Error converting JSON lines to {:?}: {:?}", output_format, e);
+            let _ = tx.blocking_send(Err(e));
+        }
+        if let Err(e) = std::fs::remove_file(&path) {
             tracing::error!("Error removing temp file {}: {:?}", path.display(), e);
         }
-        Ok::<_, anyhow::Error>(())
     });
 
     Ok((
@@ -1918,7 +1867,7 @@ where
 /// path (out of scope for the s3-input feature).
 #[cfg(feature = "parquet")]
 pub async fn decode_parquet_bytes_to_json_array(bytes: bytes::Bytes) -> anyhow::Result<String> {
-    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     task::spawn_blocking(move || {
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).map_err(to_anyhow)?;
@@ -1947,14 +1896,14 @@ pub async fn decode_parquet_bytes_to_json_array(_bytes: bytes::Bytes) -> anyhow:
 /// Same blocking-thread pattern as the parquet decoder.
 #[cfg(feature = "parquet")]
 pub async fn decode_csv_bytes_to_json_array(bytes: bytes::Bytes) -> anyhow::Result<String> {
-    use datafusion::arrow::csv::ReaderBuilder;
+    use arrow::csv::ReaderBuilder;
     use std::io::Cursor;
 
     task::spawn_blocking(move || {
         let cursor = Cursor::new(bytes);
         // Two-pass: infer schema from the bytes, then build the reader. The infer step
         // rewinds the underlying reader for us.
-        let (schema, _) = datafusion::arrow::csv::reader::Format::default()
+        let (schema, _) = arrow::csv::reader::Format::default()
             .with_header(true)
             .infer_schema(Cursor::new(&cursor.get_ref()[..]), Some(1024))
             .map_err(to_anyhow)?;
@@ -2935,7 +2884,7 @@ mod tests {
     #[cfg(feature = "parquet")]
     #[tokio::test]
     async fn test_convert_json_line_stream_value_after_null_only_sample() {
-        use datafusion::datasource::file_format::DEFAULT_SCHEMA_INFER_MAX_RECORD as SAMPLE;
+        const SAMPLE: usize = super::SCHEMA_INFER_MAX_RECORDS;
         use futures::StreamExt;
 
         // One more all-null row than the inference sample can see, so the column's type has

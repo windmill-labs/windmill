@@ -60,7 +60,6 @@ hyper = { workspace = true }
 tokio = { workspace = true }
 tokio-stream.workspace = true
 tokio-util.workspace = true
-datafusion = { workspace = true, optional = true}
 reqwest = { workspace = true }
 tracing-subscriber = { workspace = true }
 aho-corasick = "1"

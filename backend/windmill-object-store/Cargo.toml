@@ -14,7 +14,8 @@ parquet = [
     "dep:reqwest_object_store",
     "dep:aws-sdk-sts",
     "dep:aws-smithy-types-convert",
-    "dep:datafusion",
+    "dep:arrow",
+    "dep:parquet",
     "dep:aws-config",
     "dep:aws-credential-types",
     "dep:windmill-parser-sql",
@@ -54,7 +55,10 @@ object_store = { workspace = true, optional = true }
 reqwest_object_store = { workspace = true, optional = true }
 aws-sdk-sts = { workspace = true, optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
-datafusion = { workspace = true, optional = true }
+arrow = { workspace = true, optional = true }
+# `arrow` for the record batch reader and writer; the codecs decode whatever compression an input
+# parquet file was written with.
+parquet = { workspace = true, optional = true, features = ["arrow", "brotli", "flate2", "lz4"] }
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 
