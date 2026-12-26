@@ -395,3 +395,4 @@ RUN find ${APP} /tmp/windmill -type d -exec chmod 777 {} +
 EXPOSE 8000
 
 CMD ["windmill"]
+# benchmark build, do not merge
