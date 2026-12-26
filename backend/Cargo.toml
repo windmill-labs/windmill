@@ -499,7 +499,7 @@ tracing-appender = "^0"
 prometheus = { version = "^0", default-features = false }
 cookie = { version = "0.18.0" }
 phf = { version = "0.11", features = ["macros"] }
-rust-embed = { version = "^6", features = ["interpolate-folder-path"] }
+rust-embed = { version = "^6", features = ["interpolate-folder-path", "include-exclude"] }
 mime_guess = "^2"
 hex = "^0"
 sql-builder = "^3"
