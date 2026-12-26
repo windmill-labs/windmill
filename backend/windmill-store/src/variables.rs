@@ -418,7 +418,13 @@ async fn get_variable(
     }
     let decrypt_secret = q.decrypt_secret.unwrap_or(may_load_secret);
 
-    if variable.is_secret && decrypt_secret {
+    let fork_value = if variable.is_secret && authed.job_id.is_some() {
+        fork_variable_override(&db, &w_id, path, Some(&authed)).await?
+    } else {
+        None
+    };
+
+    if variable.is_secret && decrypt_secret && fork_value.is_none() {
         audit_log(
             &mut *tx,
             &authed,
@@ -434,7 +440,9 @@ async fn get_variable(
     // concurrent request wait on a second one.
     tx.commit().await?;
 
-    let r = if variable.is_secret {
+    let r = if let Some(v) = fork_value {
+        ListableVariable { value: Some(v), ..variable }
+    } else if variable.is_secret {
         let value = variable.value.unwrap_or_else(|| "".to_string());
         ListableVariable {
             value: if decrypt_secret
@@ -492,6 +500,27 @@ pub async fn caller_may_load_secrets(db: &DB, w_id: &str, authed: &ApiAuthed) ->
         || windmill_common::roles::caller_capabilities(db, w_id, authed)
             .await?
             .code)
+}
+
+/// A secret variable's value for a job of a Git model fork under live's "In forks" rule, `None`
+/// when the rule does not apply and the fork's own variable is read.
+async fn fork_variable_override(
+    db: &DB,
+    w_id: &str,
+    path: &str,
+    authed: Option<&ApiAuthed>,
+) -> Result<Option<String>> {
+    use windmill_common::git_fork_access_oss::{ForkItemKind, Override};
+    match crate::resources::fork_override_for(db, w_id, ForkItemKind::Variable, path, authed)
+        .await?
+    {
+        Override::NotAFork => Ok(None),
+        Override::Refused(m) => Err(Error::PermissionDenied(m)),
+        Override::Value(v) | Override::Live(v) => Ok(Some(match v {
+            serde_json::Value::String(s) => s,
+            v => v.to_string(),
+        })),
+    }
 }
 
 pub fn secret_load_refused(path: &str) -> Error {
@@ -1966,6 +1995,16 @@ pub async fn get_value_checked<'a>(
     allow_cache: bool,
     refuse_secret: bool,
 ) -> Result<String> {
+    if let Some(v) = fork_variable_override(
+        db_with_opt_authed.db(),
+        w_id,
+        path,
+        db_with_opt_authed.authed(),
+    )
+    .await?
+    {
+        return Ok(v);
+    }
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is the decrypted variable, resolved under this caller's RLS context.
     let cache_identity = allow_cache.then(|| match db_with_opt_authed.authed() {

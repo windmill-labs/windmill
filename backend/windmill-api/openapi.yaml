@@ -4173,6 +4173,96 @@ paths:
               schema:
                 type: string
 
+  /w/{workspace}/git_model/connections:
+    get:
+      tags:
+        - Git Model
+      summary: List what forks get for each connection of live
+      description: >-
+        Each resource and secret variable of the live workspace with what a job
+        in one of its forks gets when it reads it. Called from a fork, answers
+        for its live workspace. The test value is returned only to an admin
+        asking in the live workspace.
+      operationId: listGitModelConnections
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      responses:
+        "200":
+          description: the connections of live and their setting in forks
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GitModelConnection"
+
+  /w/{workspace}/git_model/connections/set:
+    post:
+      tags:
+        - Git Model
+      summary: Set what forks get for one connection of live
+      description: >-
+        Live workspace admins only. `none` refuses the read, `test` gives the
+        test value, `live` gives live's current value. A test value set earlier
+        is kept when it is omitted.
+      operationId: setGitModelConnection
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kind:
+                  type: string
+                  enum: [resource, variable]
+                path:
+                  type: string
+                mode:
+                  type: string
+                  enum: [none, test, live]
+                test_value: {}
+              required:
+                - kind
+                - path
+                - mode
+      responses:
+        "200":
+          description: the setting is saved
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /w/{workspace}/git_model/connections/job/{job_id}:
+    get:
+      tags:
+        - Git Model
+      summary: List the connections a run in a fork asked for
+      description: >-
+        Each resource or secret variable a job of a fork read, and of its
+        flow's steps, with what it got.
+      operationId: listGitModelJobConnections
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: the reads of the run
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GitModelConnectionAccess"
+
   /w/{workspace}/git_sync/delete_fork_branch:
     post:
       tags:
@@ -43131,6 +43221,63 @@ components:
         - endPoint
         - useSSL
         - pathStyle
+
+    GitModelConnection:
+      type: object
+      description: A connection of live and what a job in a fork gets when it reads it.
+      properties:
+        kind:
+          type: string
+          enum: [resource, variable]
+        path:
+          type: string
+        resource_type:
+          type: string
+          nullable: true
+        mode:
+          type: string
+          enum: [none, test, live]
+        locked:
+          type: boolean
+          description: The repository's credential, never given to a fork's jobs.
+        has_test_value:
+          type: boolean
+        test_value:
+          nullable: true
+          description: Only for an admin asking in the live workspace.
+      required:
+        - kind
+        - path
+        - mode
+        - locked
+        - has_test_value
+
+    GitModelConnectionAccess:
+      type: object
+      description: One read of a connection by a job of a fork.
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [resource, variable]
+        path:
+          type: string
+        outcome:
+          type: string
+          enum: [none, test, live]
+        step:
+          type: string
+          nullable: true
+        at:
+          type: string
+          format: date-time
+      required:
+        - job_id
+        - kind
+        - path
+        - outcome
 
     GitModelPush:
       type: object
