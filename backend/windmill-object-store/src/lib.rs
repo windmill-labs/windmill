@@ -6,6 +6,14 @@ use quick_cache::sync::Cache;
 use windmill_common::error::{self};
 
 #[cfg(feature = "parquet")]
+use arrow::array::{RecordBatch, RecordBatchWriter};
+#[cfg(feature = "parquet")]
+use arrow::error::ArrowError;
+#[cfg(feature = "parquet")]
+use arrow::json::writer::JsonArray;
+#[cfg(feature = "parquet")]
+use arrow::{csv, json};
+#[cfg(feature = "parquet")]
 use async_trait::async_trait;
 #[cfg(feature = "parquet")]
 use aws_config::{default_provider::credentials::DefaultCredentialsChain, Region};
@@ -15,16 +23,6 @@ use aws_sdk_sts::config::ProvideCredentials;
 use bytes::Bytes;
 #[cfg(feature = "parquet")]
 use chrono::{DateTime, Utc};
-#[cfg(feature = "parquet")]
-use arrow::array::{RecordBatch, RecordBatchWriter};
-#[cfg(feature = "parquet")]
-use arrow::error::ArrowError;
-#[cfg(feature = "parquet")]
-use arrow::json::writer::JsonArray;
-#[cfg(feature = "parquet")]
-use arrow::{csv, json};
-#[cfg(feature = "parquet")]
-use parquet::arrow::ArrowWriter;
 #[cfg(feature = "parquet")]
 use futures::TryStreamExt;
 #[cfg(feature = "parquet")]
@@ -39,6 +37,8 @@ use object_store::CredentialProvider;
 use object_store::ObjectStore;
 #[cfg(feature = "parquet")]
 use object_store::{aws::AmazonS3Builder, ClientOptions};
+#[cfg(feature = "parquet")]
+use parquet::arrow::ArrowWriter;
 #[cfg(feature = "parquet")]
 use reqwest::header::HeaderMap;
 #[cfg(feature = "parquet")]
@@ -1831,9 +1831,10 @@ where
         }
     };
 
-    task::spawn_blocking(move || {
-        let convert = || -> anyhow::Result<()> {
-            let file = std::io::BufReader::new(std::fs::File::open(&path)?);
+    task::spawn(async move {
+        let read_path = path.clone();
+        let conversion = task::spawn_blocking(move || -> anyhow::Result<()> {
+            let file = std::io::BufReader::new(std::fs::File::open(&read_path)?);
             let reader = arrow::json::ReaderBuilder::new(schema)
                 .with_batch_size(BATCH_SIZE)
                 .build(file)?;
@@ -1842,12 +1843,21 @@ where
             }
             writer.close()?;
             Ok(())
-        };
-        if let Err(e) = convert() {
-            tracing::error!("Error converting JSON lines to {:?}: {:?}", output_format, e);
-            let _ = tx.blocking_send(Err(e));
+        })
+        .await;
+        // A panic closes the writer's senders: unless it is sent as an error, the consumer
+        // sees a complete stream and uploads a truncated file.
+        let result = conversion
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("JSON lines conversion panicked: {e}")));
+        if let Err(e) = result {
+            tracing::error!(
+                "Error converting JSON lines to {:?}: {:?}",
+                output_format,
+                e
+            );
+            let _ = tx.send(Err(e)).await;
         }
-        if let Err(e) = std::fs::remove_file(&path) {
+        if let Err(e) = tokio::fs::remove_file(&path).await {
             tracing::error!("Error removing temp file {}: {:?}", path.display(), e);
         }
     });
@@ -2895,7 +2905,9 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
 
-        let json = decode_parquet_bytes_to_json_array(file.into()).await.unwrap();
+        let json = decode_parquet_bytes_to_json_array(file.into())
+            .await
+            .unwrap();
         assert_eq!(json, r#"[{"ts":"1970-01-01T01:00:00+01:00"}]"#);
     }
 
