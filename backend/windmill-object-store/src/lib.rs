@@ -2881,6 +2881,24 @@ mod tests {
         assert!(result.is_none());
     }
 
+    // pandas and pyarrow write timezone-aware timestamps with a named zone, which arrow only
+    // parses with its `chrono-tz` feature.
+    #[cfg(feature = "parquet")]
+    #[tokio::test]
+    async fn test_decode_parquet_named_timezone() {
+        use arrow::array::TimestampMicrosecondArray;
+
+        let ts = TimestampMicrosecondArray::from(vec![0i64]).with_timezone("Europe/Paris");
+        let batch = RecordBatch::try_from_iter([("ts", Arc::new(ts) as _)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let json = decode_parquet_bytes_to_json_array(file.into()).await.unwrap();
+        assert_eq!(json, r#"[{"ts":"1970-01-01T01:00:00+01:00"}]"#);
+    }
+
     #[cfg(feature = "parquet")]
     #[tokio::test]
     async fn test_convert_json_line_stream_value_after_null_only_sample() {

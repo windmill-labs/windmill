@@ -58,7 +58,7 @@ aws-smithy-types-convert = { workspace = true, optional = true }
 arrow = { workspace = true, optional = true }
 # `arrow` for the record batch reader and writer; the codecs decode whatever compression an input
 # parquet file was written with.
-parquet = { workspace = true, optional = true, features = ["arrow", "brotli", "flate2", "lz4"] }
+parquet = { workspace = true, optional = true, features = ["arrow", "brotli", "flate2", "lz4", "simdutf8"] }
 aws-config = { workspace = true, optional = true }
 aws-credential-types = { workspace = true, optional = true }
 
