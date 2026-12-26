@@ -63,3 +63,12 @@ def test_none_if_undefined_only_hides_not_found(interpolated, monkeypatch):
     for status in (500, 401):
         with pytest.raises(Exception, match=f": {status}, "):
             client.get_resource("u/a/state", True, interpolated)
+
+
+@pytest.mark.parametrize("method, args", [("get_flow_user_state", ("key",)), ("set_flow_user_state", ("key", 1))])
+def test_flow_user_state_only_ignores_not_found(method, args, monkeypatch):
+    client, _, _ = _client([(404, {}), (500, {})], monkeypatch)
+    monkeypatch.setattr(client, "get_root_job_id", lambda: "flow")
+    assert getattr(client, method)(*args) is None
+    with pytest.raises(httpx.HTTPStatusError):
+        getattr(client, method)(*args)

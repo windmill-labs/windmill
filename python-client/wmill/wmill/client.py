@@ -1181,6 +1181,8 @@ class Windmill:
         )
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
+        else:
+            r.raise_for_status()
 
     def get_flow_user_state(self, key: str) -> Any:
         """Get the user state of a flow at a given key"""
@@ -1193,6 +1195,7 @@ class Windmill:
             print(f"Job {flow_id} does not exist or is not a flow")
             return None
         else:
+            r.raise_for_status()
             return r.json()
 
     @property
