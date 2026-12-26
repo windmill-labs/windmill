@@ -149,7 +149,8 @@ setSendUnderWayCheck((id) => {
 
 export function getSessionChatStatus(runtime: SessionRuntime): SessionChatStatus {
 	const m = runtime.manager
-	const last = m.displayMessages[m.displayMessages.length - 1]
+	// An event line (a stop) says nothing about whose turn it is.
+	const last = m.displayMessages.findLast((msg) => msg.role !== 'event')
 	// A loop parked on the user still reports `loading`, so these must be tested
 	// before `streaming` — otherwise "answer me" renders as "the AI is typing"
 	// and a session that needs the user looks like one that doesn't.

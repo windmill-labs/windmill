@@ -161,6 +161,7 @@ function readMessage(m: Record<string, unknown>, index: number): DisplayMessage 
 				role: 'user',
 				content,
 				index,
+				synthetic: m.synthetic === true ? true : undefined,
 				images: records(m.images)
 					.filter((i) => isInlineImage(i.dataUrl))
 					.map((i) => ({
@@ -208,6 +209,10 @@ function readMessage(m: Record<string, unknown>, index: number): DisplayMessage 
 			}
 		case 'summary':
 			return { role: 'summary', content }
+		case 'event':
+			return m.kind === 'stopped' || m.kind === 'dropped'
+				? { role: 'event', kind: m.kind, content }
+				: undefined
 		default:
 			return undefined
 	}
