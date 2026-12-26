@@ -32,6 +32,7 @@
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { isExternalRef } from '$lib/externalSecretRef'
+	import InForksSetting from './gitModel/InForksSetting.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -612,6 +613,15 @@
 						oauthLinked={!!selected && !!oauthLinked[selected]}
 					/>
 				{/key}
+			{/if}
+
+			{#if selected && edit && existedInitially[selected] && initialStates[selected]?.variable.is_secret}
+				<InForksSetting
+					workspace={selected}
+					path={initialPath}
+					kind="variable"
+					isAdmin={!!acting.in(selected)?.is_admin}
+				/>
 			{/if}
 		</div>
 		{#snippet actions()}

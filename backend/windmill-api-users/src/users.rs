@@ -3710,6 +3710,21 @@ async fn create_token(
     Json(mut token_config): Json<NewToken>,
 ) -> Result<(StatusCode, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
+    // A token minted here carries no job id, so it escapes the "In forks" rules job tokens obey.
+    if let Some(job) = job_id.or(authed.job_id) {
+        let job_workspace: Option<String> =
+            sqlx::query_scalar("SELECT workspace_id FROM v2_job WHERE id = $1")
+                .bind(job)
+                .fetch_optional(&db)
+                .await?;
+        if let Some(ws) = job_workspace {
+            if windmill_common::git_fork_access_oss::is_model_fork(&db, &ws).await? {
+                return Err(Error::NotAuthorized(
+                    "A job in a fork cannot create a token".to_string(),
+                ));
+            }
+        }
+    }
     check_token_create_rate_limit(&authed.username)?;
 
     // `username_override_from_label` trusts a server-minted label to name the entity acting,

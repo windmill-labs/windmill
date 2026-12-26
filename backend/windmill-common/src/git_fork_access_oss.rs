@@ -32,21 +32,61 @@ pub enum Override {
     NotAFork,
     /// The test value an admin set in live, to be resolved in the fork like the fork's own value.
     Value(serde_json::Value),
-    /// Live's current value, its references already resolved in live.
-    Live(serde_json::Value),
+    /// Live's current value: the caller reads `path` in `workspace` (the live workspace) through
+    /// its normal read path, so masking, OAuth refresh, references and audit apply as there.
+    Live {
+        workspace: String,
+        path: String,
+    },
     Refused(String),
 }
 
+/// A secret variable's value in a Git model fork: secrets are not copied from live, so the fork's
+/// row holds this instead. Not valid ciphertext, so a read that misses the rule fails to decrypt
+/// rather than return a value.
+pub const WITHHELD_SECRET: &str = "__windmill_secret_withheld_in_fork__";
+
+pub fn withheld_secret_error(path: &str) -> crate::error::Error {
+    crate::error::Error::PermissionDenied(format!(
+        "`{path}` has no value in this fork: secrets are not copied into forks"
+    ))
+}
+
+/// The refusal of a read asked for by a running step (the API answers this).
 pub fn fork_refused_message(path: &str) -> String {
+    format!("This step stopped when it asked for `{path}`, which is not available in forks.")
+}
+
+/// The refusal of a step input resolved before the step started, so nothing was sent.
+pub fn fork_refused_input_message(path: &str) -> String {
     format!("This step needs `{path}`, which is not available in forks. Nothing was sent.")
 }
 
-/// The refusal sentence inside an error text that wraps it (an API error body read by a worker).
+/// The refusal inside an error text that wraps the API's answer, as the sentence for a step input:
+/// the worker resolves inputs before the step starts.
 pub fn fork_refusal_in(text: &str) -> Option<String> {
-    let start = text.find("This step needs `")?;
-    let rest = &text[start..];
-    let end = rest.find("Nothing was sent.")? + "Nothing was sent.".len();
-    Some(rest[..end].to_string())
+    const ASKED: &str = "This step stopped when it asked for `";
+    let start = text.find(ASKED)? + ASKED.len();
+    let len = text[start..].find('`')?;
+    Some(fork_refused_input_message(&text[start..start + len]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_refusal_rewrites_the_api_sentence() {
+        let api = format!(
+            "Permission denied: {}",
+            fork_refused_message("f/finance/smtp")
+        );
+        assert_eq!(
+            fork_refusal_in(&api).as_deref(),
+            Some(fork_refused_input_message("f/finance/smtp").as_str())
+        );
+        assert_eq!(fork_refusal_in("Resource f/x/y not found"), None);
+    }
 }
 
 #[cfg(not(all(feature = "enterprise", feature = "private")))]

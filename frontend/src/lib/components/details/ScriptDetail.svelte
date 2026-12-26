@@ -119,6 +119,7 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
 	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
+	import ItemReviewComments from '$lib/components/gitModel/ItemReviewComments.svelte'
 	import { gitModelState, gitModelStateReady } from '$lib/components/gitModel/gitModel.svelte'
 	import { isWorkflowAsCode } from '$lib/components/graph/wacToFlow'
 	import WacDiagram from '$lib/components/graph/WacDiagram.svelte'
@@ -1043,6 +1044,7 @@
 						{#if script?.path}
 							<CiTestResults path={script.path} kind="script" />
 						{/if}
+						<ItemReviewComments {workspace} kind="script" path={script?.path} />
 
 						<div class="flex flex-col gap-0.5 mb-1">
 							{#if workspace && script.language === 'duckdb' && script.path && !script.archived}

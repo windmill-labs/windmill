@@ -102,6 +102,7 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
 	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
+	import ItemReviewComments from '$lib/components/gitModel/ItemReviewComments.svelte'
 	import { gitModelState, gitModelStateReady } from '$lib/components/gitModel/gitModel.svelte'
 	import { recentItems } from '$lib/components/home/recentItems.svelte'
 
@@ -849,6 +850,7 @@
 							{#if flow?.path}
 								<CiTestResults path={flow.path} kind="flow" />
 							{/if}
+							<ItemReviewComments {workspace} kind="flow" path={flow?.path} />
 
 							{#if flow?.archived}
 								<Alert type="error" title="Archived">This flow was archived</Alert>

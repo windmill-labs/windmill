@@ -4825,6 +4825,7 @@ pub async fn monitor_db(
         if server_mode {
             if let Some(db) = conn.as_sql() {
                 let db = db.clone();
+                windmill_api::git_model_review_oss::spawn_review_poller(&db);
                 tokio::spawn(async move {
                     windmill_git_sync::git_sync_oss::retry_due_git_model_pushes(&db).await
                 });
