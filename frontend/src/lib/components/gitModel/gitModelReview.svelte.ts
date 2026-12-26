@@ -68,6 +68,31 @@ export function commentAuthor(c: GitModelReviewComment): string {
 	return c.author
 }
 
+export type ReviewStage = {
+	text: string
+	color: 'blue' | 'green' | 'red' | 'violet' | 'gray'
+}
+
+/** Where a review stands, from asked to deployed in live, as one short label. */
+export function reviewStage(review: GitModelReview): ReviewStage {
+	switch (review.deploy?.state) {
+		case 'merged':
+		case 'deploying':
+			return { text: 'Merged, deploying', color: 'violet' }
+		case 'deployed':
+			return { text: 'Deployed', color: 'green' }
+		case 'failed':
+			return { text: 'Deploy failed', color: 'red' }
+		case 'reverted':
+			return { text: 'Merge reverted', color: 'gray' }
+	}
+	if (review.state === 'merged') return { text: 'Merged', color: 'violet' }
+	if (review.state === 'closed') return { text: 'Review closed', color: 'gray' }
+	if (review.verdict.state === 'success') return { text: 'Approved', color: 'green' }
+	if (review.verdict.state === 'failure') return { text: 'Changes requested', color: 'red' }
+	return { text: 'In review', color: 'blue' }
+}
+
 export function errorText(e: any): string {
 	return e?.body ?? e?.message ?? String(e)
 }
