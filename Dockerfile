@@ -112,6 +112,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM rust_base AS builder
 ARG features=""
 
+# --icf=all folds byte-identical functions: generic instances get compiled again in each crate and
+# codegen unit that uses them, and folding those copies removes a large share of the binary's code.
+# Release-only because folding slows the link. RUSTFLAGS replaces the rustflags in
+# backend/.cargo/config.toml, so mold is named again here; cook and build must see the same value.
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--icf=all"
+
 COPY --from=planner /windmill/recipe.json recipe.json
 
 RUN apt-get update && apt-get install -y libxml2-dev=2.12.* libxmlsec1-dev=1.2.* libkrb5-dev libsasl2-dev libcurl4-openssl-dev clang=1:19.0* libclang-dev=1:19.0* cmake=3.31.* && \
