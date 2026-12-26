@@ -11972,14 +11972,13 @@ pub(crate) async fn push_preview_flow_job(
     check_scopes(&authed, || format!("jobs:run"))?;
     require_path_read_access_for_preview(&authed, &raw_flow.path)?;
     // Before the checks below, which must see the inline steps sent agents and drafts become, and
-    // a sent agent before drafts, whose link it replaces. A builder who composes without code has
-    // no script drafts to run, and its check refuses inline code.
+    // a sent agent before drafts, whose link it replaces.
     if let Some(overrides) = raw_flow.agent_overrides.as_ref().filter(|o| !o.is_empty()) {
         crate::draft_overlay::overlay_agent_configs(&mut raw_flow.value, overrides)?;
     }
-    if raw_flow.use_drafts && flows_level != AuthorLevel::Compose {
+    if raw_flow.use_drafts {
         crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id)
-            .overlay_flow(&mut raw_flow.value)
+            .overlay_flow(&mut raw_flow.value, flows_level != AuthorLevel::Compose)
             .await?;
     }
     windmill_common::flows::check_no_flow_node_refs(&raw_flow.value)?;

@@ -1,0 +1,133 @@
+import { getContext, setContext } from 'svelte'
+import { DraftService, type FlowModule, type FlowValue, type Script } from '$lib/gen'
+import { discardDraft } from '$lib/utils_draft_deploy'
+import { UserDraft } from '$lib/userDraft.svelte'
+
+export type LinkedDraftKind = 'script' | 'agent'
+
+const CONTEXT_KEY = 'LinkedDrafts'
+
+/**
+ * The scripts and agents a test run of this flow would take from the user's own drafts, as the
+ * server decides it (`drafts/linked`), so a step's badge cannot disagree with what the run uses.
+ */
+export class LinkedDrafts {
+	#keys = $state(new Set<string>())
+	#seq = 0
+
+	constructor(
+		private readonly value: () => FlowValue | undefined,
+		private readonly workspace: () => string | undefined
+	) {}
+
+	/** The workspace the flow operates in, which may be a session's fork rather than the page's. */
+	get workspaceId(): string | undefined {
+		return this.workspace()
+	}
+
+
+	has(kind: LinkedDraftKind, path: string | undefined): boolean {
+		return !!path && this.#keys.has(`${kind}:${path}`)
+	}
+
+	/** Delete the user's own draft, so test runs take the deployed version again. */
+	async discard(kind: LinkedDraftKind, path: string): Promise<void> {
+		const workspace = this.workspace()
+		if (!workspace) return
+		const itemKind = kind === 'agent' ? 'resource' : 'script'
+		const result = await discardDraft(itemKind, path, workspace)
+		// A mounted agent editor keeps its cell, which a test run prefers to the stored row.
+		if (result.success) UserDraft.forgetLocal(itemKind, path, { workspace })
+		await this.refresh()
+		if (!result.success) throw new Error(result.error)
+	}
+
+	async refresh(): Promise<void> {
+		const value = this.value()
+		const workspace = this.workspace()
+		const seq = ++this.#seq
+		if (!value || !workspace) {
+			this.#keys = new Set()
+			return
+		}
+		try {
+			const linked = await DraftService.listLinkedDrafts({
+				workspace,
+				requestBody: { flow: { value: $state.snapshot(value) as FlowValue } }
+			})
+			if (seq === this.#seq) this.#keys = new Set(linked.map((d) => `${d.kind}:${d.path}`))
+		} catch {
+			// A badge is a hint: an outage leaves the last answer rather than failing the editor.
+		}
+	}
+}
+
+export function setLinkedDraftsContext(drafts: LinkedDrafts): void {
+	setContext(CONTEXT_KEY, drafts)
+}
+
+export function getLinkedDraftsContext(): LinkedDrafts | undefined {
+	return getContext<LinkedDrafts | undefined>(CONTEXT_KEY)
+}
+
+/** The workspace script this step would run from a draft, by the server's rule
+ *  (`swappable_script`): a pinned hash, a hub script, a step handed the flow input as is, or one
+ *  running the script's preprocessor runs the deployed version. */
+export function draftableScriptPath(module: FlowModule): string | undefined {
+	const v = module.value
+	if (v.type !== 'script' || v.path.startsWith('hub/')) return undefined
+	// Neither key is in the client's types: steps written as YAML or by an AI can carry them.
+	const loose = module as {
+		apply_preprocessor?: boolean
+		value: { pass_flow_input_directly?: boolean }
+	}
+	if (v.hash || loose.value.pass_flow_input_directly || loose.apply_preprocessor) return undefined
+	return v.path
+}
+
+export type OwnScriptDraft = {
+	content: string
+	language: Script['language']
+	schema?: unknown
+	tag?: string
+}
+
+/** The user's own draft of a script, as a test run takes it: a codebase or multi-file draft runs
+ *  the deployed version (`script_code`), so it reads as none. */
+export async function ownScriptDraft(
+	path: string,
+	workspace: string
+): Promise<OwnScriptDraft | undefined> {
+	const value = (await DraftService.getOwnDraft({ workspace, kind: 'script', path }))?.value as
+		| (Partial<OwnScriptDraft> & { codebase?: string; modules?: Record<string, unknown> })
+		| undefined
+	if (
+		!value ||
+		typeof value.content !== 'string' ||
+		!value.language ||
+		value.codebase ||
+		Object.keys(value.modules ?? {}).length > 0
+	) {
+		return undefined
+	}
+	return value as OwnScriptDraft
+}
+
+/** Every path a step of this flow names that could have a draft, with what decides whether it is
+ *  swapped, as one string to react on: the linked set only changes when one of these does. */
+export function linkedDraftCandidates(value: FlowValue | undefined): string {
+	const out: string[] = []
+	const visit = (node: unknown) => {
+		if (Array.isArray(node)) return node.forEach(visit)
+		if (!node || typeof node !== 'object') return
+		const m = node as Record<string, any>
+		const v = m.value
+		if (v && typeof v === 'object' && typeof m.id === 'string') {
+			if (v.type === 'script') out.push(`script:${draftableScriptPath(m as FlowModule) ?? ''}`)
+			if (v.type === 'aiagent' && typeof v.agent === 'string') out.push(`agent:${v.agent}`)
+		}
+		for (const child of Object.values(m)) visit(child)
+	}
+	visit(value)
+	return out.sort().join('\n')
+}
