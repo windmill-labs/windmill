@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployment_metadata\n            (workspace_id, path, script_hash, flow_version, app_version, deployment_msg)\n         SELECT $2, s.path, s.hash, NULL::bigint, NULL::bigint, dm.deployment_msg\n         FROM deployment_metadata dm\n         JOIN script s ON s.workspace_id = $2 AND s.hash = dm.script_hash\n         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL\n         UNION ALL\n         (SELECT DISTINCT ON (fv.id) $2, fv.path, NULL, fv.id, NULL, dm.deployment_msg\n          FROM deployment_metadata dm\n          JOIN UNNEST($3::bigint[], $4::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.flow_version\n          JOIN flow_version fv ON fv.id = v.new_id\n          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL\n          ORDER BY fv.id, dm.id DESC)\n         UNION ALL\n         (SELECT DISTINCT ON (av.id) $2, a.path, NULL, NULL, av.id, dm.deployment_msg\n          FROM deployment_metadata dm\n          JOIN UNNEST($5::bigint[], $6::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.app_version\n          JOIN app_version av ON av.id = v.new_id\n          JOIN app a ON a.id = av.app_id\n          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL\n          ORDER BY av.id, dm.id DESC)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9e6bf5f5295aed4741f8cc9a5aa2c4d0a3d36845b0d65a516c2470c7c1f2e7b1"
+}
