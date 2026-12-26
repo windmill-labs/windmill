@@ -3,8 +3,9 @@
 #
 # A permission rule beats a hook: an `ask` rule prompts whatever a PreToolUse hook returns, which
 # makes the hook's `allow` dead weight. So settings.json carries no `ask` rule for `rm`, `mv` or
-# `chmod`, and the guards own both halves — `allow` what they can prove safe, `ask` for the rest.
-# Removing a guard's `ask` path therefore removes that verb's prompt entirely.
+# `chmod`, and the guards own every outcome for a line that runs one: `allow` what they can prove
+# safe, `ask` (see `outside`) for operands proved to lie outside every root, and `deny` (see
+# `refuse`) for what they cannot prove. Removing a guard's `ask` path removes that prompt entirely.
 #
 # `set -f` is global to the sourcing script so that the unquoted word split in runs_verb cannot
 # expand a glob operand against the filesystem. Neither guard relies on pathname expansion.
@@ -14,7 +15,7 @@ set -f
 # allowed. Resolving symlinks is the load-bearing half — a lexical normalizer would collapse
 # `/tmp/link/..` without seeing where `link` points, and let an operand out of its root.
 # GNU `realpath -m` is exactly this; BSD realpath on macOS has no `-m` and exits on it, which
-# would leave every operand unresolvable and every delete prompting, so fall back to python3's
+# would leave every operand unresolvable and every delete refused, so fall back to python3's
 # os.path.realpath, which has the same semantics. Trying rather than probing keeps the cost off
 # the Bash calls that never reach a path check — most of them. With neither available this
 # prints nothing, and every caller treats that as "cannot prove".
@@ -52,7 +53,7 @@ expand_home_prefix() {
 # 0 iff <text> ($1) starts with a command that only reads its input. An allowlist, because the
 # opposite — naming the shells to avoid — would have to be complete: an unlisted one (`ash`,
 # `rbash`, `busybox sh`) executes the body while the guard calls it data. Unrecognized here only
-# costs a prompt. Text with no command word in it is not evidence of a reader either.
+# costs a refusal. Text with no command word in it is not evidence of a reader either.
 reads_only() {
   local w
   for w in $1; do
@@ -71,7 +72,7 @@ reads_only() {
 
 # A heredoc body is data rather than commands only when its delimiter is quoted and nothing
 # executes it; a rule doesn't match a verb inside such a body, and a PR body would otherwise
-# prompt for every `rm` in its text. Dropping one needs all of that, a delimiter that could
+# be refused for every `rm` in its text. Dropping one needs all of that, a delimiter that could
 # really open a heredoc, and a terminator line — failing any part, nothing is dropped.
 strip_heredoc_bodies() {
   local -a lines=()
@@ -85,7 +86,7 @@ strip_heredoc_bodies() {
     i=$((i + 1))
     # A `#` opens a comment, and a comment opens no heredoc — including mid-line, as in
     # `echo hi # cat <<EOF`. Cutting there also discards a `#` that is really part of a word or
-    # a string, which at worst leaves a real body to be scanned: an extra prompt, never a lost one.
+    # a string, which at worst leaves a real body to be scanned: an extra refusal, never a lost one.
     line="${line%%'#'*}"
     case "$line" in *'<<'*) ;; *) continue ;; esac
     rest="${line#*<<}"
@@ -97,7 +98,7 @@ strip_heredoc_bodies() {
     # inside a string (`echo "cat <<EOF and more"`), and dropping down to a line that happens
     # to match would discard the real commands in between. A quote anywhere in the remainder
     # says the same thing, since `echo "cat <<EOF > f"` ends its redirect-looking text with the
-    # closing quote. That also refuses `cat <<EOF > "f"`, a real heredoc, which only over-prompts.
+    # closing quote. That also refuses `cat <<EOF > "f"`, a real heredoc, which only over-refuses.
     after="${rest#"$delim"}"
     after="${after#"${after%%[![:space:]]*}"}"
     case "$after" in
@@ -164,8 +165,8 @@ segment_runs_verb() {
       # first ordinary word. Before one, that word is the command and the verb cannot follow
       # it. Nothing bounds the scan: a wrapper takes unboundedly many operands
       # (`env -u A -u B ...`), and any cutoff — a word count, or stopping at the first quoted
-      # word — drops the prompt for a real `sudo -u 'root' rm`. Prose after a wrapper is the
-      # price, and it only over-prompts.
+      # word — lets a real `sudo -u 'root' rm` through to the normal flow. Prose after a wrapper
+      # is the price, and it only over-refuses.
       *) [ "$wrapped" = 1 ] || break ;;
     esac
   done
@@ -311,9 +312,9 @@ path_class() {
 }
 
 # 0 iff <verb> ($1) runs as a command word anywhere in <command> ($2). Mirrors how a Bash
-# permission rule matches, so that owning the prompt here doesn't narrow what used to prompt:
-# a guard consults this before it starts proving segments, and every bail-out it then takes
-# is a prompt for exactly the commands a rule would have caught.
+# permission rule matches, so that owning the decision here doesn't narrow what a rule would
+# catch: a guard consults this before it starts proving segments, and every bail-out it then
+# takes is a refusal or a prompt for exactly the commands a rule would have caught.
 runs_verb() {
   local verb="$1" seg
   split_segments "$2"
@@ -327,5 +328,23 @@ runs_verb() {
 decide() {
   jq -nc --arg d "$1" --arg r "$2" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}'
+  exit 0
+}
+
+# The two ways a guard turns down a line, both only when the line runs a verb the guard owns
+# ($guarded, set by the caller); otherwise the line is left to the normal flow. A line the guard
+# cannot prove is refused rather than prompted for, since an unattended agent waits on a prompt
+# indefinitely but reads a refusal's reason and rewrites the command.
+REFUSE_HINT='Rewrite it so it can be proven: literal paths (a leading ~/ or $HOME/ is fine), the verb as the first word, one write per Bash call (several rm may share one), and at most one cd, to an absolute path. See "Scratch stays outside the checkout" in AGENTS.md.'
+trim() {
+  local s="${1#"${1%%[![:space:]]*}"}"
+  printf '%s' "${s%"${s##*[![:space:]]}"}"
+}
+refuse() { # refuse <what could not be proven> <how to rewrite it>
+  [ "$guarded" = 1 ] && decide deny "Cannot prove this command safe: $1. $2 $REFUSE_HINT"
+  exit 0
+}
+outside() { # outside <reason>: proved to touch a path outside every root, a person's call
+  [ "$guarded" = 1 ] && decide ask "$1"
   exit 0
 }
