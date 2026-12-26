@@ -5,6 +5,7 @@
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import type { Job } from '$lib/gen'
 	import type { Item } from '$lib/utils'
+	import { textWidth } from '$lib/components/assets/AssetGraph/assetNodeWidth'
 
 	interface Props {
 		job: Job
@@ -19,6 +20,11 @@
 	const LABEL_MAX_WIDTH = 84
 	const MORE_LABEL_WIDTH = 30
 	// Min width for labels columns is 120px
+
+	// Mirrors the label button below: text-2xs text, gap, 12px icon and px-2 padding
+	function labelButtonWidth(label: string): number {
+		return Math.min(LABEL_MAX_WIDTH, Math.ceil(textWidth(label, 0.7)) + GAP + 12 + 16)
+	}
 
 	const labels = $derived(job && Array.isArray(job?.['labels']) ? (job['labels'] as string[]) : [])
 
@@ -42,12 +48,12 @@
 			// Check if we need to reserve space for overflow badge
 			const needsOverflowBadge = i < labels.length - 1
 			const remainingWidth = labelWidth - currentWidth
-			const requiredWidth =
-				LABEL_MAX_WIDTH + (needsOverflowBadge ? MORE_LABEL_WIDTH + GAP : 0) + margin
+			const width = labelButtonWidth(label)
+			const requiredWidth = width + (needsOverflowBadge ? MORE_LABEL_WIDTH + GAP : 0) + margin
 
 			if (remainingWidth >= requiredWidth || visible.length === 0) {
 				visible.push(label)
-				currentWidth += LABEL_MAX_WIDTH + GAP
+				currentWidth += width + GAP
 			} else {
 				hidden.push(...labels.slice(i))
 				break
@@ -80,7 +86,7 @@
 						activeLabel == label ? 'bg-blue-50 dark:bg-blue-900/50' : '',
 						'flex flex-row items-center px-2 group py-1 rounded-md bg-surface-secondary hover:bg-surface'
 					)}
-					style="gap: {GAP}px; width: {LABEL_MAX_WIDTH}px"
+					style="gap: {GAP}px; max-width: {LABEL_MAX_WIDTH}px"
 					onclick={() => {
 						onFilterByLabel(label)
 					}}
