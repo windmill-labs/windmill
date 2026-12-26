@@ -122,6 +122,7 @@ opt-level = 3
 lto = "thin"
 debug = "line-tables-only"
 strip = "none"
+opt-level = "s"
 
 [features]
 default = []
