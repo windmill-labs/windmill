@@ -1480,7 +1480,7 @@ class Windmill:
 
         try:
             # need a vanilla client b/c content-type is not application/json here
-            response = httpx.post(
+            resp = httpx.post(
                 f"{self.base_url}/w/{self.workspace}/job_helpers/upload_s3_file",
                 headers={
                     "Authorization": f"Bearer {self.token}",
@@ -1490,7 +1490,13 @@ class Windmill:
                 content=content_payload,
                 verify=self.verify,
                 timeout=None,
-            ).json()
+            )
+            resp.raise_for_status()
+            response = resp.json()
+        except httpx.HTTPStatusError as err:
+            error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
+            logger.error(error)
+            raise Exception(error) from err
         except Exception as e:
             raise Exception("Could not write file to S3") from e
         return S3Object(s3=response["file_key"], storage=s3object.get("storage") if s3object else None)
