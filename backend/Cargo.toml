@@ -124,6 +124,38 @@ debug = "line-tables-only"
 strip = "none"
 opt-level = "s"
 
+# Hot paths of the job loop and the API keep full optimization.
+[profile.release.package.windmill-queue]
+opt-level = 3
+[profile.release.package.windmill-worker]
+opt-level = 3
+[profile.release.package.windmill-common]
+opt-level = 3
+[profile.release.package.windmill-types]
+opt-level = 3
+[profile.release.package.windmill-api-jobs]
+opt-level = 3
+[profile.release.package.windmill-api-auth]
+opt-level = 3
+[profile.release.package.sqlx-core]
+opt-level = 3
+[profile.release.package.sqlx-postgres]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.serde]
+opt-level = 3
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.hyper]
+opt-level = 3
+[profile.release.package.axum]
+opt-level = 3
+[profile.release.package.uuid]
+opt-level = 3
+[profile.release.package.chrono]
+opt-level = 3
+
 [features]
 default = []
 private = ["windmill-api/private", "windmill-api-agent-workers?/private", "windmill-autoscaling/private", "windmill-common/private", "windmill-dep-map/private", "windmill-object-store/private", "windmill-git-sync/private", "windmill-indexer?/private", "windmill-operator?/private", "windmill-queue/private", "windmill-worker/private", "windmill-test-utils/private"]
