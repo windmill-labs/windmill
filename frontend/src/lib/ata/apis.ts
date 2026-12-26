@@ -30,7 +30,7 @@ const backendProxyApi = async <T>(endpoint: string, resLimit: ResLimit): Promise
 		// `await`, not a bare `return`: an async function adopts a returned promise after
 		// leaving the try block, so a rejection would escape the catch below.
 		return await limit(() =>
-			fetch(url, { credentials: 'include' }).then((res) => {
+			fetchIfActive(url, { credentials: 'include', signal: resLimit.signal }).then((res) => {
 				if (res.ok) {
 					return res.text().then((text) => {
 						resLimit.usage += text.length
@@ -43,6 +43,7 @@ const backendProxyApi = async <T>(endpoint: string, resLimit: ResLimit): Promise
 			})
 		)
 	} catch (e) {
+		if (resLimit.signal?.aborted) return new Error('Type acquisition cancelled')
 		// Keep the cause: where the proxy is the only reachable source, this is the sole
 		// report of a failed acquisition, since callers only test the result for `Error`.
 		console.warn(`Backend proxy request to ${endpoint} failed`, e)
@@ -82,6 +83,7 @@ async function isRegistryConfigured(): Promise<boolean> {
  * proxy leaves the editor with no types at all.
  */
 async function fromPreferredSource<T>(
+	signal: AbortSignal | undefined,
 	viaCdn: () => Promise<T | Error>,
 	viaProxy: () => Promise<T | Error>
 ): Promise<T | Error> {
@@ -98,11 +100,12 @@ async function fromPreferredSource<T>(
 
 	const [first, second] = (await isRegistryConfigured()) ? [viaProxy, viaCdn] : [viaCdn, viaProxy]
 	const result = await settled(first)
-	return result instanceof Error ? await settled(second) : result
+	return result instanceof Error && !signal?.aborted ? await settled(second) : result
 }
 
 export const getNPMVersionsForModule = (moduleName: string, resLimit: ResLimit) =>
 	fromPreferredSource<{ tags: Record<string, string>; versions: string[] }>(
+		resLimit.signal,
 		() =>
 			api(`https://data.jsdelivr.com/v1/package/npm/${moduleName}`, resLimit, {
 				cache: 'no-store'
@@ -116,6 +119,7 @@ export const getNPMVersionForModuleReference = (
 	resLimit: ResLimit
 ) =>
 	fromPreferredSource<{ version: string | null }>(
+		resLimit.signal,
 		() =>
 			api(`https://data.jsdelivr.com/v1/package/resolve/npm/${moduleName}@${reference}`, resLimit),
 		() =>
@@ -140,6 +144,7 @@ export const getFiletreeForModuleWithVersion = async (
 	resLimit: ResLimit
 ) => {
 	const res = await fromPreferredSource<NPMTreeMeta>(
+		resLimit.signal,
 		() => api(`https://data.jsdelivr.com/v1/package/npm/${moduleName}@${version}/flat`, resLimit),
 		() =>
 			backendProxyApi(
@@ -154,20 +159,23 @@ export const getDTSFileForModuleWithVersion = (
 	moduleName: string,
 	version: string,
 	// file comes with a prefix /
-	file: string
+	file: string,
+	signal?: AbortSignal
 ) => {
 	const confinedFile = confinedSubpath(file)
 	if (confinedFile === undefined) {
 		return Promise.resolve(new Error(`File ${file} is outside of package ${moduleName}`))
 	}
 	return fromPreferredSource<string>(
-		() => text(`https://cdn.jsdelivr.net/npm/${moduleName}@${version}${confinedFile}`),
+		signal,
+		() => text(`https://cdn.jsdelivr.net/npm/${moduleName}@${version}${confinedFile}`, { signal }),
 		async () => {
 			const proxyUrl = `${getBackendProxyUrl()}/file/${encodeURIComponent(moduleName)}/${encodeURIComponent(version)}${confinedFile}`
-			const proxied = await text(proxyUrl, { credentials: 'include' })
+			const proxied = await text(proxyUrl, { credentials: 'include', signal })
 			// The callers in ata/index.ts log a fixed message and drop the value, so a cause
 			// left inside the returned `Error` is a cause nothing ever prints.
-			if (proxied instanceof Error) console.warn('Backend proxy failed for file', proxied)
+			if (proxied instanceof Error && !signal?.aborted)
+				console.warn('Backend proxy failed for file', proxied)
 			return proxied
 		}
 	)
@@ -179,7 +187,7 @@ export const getDTSFileForModuleWithVersion = (
  */
 async function text(url: string, init?: RequestInit): Promise<string | Error> {
 	try {
-		const res = await limit(() => fetch(url, init))
+		const res = await limit(() => fetchIfActive(url, init))
 		return res.ok ? await res.text() : new Error(`${res.status} for ${url}`)
 	} catch (e) {
 		return new Error(`Request to ${url} failed: ${e}`)
@@ -188,13 +196,20 @@ async function text(url: string, init?: RequestInit): Promise<string | Error> {
 
 export interface ResLimit {
 	usage: number
+	signal?: AbortSignal
 }
 
 export function isOverlimit(resLimit: ResLimit) {
 	return resLimit.usage > 5000000
 }
 
-export const limit = pLimit(6)
+const limit = pLimit(6)
+
+// Check inside the shared queue. Clearing it strands other acquisitions' promises.
+function fetchIfActive(url: string, init?: RequestInit) {
+	init?.signal?.throwIfAborted()
+	return fetch(url, init)
+}
 
 function api<T>(url: string, resLimit: ResLimit, init?: RequestInit): Promise<T | Error> {
 	if (isOverlimit(resLimit)) {
@@ -208,7 +223,7 @@ function api<T>(url: string, resLimit: ResLimit, init?: RequestInit): Promise<T 
 	// rejection here is not an alternative signal: it skips the backend-proxy fallback and
 	// propagates out of type acquisition entirely.
 	return limit(() =>
-		fetch(url, init)
+		fetchIfActive(url, { ...init, signal: resLimit.signal })
 			.then((res) => {
 				if (res.ok) {
 					return res.text().then((text) => {

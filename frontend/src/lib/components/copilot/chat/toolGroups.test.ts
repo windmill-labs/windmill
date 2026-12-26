@@ -312,6 +312,20 @@ describe('groupToolRuns', () => {
 		expect(header(messages)).toBe('Tested f/a/script · 2 runs · 1 change')
 	})
 
+	it("folds a script's lint between its runs, and not a flow's lint at that path", () => {
+		const a = { path: 'f/a/script' }
+		const run = () => tool('test_run_script', { x: 1 }, { runForm: { path: a.path, args: {} } })
+		const messages = [
+			run(),
+			tool('edit_script', a),
+			tool('get_lint_errors', { type: 'script', ...a }),
+			run(),
+			tool('get_lint_errors', { type: 'flow', ...a, module_id: 'a' }),
+			run()
+		]
+		expect(shape(messages)).toEqual([{ test: [0, 1, 2, 3] }, 4, 5])
+	})
+
 	it("folds a flow's test runs, failed ones included, but not runs refused before starting", () => {
 		const path = 'f/a/flow'
 		const messages = [

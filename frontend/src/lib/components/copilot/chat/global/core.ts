@@ -165,9 +165,12 @@ import {
 import {
 	TRIGGER_KINDS,
 	type AppDraftValue,
+	type FlowDraftValue,
 	type TriggerKind,
 	type WorkspaceItemType
 } from './workspaceItems'
+import { formatLintResult, isTsLintLanguage } from './lintCode'
+import { getAllModules } from '$lib/components/flows/flowExplorer'
 import {
 	userStore,
 	superadmin,
@@ -667,6 +670,15 @@ const readFlowModuleCodeSchema = z.object({
 		.describe(
 			'Module id whose inline rawscript content to read. Must reference a module whose value.type is "rawscript".'
 		)
+})
+
+const getLintErrorsSchema = z.object({
+	type: z.enum(['script', 'flow']),
+	path: z.string().describe('Workspace path of the script or flow.'),
+	module_id: z
+		.string()
+		.optional()
+		.describe('For a flow: the id of the inline script step to check.')
 })
 
 const setFlowModuleCodeSchema = z.object({
@@ -4718,6 +4730,80 @@ export const globalTools: SessionTool<{}>[] = [
 		}
 	},
 	{
+		requires: NONE,
+		def: createToolDef(
+			getLintErrorsSchema,
+			'get_lint_errors',
+			'Type-check a script or an inline flow step (bun, bunnative, nativets) as its editor would, from its draft, or the deployed version when it has none. Use after writing code, before test-running it.'
+		),
+		planModeSafe: true,
+		lookup: true,
+		queuedLabel: 'Check code',
+		streamingLabel: 'Preparing to check code…',
+		fn: async (ctx) => {
+			const parsed = getLintErrorsSchema.parse(ctx.args)
+			const { toolId, toolCallbacks } = ctx
+			const subject =
+				parsed.type === 'flow' && parsed.module_id
+					? `step ${parsed.module_id} in ${parsed.path}`
+					: `code in ${parsed.path}`
+			toolCallbacks.setToolStatus(toolId, { content: `Checking ${subject}…` })
+			const showCheck = (content: string, result: string) =>
+				toolCallbacks.setToolStatus(toolId, { content, result, showDetails: true })
+			const incomplete = (reason: string) => {
+				showCheck(`Couldn’t finish checking ${subject}`, reason)
+				return `The check did not complete: ${reason}. This is not a clean result.`
+			}
+			const read = () =>
+				readLintTarget(ctx.workspace, parsed).catch((e) => {
+					incomplete(e instanceof Error ? e.message : String(e))
+					throw e
+				})
+			const target = await read()
+			if (!isTsLintLanguage(target.language)) {
+				showCheck(
+					`Couldn’t check ${subject}`,
+					`Code checks aren’t available for ${target.language}. Try a test run instead.`
+				)
+				return `Linting is not available for ${target.language}: only bun, bunnative and nativets code can be checked. Test-run it instead.`
+			}
+			const { lintTypescriptCode } = await import('./headlessTsLint')
+			const outcome = await lintTypescriptCode(ctx.workspace, target.code, target.language)
+			if (outcome.status === 'incomplete') return incomplete(outcome.reason)
+			const current = await read()
+			if (current.code !== target.code || current.language !== target.language) {
+				return incomplete('the code changed during the check. Lint again')
+			}
+			const { result, uncheckedImports, untypedPackages, incompletePackages } = outcome
+			const note =
+				(uncheckedImports.length
+					? `\n\nNot type-checked: what is imported from other workspace scripts (${uncheckedImports.join(', ')}).`
+					: '') +
+				(untypedPackages.length
+					? target.language === 'nativets'
+						? `\n\nnativets code is checked without package types, so what ${untypedPackages.join(', ')} exports is not type-checked.`
+						: `\n\nNo types found for ${untypedPackages.join(', ')}: what it exports is not type-checked. Check the package name.`
+					: '') +
+				(incompletePackages.length
+					? `\n\nSome type declarations of ${incompletePackages.join(', ')} did not download, so what it exports may not be type-checked. Lint again to retry the download.`
+					: '')
+			const details = [
+				...result.errors.map(
+					(e) => `Error on line ${e.startLineNumber}, column ${e.startColumn}\n${e.message}`
+				),
+				...result.warnings.map(
+					(w) => `Warning on line ${w.startLineNumber}, column ${w.startColumn}\n${w.message}`
+				)
+			]
+			if (note) details.push(note.trim())
+			showCheck(
+				note ? `Partially checked ${subject}` : `Checked ${subject}`,
+				details.join('\n\n') || 'No errors or warnings.'
+			)
+			return formatLintResult(result) + note
+		}
+	},
+	{
 		requires: WRITE_APP_DRAFT,
 		def: createToolDef(initAppSchema, 'init_app', INIT_APP_DESCRIPTION, { strict: false }),
 		// A builder has no data setup: it needs SQL and inline runnables.
@@ -5252,6 +5338,42 @@ export type GlobalToolHelpers = SessionToolHelpers & {
 
 function sessionIdFromCtx(ctx: { helpers?: unknown }): string | undefined {
 	return (ctx.helpers as GlobalToolHelpers | undefined)?.sessionId
+}
+
+/** The code `get_lint_errors` checks: the item's draft, or its deployed version. */
+async function readLintTarget(
+	workspace: string,
+	{ type, path, module_id }: z.infer<typeof getLintErrorsSchema>
+): Promise<{ code: string; language: string }> {
+	const draft = await getGlobalDraft(workspace, type, path)
+	const deployed = <T>(read: Promise<T>) =>
+		read.catch(() => {
+			throw new Error(`No draft or deployed ${type} at "${path}".`)
+		})
+	const source = (code: unknown, language: string | undefined) => {
+		if (typeof code !== 'string' || !language) {
+			throw new Error(`Could not read the ${type} code at "${path}".`)
+		}
+		return { code, language }
+	}
+	if (type === 'script') {
+		if (draft) return source(draft.value, draft.language)
+		const script = await deployed(ScriptService.getScriptByPath({ workspace, path }))
+		return source(script.content, script.language)
+	}
+	if (!module_id) throw new Error('module_id is required to lint a flow step.')
+	const flow = draft
+		? (draft.value as FlowDraftValue).value
+		: (await deployed(FlowService.getFlowByPath({ workspace, path }))).value
+	const step = [
+		...getAllModules(flow.modules, flow.failure_module),
+		...(flow.preprocessor_module ? [flow.preprocessor_module] : [])
+	].find((m) => m.id === module_id)
+	if (!step) throw new Error(`Flow "${path}" has no step "${module_id}".`)
+	if (step.value.type !== 'rawscript') {
+		throw new Error(`Step "${module_id}" is a ${step.value.type}, not inline script code.`)
+	}
+	return source(step.value.content, step.value.language)
 }
 
 function operatingWorkspaceFromHelpers(helpers: unknown): string | undefined {
