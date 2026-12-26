@@ -1346,16 +1346,7 @@ pub trait WarnAfterExt: Future + Sized {
         caller: &Location,
         subject: WarnSubject,
     ) -> WarnAfterFuture<Self> {
-        let location = format!("{}:{}", caller.file(), caller.line());
-        WarnAfterFuture {
-            future: self,
-            timeout: time::sleep(Duration::from_secs(seconds as u64)),
-            warned: false,
-            start_time: std::time::Instant::now(),
-            location,
-            seconds,
-            subject,
-        }
+        WarnAfterFuture { future: self, timer: WarnTimer::new(seconds, caller, subject) }
     }
     #[track_caller]
     fn warn_after_seconds_with_sql(self, seconds: u8, sql: String) -> WarnAfterFuture<Self> {
@@ -1373,6 +1364,15 @@ pin_project! {
         #[pin]
         future: F,
         #[pin]
+        timer: WarnTimer,
+    }
+}
+
+pin_project! {
+    // Everything but the wrapped future, kept out of the generic `poll`: that is compiled once
+    // per wrapped future type (hundreds of them), and the warning code would be copied into each.
+    struct WarnTimer {
+        #[pin]
         timeout: Sleep,
         warned: bool,
         location: String,
@@ -1382,59 +1382,78 @@ pin_project! {
     }
 }
 
+impl WarnTimer {
+    #[inline(never)]
+    fn new(seconds: u8, caller: &Location, subject: WarnSubject) -> Self {
+        WarnTimer {
+            timeout: time::sleep(Duration::from_secs(seconds as u64)),
+            warned: false,
+            location: format!("{}:{}", caller.file(), caller.line()),
+            start_time: std::time::Instant::now(),
+            seconds,
+            subject,
+        }
+    }
+
+    #[inline(never)]
+    fn poll_timeout(self: Pin<&mut Self>, cx: &mut TContext<'_>) {
+        let this = self.project();
+        if !*this.warned && this.timeout.poll(cx).is_ready() {
+            match &*this.subject {
+                WarnSubject::Step(step) => tracing::warn!(
+                    location = this.location,
+                    "SLOW_STEP: {step} at {} taking longer than expected (> {} seconds)",
+                    this.location,
+                    this.seconds,
+                ),
+                WarnSubject::Query(sql) => tracing::warn!(
+                    location = this.location,
+                    "SLOW_QUERY: query {} to db taking longer than expected (> {} seconds)",
+                    build_query_string(&this.location, sql.as_deref()),
+                    this.seconds,
+                ),
+            }
+            *this.warned = true;
+        }
+    }
+
+    #[inline(never)]
+    fn report_completion(&self) {
+        let elapsed = self.start_time.elapsed();
+        match &self.subject {
+            WarnSubject::Step(step) => tracing::warn!(
+                location = self.location,
+                "SLOW_STEP: {step} at {} completed with total duration: {:.2?}",
+                self.location,
+                elapsed
+            ),
+            WarnSubject::Query(sql) => tracing::warn!(
+                location = self.location,
+                "SLOW_QUERY: completed query {} with total duration: {:.2?}",
+                build_query_string(&self.location, sql.as_deref()),
+                elapsed
+            ),
+        }
+    }
+}
+
+fn build_query_string(location: &str, sql: Option<&str>) -> String {
+    match sql {
+        Some(sql) => format!("{}: {}", location, sql),
+        None => location.to_string(),
+    }
+}
+
 impl<F: Future> Future for WarnAfterFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TContext<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-
-        fn build_query_string(location: &str, sql: Option<&str>) -> String {
-            match sql {
-                Some(sql) => format!("{}: {}", location, sql),
-                None => location.to_string(),
-            }
-        }
-
-        // Poll the timeout future to check if it has elapsed.
-        if !*this.warned {
-            if this.timeout.poll(cx).is_ready() {
-                match &*this.subject {
-                    WarnSubject::Step(step) => tracing::warn!(
-                        location = this.location,
-                        "SLOW_STEP: {step} at {} taking longer than expected (> {} seconds)",
-                        this.location,
-                        this.seconds,
-                    ),
-                    WarnSubject::Query(sql) => tracing::warn!(
-                        location = this.location,
-                        "SLOW_QUERY: query {} to db taking longer than expected (> {} seconds)",
-                        build_query_string(&this.location, sql.as_deref()),
-                        this.seconds,
-                    ),
-                }
-                *this.warned = true;
-            }
-        }
-
-        // Poll the wrapped future.
+        let mut this = self.project();
+        this.timer.as_mut().poll_timeout(cx);
         match this.future.poll(cx) {
             Poll::Ready(output) => {
-                if *this.warned {
-                    let elapsed = this.start_time.elapsed();
-                    match &*this.subject {
-                        WarnSubject::Step(step) => tracing::warn!(
-                            location = this.location,
-                            "SLOW_STEP: {step} at {} completed with total duration: {:.2?}",
-                            this.location,
-                            elapsed
-                        ),
-                        WarnSubject::Query(sql) => tracing::warn!(
-                            location = this.location,
-                            "SLOW_QUERY: completed query {} with total duration: {:.2?}",
-                            build_query_string(&this.location, sql.as_deref()),
-                            elapsed
-                        ),
-                    }
+                if this.timer.warned {
+                    this.timer.report_completion();
                 }
                 Poll::Ready(output)
             }
