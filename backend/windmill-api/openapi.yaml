@@ -4120,6 +4120,59 @@ paths:
                     type: string
                 required: [fork_workspace_id, branch]
 
+  /w/{workspace}/git_model/pushes:
+    get:
+      tags:
+        - Git Model
+      summary: List the deploys of a fork and whether each is saved to Git
+      description: >-
+        Each deploy in a Git model fork is a commit on the fork's branch. Lists
+        them latest first, with the commit sha once saved, or the error and
+        the next automatic retry when the push failed.
+      operationId: listGitModelPushes
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: the deploys of the fork, latest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/GitModelPush"
+
+  /w/{workspace}/git_model/pushes/{id}/retry:
+    post:
+      tags:
+        - Git Model
+      summary: Save a deploy to Git again
+      description: >-
+        Pushes again, now, a deploy whose push failed, with the other deploys
+        its push carried. The push carries the fork's current state of those
+        items.
+      operationId: retryGitModelPush
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: the push is queued again
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /w/{workspace}/git_sync/delete_fork_branch:
     post:
       tags:
@@ -43078,6 +43131,74 @@ components:
         - endPoint
         - useSSL
         - pathStyle
+
+    GitModelPush:
+      type: object
+      description: One deploy in a Git model fork, and the commit it is on the fork's branch.
+      properties:
+        id:
+          type: string
+          format: uuid
+        branch:
+          type: string
+        items:
+          type: array
+          description: What the deploy changed, as the commit message names it.
+          items:
+            type: object
+            properties:
+              kind:
+                type: string
+              path:
+                type: string
+              name:
+                type: string
+              change:
+                type: string
+                enum: [added, changed, renamed, deleted]
+              renamed_from:
+                type: string
+              steps_added:
+                type: array
+                items:
+                  type: string
+              steps_removed:
+                type: array
+                items:
+                  type: string
+            required: [kind, path, name, change]
+        message:
+          type: string
+        author_email:
+          type: string
+        job_id:
+          type: string
+          format: uuid
+          nullable: true
+        state:
+          type: string
+          description: superseded is a failed push whose items a later push saved or replaced
+          enum: [pending, saved, failed, superseded]
+        sha:
+          type: string
+          nullable: true
+        error:
+          type: string
+          nullable: true
+          description: why a failed push failed; on a saved push, a note that its commit kept the sync script's author and message
+        attempts:
+          type: integer
+        next_retry_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required: [id, branch, items, message, author_email, state, attempts, created_at, updated_at]
 
     ForkRepoPullRequests:
       type: object

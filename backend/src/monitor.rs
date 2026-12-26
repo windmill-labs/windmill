@@ -4820,6 +4820,16 @@ pub async fn monitor_db(
                 poll_git_auto_pull(db).await;
             }
         }
+        // Every iteration: the first retry of a failed Git model push is due 30 s after it.
+        #[cfg(all(feature = "enterprise", feature = "private"))]
+        if server_mode {
+            if let Some(db) = conn.as_sql() {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    windmill_git_sync::git_sync_oss::retry_due_git_model_pushes(&db).await
+                });
+            }
+        }
     };
 
     // Re-check what each git-sync repository's own credential says about its expiry,

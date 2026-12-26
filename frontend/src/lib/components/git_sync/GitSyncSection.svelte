@@ -114,18 +114,21 @@
 	const repositories = $derived(gitSyncContext?.repositories ?? [])
 
 	// The Git model works through the primary sync repository, so it is offered only in live
-	// once that repository is saved.
+	// once that repository is saved. Builds without an enterprise license have no Git model route.
 	const gitModelRepo = $derived(
-		!isFork && $userStore?.is_admin && !primarySync?.repo.isUnsavedConnection
+		$enterpriseLicense && !isFork && $userStore?.is_admin && !primarySync?.repo.isUnsavedConnection
 			? primarySync?.repo.git_repo_resource_path?.trim() || undefined
 			: undefined
 	)
 	const gitModelOn = $derived(!!gitModelState($workspaceStore ?? undefined)?.enabled)
+	// What the toggle shows while its request runs; the server's answer replaces it after.
+	let gitModelRequested: boolean | undefined = $state()
 	let gitModelBusy = $state(false)
 
 	async function setGitModel(on: boolean) {
 		const workspace = $workspaceStore
 		if (!workspace || !gitModelRepo) return
+		gitModelRequested = on
 		gitModelBusy = true
 		try {
 			const message = on
@@ -141,7 +144,8 @@
 				true
 			)
 		} finally {
-			await refreshGitModel(workspace)
+			await refreshGitModel(workspace).catch(() => {})
+			gitModelRequested = undefined
 			gitModelBusy = false
 		}
 	}
@@ -334,7 +338,7 @@
 						data-testid="git-model-setting"
 					>
 						<Toggle
-							checked={gitModelOn}
+							checked={gitModelRequested ?? gitModelOn}
 							disabled={gitModelBusy}
 							options={{ right: 'Work through Git: forks are branches, reviews are pull requests' }}
 							on:change={(e) => setGitModel(e.detail)}

@@ -4,6 +4,12 @@ pub use crate::git_host_ee::*;
 
 use crate::{error::Result, DB};
 
+/// Git sync settings name a repository resource as `$res:<path>`, the Git model's tables store
+/// `<path>`: compare the two only through this.
+pub fn repo_resource_path(path: &str) -> &str {
+    path.strip_prefix("$res:").unwrap_or(path)
+}
+
 /// The repository resource of `w_id` when the Git model is on for it.
 ///
 /// Read through plain queries on every build: the guards that switch the automatic pull off and
