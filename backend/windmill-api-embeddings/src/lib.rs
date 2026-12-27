@@ -286,7 +286,7 @@ fn word_stem(word: &str) -> Option<&str> {
     } else if let Some(stem) = word.strip_suffix("ed").filter(|s| s.len() >= 4) {
         stem
     } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() >= 4) {
-        // "entries" -> "entr", which still finds "entry"; "series" stays whole.
+        // "entries" -> "entr", which still finds "entry"; "series" is not "ser".
         stem
     } else if word.ends_with("ss") {
         return None;
@@ -599,9 +599,10 @@ impl ModelInstance {
         }
     }
 
-    /// The image does not ship the model: a server downloads it on first start, under the cache
-    /// root so the volume that persists the rest of the cache keeps it across restarts. `HF_HOME`
-    /// overrides it, and `HF_ENDPOINT` points the download at a mirror.
+    /// The image does not ship the model: a server downloads it on first start, into a folder a
+    /// volume of its own can keep across restarts (one over the whole cache root would hide what
+    /// each new image bakes in). `HF_HOME` overrides it, and `HF_ENDPOINT` points the download
+    /// at a mirror.
     fn model_cache_dir() -> PathBuf {
         match std::env::var("HF_HOME") {
             Ok(home) => PathBuf::from(home).join("hub"),
@@ -614,6 +615,12 @@ impl ModelInstance {
     /// The model's files, first from the local cache, then from the instance object store, where
     /// an operator can put them for servers that cannot reach HuggingFace, then from HuggingFace.
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
+        Ok(Self::locate_model_files().await?.0)
+    }
+
+    /// Also tells whether this call copied the files from the instance object store.
+    async fn locate_model_files() -> Result<((PathBuf, PathBuf, PathBuf), bool)> {
+        let mut copied_from_storage = false;
         let cache_dir = Self::model_cache_dir();
         let hf_cache = hf_hub::Cache::new(cache_dir.clone()).model(MODEL_REPO.to_string());
         let storage_copy = Self::storage_copy_dir(&cache_dir);
@@ -637,7 +644,10 @@ impl ModelInstance {
                             Self::copy_from_instance_storage(&storage_copy).await
                         };
                     match from_storage {
-                        Some(files) => files,
+                        Some(files) => {
+                            copied_from_storage = true;
+                            files
+                        }
                         None => Self::download_from_hf(&cache_dir).await?,
                     }
                 }
@@ -646,7 +656,7 @@ impl ModelInstance {
         let [config, tokenizer, weights]: [PathBuf; 3] = files
             .try_into()
             .map_err(|_| anyhow!("expected the model's {} files", MODEL_FILES.len()))?;
-        Ok((config, tokenizer, weights))
+        Ok(((config, tokenizer, weights), copied_from_storage))
     }
 
     fn storage_copy_dir(cache_dir: &std::path::Path) -> PathBuf {
@@ -736,7 +746,7 @@ impl ModelInstance {
 
     pub async fn new() -> Result<Self> {
         tracing::info!("Loading embedding model...");
-        let files = Self::load_model_files().await?;
+        let (files, copied_from_storage) = Self::locate_model_files().await?;
         let loaded = Self::load(files.clone());
         if let Err(e) = &loaded {
             // The local copy always wins over the object store and HuggingFace: a bad one
@@ -744,10 +754,9 @@ impl ModelInstance {
             for path in [&files.0, &files.1, &files.2] {
                 let _ = tokio::fs::remove_file(path).await;
             }
-            if files
-                .0
-                .starts_with(Self::storage_copy_dir(&Self::model_cache_dir()))
-            {
+            // Only a copy this attempt made says the store's files are bad: an older one may
+            // have been damaged on disk since.
+            if copied_from_storage {
                 SKIP_INSTANCE_STORAGE.store(true, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(
                     "The embedding model files in the instance object store under {MODEL_STORAGE_PREFIX} failed to load ({e}): downloading from HuggingFace instead until the server restarts"
