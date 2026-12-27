@@ -6,29 +6,20 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use axum::{
-    body::Body,
-    extract::OriginalUri,
-    http::{HeaderMap, Response},
-};
+use axum::{body::Body, extract::OriginalUri, http::Response, response::IntoResponse};
 
 #[cfg(feature = "static_frontend")]
-use axum::{
-    body::Bytes,
-    http::{header, response::Builder},
-};
+use axum::http::header;
 #[cfg(feature = "static_frontend")]
 use http::HeaderValue;
 
+use hyper::Uri;
 #[cfg(feature = "static_frontend")]
 use mime_guess::mime;
 #[cfg(feature = "static_frontend")]
 use rust_embed::RustEmbed;
 #[cfg(feature = "static_frontend")]
-use std::{
-    borrow::Cow,
-    io::{Cursor, Read},
-};
+use std::borrow::Cow;
 #[cfg(feature = "static_frontend")]
 use windmill_common::worker::CLOUD_HOSTED;
 
@@ -39,13 +30,8 @@ lazy_static::lazy_static! {
 }
 
 // static_handler is a handler that serves static files from the
-pub async fn static_handler(
-    OriginalUri(original_uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response<Body> {
-    let original_path = original_uri.path();
-    let path = asset_path(original_path);
-    serve_path(&path, original_path, original_uri.query(), &headers)
+pub async fn static_handler(OriginalUri(original_uri): OriginalUri) -> StaticFile {
+    StaticFile(original_uri)
 }
 
 #[cfg(feature = "static_frontend")]
@@ -54,77 +40,16 @@ pub async fn static_handler(
 // Source maps are only fetched by browser devtools; the prebuilt ui_builder ships 17 MB of them.
 #[exclude = "*.map"]
 struct Asset;
+pub struct StaticFile(Uri);
 
-/// An embedded file's bytes, and whether they are brotli-compressed.
+/// An embedded file's bytes, and whether they are gzipped: image builds embed most files only as
+/// `<path>.gz` (`frontend/scripts/compress_for_embed.mjs`), other builds embed them as they are.
 #[cfg(feature = "static_frontend")]
-struct Embedded {
-    data: Cow<'static, [u8]>,
-    brotli: bool,
-}
-
-/// Image builds embed most files only as `<path>.br` (`frontend/scripts/compress_for_embed.mjs`),
-/// other builds embed them as they are.
-#[cfg(feature = "static_frontend")]
-fn embedded(path: &str) -> Option<Embedded> {
+fn embedded(path: &str) -> Option<(Cow<'static, [u8]>, bool)> {
     if let Some(file) = Asset::get(path) {
-        return Some(Embedded { data: file.data, brotli: false });
+        return Some((file.data, false));
     }
-    let file = Asset::get(&format!("{path}.br"))?;
-    Some(Embedded { data: file.data, brotli: true })
-}
-
-#[cfg(feature = "static_frontend")]
-fn accepts_brotli(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(header::ACCEPT_ENCODING)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|coding| {
-            let mut parts = coding.split(';').map(str::trim);
-            parts.next().is_some_and(|c| c.eq_ignore_ascii_case("br"))
-                && !parts.any(|p| {
-                    p.strip_prefix("q=")
-                        .and_then(|q| q.parse::<f32>().ok())
-                        .is_some_and(|q| q == 0.0)
-                })
-        })
-}
-
-/// Decompresses as the client reads, so a slow client holds a chunk and the decoder's window
-/// rather than the whole file, and a HEAD request decompresses nothing.
-#[cfg(feature = "static_frontend")]
-fn decompressed_body(data: Cow<'static, [u8]>) -> Body {
-    const CHUNK: usize = 64 * 1024;
-    let decoder = brotli_decompressor::Decompressor::new(Cursor::new(data), CHUNK);
-    Body::from_stream(futures::stream::try_unfold(
-        decoder,
-        |mut decoder| async move {
-            let mut chunk = vec![0; CHUNK];
-            let n = decoder.read(&mut chunk)?;
-            chunk.truncate(n);
-            std::io::Result::Ok((n > 0).then_some((Bytes::from(chunk), decoder)))
-        },
-    ))
-}
-
-/// The response's body and encoding headers. The body of a brotli file the client does not
-/// accept as such is decompressed.
-#[cfg(feature = "static_frontend")]
-fn encoded_response(file: Embedded, headers: &HeaderMap) -> (Builder, Body) {
-    let res = Response::builder();
-    if !file.brotli {
-        return (res, Body::from(file.data));
-    }
-    let res = res.header(header::VARY, "Accept-Encoding");
-    if accepts_brotli(headers) {
-        (
-            res.header(header::CONTENT_ENCODING, "br"),
-            Body::from(file.data),
-        )
-    } else {
-        (res, decompressed_body(file.data))
-    }
+    Some((Asset::get(&format!("{path}.gz"))?.data, true))
 }
 
 /// Whether `path` names a file of the embedded frontend: a path that does not is answered with
@@ -138,6 +63,15 @@ pub fn is_embedded_file(path: &str) -> bool {
     {
         let _ = path;
         false
+    }
+}
+
+impl IntoResponse for StaticFile {
+    fn into_response(self) -> Response<Body> {
+        let original_path = self.0.path();
+        let query = self.0.query();
+        let path = asset_path(original_path);
+        serve_path(&path, original_path, query)
     }
 }
 
@@ -228,86 +162,85 @@ fn is_app_preview(path: &str) -> bool {
     path.eq_ignore_ascii_case("ui_builder/app-preview.html")
 }
 
-fn serve_path(
-    path: &str,
-    original_path: &str,
-    query: Option<&str>,
-    headers: &HeaderMap,
-) -> Response<Body> {
+fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<Body> {
     if path.starts_with("api/") {
         return Response::builder().status(404).body(Body::empty()).unwrap();
     }
 
     #[cfg(feature = "static_frontend")]
-    {
-        let (path, file) = match embedded(path) {
-            Some(file) => (path, Some(file)),
-            None if path.starts_with("_app/") => (path, None),
-            None => (TWO_HUNDRED, embedded(TWO_HUNDRED)),
-        };
-        let Some(file) = file else {
-            return Response::builder().status(404).body(Body::empty()).unwrap();
-        };
-        let (res, body) = encoded_response(file, headers);
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        let mut res = res
-            .header(header::CONTENT_TYPE, mime.as_ref())
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    match embedded(path) {
+        Some((data, gzipped)) => {
+            let body = Body::from(data);
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let mut res = Response::builder()
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
 
-        if needs_cross_origin_isolation(original_path, query) {
-            res = res
-                .header("Cross-Origin-Opener-Policy", "same-origin")
-                .header("Cross-Origin-Embedder-Policy", "require-corp")
-                .header("Cross-Origin-Resource-Policy", "cross-origin");
-        }
-
-        if needs_noindex(original_path, *CLOUD_HOSTED) {
-            res = res.header("X-Robots-Tag", "noindex, nofollow");
-        }
-
-        // The raw-app preview shell evaluates whatever js is posted to it, so it is
-        // only ever served opaque-origin, with the deployed app wrapper's exact flags
-        // (`get_raw_app_data`). Matched on the normalised asset path, not the request
-        // path, so `//ui_builder/...` and `ui_builder/./...` are covered. A sandboxed
-        // app's editor preview loads it
-        // as served, framed with the same flags (`RAW_APP_SANDBOX_FLAGS` in the
-        // frontend); an unsandboxed one loads a same-origin blob: copy.
-        if is_app_preview(path) {
-            res = res.header(
-                header::CONTENT_SECURITY_POLICY,
-                "sandbox allow-scripts allow-forms allow-popups \
-                 allow-popups-to-escape-sandbox allow-downloads allow-modals \
-                 allow-top-navigation-by-user-activation",
-            );
-        }
-
-        // Add Content-Security-Policy header for static assets when policy is set
-        if !CSP_POLICY.is_empty() {
-            if let Ok(header_value) = HeaderValue::try_from(CSP_POLICY.as_str()) {
-                res = res.header("Content-Security-Policy", header_value);
+            // Whatever the client accepts: decompressing here for one that doesn't take gzip
+            // would let unauthenticated requests burn CPU, and every browser and proxy takes it.
+            if gzipped {
+                res = res.header(header::CONTENT_ENCODING, "gzip");
             }
-        } else if is_ui_builder_document(path) {
-            res = res.header(header::CONTENT_SECURITY_POLICY, UI_BUILDER_CSP);
-        }
-        if mime.as_ref() == mime::APPLICATION_JAVASCRIPT
-            || mime.as_ref() == mime::TEXT_JAVASCRIPT
-            || path.ends_with(".wasm")
-        {
-            res = res.header(header::CACHE_CONTROL, "max-age=31536000");
-        } else if (mime.type_(), mime.subtype()) == (mime::TEXT, mime::CSS) {
-            res = res.header(header::CACHE_CONTROL, "max-age=31536000");
-        } else if (mime.type_()) == (mime::IMAGE) || (mime.type_()) == (mime::FONT) {
-            res = res.header(header::CACHE_CONTROL, "max-age=31536000");
-        } else {
-            res = res.header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate");
-        }
 
-        res.body(body).unwrap()
+            if needs_cross_origin_isolation(original_path, query) {
+                res = res
+                    .header("Cross-Origin-Opener-Policy", "same-origin")
+                    .header("Cross-Origin-Embedder-Policy", "require-corp")
+                    .header("Cross-Origin-Resource-Policy", "cross-origin");
+            }
+
+            if needs_noindex(original_path, *CLOUD_HOSTED) {
+                res = res.header("X-Robots-Tag", "noindex, nofollow");
+            }
+
+            // The raw-app preview shell evaluates whatever js is posted to it, so it is
+            // only ever served opaque-origin, with the deployed app wrapper's exact flags
+            // (`get_raw_app_data`). Matched on the normalised asset path, not the request
+            // path, so `//ui_builder/...` and `ui_builder/./...` are covered. A sandboxed
+            // app's editor preview loads it
+            // as served, framed with the same flags (`RAW_APP_SANDBOX_FLAGS` in the
+            // frontend); an unsandboxed one loads a same-origin blob: copy.
+            if is_app_preview(path) {
+                res = res.header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "sandbox allow-scripts allow-forms allow-popups \
+                     allow-popups-to-escape-sandbox allow-downloads allow-modals \
+                     allow-top-navigation-by-user-activation",
+                );
+            }
+
+            // Add Content-Security-Policy header for static assets when policy is set
+            if !CSP_POLICY.is_empty() {
+                if let Ok(header_value) = HeaderValue::try_from(CSP_POLICY.as_str()) {
+                    res = res.header("Content-Security-Policy", header_value);
+                }
+            } else if is_ui_builder_document(path) {
+                res = res.header(header::CONTENT_SECURITY_POLICY, UI_BUILDER_CSP);
+            }
+            if mime.as_ref() == mime::APPLICATION_JAVASCRIPT
+                || mime.as_ref() == mime::TEXT_JAVASCRIPT
+                || path.ends_with(".wasm")
+            {
+                res = res.header(header::CACHE_CONTROL, "max-age=31536000");
+            } else if (mime.type_(), mime.subtype()) == (mime::TEXT, mime::CSS) {
+                res = res.header(header::CACHE_CONTROL, "max-age=31536000");
+            } else if (mime.type_()) == (mime::IMAGE) || (mime.type_()) == (mime::FONT) {
+                res = res.header(header::CACHE_CONTROL, "max-age=31536000");
+            } else {
+                res = res.header(header::CACHE_CONTROL, "no-cache, no-store, must-revalidate");
+            }
+
+            res.body(body).unwrap()
+        }
+        None if path.starts_with("_app/") => {
+            Response::builder().status(404).body(Body::empty()).unwrap()
+        }
+        None => serve_path(TWO_HUNDRED, original_path, query),
     }
 
     #[cfg(not(feature = "static_frontend"))]
     {
-        let _ = (original_path, query, headers); // suppress unused warning
+        let _ = (original_path, query); // suppress unused warning
         Response::builder().status(404).body(Body::empty()).unwrap()
     }
 }
@@ -435,56 +368,5 @@ mod tests {
         assert!(!is_ui_builder_document("ui_builder/assets/index-abc.js"));
         assert!(!is_ui_builder_document("200.html"));
         assert!(!UI_BUILDER_CSP.contains("https:;") && !UI_BUILDER_CSP.contains("https: "));
-    }
-
-    #[test]
-    fn test_accepts_brotli() {
-        let accepts = |v: &'static str| {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(v));
-            accepts_brotli(&headers)
-        };
-        assert!(accepts("gzip, deflate, br, zstd"));
-        assert!(accepts("gzip;q=0.5, br;q=0.9"));
-        assert!(!accepts("gzip, deflate"));
-        assert!(!accepts("gzip, br;q=0"));
-        assert!(!accepts_brotli(&HeaderMap::new()));
-    }
-
-    #[tokio::test]
-    async fn test_brotli_files_reach_every_client() {
-        const JS: &str = "console.log(1)\n";
-        const JS_X20_BR: &[u8] = &[
-            27, 43, 1, 248, 141, 148, 170, 219, 163, 86, 72, 137, 97, 211, 40, 46, 103, 111, 170,
-            144, 221, 74, 0, 94, 188, 174, 126, 36, 0,
-        ];
-        let respond = |data: &'static [u8], brotli: bool, accept: &'static str| async move {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(accept));
-            let file = Embedded { data: Cow::Borrowed(data), brotli };
-            let (res, body) = encoded_response(file, &headers);
-            let res = res.body(()).unwrap();
-            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-            (
-                res.headers().get(header::CONTENT_ENCODING).cloned(),
-                res.headers().contains_key(header::VARY),
-                body,
-            )
-        };
-
-        let (encoding, vary, body) = respond(JS_X20_BR, true, "gzip, br").await;
-        assert_eq!(
-            (encoding.unwrap(), vary),
-            (HeaderValue::from_static("br"), true)
-        );
-        assert_eq!(body, JS_X20_BR);
-
-        let (encoding, vary, body) = respond(JS_X20_BR, true, "gzip").await;
-        assert_eq!((encoding, vary), (None, true));
-        assert_eq!(body, JS.repeat(20));
-
-        let (encoding, vary, body) = respond(JS.as_bytes(), false, "gzip, br").await;
-        assert_eq!((encoding, vary), (None, false));
-        assert_eq!(body, JS);
     }
 }

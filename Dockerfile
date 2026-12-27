@@ -99,7 +99,7 @@ ARG WM_BUILD_VERSION=""
 # -- MACRO-SPREAD-WASM-PARSER-DEV-ONLY -- #
 RUN npm run build
 # What the binary embeds. /frontend/build stays uncompressed for frontend_export.
-RUN UV_THREADPOOL_SIZE=$(nproc) node scripts/compress_for_embed.mjs build build_embed
+RUN node scripts/compress_for_embed.mjs build build_embed
 
 
 FROM rust_base AS planner

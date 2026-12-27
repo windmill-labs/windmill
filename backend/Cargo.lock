@@ -15993,7 +15993,6 @@ dependencies = [
  "axum",
  "base32",
  "base64 0.22.1",
- "brotli-decompressor 5.0.3",
  "bytes",
  "chrono",
  "const_format",
