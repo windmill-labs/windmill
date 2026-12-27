@@ -406,6 +406,25 @@ RUN ${APP}/windmill cache /hubPaths.json \
        done \
     && find /scripts /rt -exec touch -h -d @1767225600 {} +
 
+# windmill-cli in two layers: its dependencies only change when the CLI's do, so the image takes
+# them below the binary with pinned times, and the package itself, new every release, goes on top.
+# The install is unpinned: the binary's mount makes it rerun every build, or the build cache would
+# freeze the CLI's version. The download cache is left out: the installed files are its hardlinks.
+FROM runtime AS cli_install
+RUN --mount=type=bind,from=binary_layer,source=/layer,target=/cache-bust \
+    BUN_INSTALL_CACHE_DIR=/tmp/bun-install-cache bun install -g windmill-cli \
+    && rm -rf /tmp/bun-install-cache \
+    && G=/root/.bun/install/global \
+    && mkdir -p /deps$G/node_modules /cli$G/node_modules /cli/root/.bun \
+    && mv $G/node_modules/windmill-cli /cli$G/node_modules/ \
+    && mv $G/package.json $G/bun.lock /cli$G/ \
+    && mv /root/.bun/bin /cli/root/.bun/ \
+    && find $G/node_modules -mindepth 1 -maxdepth 1 -exec mv -t /deps$G/node_modules/ {} + \
+    && for d in /root /root/.bun /root/.bun/install $G $G/node_modules; do \
+         chmod --reference=$d /deps$d; chmod --reference=$d /cli$d; \
+       done \
+    && find /deps /cli -exec touch -h -d @1767225600 {} +
+
 FROM runtime
 ARG APP=/usr/src/app
 
@@ -413,19 +432,17 @@ ARG APP=/usr/src/app
 COPY --from=duckdb_runner_layer /layer/ /
 COPY --from=hub_cache /scripts/ /
 COPY --from=hub_cache /rt/ /
+COPY --from=cli_install /deps/ /
 
 # Layers that change every release go last, so the ones above stay cached and an upgrade
 # downloads only these.
 COPY --from=binary_layer /layer/ /
-
-# Unpinned, so it must come after the binary: before it, the build cache would keep serving the
-# old layer and freeze the CLI's version.
-RUN bun install -g windmill-cli \
-    && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
+COPY --from=cli_install /cli/ /
 
 WORKDIR ${APP}
 
-RUN ln -s ${APP}/windmill /usr/local/bin/windmill
+RUN ln -s ${APP}/windmill /usr/local/bin/windmill \
+    && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
 
 # Create a non-root user 'windmill' with UID and GID 1000
 RUN addgroup --gid 1000 windmill && \
