@@ -159,6 +159,16 @@ COPY --from=builder /windmill/target/release/windmill.debug /windmill.debug
 FROM scratch AS frontend_export
 COPY --from=frontend /frontend/build /
 
+# The binary's layer, built so its bytes depend on the binary alone: docker/DockerfileSlim builds
+# the same layer with the same commands, so a node running both images downloads it once. COPY
+# stamps the directories it creates with the build's time, so the tree is made here with pinned
+# times and copied in from /. Keep both copies of this stage identical.
+FROM builder AS binary_layer
+RUN mkdir -p /layer/usr/src/app \
+    && cp /windmill/target/release/windmill /layer/usr/src/app/windmill \
+    && chmod 755 /layer/usr/src/app/windmill \
+    && find /layer -exec touch -h -d @1767225600 {} +
+
 FROM ${DEBIAN_IMAGE}
 
 ARG TARGETPLATFORM
@@ -342,15 +352,7 @@ ENV GOCACHE=/tmp/windmill/cache/go
 
 ENV TZ=Etc/UTC
 
-COPY --from=builder /windmill/target/release/windmill ${APP}/windmill
-# DuckDB jobs run in this binary, which the worker looks for next to its own.
-COPY --from=windmill_duckdb_ffi_internal_builder /windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner ${APP}/windmill_duckdb_runner
-
 COPY --from=oven/bun:1.5.0 /usr/local/bin/bun /usr/bin/bun
-
-# Install windmill CLI
-RUN bun install -g windmill-cli \
-    && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
 
 # Stands in for Claude Code, which it runs from the worker's cache or downloads
 COPY --chmod=755 docker/claude.sh /usr/bin/claude
@@ -370,6 +372,17 @@ COPY --from=nsjail /nsjail/nsjail /bin/nsjail
 # crane: pulls + flattens images for the sandboxed container runtime (`# sandbox <image>`).
 # Single static binary — no daemon/store/root needed. See docs/docker-v2-runtime.md.
 COPY --from=crane /out/crane /usr/local/bin/crane
+
+# Layers that change every release go last, so the ones above stay cached and an upgrade
+# downloads only these.
+COPY --from=binary_layer /layer/ /
+# DuckDB jobs run in this binary, which the worker looks for next to its own.
+COPY --from=windmill_duckdb_ffi_internal_builder /windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner ${APP}/windmill_duckdb_runner
+
+# Unpinned, so it must come after the binary: before it, the build cache would keep serving the
+# old layer and freeze the CLI's version.
+RUN bun install -g windmill-cli \
+    && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
 
 WORKDIR ${APP}
 

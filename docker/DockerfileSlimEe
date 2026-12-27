@@ -3,6 +3,14 @@ ARG BASE_IMAGE=ghcr.io/windmill-labs/windmill-ee:dev
 
 FROM ${BASE_IMAGE} AS windmill_image
 
+# The same layer as the binary_layer stage of ../Dockerfile, so a node running this image and the
+# full one downloads the binary once. Keep both copies of this stage identical.
+FROM windmill_image AS binary_layer
+RUN mkdir -p /layer/usr/src/app \
+    && cp /usr/src/app/windmill /layer/usr/src/app/windmill \
+    && chmod 755 /layer/usr/src/app/windmill \
+    && find /layer -exec touch -h -d @1767225600 {} +
+
 FROM debian:trixie-slim AS nsjail
 
 WORKDIR /nsjail
@@ -79,11 +87,6 @@ RUN UV_CACHE_DIR=/tmp/uv-build-cache uv python install $LATEST_STABLE_PY $NEW_IN
 
 COPY --from=oven/bun:1.5.0 /usr/local/bin/bun /usr/bin/bun
 
-# Install windmill CLI (node symlink needed for bun install)
-RUN ln -s /usr/bin/bun /usr/bin/node \
-    && bun install -g windmill-cli \
-    && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
-
 # Stands in for Claude Code, which it runs from the worker's cache or downloads
 COPY --chmod=755 docker/claude.sh /usr/bin/claude
 
@@ -102,7 +105,13 @@ COPY --from=windmill_image /usr/local/bin/crane /usr/local/bin/crane
 
 WORKDIR ${APP}
 
-COPY --from=windmill_image --chmod=755  ${APP}/windmill ${APP}/windmill
+COPY --from=binary_layer /layer/ /
+
+# Unpinned, so it must come after the binary: before it, the build cache would keep serving the
+# old layer and freeze the CLI's version. The node symlink is needed for bun install.
+RUN ln -s /usr/bin/bun /usr/bin/node \
+    && bun install -g windmill-cli \
+    && ln -s $(bun pm bin -g)/wmill /usr/bin/wmill
 
 RUN ln -s ${APP}/windmill /usr/local/bin/windmill
 
