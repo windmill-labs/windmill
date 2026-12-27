@@ -122,24 +122,44 @@ async fn query_hub_scripts(
     let filter = ScriptFilter { kind: query.kind, app: query.app, allowed };
 
     #[cfg(feature = "embedding")]
-    if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
-        if embeddings_db.scripts_hub.as_ref() == Some(&**HUB_BASE_URL.load()) {
-            if let Some(embedder) = EMBEDDER.read().await.clone() {
-                match embeddings_db
-                    .query_hub_scripts(&embedder, &query.text, query.limit, &filter)
-                    .await
-                {
-                    Ok(results) => return Ok(([(HUB_SEARCH_HEADER, "semantic")], Json(results))),
-                    Err(e) => {
-                        tracing::warn!("Semantic hub search failed, using text search: {e:#}")
-                    }
-                }
-            }
-        }
+    if let Some((mode, results)) = search_hub_index(&query.text, query.limit, &filter).await {
+        return Ok(([(HUB_SEARCH_HEADER, mode)], Json(results)));
     }
     let scripts = list_hub_scripts(&db).await?;
     let results = match_hub_scripts_by_text(&scripts, &query.text, query.limit, &filter);
     Ok(([(HUB_SEARCH_HEADER, "text")], Json(results)))
+}
+
+/// The search over the index of the configured hub's scripts, `None` without one.
+#[cfg(feature = "embedding")]
+async fn search_hub_index(
+    text: &str,
+    limit: Option<i64>,
+    filter: &ScriptFilter,
+) -> Option<(&'static str, Vec<HubScriptResult>)> {
+    let hub = (**HUB_BASE_URL.load()).clone();
+    let indexes_hub = |db: &EmbeddingsDb| db.scripts_hub.as_deref() == Some(hub.as_str());
+    if !EMBEDDINGS_DB.read().await.as_ref().is_some_and(indexes_hub) {
+        return None;
+    }
+    let embedder = EMBEDDER.read().await.clone()?;
+    // Embedded outside the index lock: a slow hub must not hold up a refill waiting for the
+    // write lock, and with it every search queued behind that refill.
+    let embedded = embedder.embed(text).await;
+    let guard = EMBEDDINGS_DB.read().await;
+    let embeddings_db = guard.as_ref().filter(|db| indexes_hub(db))?;
+    match embedded.and_then(|vector| embeddings_db.rank_hub_scripts(&vector, limit, filter)) {
+        Ok(results) => Some(("semantic", results)),
+        Err(e) => {
+            // The hub that embeds the queries is unreachable, so listing its scripts would
+            // fail too: the index holds the same script metadata.
+            tracing::warn!("Semantic hub search failed, matching words in the index: {e:#}");
+            Some((
+                "text",
+                embeddings_db.match_hub_scripts_by_text(text, limit, filter),
+            ))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -342,13 +362,19 @@ async fn query_resource_types(
     Path(w_id): Path<String>,
 ) -> JsonResult<Vec<ResourceTypeResult>> {
     #[cfg(feature = "embedding")]
-    if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
+    if EMBEDDINGS_DB.read().await.is_some() {
         if let Some(embedder) = EMBEDDER.read().await.clone() {
-            match embeddings_db
-                .query_resource_types(&embedder, &w_id, &query.text, query.limit)
-                .await
-            {
-                Ok(results) => return Ok(Json(results)),
+            // Outside the index lock, as for the hub scripts.
+            match embedder.embed(&query.text).await {
+                Ok(vector) => {
+                    if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
+                        return Ok(Json(embeddings_db.rank_resource_types(
+                            &w_id,
+                            &vector,
+                            query.limit,
+                        )?));
+                    }
+                }
                 Err(e) => {
                     tracing::warn!("Semantic resource type search failed, using text search: {e:#}")
                 }
@@ -512,6 +538,21 @@ fn script_result(metadata: &HashMap<String, String>, score: f32) -> Result<HubSc
 }
 
 #[cfg(feature = "embedding")]
+fn listed_hub_script(metadata: &HashMap<String, String>) -> Option<ListedHubScript> {
+    let r = script_result(metadata, 0.0).ok()?;
+    Some(ListedHubScript {
+        ask_id: r.ask_id,
+        id: r.id,
+        version_id: r.version_id,
+        summary: r.summary,
+        description: r.description,
+        app: r.app,
+        kind: r.kind,
+        read_only: r.read_only,
+    })
+}
+
+#[cfg(feature = "embedding")]
 fn rank_hub_scripts(
     collection: &Collection,
     query_embedding: &[f32],
@@ -629,7 +670,10 @@ impl ModelInstance {
 
     /// The model's files, first from the local cache, then from the instance object store, where
     /// an operator can put them for servers that cannot reach HuggingFace, then from HuggingFace.
+    /// Loaded first as a server would: a copy that fails to load is deleted rather than returned,
+    /// so running it again fetches a new one.
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
+        Self::new().await?;
         Ok(Self::locate_model_files().await?.0)
     }
 
@@ -838,6 +882,8 @@ enum Embedder {
     Hub,
 }
 
+#[cfg(feature = "embedding")]
+const HUB_PROBE_INTERVAL_SECS: u64 = 300;
 /// The hub refuses more texts per request than this.
 #[cfg(feature = "embedding")]
 const HUB_EMBED_BATCH: usize = 64;
@@ -1139,10 +1185,9 @@ impl EmbeddingsDb {
         Ok(())
     }
 
-    async fn query_hub_scripts(
+    fn rank_hub_scripts(
         &self,
-        embedder: &Embedder,
-        query: &str,
+        query_embedding: &[f32],
         limit: Option<i64>,
         filter: &ScriptFilter,
     ) -> Result<Vec<HubScriptResult>> {
@@ -1150,21 +1195,38 @@ impl EmbeddingsDb {
             .db
             .get_collection("scripts")
             .ok_or(Error::msg("no collection found"))?;
-        let query_embedding = embedder.embed(query).await?;
-        rank_hub_scripts(collection, &query_embedding, limit, filter)
+        rank_hub_scripts(collection, query_embedding, limit, filter)
     }
 
-    async fn query_resource_types(
+    fn match_hub_scripts_by_text(
         &self,
-        embedder: &Embedder,
+        text: &str,
+        limit: Option<i64>,
+        filter: &ScriptFilter,
+    ) -> Vec<HubScriptResult> {
+        let scripts: Vec<ListedHubScript> = self
+            .db
+            .get_collection("scripts")
+            .map(|collection| {
+                collection
+                    .embeddings
+                    .iter()
+                    .filter_map(|e| listed_hub_script(e.metadata.as_ref()?))
+                    .collect()
+            })
+            .unwrap_or_default();
+        match_hub_scripts_by_text(&scripts, text, limit, filter)
+    }
+
+    fn rank_resource_types(
+        &self,
         workspace: &str,
-        query: &str,
+        query_embedding: &[f32],
         limit: Option<i64>,
     ) -> Result<Vec<ResourceTypeResult>> {
         let Some(collection) = self.db.get_collection("resource_types") else {
             return Ok(vec![]);
         };
-        let query_embedding = embedder.embed(query).await?;
 
         let filter = |embedding: &Embedding| {
             if let Some(metadata) = embedding.metadata.as_ref() {
@@ -1179,7 +1241,7 @@ impl EmbeddingsDb {
         };
 
         let results = collection.get_similarity(
-            &query_embedding,
+            query_embedding,
             limit.unwrap_or(10) as usize,
             Some(&filter),
             Some(0.75),
@@ -1378,14 +1440,25 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
                             e,
                             backoff_secs
                         );
-                        if EMBEDDER.read().await.is_none() && hub_embeds().await {
-                            tracing::warn!(
-                                "The private hub embeds search queries until the model loads here"
-                            );
-                            *EMBEDDER.write().await = Some(Embedder::Hub);
-                            model_ready.notify_one();
+                        // The hub is asked again between model attempts, which back off to a
+                        // day: a license key or private hub set after startup is picked up
+                        // within minutes.
+                        let mut waited = 0;
+                        loop {
+                            if EMBEDDER.read().await.is_none() && hub_embeds().await {
+                                tracing::warn!(
+                                    "The private hub embeds search queries until the model loads here"
+                                );
+                                *EMBEDDER.write().await = Some(Embedder::Hub);
+                                model_ready.notify_one();
+                            }
+                            if waited >= backoff_secs {
+                                break;
+                            }
+                            let step = (backoff_secs - waited).min(HUB_PROBE_INTERVAL_SECS);
+                            tokio::time::sleep(std::time::Duration::from_secs(step)).await;
+                            waited += step;
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
                         backoff_secs = backoff_secs
                             .saturating_mul(2)
                             .min(*HUB_EMBEDDINGS_PULLING_INTERVAL_SECS);
