@@ -192,7 +192,7 @@ mod windows_service_ee;
 
 pub fn setup_deno_runtime() -> anyhow::Result<()> {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime()?;
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)?;
     Ok(())
 }
 

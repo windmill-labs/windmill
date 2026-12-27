@@ -44,12 +44,15 @@ RUN rustup component add rustfmt
 
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install cargo-chef --version 0.1.68
 RUN cargo install sccache --version ^0.8
-ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache
+# main, release and pull request builds share the volume, and overflow sccache's default of 10 GB.
+ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache SCCACHE_CACHE_SIZE=30G
 
 WORKDIR /windmill
 
 ENV SQLX_OFFLINE=true
-# ENV CARGO_INCREMENTAL=1
+# backend/.cargo/config.toml turns incremental on for every profile, and sccache skips incremental
+# crates. The target directory is not kept between builds, so incremental has nothing to reuse here.
+ENV CARGO_INCREMENTAL=0
 
 FROM rust_base AS windmill_duckdb_ffi_internal_builder
 

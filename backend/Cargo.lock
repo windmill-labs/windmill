@@ -15904,6 +15904,7 @@ dependencies = [
  "windmill-git-sync",
  "windmill-indexer",
  "windmill-jseval",
+ "windmill-nativets-snapshot",
  "windmill-object-store",
  "windmill-operator",
  "windmill-parse-helper",
@@ -16955,6 +16956,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "windmill-nativets-snapshot"
+version = "1.921.2"
+dependencies = [
+ "deno_ast",
+ "deno_core",
+ "deno_crypto",
+ "deno_error",
+ "deno_fetch",
+ "deno_net",
+ "deno_telemetry",
+ "deno_web",
+ "deno_webidl",
+ "winapi",
+]
+
+[[package]]
 name = "windmill-oauth"
 version = "1.921.2"
 dependencies = [
@@ -17417,6 +17434,7 @@ dependencies = [
  "v8",
  "winapi",
  "windmill-common",
+ "windmill-nativets-snapshot",
  "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-ts",
@@ -17488,6 +17506,7 @@ dependencies = [
  "windmill-api-agent-workers",
  "windmill-api-client",
  "windmill-common",
+ "windmill-nativets-snapshot",
  "windmill-queue",
  "windmill-runtime-nativets",
  "windmill-worker",
