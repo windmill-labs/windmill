@@ -21,7 +21,8 @@
 	const MORE_LABEL_WIDTH = 30
 	// Min width for labels columns is 120px
 
-	// Mirrors the label button below: text-2xs text, gap, 12px icon and px-2 padding
+	// Mirrors the label button below: text-2xs text, gap, 12px icon and 2 * 8px padding.
+	// The padding is in px because rem grows with the root font size on wide screens.
 	function labelButtonWidth(label: string): number {
 		return Math.min(LABEL_MAX_WIDTH, Math.ceil(textWidth(label, 0.7)) + GAP + 12 + 16)
 	}
@@ -84,7 +85,7 @@
 				<button
 					class={twMerge(
 						activeLabel == label ? 'bg-blue-50 dark:bg-blue-900/50' : '',
-						'flex flex-row items-center px-2 group py-1 rounded-md bg-surface-secondary hover:bg-surface'
+						'flex flex-row items-center px-[8px] group py-1 rounded-md bg-surface-secondary hover:bg-surface'
 					)}
 					style="gap: {GAP}px; max-width: {LABEL_MAX_WIDTH}px"
 					onclick={() => {
