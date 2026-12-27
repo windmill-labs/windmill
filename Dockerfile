@@ -538,12 +538,12 @@ RUN curl -fLo /tmp/coursier-launcher https://github.com/coursier/coursier/releas
 	&& rm -rf /tmp/coursier-launcher /tmp/coursier-build-cache /tmp/coursier-verify /root/.cache/coursier
 
 # Ruby
-RUN apt-get install -y ruby ruby-bundler
+RUN apt-get update && apt-get install -y ruby ruby-bundler
 
 # R
 # r-base-core's recommends would bring a Mesa/Vulkan graphics stack (libLLVM, gallium, about 300 MB)
 # that headless R never loads: plots render through cairo. r-recommended is the one recommend kept.
-RUN apt-get install -y --no-install-recommends r-base-dev r-recommended \
+RUN apt-get update && apt-get install -y --no-install-recommends r-base-dev r-recommended \
     && Rscript -e 'install.packages("renv", lib="/usr/lib/R/library", repos="https://cloud.r-project.org")'
 
 # dbt
@@ -570,10 +570,10 @@ RUN apt-get -y update && apt-get install -y libaio1t64 \
 RUN echo /opt/oracle/23/lib > /etc/ld.so.conf.d/oracle-instantclient.conf && ldconfig
 
 # iptables
-RUN apt-get install -y iptables
+RUN apt-get update && apt-get install -y iptables
 
 # Kerberos runtime
-RUN apt-get install -y libsasl2-modules-gssapi-mit krb5-user
+RUN apt-get update && apt-get install -y libsasl2-modules-gssapi-mit krb5-user
 
 FROM ${DEBIAN_IMAGE} AS slim_runtime
 
