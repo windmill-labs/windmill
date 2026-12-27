@@ -4,7 +4,7 @@ ARG BASE_IMAGE=ghcr.io/windmill-labs/windmill-ee:dev
 FROM ${BASE_IMAGE} AS windmill_image
 
 # The same layer as the binary_layer stage of ../Dockerfile, so a node running this image and the
-# full one downloads the binary once. Keep all three copies of this stage identical.
+# normal or full one downloads the binary once. Keep all three copies of this stage identical.
 FROM windmill_image AS binary_layer
 ARG APP=/usr/src/app
 RUN mkdir -p /layer${APP} \
