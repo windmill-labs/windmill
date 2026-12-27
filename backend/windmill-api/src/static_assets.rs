@@ -13,7 +13,10 @@ use axum::{
 };
 
 #[cfg(feature = "static_frontend")]
-use axum::http::header;
+use axum::{
+    body::Bytes,
+    http::{header, response::Builder},
+};
 #[cfg(feature = "static_frontend")]
 use http::HeaderValue;
 
@@ -22,7 +25,10 @@ use mime_guess::mime;
 #[cfg(feature = "static_frontend")]
 use rust_embed::RustEmbed;
 #[cfg(feature = "static_frontend")]
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    io::{Cursor, Read},
+};
 #[cfg(feature = "static_frontend")]
 use windmill_common::worker::CLOUD_HOSTED;
 
@@ -39,7 +45,7 @@ pub async fn static_handler(
 ) -> Response<Body> {
     let original_path = original_uri.path();
     let path = asset_path(original_path);
-    serve_path(&path, original_path, original_uri.query(), &headers).await
+    serve_path(&path, original_path, original_uri.query(), &headers)
 }
 
 #[cfg(feature = "static_frontend")]
@@ -85,11 +91,40 @@ fn accepts_brotli(headers: &HeaderMap) -> bool {
         })
 }
 
+/// Decompresses as the client reads, so a slow client holds a chunk and the decoder's window
+/// rather than the whole file, and a HEAD request decompresses nothing.
 #[cfg(feature = "static_frontend")]
-fn decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() * 4);
-    brotli_decompressor::BrotliDecompress(&mut &data[..], &mut out)?;
-    Ok(out)
+fn decompressed_body(data: Cow<'static, [u8]>) -> Body {
+    const CHUNK: usize = 64 * 1024;
+    let decoder = brotli_decompressor::Decompressor::new(Cursor::new(data), CHUNK);
+    Body::from_stream(futures::stream::try_unfold(
+        decoder,
+        |mut decoder| async move {
+            let mut chunk = vec![0; CHUNK];
+            let n = decoder.read(&mut chunk)?;
+            chunk.truncate(n);
+            std::io::Result::Ok((n > 0).then_some((Bytes::from(chunk), decoder)))
+        },
+    ))
+}
+
+/// The response's body and encoding headers. The body of a brotli file the client does not
+/// accept as such is decompressed.
+#[cfg(feature = "static_frontend")]
+fn encoded_response(file: Embedded, headers: &HeaderMap) -> (Builder, Body) {
+    let res = Response::builder();
+    if !file.brotli {
+        return (res, Body::from(file.data));
+    }
+    let res = res.header(header::VARY, "Accept-Encoding");
+    if accepts_brotli(headers) {
+        (
+            res.header(header::CONTENT_ENCODING, "br"),
+            Body::from(file.data),
+        )
+    } else {
+        (res, decompressed_body(file.data))
+    }
 }
 
 /// Whether `path` names a file of the embedded frontend: a path that does not is answered with
@@ -193,7 +228,7 @@ fn is_app_preview(path: &str) -> bool {
     path.eq_ignore_ascii_case("ui_builder/app-preview.html")
 }
 
-async fn serve_path(
+fn serve_path(
     path: &str,
     original_path: &str,
     query: Option<&str>,
@@ -213,29 +248,11 @@ async fn serve_path(
         let Some(file) = file else {
             return Response::builder().status(404).body(Body::empty()).unwrap();
         };
-        let Embedded { data, brotli } = file;
-        let send_brotli = brotli && accepts_brotli(headers);
-        let body = if brotli && !send_brotli {
-            match tokio::task::spawn_blocking(move || decompress(&data)).await {
-                Ok(Ok(data)) => Body::from(data),
-                e => {
-                    tracing::error!("could not decompress embedded file {path}: {e:?}");
-                    return Response::builder().status(500).body(Body::empty()).unwrap();
-                }
-            }
-        } else {
-            Body::from(data)
-        };
+        let (res, body) = encoded_response(file, headers);
         let mime = mime_guess::from_path(path).first_or_octet_stream();
-        let mut res = Response::builder()
+        let mut res = res
             .header(header::CONTENT_TYPE, mime.as_ref())
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-        if brotli {
-            res = res.header(header::VARY, "Accept-Encoding");
-        }
-        if send_brotli {
-            res = res.header(header::CONTENT_ENCODING, "br");
-        }
 
         if needs_cross_origin_isolation(original_path, query) {
             res = res
@@ -432,5 +449,42 @@ mod tests {
         assert!(!accepts("gzip, deflate"));
         assert!(!accepts("gzip, br;q=0"));
         assert!(!accepts_brotli(&HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn test_brotli_files_reach_every_client() {
+        const JS: &str = "console.log(1)\n";
+        const JS_X20_BR: &[u8] = &[
+            27, 43, 1, 248, 141, 148, 170, 219, 163, 86, 72, 137, 97, 211, 40, 46, 103, 111, 170,
+            144, 221, 74, 0, 94, 188, 174, 126, 36, 0,
+        ];
+        let respond = |data: &'static [u8], brotli: bool, accept: &'static str| async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(accept));
+            let file = Embedded { data: Cow::Borrowed(data), brotli };
+            let (res, body) = encoded_response(file, &headers);
+            let res = res.body(()).unwrap();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            (
+                res.headers().get(header::CONTENT_ENCODING).cloned(),
+                res.headers().contains_key(header::VARY),
+                body,
+            )
+        };
+
+        let (encoding, vary, body) = respond(JS_X20_BR, true, "gzip, br").await;
+        assert_eq!(
+            (encoding.unwrap(), vary),
+            (HeaderValue::from_static("br"), true)
+        );
+        assert_eq!(body, JS_X20_BR);
+
+        let (encoding, vary, body) = respond(JS_X20_BR, true, "gzip").await;
+        assert_eq!((encoding, vary), (None, true));
+        assert_eq!(body, JS.repeat(20));
+
+        let (encoding, vary, body) = respond(JS.as_bytes(), false, "gzip, br").await;
+        assert_eq!((encoding, vary), (None, false));
+        assert_eq!(body, JS);
     }
 }
