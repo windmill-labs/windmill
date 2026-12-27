@@ -19,7 +19,7 @@ use candle_nn::VarBuilder;
 #[cfg(feature = "embedding")]
 use candle_transformers::models::bert::{BertModel, Config, DTYPE};
 #[cfg(feature = "embedding")]
-use hf_hub::api::tokio::Api;
+use hf_hub::api::tokio::ApiBuilder;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "embedding")]
 use sqlx::{Pool, Postgres};
@@ -522,8 +522,20 @@ impl ModelInstance {
         }
     }
 
+    /// The image does not ship the model: a server downloads it on first start, under the cache
+    /// root so the volume that persists the rest of the cache keeps it across restarts. `HF_HOME`
+    /// overrides it, and `HF_ENDPOINT` points the download at a mirror.
+    fn model_cache_dir() -> PathBuf {
+        match std::env::var("HF_HOME") {
+            Ok(home) => PathBuf::from(home).join("hub"),
+            Err(_) => PathBuf::from(&*windmill_common::worker::ROOT_CACHE_DIR).join("huggingface/hub"),
+        }
+    }
+
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
-        let api = Api::new()?;
+        let api = ApiBuilder::from_env()
+            .with_cache_dir(Self::model_cache_dir())
+            .build()?;
         let repo_api = api.model("thenlper/gte-small".to_string());
 
         let (config_filename, tokenizer_filename, weights_filename) = (

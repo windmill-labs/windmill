@@ -474,6 +474,7 @@ fn print_help() {
     println!("  version              Show Windmill version and exit");
     println!("  cache [hubPaths.json]  Pre-cache hub scripts (default: ./hubPaths.json)");
     println!("  cache-rt             Pre-cache hub resource types");
+    println!("  cache-embedding-model  Pre-download the hub search embedding model, which a server otherwise downloads on first start");
     println!("  sync-config <file>   Sync instance config from a YAML file to the database");
     println!("  operator             Run the Kubernetes operator (watches a ConfigMap)");
     #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
@@ -619,6 +620,11 @@ async fn windmill_main() -> anyhow::Result<()> {
         }
         "cache" => {
             tracing_subscriber::fmt::init();
+            cache_hub_scripts(std::env::args().nth(2)).await?;
+            return Ok(());
+        }
+        "cache-embedding-model" => {
+            tracing_subscriber::fmt::init();
             #[cfg(feature = "embedding")]
             {
                 println!("Caching embedding model...");
@@ -629,9 +635,6 @@ async fn windmill_main() -> anyhow::Result<()> {
             {
                 println!("Embeddings are not enabled, ignoring...");
             }
-
-            cache_hub_scripts(std::env::args().nth(2)).await?;
-
             return Ok(());
         }
         "-v" | "--version" | "version" => {

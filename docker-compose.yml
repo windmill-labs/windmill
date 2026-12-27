@@ -68,6 +68,8 @@ services:
         condition: service_healthy
     volumes:
       - worker_logs:/tmp/windmill/logs
+      # Keeps the hub search embedding model the server downloads on first start.
+      - worker_dependency_cache:/tmp/windmill/cache
 
     logging: *default-logging
 
