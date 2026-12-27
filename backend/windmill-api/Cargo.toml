@@ -39,7 +39,7 @@ license = ["dep:rsa", "windmill-api-settings/license"]
 zip = ["dep:async_zip"]
 oauth2 = ["dep:windmill-oauth", "windmill-store/oauth2", "windmill-api-settings/oauth2", "windmill-api-users/oauth2"]
 http_trigger = ["dep:matchit", "dep:windmill-trigger-http", "windmill-store/http_trigger", "dep:windmill-api-openapi"]
-static_frontend = ["dep:rust-embed"]
+static_frontend = ["dep:rust-embed", "dep:brotli-decompressor"]
 postgres_trigger = ["dep:windmill-trigger-postgres", "windmill-store/postgres_trigger"]
 mqtt_trigger = ["dep:windmill-trigger-mqtt", "windmill-store/mqtt_trigger"]
 amqp_trigger = ["dep:windmill-trigger-amqp", "windmill-store/amqp_trigger"]
@@ -115,6 +115,7 @@ serde_yml.workspace = true
 cron.workspace = true
 mime_guess.workspace = true
 rust-embed = { workspace = true, optional = true }
+brotli-decompressor = { workspace = true, optional = true }
 tracing-subscriber.workspace = true
 quick_cache.workspace = true
 rand.workspace = true

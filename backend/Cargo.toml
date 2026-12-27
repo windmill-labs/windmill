@@ -501,6 +501,7 @@ cookie = { version = "0.18.0" }
 phf = { version = "0.11", features = ["macros"] }
 rust-embed = { version = "^6", features = ["interpolate-folder-path", "include-exclude"] }
 mime_guess = "^2"
+brotli-decompressor = "^5"
 hex = "^0"
 sql-builder = "^3"
 # Minor-pinned rather than the `^0` used elsewhere in this file: argon2's 0.x
