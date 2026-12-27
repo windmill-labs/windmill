@@ -26,6 +26,9 @@ async function worker() {
 		const br = await compress(data, {
 			params: {
 				[constants.BROTLI_PARAM_QUALITY]: 11,
+				// 256 KiB. The server holds a window per client it decompresses for, so the default
+				// (4 MiB) would let a few stalled downloads pin a lot of memory. Costs 4% in size.
+				[constants.BROTLI_PARAM_LGWIN]: 18,
 				[constants.BROTLI_PARAM_SIZE_HINT]: data.length
 			}
 		})
