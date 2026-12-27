@@ -182,7 +182,9 @@
 			}
 		},
 		slack: {
-			path: hubPaths.slackReport, // if to be updated, also update it in in backend/windmill-queue/src/jobs.rs
+			// Not in jobs.rs's elevated hub list on purpose: this version loads the screenshot from a
+			// caller-supplied S3 key, which the elevated identity could read past storage permissions.
+			path: hubPaths.slackReport,
 			schema: {
 				type: 'object',
 				properties: {
