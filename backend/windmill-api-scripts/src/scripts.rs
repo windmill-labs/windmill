@@ -2669,15 +2669,18 @@ async fn create_script_internal<'c>(
     .await?;
 
     if let Some(ref refs) = ci_test_refs {
+        let run_once =
+            windmill_common::schema::ci_test_runs_once(&ns.content, &lang.as_comment_lit());
         for item in refs {
             sqlx::query!(
-                "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind, run_once) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
                 &w_id,
                 &ns.path,
                 &hash.0,
                 &item.path,
-                &item.kind
+                &item.kind,
+                run_once
             )
             .execute(&mut *tx)
             .await?;
@@ -5442,7 +5445,8 @@ async fn get_ci_test_results(
     let expected_trigger = format!("{}/{}", kind, path);
 
     // Exact matches — uses the primary ci_test_reference index.
-    // Job lookup is scoped by trigger so multi-target tests report the right job per target.
+    // Job lookup is scoped by trigger so multi-target tests report the right job per target,
+    // except a `test once:` test, whose one run (with no trigger) covers all its targets.
     let exact = sqlx::query_as!(
         CiTestResultRow,
         r#"SELECT
@@ -5456,7 +5460,7 @@ async fn get_ci_test_results(
             WHERE workspace_id = $1
               AND runnable_path = ctr.test_script_path
               AND trigger_kind = 'ci_test'
-              AND trigger = $4
+              AND (trigger = $4 OR (ctr.run_once AND trigger IS NULL))
             ORDER BY created_at DESC
             LIMIT 1
         ) j ON true
@@ -5488,7 +5492,7 @@ async fn get_ci_test_results(
             WHERE workspace_id = $1
               AND runnable_path = ctr.test_script_path
               AND trigger_kind = 'ci_test'
-              AND trigger = $3
+              AND (trigger = $3 OR (ctr.run_once AND trigger IS NULL))
             ORDER BY created_at DESC
             LIMIT 1
         ) j ON true
@@ -5627,7 +5631,8 @@ async fn get_ci_test_results_batch(
                 WHERE workspace_id = $1
                   AND runnable_path = ctr.test_script_path
                   AND trigger_kind = 'ci_test'
-                  AND trigger = $3 || '/' || ctr.tested_item_path
+                  AND (trigger = $3 || '/' || ctr.tested_item_path
+                       OR (ctr.run_once AND trigger IS NULL))
                 ORDER BY created_at DESC
                 LIMIT 1
             ) j ON true
@@ -5667,7 +5672,7 @@ async fn get_ci_test_results_batch(
                 WHERE workspace_id = $1
                   AND runnable_path = ctr.test_script_path
                   AND trigger_kind = 'ci_test'
-                  AND trigger = $2 || '/' || req.path
+                  AND (trigger = $2 || '/' || req.path OR (ctr.run_once AND trigger IS NULL))
                 ORDER BY created_at DESC
                 LIMIT 1
             ) j ON true
