@@ -65,6 +65,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=$SCCACHE_DIR,sharing=locked \
     cargo build --release -p windmill_duckdb_ffi_internal
 
+# Its layer, made like binary_layer below: the runner changes far less often than the binary, so
+# the image takes it below the binary with pinned times and an upgrade reuses it.
+FROM windmill_duckdb_ffi_internal_builder AS duckdb_runner_layer
+ARG APP=/usr/src/app
+RUN mkdir -p /layer${APP} \
+    && cp /windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner /layer${APP}/windmill_duckdb_runner \
+    && chmod 755 /layer${APP}/windmill_duckdb_runner \
+    && find /layer -exec touch -h -d @1767225600 {} +
+
 FROM node:24-alpine as frontend
 
 # install dependencies
@@ -400,14 +409,14 @@ RUN ${APP}/windmill cache /hubPaths.json \
 FROM runtime
 ARG APP=/usr/src/app
 
+# DuckDB jobs run in this binary, which the worker looks for next to its own.
+COPY --from=duckdb_runner_layer /layer/ /
 COPY --from=hub_cache /scripts/ /
 COPY --from=hub_cache /rt/ /
 
 # Layers that change every release go last, so the ones above stay cached and an upgrade
 # downloads only these.
 COPY --from=binary_layer /layer/ /
-# DuckDB jobs run in this binary, which the worker looks for next to its own.
-COPY --from=windmill_duckdb_ffi_internal_builder /windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner ${APP}/windmill_duckdb_runner
 
 # Unpinned, so it must come after the binary: before it, the build cache would keep serving the
 # old layer and freeze the CLI's version.
