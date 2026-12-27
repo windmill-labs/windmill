@@ -12,7 +12,7 @@ doctest = false
 
 [features]
 default = []
-embedding = ["dep:tinyvector", "dep:hf-hub", "dep:tokenizers", "dep:candle-core", "dep:candle-transformers", "dep:candle-nn"]
+embedding = ["dep:tinyvector", "dep:quick_cache", "dep:hf-hub", "dep:tokenizers", "dep:candle-core", "dep:candle-transformers", "dep:candle-nn"]
 parquet = ["dep:windmill-object-store", "windmill-object-store/parquet"]
 
 [dependencies]
@@ -34,3 +34,4 @@ tokenizers = { workspace = true, optional = true }
 candle-core = { workspace = true, optional = true }
 candle-transformers = { workspace = true, optional = true }
 candle-nn = { workspace = true, optional = true }
+quick_cache = { workspace = true, optional = true }

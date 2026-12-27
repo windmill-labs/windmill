@@ -41,7 +41,9 @@ use windmill_store::resources::ResourceType;
 #[cfg(feature = "embedding")]
 lazy_static::lazy_static! {
     pub static ref EMBEDDINGS_DB: Arc<RwLock<Option<EmbeddingsDb>>> = Arc::new(RwLock::new(None));
-    pub static ref MODEL_INSTANCE: Arc<RwLock<Option<Arc<ModelInstance>>>> = Arc::new(RwLock::new(None));
+    static ref EMBEDDER: Arc<RwLock<Option<Embedder>>> = Arc::new(RwLock::new(None));
+    /// Search queries the hub already embedded, so repeated searches don't each reach it.
+    static ref HUB_QUERY_EMBEDDINGS: quick_cache::sync::Cache<String, Vec<f32>> = quick_cache::sync::Cache::new(1000);
     pub static ref HUB_EMBEDDINGS_PULLING_INTERVAL_SECS: u64 = std::env::var("HUB_EMBEDDINGS_PULLING_INTERVAL_SECS").ok().map(|x| x.parse::<u64>().ok()).flatten().unwrap_or(3600 * 24);
     // On a failed init/refresh we retry after this short interval instead of the
     // full pulling interval, so a transient startup error doesn't leave the
@@ -122,10 +124,17 @@ async fn query_hub_scripts(
     #[cfg(feature = "embedding")]
     if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
         if embeddings_db.scripts_hub.as_ref() == Some(&**HUB_BASE_URL.load()) {
-            let results = embeddings_db
-                .query_hub_scripts(&query.text, query.limit, filter)
-                .await?;
-            return Ok(([(HUB_SEARCH_HEADER, "semantic")], Json(results)));
+            if let Some(embedder) = EMBEDDER.read().await.clone() {
+                match embeddings_db
+                    .query_hub_scripts(&embedder, &query.text, query.limit, &filter)
+                    .await
+                {
+                    Ok(results) => return Ok(([(HUB_SEARCH_HEADER, "semantic")], Json(results))),
+                    Err(e) => {
+                        tracing::warn!("Semantic hub search failed, using text search: {e:#}")
+                    }
+                }
+            }
         }
     }
     let scripts = list_hub_scripts(&db).await?;
@@ -334,11 +343,17 @@ async fn query_resource_types(
 ) -> JsonResult<Vec<ResourceTypeResult>> {
     #[cfg(feature = "embedding")]
     if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
-        return Ok(Json(
-            embeddings_db
-                .query_resource_types(w_id, &query.text, query.limit)
-                .await?,
-        ));
+        if let Some(embedder) = EMBEDDER.read().await.clone() {
+            match embeddings_db
+                .query_resource_types(&embedder, &w_id, &query.text, query.limit)
+                .await
+            {
+                Ok(results) => return Ok(Json(results)),
+                Err(e) => {
+                    tracing::warn!("Semantic resource type search failed, using text search: {e:#}")
+                }
+            }
+        }
     }
     Ok(Json(
         match_resource_types_by_text(&db, &w_id, &query.text, query.limit).await?,
@@ -811,13 +826,125 @@ impl ModelInstance {
     }
 }
 
+/// What turns text into vectors. Read from `EMBEDDER` at each use rather than kept in the
+/// index: the hub stands in only until the model loads here, then the local model takes over
+/// without a refill, both producing vectors in the same space.
+#[cfg(feature = "embedding")]
+#[derive(Clone)]
+enum Embedder {
+    Local(Arc<ModelInstance>),
+    /// The private hub embeds the texts. A last resort for an EE instance that cannot load the
+    /// model, since it puts a hub request on every search the cache misses.
+    Hub,
+}
+
+/// The hub refuses more texts per request than this.
+#[cfg(feature = "embedding")]
+const HUB_EMBED_BATCH: usize = 64;
+/// The hub refuses longer texts; the model reads no more than ~2000 characters anyway.
+#[cfg(feature = "embedding")]
+const HUB_EMBED_MAX_CHARS: usize = 4000;
+
+#[cfg(feature = "embedding")]
+impl Embedder {
+    async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        match self {
+            Embedder::Local(model) => model.clone().create_embedding(text).await,
+            Embedder::Hub => {
+                if let Some(vector) = HUB_QUERY_EMBEDDINGS.get(text) {
+                    return Ok(vector);
+                }
+                let vector = hub_embed(&[text.to_string()])
+                    .await?
+                    .pop()
+                    .ok_or_else(|| anyhow!("the hub returned no embedding"))?;
+                HUB_QUERY_EMBEDDINGS.insert(text.to_string(), vector.clone());
+                Ok(vector)
+            }
+        }
+    }
+
+    async fn embed_all(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        let mut vectors = Vec::with_capacity(texts.len());
+        match self {
+            Embedder::Local(model) => {
+                for text in texts {
+                    vectors.push(model.clone().create_embedding(text).await?);
+                }
+            }
+            Embedder::Hub => {
+                for chunk in texts.chunks(HUB_EMBED_BATCH) {
+                    vectors.extend(hub_embed(chunk).await?);
+                }
+            }
+        }
+        Ok(vectors)
+    }
+}
+
+/// Whether the hub can stand in for the model, asked once per failed model load.
+#[cfg(feature = "embedding")]
+async fn hub_embeds() -> bool {
+    if !hub_may_embed(&HUB_BASE_URL.load()) {
+        return false;
+    }
+    match hub_embed(&["hub search".to_string()]).await {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::info!("The hub cannot embed search queries either: {e:#}");
+            false
+        }
+    }
+}
+
+/// Only an EE instance pointed at a private hub: the public hub cannot run the model.
+#[cfg(feature = "embedding")]
+fn hub_may_embed(hub: &str) -> bool {
+    use windmill_common::ee_oss::{LICENSE_KEY_ID, LICENSE_KEY_VALID};
+    // A CE build never sets a license key id.
+    hub != DEFAULT_HUB_BASE_URL
+        && !LICENSE_KEY_ID.load().is_empty()
+        && LICENSE_KEY_VALID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "embedding")]
+async fn hub_embed(texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    let hub = (**HUB_BASE_URL.load()).clone();
+    if !hub_may_embed(&hub) {
+        return Err(anyhow!(
+            "only an EE instance with a private hub can have the hub embed its searches"
+        ));
+    }
+    let texts: Vec<String> = texts
+        .iter()
+        .map(|t| t.chars().take(HUB_EMBED_MAX_CHARS).collect())
+        .collect();
+    let mut request = HTTP_CLIENT
+        .post(format!("{hub}/embeddings/compute"))
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(30))
+        .json(&serde_json::json!({ "texts": texts }));
+    if let Some(secret) = (**windmill_common::utils::HUB_API_SECRET.load()).clone() {
+        request = request.header("X-api-secret", secret);
+    }
+    let response = request.send().await?.error_for_status()?;
+    #[derive(Deserialize)]
+    struct HubEmbeddings {
+        embeddings: Vec<Vec<f32>>,
+    }
+    let embeddings = response.json::<HubEmbeddings>().await?.embeddings;
+    if embeddings.len() != texts.len() || embeddings.iter().any(|e| e.len() != 384) {
+        return Err(anyhow!("the hub returned embeddings of the wrong shape"));
+    }
+    Ok(embeddings)
+}
+
 #[cfg(feature = "embedding")]
 pub struct EmbeddingsDb {
     db: Db,
     /// The hub the scripts collection was filled from, `None` without one. The index outlives a
     /// change of `hub_base_url` whose refill fails, and must not answer for the new hub.
     scripts_hub: Option<String>,
-    model_instance: Arc<ModelInstance>,
     /// Kept from the last full fill, so the resource types can be re-indexed between fills
     /// without downloading the hub's embeddings again.
     hub_resource_type_embeddings: Arc<HashMap<String, Vec<f32>>>,
@@ -840,33 +967,29 @@ struct ResourceTypeIndex {
 
 #[cfg(feature = "embedding")]
 impl EmbeddingsDb {
-    fn empty(model_instance: Arc<ModelInstance>) -> Self {
+    fn empty() -> Self {
         Self {
             db: Db::new(),
             scripts_hub: None,
-            model_instance,
             hub_resource_type_embeddings: Arc::new(HashMap::new()),
             resource_types_fingerprint: None,
             custom_resource_type_vectors: Arc::new(HashMap::new()),
         }
     }
 
-    pub async fn new(pg_db: &Pool<Postgres>, model_instance: Arc<ModelInstance>) -> Result<Self> {
-        let mut embeddings_db = Self::empty(model_instance);
-        embeddings_db.fill_db(pg_db).await?;
+    async fn new(pg_db: &Pool<Postgres>, embedder: &Embedder) -> Result<Self> {
+        let mut embeddings_db = Self::empty();
+        embeddings_db.fill_db(pg_db, embedder).await?;
         Ok(embeddings_db)
     }
 
-    /// The resource types alone, all embedded locally, for when the full fill cannot download
+    /// The resource types alone, all embedded here, for when the full fill cannot download
     /// the hub's embeddings: an air-gapped instance, or a private hub serving none.
-    async fn resource_types_only(
-        pg_db: &Pool<Postgres>,
-        model_instance: Arc<ModelInstance>,
-    ) -> Result<Self> {
-        let mut embeddings_db = Self::empty(model_instance);
+    async fn resource_types_only(pg_db: &Pool<Postgres>, embedder: &Embedder) -> Result<Self> {
+        let mut embeddings_db = Self::empty();
         let index = resource_type_index(
             pg_db,
-            &embeddings_db.model_instance,
+            embedder,
             &embeddings_db.hub_resource_type_embeddings,
             &embeddings_db.custom_resource_type_vectors,
         )
@@ -875,7 +998,7 @@ impl EmbeddingsDb {
         Ok(embeddings_db)
     }
 
-    async fn fill_db(&mut self, pg_db: &Pool<Postgres>) -> Result<()> {
+    async fn fill_db(&mut self, pg_db: &Pool<Postgres>, embedder: &Embedder) -> Result<()> {
         if self.db.get_collection("scripts").is_some() {
             self.db.delete_collection("scripts")?;
         }
@@ -988,7 +1111,7 @@ impl EmbeddingsDb {
 
         let index = resource_type_index(
             pg_db,
-            &self.model_instance,
+            embedder,
             &self.hub_resource_type_embeddings,
             &self.custom_resource_type_vectors,
         )
@@ -1016,44 +1139,38 @@ impl EmbeddingsDb {
         Ok(())
     }
 
-    pub(crate) async fn query_hub_scripts(
+    async fn query_hub_scripts(
         &self,
+        embedder: &Embedder,
         query: &str,
         limit: Option<i64>,
-        filter: ScriptFilter,
+        filter: &ScriptFilter,
     ) -> Result<Vec<HubScriptResult>> {
-        let model_instance = self.model_instance.clone();
-        let query_embedding = model_instance.create_embedding(query).await?;
-
-        let collection = self.db.get_collection("scripts");
-
-        let collection = collection.ok_or(Error::msg("no collection found"))?;
-
-        rank_hub_scripts(collection, &query_embedding, limit, &filter)
+        let collection = self
+            .db
+            .get_collection("scripts")
+            .ok_or(Error::msg("no collection found"))?;
+        let query_embedding = embedder.embed(query).await?;
+        rank_hub_scripts(collection, &query_embedding, limit, filter)
     }
 
-    pub async fn query_resource_types(
+    async fn query_resource_types(
         &self,
-        workspace: String,
+        embedder: &Embedder,
+        workspace: &str,
         query: &str,
         limit: Option<i64>,
     ) -> Result<Vec<ResourceTypeResult>> {
-        let model_instance = self.model_instance.clone();
-        let query_embedding = model_instance.create_embedding(query).await?;
-
-        let collection = self.db.get_collection("resource_types");
-
-        if collection.is_none() {
+        let Some(collection) = self.db.get_collection("resource_types") else {
             return Ok(vec![]);
-        }
-
-        let collection = collection.ok_or(Error::msg("no collection found"))?;
+        };
+        let query_embedding = embedder.embed(query).await?;
 
         let filter = |embedding: &Embedding| {
             if let Some(metadata) = embedding.metadata.as_ref() {
                 match metadata.get("workspace").map(|x| x.as_str()) {
                     Some("admins") => true,
-                    Some(rt_workspace) => &workspace == rt_workspace,
+                    Some(rt_workspace) => workspace == rt_workspace,
                     _ => false,
                 }
             } else {
@@ -1115,7 +1232,7 @@ async fn resource_types_fingerprint(pg_db: &Pool<Postgres>) -> Result<Option<Str
 #[cfg(feature = "embedding")]
 async fn resource_type_index(
     pg_db: &Pool<Postgres>,
-    model_instance: &Arc<ModelInstance>,
+    embedder: &Embedder,
     hub_embeddings: &HashMap<String, Vec<f32>>,
     known_custom_vectors: &HashMap<String, Vec<f32>>,
 ) -> Result<ResourceTypeIndex> {
@@ -1126,6 +1243,28 @@ async fn resource_type_index(
         sqlx::query_as!(ResourceType, "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated from resource_type WHERE NOT deprecated ORDER BY name",)
             .fetch_all(pg_db)
             .await?;
+
+    let custom_text = |rt: &ResourceType| {
+        format!(
+            "{};{}",
+            rt.name,
+            rt.description.as_deref().unwrap_or_default()
+        )
+    };
+    // Embedded together, so the hub gets a few batched requests rather than one per type.
+    let mut to_embed: Vec<String> = resource_types
+        .iter()
+        .filter(|rt| !hub_embeddings.contains_key(&rt.name))
+        .map(custom_text)
+        .filter(|text| !known_custom_vectors.contains_key(text))
+        .collect();
+    to_embed.sort();
+    to_embed.dedup();
+    let new_vectors: HashMap<String, Vec<f32>> = to_embed
+        .iter()
+        .cloned()
+        .zip(embedder.embed_all(&to_embed).await?)
+        .collect();
 
     let mut embeddings = Vec::with_capacity(resource_types.len());
     let mut custom_vectors = HashMap::new();
@@ -1140,14 +1279,12 @@ async fn resource_type_index(
         let vector = match hub_embeddings.get(&rt.name) {
             Some(vector) => vector.clone(),
             None => {
-                let text = format!("{};{}", rt.name, rt.description.unwrap_or_default());
-                let vector = match known_custom_vectors
+                let text = custom_text(&rt);
+                let vector = known_custom_vectors
                     .get(&text)
-                    .or_else(|| custom_vectors.get(&text))
-                {
-                    Some(vector) => vector.clone(),
-                    None => model_instance.clone().create_embedding(&text).await?,
-                };
+                    .or_else(|| new_vectors.get(&text))
+                    .ok_or_else(|| anyhow!("no vector for resource type {}", rt.name))?
+                    .clone();
                 custom_vectors.insert(text, vector.clone());
                 vector
             }
@@ -1172,17 +1309,17 @@ pub async fn refresh_resource_type_embeddings(pg_db: &Pool<Postgres>) -> Result<
         return Ok(());
     }
     let fingerprint = resource_types_fingerprint(pg_db).await?;
-    let (model_instance, hub_embeddings, custom_vectors) = match EMBEDDINGS_DB.read().await.as_ref()
-    {
+    let (hub_embeddings, custom_vectors) = match EMBEDDINGS_DB.read().await.as_ref() {
         Some(db) if db.resource_types_fingerprint != fingerprint => (
-            db.model_instance.clone(),
             db.hub_resource_type_embeddings.clone(),
             db.custom_resource_type_vectors.clone(),
         ),
         _ => return Ok(()),
     };
-    let index =
-        resource_type_index(pg_db, &model_instance, &hub_embeddings, &custom_vectors).await?;
+    let Some(embedder) = EMBEDDER.read().await.clone() else {
+        return Ok(());
+    };
+    let index = resource_type_index(pg_db, &embedder, &hub_embeddings, &custom_vectors).await?;
     if let Some(db) = EMBEDDINGS_DB.write().await.as_mut() {
         // A full fill that landed meanwhile indexed the types from newer hub vectors than
         // the ones this index was built from.
@@ -1219,7 +1356,8 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
             }
         });
 
-        let db_clone = db.clone();
+        let embedder_ready = Arc::new(tokio::sync::Notify::new());
+        let model_ready = embedder_ready.clone();
         tokio::spawn(async move {
             // Keep retrying model init: a transient failure here must not
             // permanently disable embeddings until the next process restart.
@@ -1230,8 +1368,8 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
             loop {
                 match ModelInstance::new().await {
                     Ok(model_instance) => {
-                        let mut model_instance_lock = MODEL_INSTANCE.write().await;
-                        *model_instance_lock = Some(Arc::new(model_instance));
+                        *EMBEDDER.write().await = Some(Embedder::Local(Arc::new(model_instance)));
+                        model_ready.notify_one();
                         break;
                     }
                     Err(e) => {
@@ -1240,6 +1378,13 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
                             e,
                             backoff_secs
                         );
+                        if EMBEDDER.read().await.is_none() && hub_embeds().await {
+                            tracing::warn!(
+                                "The private hub embeds search queries until the model loads here"
+                            );
+                            *EMBEDDER.write().await = Some(Embedder::Hub);
+                            model_ready.notify_one();
+                        }
                         tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
                         backoff_secs = backoff_secs
                             .saturating_mul(2)
@@ -1247,6 +1392,11 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
                     }
                 }
             }
+        });
+
+        let db_clone = db.clone();
+        tokio::spawn(async move {
+            embedder_ready.notified().await;
             let mut backoff_secs = *HUB_EMBEDDINGS_RETRY_INTERVAL_SECS;
             loop {
                 let sleep_secs = if update_embeddings_db(&db_clone).await {
@@ -1270,9 +1420,10 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
 
 #[cfg(feature = "embedding")]
 pub async fn update_embeddings_db(db: &Pool<Postgres>) -> bool {
-    if let Some(model_instance) = MODEL_INSTANCE.read().await.as_ref() {
+    let embedder = EMBEDDER.read().await.clone();
+    if let Some(embedder) = embedder {
         tracing::info!("Creating embeddings DB...");
-        let new_embeddings_db = EmbeddingsDb::new(&db, model_instance.clone()).await;
+        let new_embeddings_db = EmbeddingsDb::new(&db, &embedder).await;
         if let Err(e) = new_embeddings_db.as_ref() {
             tracing::error!("Failed to create embeddings db: {}", e);
             false
@@ -1295,11 +1446,11 @@ async fn index_resource_types_alone(pg_db: &Pool<Postgres>) -> Result<()> {
     if EMBEDDINGS_DB.read().await.is_some() {
         return Ok(());
     }
-    let Some(model_instance) = MODEL_INSTANCE.read().await.clone() else {
+    let Some(embedder) = EMBEDDER.read().await.clone() else {
         return Ok(());
     };
     let started = std::time::Instant::now();
-    let embeddings_db = EmbeddingsDb::resource_types_only(pg_db, model_instance).await?;
+    let embeddings_db = EmbeddingsDb::resource_types_only(pg_db, &embedder).await?;
     let mut current = EMBEDDINGS_DB.write().await;
     if current.is_none() {
         *current = Some(embeddings_db);
