@@ -16256,7 +16256,6 @@ dependencies = [
  "candle-transformers",
  "hf-hub",
  "lazy_static",
- "quick_cache",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
