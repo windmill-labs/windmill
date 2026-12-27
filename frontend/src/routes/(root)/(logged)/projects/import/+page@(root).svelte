@@ -31,15 +31,7 @@
 		type ImportPlan,
 		type WizardStep
 	} from '$lib/importWizard/plan'
-	import {
-		ArrowLeft,
-		Building,
-		ChevronsDownUp,
-		ChevronsUpDown,
-		Loader2,
-		Plus,
-		Search
-	} from 'lucide-svelte'
+	import { ArrowLeft, Building, Loader2, Plus } from 'lucide-svelte'
 
 	// This page only ever *describes* an import. The plan lives in the URL, so the
 	// browser's back button and the stepper are the same operation — a URL change —
@@ -156,11 +148,6 @@
 	)
 	// Step 2 shows the workspace list when step 1 chose "one I already have".
 	const choiceIsExisting = $derived(plan.destination?.kind === 'existing')
-
-	let filter = $state('')
-	let allExpanded = $state(false)
-	let hasForks = $state(false)
-	let expandCollapseAll = $state<(() => void) | undefined>(undefined)
 
 	// Loaded once step 2 actually asks for a workspace. The store is read through
 	// `get` rather than `$usersWorkspaceStore`: the fetcher writes that store, and a
@@ -404,45 +391,10 @@
 							invite you.
 						</p>
 					{:else}
-						<!-- The same tree the workspace picker renders: forks nested under their
-						     parent, search, colours, roles. Clicking a row is the choice, exactly as
-						     clicking one there enters the workspace — so this branch has no Continue. -->
-						{#if workspaces.length > 1}
-							<div class="flex items-center gap-2">
-								<div class="relative flex-1 text-primary">
-									<TextInput
-										size="sm"
-										bind:value={filter}
-										inputProps={{ placeholder: 'Search workspaces...' }}
-										class="!pr-8"
-									/>
-									<Search size={14} class="absolute right-2 top-2 text-secondary" />
-								</div>
-								{#if hasForks}
-									<Button
-										onClick={() => expandCollapseAll?.()}
-										title={allExpanded ? 'Collapse all' : 'Expand all'}
-										startIcon={{ icon: allExpanded ? ChevronsDownUp : ChevronsUpDown }}
-										unifiedSize="2xs"
-										variant="default"
-									>
-										{allExpanded ? 'Collapse' : 'Expand'}
-									</Button>
-								{/if}
-							</div>
-						{/if}
-
-						<!-- No scroll wrapper here: the tree's own root is `max-h-[50vh]
-						     overflow-auto` and doubles as its keyboard scroll container, so
-						     wrapping it produced two scrollbars, the outer one tighter. -->
-						<WorkspaceTreeView
-							{workspaces}
-							onEnterWorkspace={pickExisting}
-							bind:searchFilter={filter}
-							bind:allExpanded
-							bind:hasForks
-							bind:onExpandCollapseAll={expandCollapseAll}
-						/>
+						<!-- The same list the workspace picker renders, search included. Clicking a
+						     row is the choice, exactly as clicking one there enters the workspace —
+						     so this branch has no Continue. -->
+						<WorkspaceTreeView {workspaces} onEnterWorkspace={pickExisting} />
 					{/if}
 				{/if}
 

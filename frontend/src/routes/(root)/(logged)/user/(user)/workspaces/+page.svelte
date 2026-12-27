@@ -1,13 +1,14 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
 	import { run } from 'svelte/legacy'
+	import { resource } from 'runed'
 
 	import { goto } from '$lib/navigation'
 	import { defaultAppRoute } from '$lib/defaultAppRoute'
 	import { page } from '$app/stores'
 	import { sendUserToast } from '$lib/toast'
 	import { logout, logoutWithRedirect } from '$lib/logoutKit'
-	import { UserService, type WorkspaceInvite, WorkspaceService } from '$lib/gen'
+	import { UserService, type Workspace, type WorkspaceInvite, WorkspaceService } from '$lib/gen'
 	import {
 		superadmin,
 		devopsRole,
@@ -16,24 +17,24 @@
 		workspaceStore,
 		userStore,
 		getWorkspaceFromStorage,
-		roleCapabilities
+		roleCapabilities,
+		NON_MEMBER_USERNAME
 	} from '$lib/stores'
 	import { Button, Skeleton } from '$lib/components/common'
-	import Toggle from '$lib/components/Toggle.svelte'
 	import AccountSettingsDrawers from '$lib/components/account/AccountSettingsDrawers.svelte'
 	import SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import { switchWorkspace } from '$lib/storeUtils'
 	import {
+		Building,
 		GitFork,
 		Settings,
 		User,
-		Search,
-		ChevronsDownUp,
-		ChevronsUpDown,
 		LogOut,
 		Logs,
+		Mail,
+		Plus,
 		ServerCog
 	} from 'lucide-svelte'
 	import { isCloudHosted } from '$lib/cloud'
@@ -44,20 +45,19 @@
 	import { getUserExt } from '$lib/user'
 	import { refreshSuperadmin } from '$lib/refreshUser'
 	import WorkspaceTreeView from '$lib/components/workspace/WorkspaceTreeView.svelte'
-	import TextInput from '$lib/components/text_input/TextInput.svelte'
+	import { reconcileAfterWorkspaceChange } from '$lib/components/sessions/sessionState.svelte'
 	import type { UserWorkspace } from '$lib/stores'
 
 	let invites: WorkspaceInvite[] = $state([])
 	let invitesLoaded = $state(false)
-	let list_all_as_super_admin: boolean = $state(false)
-	let workspaces: UserWorkspace[] | undefined = $state(undefined)
-	let showAllForks: boolean = $state(false)
-
-	// Workspace tree controls
-	let workspaceSearchFilter = $state('')
-	let workspaceAllExpanded = $state(false)
-	let workspaceHasForks = $state(false)
-	let workspaceTreeView: WorkspaceTreeView | undefined = $state(undefined)
+	// A superadmin's view of the whole instance, for the workspaces they are not a member of and
+	// the archived ones. Keyed on the store, not chained on this page's `refreshSuperadmin`: the
+	// layout's own call cancels that one before it answers.
+	const instanceWorkspaces = resource(
+		() => $superadmin,
+		async (admin): Promise<Workspace[] | undefined> =>
+			admin ? await WorkspaceService.listWorkspacesAsSuperAdmin({ perPage: 1000 }) : undefined
+	)
 
 	let userSettings: AccountSettingsDrawers | undefined = $state()
 	let superadminSettings: SuperadminSettings | undefined = $state()
@@ -99,27 +99,33 @@
 		}
 	}
 
-	async function loadWorkspacesAsAdmin() {
-		workspaces = (await WorkspaceService.listWorkspacesAsSuperAdmin({ perPage: 1000 })).map((x) => {
-			return { ...x, username: 'superadmin', disabled: false }
-		})
-	}
-
-	function handleListWorkspaces() {
-		if (list_all_as_super_admin) {
-			loadWorkspacesAsAdmin()
-		} else {
-			workspaces = $userWorkspaces
-		}
-	}
-	run(() => {
-		list_all_as_super_admin != undefined && $userWorkspaces && handleListWorkspaces()
-	})
-
-	let allWorkspaces = $derived.by(() => workspaces || [])
+	// `userWorkspaces` derives to `[]` while `usersWorkspaceStore` is still undefined, so the
+	// list counts as loaded only once the store has answered.
+	let allWorkspaces = $derived($userWorkspaces)
+	let workspacesLoaded = $derived($usersWorkspaceStore !== undefined)
+	// The memberships alone: `userWorkspaces` also holds the workspace a superadmin is visiting
+	// without being a member, and its parent, which this page lists under "Not a member".
+	let memberWorkspaces = $derived($usersWorkspaceStore?.workspaces ?? [])
+	// The `admins` workspace has its own button, next to the instance settings.
+	let listedWorkspaces = $derived(
+		$superadmin ? memberWorkspaces.filter((w) => w.id !== 'admins') : memberWorkspaces
+	)
 	let noWorkspaces = $derived($superadmin && allWorkspaces.length == 0)
 
 	let onlyAdminsWorkspace = $derived(allWorkspaces.length === 1 && allWorkspaces[0].id === 'admins')
+
+	function asListed(w: Workspace): UserWorkspace {
+		return { ...w, username: NON_MEMBER_USERNAME, disabled: false }
+	}
+	let memberIds = $derived(new Set(memberWorkspaces.map((w) => w.id)))
+	let otherWorkspaces = $derived(
+		(instanceWorkspaces.current ?? [])
+			.filter((w) => !w.deleted && w.id !== 'admins' && !memberIds.has(w.id))
+			.map(asListed)
+	)
+	let archivedWorkspaces = $derived(
+		(instanceWorkspaces.current ?? []).filter((w) => w.deleted && w.id !== 'admins').map(asListed)
+	)
 
 	async function getCreateWorkspaceRequireSuperadmin() {
 		createWorkspace = await canCreateWorkspace(false)
@@ -137,10 +143,10 @@
 		getCreateWorkspaceRequireSuperadmin()
 	}
 
-	// Forced: this page hands the superadmin their instance settings and the list-all toggle,
-	// and stands the picker down entirely for a user who has nothing to pick — so a `false`
-	// left over from a logged-out load in this session (see `refreshSuperadmin`) does not just
-	// hide a button, it decides what the page is.
+	// Forced: this page hands the superadmin their instance settings and the instance's other
+	// workspaces, and stands the picker down entirely for a user who has nothing to pick — so a
+	// `false` left over from a logged-out load in this session (see `refreshSuperadmin`) does not
+	// just hide a button, it decides what the page is.
 	refreshSuperadmin({ force: true })
 	loadInvites()
 	loadWorkspaces()
@@ -150,29 +156,21 @@
 	// Nothing to pick and nothing to accept: the page's only action is the one button under
 	// the empty list, so it *is* that action. Shown as the creation form rather than a page
 	// asking you to choose between one thing. Held back until the invites have loaded, or a
-	// user with an invite waiting would see a form for a workspace they do not need.
-	// Both halves, the way the markup below tests it: `workspaces` is assigned from
-	// `$userWorkspaces` by the legacy pre-effect, and that derives to `[]` while
-	// `usersWorkspaceStore` is still undefined — so `workspaces !== undefined` alone is true
-	// from the first flush of a hard load, with an empty list behind it. Since `showCreate`
-	// latches, one such frame would swap a member's picker for the create form until reload.
-	// `$derived.by` because a plain `$derived` reading `workspaces` narrows it to `never`
-	// here, the same reason `allWorkspaces` is written that way above.
-	let workspacesLoaded = $derived.by(
-		() => workspaces !== undefined && $usersWorkspaceStore !== undefined
-	)
+	// user with an invite waiting would see a form for a workspace they do not need. Held back
+	// until the workspace list has answered too: since `showCreate` latches, one frame of the
+	// empty list `userWorkspaces` derives before that would swap a member's picker for the
+	// create form until reload.
 	// Not for a superadmin or devops user: this page is also where they reach the instance
-	// settings, the list-all toggle and the instance pages, and standing the picker down takes
-	// those away — they have business here besides creating a workspace. `$devopsRole` is truthy
-	// for a superadmin too. Waiting for the store to answer rather than reading `!$devopsRole`,
-	// which is true while `globalWhoami` is still in flight.
+	// settings, the instance's other workspaces and the instance pages, and standing the picker
+	// down takes those away — they have business here besides creating a workspace.
+	// `$devopsRole` is truthy for a superadmin too. Waiting for the store to answer rather than
+	// reading `!$devopsRole`, which is true while `globalWhoami` is still in flight.
 	let nothingToChoose = $derived(
 		workspacesLoaded &&
 			invitesLoaded &&
 			createWorkspace &&
 			$devopsRole !== undefined &&
 			!$devopsRole &&
-			!list_all_as_super_admin &&
 			allWorkspaces.length === 0 &&
 			invites.length === 0
 	)
@@ -254,8 +252,30 @@
 		loading = false
 	}
 
-	function workspaceExpandCollapseAll() {
-		workspaceTreeView?.handleExpandCollapseAll()
+	async function restoreWorkspace(workspaceId: string) {
+		try {
+			await WorkspaceService.unarchiveWorkspace({ workspace: workspaceId })
+		} catch (e) {
+			sendUserToast(`Could not restore ${workspaceId}: ${(e as any)?.body ?? e}`, true)
+			return
+		}
+		sendUserToast(`Restored ${workspaceId}`)
+		// The reconcile refreshes the membership list itself, then brings back the sessions
+		// archived along with this workspace.
+		await Promise.all([instanceWorkspaces.refetch(), reconcileAfterWorkspaceChange()])
+	}
+
+	function inviteRole(invite: WorkspaceInvite): string {
+		if (invite.is_admin) return 'admin'
+		return invite.role ?? (invite.operator ? 'operator' : 'developer')
+	}
+
+	async function declineInvite(invite: WorkspaceInvite) {
+		await UserService.declineInvite({
+			requestBody: { workspace_id: invite.workspace_id }
+		})
+		sendUserToast(`Declined invite to ${invite.workspace_id}`)
+		loadInvites()
 	}
 </script>
 
@@ -279,235 +299,107 @@
 			<button class="text-accent hover:underline" onclick={() => logout()}>Log out</button>
 		</span>
 	{/snippet}
-	{@const nonForkInvites = invites.filter((invite) => invite.parent_workspace_id == undefined)}
 	<div class="flex flex-col">
 		<!-- The picker stands down when it has nothing to offer: no workspace to enter and no
 		     invite to accept leaves one action on the page, so the page is that action. -->
 		{#if showCreate}
 			<SimpleCreateWorkspace onCreated={leaveForWorkspace} />
 		{:else}
-			<div class="flex flex-row items-center gap-2 justify-between mb-4">
-				<h2 class="inline-flex gap-2 text-sm font-semibold text-emphasis flex-shrink-0">
-					Workspaces{#if loading}<WindmillIcon spin="fast" />{/if}
+			<div class="flex flex-row items-center gap-2 justify-between mb-3">
+				<h2 class="inline-flex items-center gap-2 text-sm font-semibold text-emphasis">
+					Workspaces
+					{#if workspacesLoaded}
+						<span class="text-xs font-normal text-secondary">{listedWorkspaces.length}</span>
+					{/if}
+					{#if loading}<WindmillIcon spin="fast" />{/if}
 				</h2>
-
-				{#if allWorkspaces.length > 1}
-					<div class="flex gap-2 items-center">
-						<div class="relative text-primary flex-1 max-w-48">
-							<TextInput
-								inputProps={{
-									placeholder: 'Search workspaces...',
-									'aria-label': 'Search workspaces'
-								}}
-								size="sm"
-								bind:value={workspaceSearchFilter}
-								class="!pr-8"
-							/>
-							<Search size={14} class="text-secondary absolute right-2 top-0 mt-2" />
-						</div>
-						{#if workspaceHasForks}
-							<Button
-								onClick={() => workspaceExpandCollapseAll?.()}
-								title={workspaceAllExpanded ? 'Collapse all' : 'Expand all'}
-								startIcon={{ icon: workspaceAllExpanded ? ChevronsDownUp : ChevronsUpDown }}
-								size="xs2"
-								variant="default"
-							>
-								{workspaceAllExpanded ? 'Collapse' : 'Expand'}
-							</Button>
-						{/if}
-					</div>
-				{/if}
-			</div>
-
-			{#if $superadmin}
-				<div class="flex justify-end mb-2">
-					<Toggle
-						bind:checked={list_all_as_super_admin}
-						options={{ right: 'List all workspaces as superadmin' }}
-						size="xs"
-					/>
-				</div>
-			{/if}
-
-			{#if workspaces && $usersWorkspaceStore}
-				{#if workspaces.length == 0}
-					<p class="text-xs text-secondary mt-2">
-						You are not a member of any workspace yet. Accept an invitation {#if createWorkspace}or
-							create your own{/if}
-						workspace.
-					</p>
-				{:else}
-					<WorkspaceTreeView
-						workspaces={allWorkspaces}
-						onEnterWorkspace={speakFriendAndEnterWorkspace}
-						onUnarchive={async (_workspaceId) => {
-							if (list_all_as_super_admin) {
-								loadWorkspacesAsAdmin()
-							} else {
-								loadWorkspaces()
-							}
-						}}
-						bind:searchFilter={workspaceSearchFilter}
-						bind:allExpanded={workspaceAllExpanded}
-						bind:hasForks={workspaceHasForks}
-						bind:this={workspaceTreeView}
-					/>
-				{/if}
-			{:else}
-				{#each new Array(3) as _, i (i)}
-					<Skeleton layout={[[2], 0.5]} />
-				{/each}
-			{/if}
-
-			{#if createWorkspace}
-				<div class="flex flex-row-reverse pt-4 w-full">
+				{#if createWorkspace}
 					<AnimatedButton
 						animate={onlyAdminsWorkspace}
 						baseRadius="6px"
 						animationDuration="2s"
 						marginWidth="2px"
-						wrapperClasses="w-full"
 					>
 						<Button
-							unifiedSize="md"
+							unifiedSize="sm"
 							href="/user/create_workspace{rd ? `?rd=${encodeURIComponent(rd)}` : ''}"
 							variant={onlyAdminsWorkspace || noWorkspaces ? 'accent' : 'default'}
-							wrapperClasses="w-full"
-							>+&nbsp;Create a new workspace
+							startIcon={{ icon: Plus }}
+						>
+							New workspace
 						</Button>
 					</AnimatedButton>
-				</div>
-			{/if}
-
-			{#if invites.length > 0}
-				<div class="flex flex-row items-center justify-between mt-8">
-					<h2 class="text-sm font-semibold text-emphasis">Invites to join a Workspace</h2>
-					{#if workspaces}
-						<Toggle
-							size="xs"
-							bind:checked={showAllForks}
-							options={{ right: 'Show workspace forks' }}
-						/>
-					{/if}
-				</div>
-
-				<div class="mt-4"></div>
-
-				{#if nonForkInvites.length == 0}
-					<p class="text-xs text-secondary"> You don't have new invites at the moment. </p>
 				{/if}
+			</div>
 
-				{#each nonForkInvites as invite}
-					<div
-						class="w-full mx-auto py-1 px-2 rounded-md border border-border-light
-				text-xs mt-1 flex flex-row justify-between items-center"
-					>
-						<div class="grow">
-							<span class="font-mono font-semibold text-emphasis">{invite.workspace_id}</span>
-							{#if invite.is_admin}
-								<span class="text-xs text-primary">as an admin</span>
-							{:else if invite.operator}
-								<span class="text-xs text-primary">as an operator</span>
-							{/if}
-						</div>
-						<div class="flex justify-end items-center flex-col sm:flex-row gap-1">
-							<Button
-								variant="accent"
-								size="xs2"
-								href="/user/accept_invite?workspace={encodeURIComponent(invite.workspace_id)}{rd
-									? `&rd=${encodeURIComponent(rd)}`
-									: ''}"
-							>
-								Accept
-							</Button>
-
-							<Button
-								variant="subtle"
-								size="xs2"
-								onClick={async () => {
-									await UserService.declineInvite({
-										requestBody: { workspace_id: invite.workspace_id }
-									})
-									sendUserToast(`Declined invite to ${invite.workspace_id}`)
-									loadInvites()
-								}}
-								destructive
-							>
-								Decline
-							</Button>
-						</div>
+			<!-- Above the list: with every workspace listed, an invitation under it would be pages
+			     away, and someone invited is often here for the first time. -->
+			{#if invites.length > 0}
+				<div class="flex flex-col">
+					<div class="px-3 pt-2 pb-1 text-xs text-secondary">
+						Invitations&nbsp;· {invites.length}
 					</div>
-				{/each}
-
-				{#if showAllForks}
-					{@const allWorkspacesList = workspaces || []}
-					{@const filteredInvites = invites.filter((invite) => invite.parent_workspace_id)}
-
-					<div class="mt-4"></div>
-					{#if filteredInvites.length == 0}
-						<p class="text-xs text-secondary"
-							>There are no invites to join the forks of any workspace you're in.</p
-						>
-					{:else}
-						<span class="mb-2 text-xs font-normal text-secondary"
-							>Forks of the workspaces you're in</span
-						>
-					{/if}
-
-					{#each filteredInvites as invite}
-						{@const inviteWorkspace = allWorkspacesList.find((w) => w.id === invite.workspace_id)}
-						<div
-							class="w-full mx-auto py-1 px-2 rounded-md border border-border-light
-				text-xs mt-1 flex flex-row justify-between items-center"
-						>
-							<div class="grow">
-								<div class="flex items-center gap-2">
-									{#if inviteWorkspace?.parent_workspace_id}
-										<GitFork size={12} class="text-secondary flex-shrink-0" />
-									{/if}
-									<span class="font-mono font-semibold text-emphasis">{invite.workspace_id}</span>
-								</div>
-								{#if invite.is_admin}
-									<span class="text-xs text-primary">as an admin</span>
-								{:else if invite.operator}
-									<span class="text-xs text-primary">as an operator</span>
-								{/if}
+					{#each invites as invite (invite.workspace_id)}
+						<div class="flex items-center gap-2 min-w-0 rounded-md px-3 py-1">
+							<div class="p-1 shrink-0 text-tertiary">
 								{#if invite.parent_workspace_id}
-									<div class="text-secondary text-2xs mt-1">
-										Fork of {invite.parent_workspace_id}
-									</div>
+									<GitFork size={14} />
+								{:else}
+									<Mail size={14} />
 								{/if}
 							</div>
-							<div class="flex justify-end items-center flex-col sm:flex-row gap-1">
+							<span class="truncate text-xs text-primary">{invite.workspace_id}</span>
+							<span class="shrink-0 text-xs text-secondary">as {inviteRole(invite)}</span>
+							{#if invite.parent_workspace_id}
+								<span class="truncate text-xs text-secondary">
+									fork of {invite.parent_workspace_id}
+								</span>
+							{/if}
+							<div class="ml-auto flex items-center gap-1 shrink-0">
+								<Button variant="subtle" unifiedSize="sm" onClick={() => declineInvite(invite)}>
+									Decline
+								</Button>
 								<Button
-									variant="accent"
-									unifiedSize="xs"
+									variant="default"
+									unifiedSize="sm"
 									href="/user/accept_invite?workspace={encodeURIComponent(invite.workspace_id)}{rd
 										? `&rd=${encodeURIComponent(rd)}`
 										: ''}"
 								>
 									Accept
 								</Button>
-
-								<Button
-									variant="subtle"
-									unifiedSize="xs"
-									destructive
-									onClick={async () => {
-										await UserService.declineInvite({
-											requestBody: { workspace_id: invite.workspace_id }
-										})
-										sendUserToast(`Declined invite to ${invite.workspace_id}`)
-										loadInvites()
-									}}
-								>
-									Decline
-								</Button>
 							</div>
 						</div>
 					{/each}
+				</div>
+				<div class="my-2 border-t border-border-light" role="separator"></div>
+			{/if}
+
+			{#if workspacesLoaded}
+				{#if listedWorkspaces.length == 0}
+					<p class="px-3 py-1.5 text-xs text-secondary">
+						You are not a member of any workspace yet.
+						{#if invites.length > 0}
+							Accept an invitation above{#if createWorkspace}, or create a new workspace{/if}.
+						{:else if createWorkspace}
+							Create a new workspace to start.
+						{/if}
+					</p>
 				{/if}
+				{#if listedWorkspaces.length > 0 || $superadmin}
+					<WorkspaceTreeView
+						workspaces={listedWorkspaces}
+						onEnterWorkspace={speakFriendAndEnterWorkspace}
+						{otherWorkspaces}
+						{archivedWorkspaces}
+						onRestore={$superadmin ? restoreWorkspace : undefined}
+						autofocus
+					/>
+				{/if}
+			{:else}
+				{#each new Array(3) as _, i (i)}
+					<Skeleton layout={[[2], 0.5]} />
+				{/each}
 			{/if}
 		{/if}
 
@@ -529,8 +421,16 @@
 		     to do, so this row stands down for the create state. Logging out is in this menu as
 		     well as on the subtitle line, which is the only one of the two the create state has. -->
 		{#if !showCreate}
-			<div class="flex items-center mt-10 flex-wrap gap-2">
+			<div class="flex items-center mt-6 pt-4 border-t border-border-light flex-wrap gap-2">
 				{#if $superadmin}
+					<Button
+						variant="default"
+						unifiedSize="sm"
+						onClick={() => speakFriendAndEnterWorkspace('admins')}
+						startIcon={{ icon: Building }}
+					>
+						Admins workspace
+					</Button>
 					<Button
 						variant="default"
 						unifiedSize="sm"
@@ -562,14 +462,4 @@
 		{/if}
 	</div>
 </CenteredModal>
-<!-- <div class="center-center min-h-screen p-4">
-	<div
-		class="border rounded-md shadow-md bg-white w-full max-w-[640px] p-4 sm:py-8 sm:px-10 mb-6 md:mb-20"
-	>
-		<h1 class="text-center mb-2">Select a workspace</h1>
-		<p class="text-center font-semibold text-primary text-xs mb-10">
-			Logged in as {$usersWorkspaceStore?.email}
-		</p>
-	</div>
-</div> -->
 <AccountSettingsDrawers bind:this={userSettings} />
