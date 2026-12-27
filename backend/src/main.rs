@@ -361,7 +361,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
             .as_ref()
             .is_some_and(|x| x == &ScriptLang::Deno)
         {
-            let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, Uuid::new_v4());
+            let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, cache_init_job_id(path));
             create_dir_all(&job_dir)?;
             let _ = windmill_worker::generate_deno_lock(
                 &Uuid::nil(),
@@ -378,7 +378,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
             .await?;
             tokio::fs::remove_dir_all(job_dir).await?;
         } else if res.language.as_ref().is_some_and(|x| x == &ScriptLang::Bun) {
-            let job_id = Uuid::new_v4();
+            let job_id = cache_init_job_id(path);
             let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, job_id);
             create_dir_all(&job_dir)?;
             if let Some(lock) = res.lockfile {
@@ -441,6 +441,14 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Named after the script, not at random: bundling writes the job directory into the bundle, and
+/// the image's pre-cache layer is only reused across releases while its bytes stay the same.
+fn cache_init_job_id(path: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.as_bytes());
+    Uuid::from_slice(&digest[..16]).expect("16 bytes make a uuid")
 }
 
 async fn cache_hub_resource_types() -> anyhow::Result<()> {

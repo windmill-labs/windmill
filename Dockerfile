@@ -170,7 +170,7 @@ RUN mkdir -p /layer${APP} \
     && chmod 755 /layer${APP}/windmill \
     && find /layer -exec touch -h -d @1767225600 {} +
 
-FROM ${DEBIAN_IMAGE}
+FROM ${DEBIAN_IMAGE} AS runtime
 
 ARG TARGETPLATFORM
 ARG POWERSHELL_VERSION=7.5.13
@@ -374,6 +374,35 @@ COPY --from=nsjail /nsjail/nsjail /bin/nsjail
 # Single static binary — no daemon/store/root needed. See docs/docker-v2-runtime.md.
 COPY --from=crane /out/crane /usr/local/bin/crane
 
+# The hub pre-cache, made in its own stage so the image can take it below the binary: its bytes
+# stay the same while the cached scripts do, so an upgrade reuses the layer. COPY applies the
+# copied directories' modes and times, so the modes are taken from this image (/tmp keeps 1777)
+# and the times are pinned. The resource types change more often, so they get their own layer.
+FROM runtime AS hub_cache
+ARG APP=/usr/src/app
+COPY --from=binary_layer /layer/ /
+COPY ./frontend/src/lib/hubPaths.json /hubPaths.json
+# Type declarations, source maps and readmes are never read when a script runs (bun bundles it
+# first), and are a fifth of the pre-cached packages.
+RUN ${APP}/windmill cache /hubPaths.json \
+    && find /tmp/windmill/cache_nomount/bun -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' -o -name '*.md' \) -delete \
+    && ${APP}/windmill cache-rt \
+    && mkdir -p /scripts/tmp/windmill/cache /scripts/tmp/windmill/cache_nomount /rt/tmp/windmill/cache \
+    && mv /tmp/windmill/cache/hub /tmp/windmill/cache/bun /scripts/tmp/windmill/cache/ \
+    && mv /tmp/windmill/cache_nomount/bun /scripts/tmp/windmill/cache_nomount/ \
+    && mv /tmp/windmill/cache/hub_rt /rt/tmp/windmill/cache/ \
+    && for d in /tmp /tmp/windmill /tmp/windmill/cache /tmp/windmill/cache_nomount; do \
+         chmod --reference=$d /scripts$d; \
+         if [ -d /rt$d ]; then chmod --reference=$d /rt$d; fi; \
+       done \
+    && find /scripts /rt -exec touch -h -d @1767225600 {} +
+
+FROM runtime
+ARG APP=/usr/src/app
+
+COPY --from=hub_cache /scripts/ /
+COPY --from=hub_cache /rt/ /
+
 # Layers that change every release go last, so the ones above stay cached and an upgrade
 # downloads only these.
 COPY --from=binary_layer /layer/ /
@@ -388,15 +417,6 @@ RUN bun install -g windmill-cli \
 WORKDIR ${APP}
 
 RUN ln -s ${APP}/windmill /usr/local/bin/windmill
-
-COPY ./frontend/src/lib/hubPaths.json ${APP}/hubPaths.json
-
-# Type declarations, source maps and readmes are never read when a script runs (bun bundles it
-# first), and are a fifth of the pre-cached packages.
-RUN windmill cache ${APP}/hubPaths.json && rm ${APP}/hubPaths.json \
-    && find /tmp/windmill/cache_nomount/bun -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' -o -name '*.md' \) -delete
-
-RUN windmill cache-rt
 
 # Create a non-root user 'windmill' with UID and GID 1000
 RUN addgroup --gid 1000 windmill && \
