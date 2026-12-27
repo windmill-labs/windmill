@@ -1,0 +1,24 @@
+[package]
+name = "windmill-nativets-snapshot"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+name = "windmill_nativets_snapshot"
+path = "src/lib.rs"
+# src/ has no unit tests or doctests: remove both lines before adding one, or cargo test never runs it.
+test = false
+doctest = false
+
+[build-dependencies]
+deno_fetch.workspace = true
+deno_webidl.workspace = true
+deno_web.workspace = true
+deno_crypto.workspace = true
+deno_net.workspace = true
+deno_core.workspace = true
+deno_ast.workspace = true
+deno_telemetry.workspace = true
+deno_error.workspace = true
+winapi.workspace = true

@@ -192,7 +192,7 @@ mod windows_service_ee;
 
 pub fn setup_deno_runtime() -> anyhow::Result<()> {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime()?;
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)?;
     Ok(())
 }
 
@@ -293,9 +293,17 @@ async fn refresh_parse_payers(db: windmill_common::DB) {
 }
 
 pub fn main() -> anyhow::Result<()> {
+    GIT_VERSION.set(git_version::git_version!(
+        args = ["--tag", "--always"],
+        fallback = "unknown-version"
+    ));
+
     // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
     windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
+
+    #[cfg(feature = "static_frontend")]
+    windmill_api::set_frontend_assets(windmill_frontend_assets::get);
 
     // On Windows with enterprise feature, check if running as a service
     #[cfg(all(windows, feature = "enterprise", feature = "private"))]

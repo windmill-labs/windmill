@@ -44,12 +44,15 @@ RUN rustup component add rustfmt
 
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install cargo-chef --version 0.1.68
 RUN cargo install sccache --version ^0.8
-ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache
+# main, release and pull request builds share the volume, and overflow sccache's default of 10 GB.
+ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache SCCACHE_CACHE_SIZE=30G
 
 WORKDIR /windmill
 
 ENV SQLX_OFFLINE=true
-# ENV CARGO_INCREMENTAL=1
+# backend/.cargo/config.toml turns incremental on for every profile, and sccache skips incremental
+# crates. The target directory is not kept between builds, so incremental has nothing to reuse here.
+ENV CARGO_INCREMENTAL=0
 
 FROM rust_base AS windmill_duckdb_ffi_internal_builder
 
@@ -98,6 +101,8 @@ ARG WM_BUILD_VERSION=""
 # Read more about macro in docker/dev.nu
 # -- MACRO-SPREAD-WASM-PARSER-DEV-ONLY -- #
 RUN npm run build
+# What the binary embeds. /frontend/build stays uncompressed for frontend_export.
+RUN node scripts/compress_for_embed.mjs build build_embed
 
 
 FROM rust_base AS planner
@@ -111,6 +116,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM rust_base AS builder
 ARG features=""
+
+# --icf=all folds byte-identical functions: generic instances get compiled again in each crate and
+# codegen unit that uses them, and folding the identical copies takes about 30 MB off the binary.
+# Release-only because folding slows the link. RUSTFLAGS replaces the rustflags in
+# backend/.cargo/config.toml, so mold is named again here; cook and build must see the same value.
+ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--icf=all"
 
 COPY --from=planner /windmill/recipe.json recipe.json
 
@@ -127,7 +138,7 @@ COPY ./backend ./
 
 RUN mkdir -p /frontend
 
-COPY --from=frontend /frontend/build /frontend/build
+COPY --from=frontend /frontend/build_embed /frontend/build
 COPY --from=frontend /backend/windmill-api/openapi-deref.yaml ./windmill-api/openapi-deref.yaml
 COPY .git/ .git/
 
@@ -371,7 +382,10 @@ RUN ln -s ${APP}/windmill /usr/local/bin/windmill
 
 COPY ./frontend/src/lib/hubPaths.json ${APP}/hubPaths.json
 
-RUN windmill cache ${APP}/hubPaths.json && rm ${APP}/hubPaths.json
+# Type declarations, source maps and readmes are never read when a script runs (bun bundles it
+# first), and are a fifth of the pre-cached packages.
+RUN windmill cache ${APP}/hubPaths.json && rm ${APP}/hubPaths.json \
+    && find /tmp/windmill/cache_nomount/bun -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' -o -name '*.md' \) -delete
 
 RUN windmill cache-rt
 
