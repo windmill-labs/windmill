@@ -63,11 +63,12 @@ bundler decides to put it.
 ## Grouping chunks without creating a cycle
 
 Left alone, the bundler makes one chunk per set of pages that share a module, which gave Home
-several hundred files, most under 1 KB. `frontend/chunkLayers.js` groups what login and the app
-shell load into a few chunks. Its layers cannot form a cycle because each one is everything some
-pages statically import, minus the layers before it, so imports only ever point to the same layer
-or an earlier one. A group chosen by folder or by size has no such guarantee: grouping all shared
-modules by size did create cycles.
+several hundred files, most under 1 KB. `frontend/chunkLayers.js` puts most of what login and the
+app shell load in a few large chunks (`light` and `icons` stay split by the pages that use them).
+Its layers cannot form a cycle because each one is everything some pages statically import, minus
+the layers before it, so imports only ever point to the same layer or an earlier one. A group chosen by folder or by size has no such guarantee: grouping all shared
+modules by size did create cycles. Only `icons` is merged by size, because it holds nothing but
+single icons, which never import each other.
 
 - A group also takes the modules its own modules import, so **priorities must follow the layer
   order**, and a layer that is missing an entry pulls a later layer into pages that never needed it.

@@ -1,4 +1,4 @@
-import { readdirSync } from 'fs'
+import { existsSync, readdirSync } from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
@@ -8,36 +8,35 @@ const routes = `${src}/routes`
 /** What every page loads: the root layout and the route matchers. */
 const root = [
 	`${routes}/+layout.svelte`,
-	...readdirSync(`${src}/params`).map((f) => `${src}/params/${f}`)
+	...readdirSync(`${src}/params`)
+		.filter((f) => !/\.(test|spec)\./.test(f))
+		.map((f) => `${src}/params/${f}`)
 ]
 const publicApp = [...root, `${routes}/public/[workspace]/[...secret]/+page.svelte`]
 const signedInRoot = [...root, `${routes}/(root)/+layout.svelte`]
 const login = [...signedInRoot, `${routes}/(root)/(logged)/user/(user)/login/+page.svelte`]
 const appShell = [...signedInRoot, `${routes}/(root)/(logged)/+layout.svelte`]
 
-/** Pages that should not download the app shell, and the app viewer that public apps open. */
-const light = [
-	...login,
-	`${src}/lib/components/apps/editor/AppPreview.svelte`,
-	`${routes}/(styled)/+layout.svelte`,
-	...[
-		'public',
-		'a',
-		'oauth',
-		'(styled)/user',
-		'(styled)/oauth',
-		'(styled)/app_embed',
-		'(styled)/gh_success',
-		'(styled)/secure_input',
-		'(root)/(logged)/user',
-		'(root)/(logged)/oauth'
-	].flatMap(pageFiles)
+/** Folders of pages that should not download the app shell. */
+const lightFolders = [
+	'public',
+	'a',
+	'oauth',
+	'(styled)/user',
+	'(styled)/oauth',
+	'(styled)/app_embed',
+	'(styled)/gh_success',
+	'(styled)/secure_input',
+	'(root)/(logged)/user',
+	'(root)/(logged)/oauth'
 ]
 
-function pageFiles(dir) {
+function pageFiles(folder) {
+	const dir = `${routes}/${folder}`
+	if (!existsSync(dir)) throw new Error(`${dir} does not exist; update chunkLayers.js`)
 	return (
-		readdirSync(`${routes}/${dir}`, { recursive: true })
-			.map((f) => `${routes}/${dir}/${f.replaceAll('\\', '/')}`)
+		readdirSync(dir, { recursive: true })
+			.map((f) => `${dir}/${f.replaceAll('\\', '/')}`)
 			.filter((f) => /^\+(page|layout)[^/]*\.(svelte|js|ts)$/.test(path.posix.basename(f)))
 			// As heavy as the editors, unlike their neighbours.
 			.filter((f) => !/\/\(user\)\/(workspaces|instance_settings)\//.test(f))
@@ -60,6 +59,13 @@ function closure(ctx, entries) {
 }
 
 function layerByModule(ctx) {
+	// The app viewer is what public apps open.
+	const light = [
+		...login,
+		`${src}/lib/components/apps/editor/AppPreview.svelte`,
+		`${routes}/(styled)/+layout.svelte`,
+		...lightFolders.flatMap(pageFiles)
+	]
 	for (const id of [...publicApp, ...light, ...appShell]) {
 		if (!ctx.getModuleInfo(id)) throw new Error(`${id} is not in the build; update chunkLayers.js`)
 	}
@@ -79,8 +85,8 @@ function layerByModule(ctx) {
 }
 
 /**
- * Chunk groups that give login and the app shell a few large chunks. Left alone the bundler makes
- * a chunk of every module shared by a different set of pages, most of them under 1 KB.
+ * Chunk groups that put most of what login and the app shell load in a few large chunks. Left alone
+ * the bundler makes a chunk per set of pages that share a module, most of them under 1 KB.
  *
  * A layer is everything some pages import, minus earlier layers, so its imports are all in it or in
  * earlier ones. Grouping by anything else can make chunks import each other in a cycle, which
@@ -94,18 +100,21 @@ export function chunkLayers() {
 	})
 	// By priority: a group also takes what its modules import, so an earlier layer comes first.
 	return [
-		layer('root', { priority: 6 }),
-		// One chunk per set of pages, small ones merged.
+		layer('root', { priority: 7 }),
+		{ name: 'icon-base', test: /[\\/]lucide-svelte[\\/]dist[\\/]Icon\.svelte$/, priority: 6 },
+		// One chunk per set of pages, small ones merged. Merging by size is safe only because a single
+		// icon imports nothing but the two groups above: keep the barrels out.
 		{
 			name: 'icons',
-			test: /[\\/]node_modules[\\/]lucide-svelte[\\/]/,
+			test: /[\\/]lucide-svelte[\\/]dist[\\/]icons[\\/][^\\/]+\.svelte$/,
 			priority: 5,
 			entriesAware: true,
 			entriesAwareMergeThreshold: 30_000
 		},
 		layer('public-and-login', { priority: 4 }),
 		layer('login', { priority: 3 }),
-		// One chunk per set of pages: in a single one, each light page would load all of it.
+		// One chunk per set of pages: in a single one, each light page would load all of it. A merge
+		// threshold here could create cycles.
 		layer('light', { priority: 2, entriesAware: true }),
 		layer('shell', { priority: 1 })
 	]
