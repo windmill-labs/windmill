@@ -8,4 +8,8 @@ fn main() {
     if !path.exists() {
         std::fs::create_dir_all(path).ok();
     }
+    // Cargo only tracks the files embedded last time: without these, a frontend built after this
+    // crate was compiled is left out of release builds.
+    println!("cargo:rerun-if-env-changed=FRONTEND_BUILD_DIR");
+    println!("cargo:rerun-if-changed={dir}");
 }

@@ -17,9 +17,7 @@ use hyper::Uri;
 #[cfg(feature = "static_frontend")]
 use mime_guess::mime;
 #[cfg(feature = "static_frontend")]
-use rust_embed::RustEmbed;
-#[cfg(feature = "static_frontend")]
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 #[cfg(feature = "static_frontend")]
 use windmill_common::worker::CLOUD_HOSTED;
 
@@ -34,22 +32,32 @@ pub async fn static_handler(OriginalUri(original_uri): OriginalUri) -> StaticFil
     StaticFile(original_uri)
 }
 
+/// Looks up a file of the frontend build by path.
 #[cfg(feature = "static_frontend")]
-#[derive(RustEmbed)]
-#[folder = "${FRONTEND_BUILD_DIR:-../../frontend/build/}"]
-// Source maps are only fetched by browser devtools; the prebuilt ui_builder ships 17 MB of them.
-#[exclude = "*.map"]
-struct Asset;
+pub type FrontendAssets = fn(&str) -> Option<Cow<'static, [u8]>>;
+
+/// This crate must not depend on windmill-frontend-assets: the frontend build changes on every
+/// commit, which would recompile this crate each time.
+#[cfg(feature = "static_frontend")]
+static FRONTEND_ASSETS: OnceLock<FrontendAssets> = OnceLock::new();
+
+/// Sets where the frontend is served from. Until then every frontend path is a 404.
+#[cfg(feature = "static_frontend")]
+pub fn set_frontend_assets(assets: FrontendAssets) {
+    let _ = FRONTEND_ASSETS.set(assets);
+}
+
 pub struct StaticFile(Uri);
 
 /// An embedded file's bytes, and whether they are gzipped: image builds embed most files only as
 /// `<path>.gz` (`frontend/scripts/compress_for_embed.mjs`), other builds embed them as they are.
 #[cfg(feature = "static_frontend")]
 fn embedded(path: &str) -> Option<(Cow<'static, [u8]>, bool)> {
-    if let Some(file) = Asset::get(path) {
-        return Some((file.data, false));
+    let get = FRONTEND_ASSETS.get()?;
+    if let Some(data) = get(path) {
+        return Some((data, false));
     }
-    Some((Asset::get(&format!("{path}.gz"))?.data, true))
+    Some((get(&format!("{path}.gz"))?, true))
 }
 
 /// Whether `path` names a file of the embedded frontend: a path that does not is answered with
@@ -76,7 +84,7 @@ impl IntoResponse for StaticFile {
 }
 
 /// The asset a request path names, with empty and dot segments resolved the way a build
-/// served from disk resolves them, and `\` read as `/` as `Asset::get` reads it, so every
+/// served from disk resolves them, and `\` read as `/` as rust-embed reads it, so every
 /// check on `path` below sees the file that is served however the request spells it.
 fn asset_path(original_path: &str) -> String {
     let mut segments: Vec<&str> = Vec::new();
@@ -156,7 +164,7 @@ fn is_ui_builder_document(path: &str) -> bool {
     path.starts_with("ui_builder/") && path.ends_with(".html") && !is_app_preview(path)
 }
 
-/// Case-insensitive because a debug build reads `Asset` from disk, which may not be.
+/// Case-insensitive because a debug build reads the assets from disk, which may not be.
 #[cfg(feature = "static_frontend")]
 fn is_app_preview(path: &str) -> bool {
     path.eq_ignore_ascii_case("ui_builder/app-preview.html")
@@ -232,7 +240,7 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
 
             res.body(body).unwrap()
         }
-        None if path.starts_with("_app/") => {
+        None if path.starts_with("_app/") || path == TWO_HUNDRED => {
             Response::builder().status(404).body(Body::empty()).unwrap()
         }
         None => serve_path(TWO_HUNDRED, original_path, query),

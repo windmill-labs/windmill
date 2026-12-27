@@ -53,6 +53,7 @@ members = [
     "./windmill-jseval",
     "./windmill-runtime-nativets",
     "./windmill-nativets-snapshot",
+    "./windmill-frontend-assets",
     "./windmill-mcp",
     "./windmill-audit",
     "./windmill-git-sync",
@@ -170,7 +171,7 @@ smtp = ["windmill-api/smtp", "windmill-common/smtp", "windmill-queue/smtp"]
 license = ["windmill-api/license", "windmill-api-settings/license"]
 oauth2 = ["windmill-api/oauth2"]
 zip = ["windmill-api/zip"]
-static_frontend = ["windmill-api/static_frontend"]
+static_frontend = ["windmill-api/static_frontend", "dep:windmill-frontend-assets"]
 scoped_cache = ["windmill-common/scoped_cache"]
 no_auth = ["windmill-api/no_auth"]
 operator = ["dep:windmill-operator"]
@@ -332,6 +333,7 @@ serde_yml.workspace = true
 serde.workspace = true
 windmill-runtime-nativets = { workspace = true, optional = true }
 windmill-nativets-snapshot = { workspace = true, optional = true }
+windmill-frontend-assets = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 constant_time_eq = { workspace = true, optional = true }
 rustls.workspace = true
@@ -466,6 +468,7 @@ windmill-parser-wac = { path = "./parsers/windmill-parser-wac" }
 windmill-jseval = { path = "./windmill-jseval" }
 windmill-runtime-nativets = { path = "./windmill-runtime-nativets" }
 windmill-nativets-snapshot = { path = "./windmill-nativets-snapshot" }
+windmill-frontend-assets = { path = "./windmill-frontend-assets" }
 windmill-api-client = { path = "./windmill-api-client" }
 windmill-test-utils = { path = "./windmill-test-utils" }
 

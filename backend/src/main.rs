@@ -302,6 +302,9 @@ pub fn main() -> anyhow::Result<()> {
     windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
 
+    #[cfg(feature = "static_frontend")]
+    windmill_api::set_frontend_assets(windmill_frontend_assets::get);
+
     // On Windows with enterprise feature, check if running as a service
     #[cfg(all(windows, feature = "enterprise", feature = "private"))]
     {

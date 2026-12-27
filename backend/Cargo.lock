@@ -15901,6 +15901,7 @@ dependencies = [
  "windmill-autoscaling",
  "windmill-common",
  "windmill-dep-map",
+ "windmill-frontend-assets",
  "windmill-git-sync",
  "windmill-indexer",
  "windmill-jseval",
@@ -16034,7 +16035,6 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rsa",
- "rust-embed",
  "rustls 0.23.40",
  "samael",
  "serde",
@@ -16820,6 +16820,13 @@ dependencies = [
  "windmill-common",
  "windmill-parse-helper",
  "windmill-queue",
+]
+
+[[package]]
+name = "windmill-frontend-assets"
+version = "1.921.2"
+dependencies = [
+ "rust-embed",
 ]
 
 [[package]]
