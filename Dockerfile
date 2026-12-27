@@ -377,7 +377,10 @@ RUN ln -s ${APP}/windmill /usr/local/bin/windmill
 
 COPY ./frontend/src/lib/hubPaths.json ${APP}/hubPaths.json
 
-RUN windmill cache ${APP}/hubPaths.json && rm ${APP}/hubPaths.json
+# Type declarations, source maps and readmes are never read when a script runs (bun bundles it
+# first), and are a fifth of the pre-cached packages.
+RUN windmill cache ${APP}/hubPaths.json && rm ${APP}/hubPaths.json \
+    && find /tmp/windmill/cache_nomount/bun -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' -o -name '*.md' \) -delete
 
 RUN windmill cache-rt
 
