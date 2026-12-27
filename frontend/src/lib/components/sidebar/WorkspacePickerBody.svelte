@@ -28,7 +28,6 @@
 	import { Check, ChevronDown, ChevronRight, Plus, Search, Settings } from 'lucide-svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import SearchItems from '$lib/components/SearchItems.svelte'
-	import { forkAccentStyle } from '$lib/utils/forkColor'
 	import { SvelteSet } from 'svelte/reactivity'
 	import { CopyButton } from '$lib/components/common'
 	import { MenuItem, Tooltip } from '$lib/components/meltComponents'
@@ -460,6 +459,7 @@
 						size="sm"
 						inputProps={{
 							placeholder: 'Search workspaces...',
+							'aria-label': 'Search workspaces',
 							autofocus: true,
 							oninput: onSearchInput
 						}}
@@ -483,7 +483,6 @@
 			{/if}
 			{#each familyWorkspaces as { workspace, depth, isForked, parentName, separatorBefore } (workspace.id)}
 				{@const isActive = $workspaceStore === workspace.id}
-				{@const forkAccent = isForked ? forkAccentStyle(workspace.color) : undefined}
 				{#if firstOlderWorkspaceId === workspace.id}
 					<div class="my-1 border-t border-border-light" role="separator"></div>
 				{/if}
@@ -553,11 +552,10 @@
 								/>
 								<div class="min-w-0 flex-1">
 									<div class="flex items-center gap-1 min-w-0">
+										<!-- The workspace colour stays on the icon: as a text colour, some workspace
+										     colours fall under AA contrast (teal is 2.83:1). -->
 										<div
-											class="truncate text-left text-xs font-normal {forkAccent
-												? 'text-[color:var(--fork-accent-text)] dark:text-[color:var(--fork-accent-text-dark)]'
-												: 'text-primary'}"
-											style={forkAccent}
+											class="truncate text-left text-xs font-normal text-primary"
 											title={workspace.name}
 										>
 											{#if markedNames.get(workspace.id)}
