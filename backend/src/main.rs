@@ -474,7 +474,7 @@ fn print_help() {
     println!("  version              Show Windmill version and exit");
     println!("  cache [hubPaths.json]  Pre-cache hub scripts (default: ./hubPaths.json)");
     println!("  cache-rt             Pre-cache hub resource types");
-    println!("  cache-embedding-model  Pre-download the hub search embedding model, which a server otherwise downloads on first start");
+    println!("  cache-embedding-model [dir]  Pre-download the hub search embedding model, which a server otherwise downloads on first start; with dir, also write its files there, for the instance object store");
     println!("  sync-config <file>   Sync instance config from a YAML file to the database");
     println!("  operator             Run the Kubernetes operator (watches a ConfigMap)");
     #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
@@ -628,8 +628,22 @@ async fn windmill_main() -> anyhow::Result<()> {
             #[cfg(feature = "embedding")]
             {
                 println!("Caching embedding model...");
-                windmill_api::embeddings::ModelInstance::load_model_files().await?;
-                println!("Cached embedding model");
+                match std::env::args().nth(2) {
+                    Some(dir) => {
+                        windmill_api::embeddings::ModelInstance::export_model_files(
+                            std::path::Path::new(&dir),
+                        )
+                        .await?;
+                        println!(
+                            "Wrote the embedding model to {dir}: copy its files to {}/ in the instance object store",
+                            windmill_api::embeddings::MODEL_STORAGE_PREFIX
+                        );
+                    }
+                    None => {
+                        windmill_api::embeddings::ModelInstance::load_model_files().await?;
+                        println!("Cached embedding model");
+                    }
+                }
             }
             #[cfg(not(feature = "embedding"))]
             {

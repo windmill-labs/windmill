@@ -215,7 +215,14 @@ fn match_hub_scripts_by_text(
         .map(|s| {
             let name = format!("{} {}", s.app, s.summary);
             let description = s.description.as_deref().unwrap_or_default();
-            (text_match_score(&words, &name, description), s)
+            // A query that names the app ("zendesk") ranks its scripts above another app's that
+            // share a verb ("Open a support ticket").
+            let app = s.app.to_lowercase();
+            let app_words = words.iter().filter(|w| word_score(w, &app) > 0.0).count();
+            (
+                text_match_score(&words, &name, description) + app_words as f32,
+                s,
+            )
         })
         // One common word of a long query ("send") says nothing about a script.
         .filter(|(score, _)| *score > 0.0 && *score * 2.0 >= words.len() as f32)
@@ -241,12 +248,43 @@ fn match_hub_scripts_by_text(
         .collect()
 }
 
+/// The query's words, without the ones that say nothing about a script or a type: as a name
+/// part, "a" and "to" match half the hub. A query of only such words keeps them.
 fn search_words(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    const FILLER: &[&str] = &[
+        "a", "an", "the", "to", "of", "in", "on", "for", "with", "and", "or", "from", "into", "by",
+        "at", "my", "me", "i", "is", "it", "its", "this", "that", "using", "via", "how",
+    ];
+    let mut words: Vec<String> = text
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    words.retain(|w| seen.insert(w.clone()));
+    if words.iter().any(|w| !FILLER.contains(&w.as_str())) {
+        words.retain(|w| !FILLER.contains(&w.as_str()));
+    }
+    words
+}
+
+/// The word with a plural or verb ending taken off, so "tweets" finds "Tweet" and "sending"
+/// finds "send". The stem keeps at least 3 letters, 4 for "-ing" and "-ed": "string" is no "str".
+fn word_stem(word: &str) -> Option<&str> {
+    let stem = if let Some(stem) = word.strip_suffix("ing").filter(|s| s.len() >= 4) {
+        stem
+    } else if let Some(stem) = word.strip_suffix("ed").filter(|s| s.len() >= 4) {
+        stem
+    } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() >= 2) {
+        // "entries" -> "entr", which still finds "entry".
+        stem
+    } else if word.ends_with("ss") {
+        return None;
+    } else {
+        word.strip_suffix('s').filter(|s| s.len() >= 3)?
+    };
+    Some(stem)
 }
 
 #[derive(Deserialize)]
@@ -351,32 +389,48 @@ async fn match_resource_types_by_text(
         .collect())
 }
 
-/// A word found in the name counts twice a word found in the description: names are what
-/// a query for a service spells out ("postgres" in `postgresql`, "sheets" in `gsheets`).
-/// A word under 3 characters ("s3", "ai") would sit inside too many names, so it counts only
-/// as a whole name or one of the parts punctuation or spaces separate.
+/// A word found in the name counts more than one found in the description: names are what a
+/// query for a service spells out. See [`word_score`] for how a word is found in a name.
 fn text_match_score(words: &[String], name: &str, description: &str) -> f32 {
     let name = name.to_lowercase();
     let description = description.to_lowercase();
     words
         .iter()
         .map(|word| {
-            let short = word.len() < 3;
-            let in_name = if short {
-                name.split(|c: char| !c.is_alphanumeric())
-                    .any(|part| part == word)
-            } else {
-                name.contains(word.as_str())
-            };
-            if in_name {
-                2.0
-            } else if !short && description.contains(word.as_str()) {
+            let in_name = word_score(word, &name);
+            if in_name > 0.0 {
+                in_name
+            } else if word.len() >= 3
+                && (description.contains(word.as_str())
+                    || word_stem(word).is_some_and(|stem| description.contains(stem)))
+            {
                 1.0
             } else {
                 0.0
             }
         })
         .sum()
+}
+
+/// 2 for a whole part of the lowercased `name` (the parts punctuation and spaces separate), 1.5
+/// for a word inside a part ("postgres" in `postgresql`, "sheets" in `gsheets`), so "post" ranks
+/// a script posting something above `postgresql`. The word's stem counts like the word. A word
+/// under 3 characters ("s3", "ai") would sit inside too many names, so it counts only whole.
+fn word_score(word: &str, name: &str) -> f32 {
+    let stem = word_stem(word);
+    let is_part = |w: &str| {
+        name.split(|c: char| !c.is_alphanumeric())
+            .any(|part| part == w)
+    };
+    if is_part(word) || stem.is_some_and(is_part) {
+        2.0
+    } else if word.len() >= 3
+        && (name.contains(word) || stem.is_some_and(|stem| name.contains(stem)))
+    {
+        1.5
+    } else {
+        0.0
+    }
 }
 
 #[cfg(feature = "embedding")]
@@ -484,6 +538,15 @@ pub struct ModelInstance {
 }
 
 #[cfg(feature = "embedding")]
+const MODEL_REPO: &str = "thenlper/gte-small";
+#[cfg(feature = "embedding")]
+const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
+/// Where the instance object store holds the model's files for servers that cannot reach
+/// HuggingFace. The self-hosting docs give this path: keep them in step.
+#[cfg(feature = "embedding")]
+pub const MODEL_STORAGE_PREFIX: &str = "embedding_model/thenlper/gte-small";
+
+#[cfg(feature = "embedding")]
 impl ModelInstance {
     async fn get_hf_file(
         repo_api: &hf_hub::api::tokio::ApiRepo,
@@ -528,23 +591,113 @@ impl ModelInstance {
     fn model_cache_dir() -> PathBuf {
         match std::env::var("HF_HOME") {
             Ok(home) => PathBuf::from(home).join("hub"),
-            Err(_) => PathBuf::from(&*windmill_common::worker::ROOT_CACHE_DIR).join("huggingface/hub"),
+            Err(_) => {
+                PathBuf::from(&*windmill_common::worker::ROOT_CACHE_DIR).join("huggingface/hub")
+            }
         }
     }
 
+    /// The model's files, first from the local cache, then from the instance object store, where
+    /// an operator can put them for servers that cannot reach HuggingFace, then from HuggingFace.
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
+        let cache_dir = Self::model_cache_dir();
+        let hf_cache = hf_hub::Cache::new(cache_dir.clone()).model(MODEL_REPO.to_string());
+        let storage_copy = cache_dir.join("from-instance-storage").join(MODEL_REPO);
+        let files = match MODEL_FILES
+            .iter()
+            .map(|f| hf_cache.get(f))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(files) => files,
+            None => match MODEL_FILES
+                .iter()
+                .map(|f| Some(storage_copy.join(f)).filter(|p| p.is_file()))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(files) => files,
+                None => match Self::copy_from_instance_storage(&storage_copy).await {
+                    Some(files) => files,
+                    None => Self::download_from_hf(&cache_dir).await?,
+                },
+            },
+        };
+        let [config, tokenizer, weights]: [PathBuf; 3] = files
+            .try_into()
+            .map_err(|_| anyhow!("expected the model's {} files", MODEL_FILES.len()))?;
+        Ok((config, tokenizer, weights))
+    }
+
+    async fn download_from_hf(cache_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
         let api = ApiBuilder::from_env()
-            .with_cache_dir(Self::model_cache_dir())
+            .with_cache_dir(cache_dir.to_path_buf())
             .build()?;
-        let repo_api = api.model("thenlper/gte-small".to_string());
+        let repo_api = api.model(MODEL_REPO.to_string());
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            files.push(Self::get_hf_file(&repo_api, f).await?);
+        }
+        Ok(files)
+    }
 
-        let (config_filename, tokenizer_filename, weights_filename) = (
-            Self::get_hf_file(&repo_api, "config.json").await?,
-            Self::get_hf_file(&repo_api, "tokenizer.json").await?,
-            Self::get_hf_file(&repo_api, "model.safetensors").await?,
-        );
+    /// `None` when there is no instance object store, or it lacks a file: the caller then
+    /// downloads from HuggingFace. A file is renamed into place once written whole.
+    #[cfg(feature = "parquet")]
+    async fn copy_from_instance_storage(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        use windmill_object_store::object_store_reexports::{ObjectStoreError, Path};
 
-        Ok((config_filename, tokenizer_filename, weights_filename))
+        let store = windmill_object_store::get_object_store().await?;
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            let key = format!("{MODEL_STORAGE_PREFIX}/{f}");
+            let bytes = match store.get(&Path::from(key.as_str())).await {
+                Ok(object) => object.bytes().await,
+                Err(e) => Err(e),
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    tracing::info!("No {key} in the instance object store, downloading the embedding model from HuggingFace");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to read {key} from the instance object store, downloading the embedding model from HuggingFace: {e}");
+                    return None;
+                }
+            };
+            let path = dir.join(f);
+            let partial = dir.join(format!("{f}.partial"));
+            let written = async {
+                tokio::fs::create_dir_all(dir).await?;
+                tokio::fs::write(&partial, &bytes).await?;
+                tokio::fs::rename(&partial, &path).await
+            };
+            if let Err(e) = written.await {
+                tracing::warn!(
+                    "Failed to write {} from the instance object store: {e}",
+                    path.display()
+                );
+                return None;
+            }
+            files.push(path);
+        }
+        tracing::info!("Read the embedding model from the instance object store");
+        Some(files)
+    }
+
+    #[cfg(not(feature = "parquet"))]
+    async fn copy_from_instance_storage(_dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// Writes the model's files to `dir` under the names the instance object store expects them
+    /// at (`MODEL_STORAGE_PREFIX`), loading them first like a server does.
+    pub async fn export_model_files(dir: &std::path::Path) -> Result<()> {
+        let (config, tokenizer, weights) = Self::load_model_files().await?;
+        tokio::fs::create_dir_all(dir).await?;
+        for (name, from) in MODEL_FILES.iter().zip([config, tokenizer, weights]) {
+            tokio::fs::copy(&from, dir.join(name)).await?;
+        }
+        Ok(())
     }
 
     pub async fn new() -> Result<Self> {
@@ -1258,13 +1411,44 @@ mod text_match_tests {
         let words = vec!["postgres".to_string(), "database".to_string()];
         assert_eq!(
             text_match_score(&words, "PostgreSQL", "PostgreSQL connection"),
-            2.0
+            1.5
         );
         assert_eq!(
             text_match_score(&words, "mysql", "MySQL database credentials"),
             1.0
         );
         assert_eq!(text_match_score(&words, "slack", "Slack bot token"), 0.0);
+    }
+
+    // Each of these ranked another app's script first: "a" matched as a name part, "tweets"
+    // missed "Tweet", "post" inside `postgresql` scored like a word, and naming the app counted
+    // for no more than a shared verb.
+    #[test]
+    fn ranks_the_named_app_and_whole_words_first() {
+        let script = |id: i64, app: &str, summary: &str| ListedHubScript {
+            ask_id: id,
+            id,
+            version_id: id,
+            summary: summary.to_string(),
+            description: None,
+            app: app.to_string(),
+            kind: "script".to_string(),
+            read_only: false,
+        };
+        let scripts = [
+            script(1, "linode", "Open a support ticket"),
+            script(2, "postgresql", "Execute arbitrary Query"),
+            script(3, "zendesk", "Create Ticket"),
+            script(4, "twitter", "Post a Tweet"),
+        ];
+        let first = |text: &str| {
+            match_hub_scripts_by_text(&scripts, text, None, &ScriptFilter::default())
+                .first()
+                .map(|r| r.ask_id)
+        };
+        assert_eq!(first("open a zendesk ticket"), Some(3));
+        assert_eq!(first("post tweets"), Some(4));
+        assert_eq!(first("query postgres"), Some(2));
     }
 
     // Many services go by a short name; matching it inside other names would rank `ms365`
