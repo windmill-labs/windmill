@@ -35,6 +35,8 @@ pub async fn static_handler(OriginalUri(original_uri): OriginalUri) -> StaticFil
 #[cfg(feature = "static_frontend")]
 #[derive(RustEmbed)]
 #[folder = "${FRONTEND_BUILD_DIR:-../../frontend/build/}"]
+// Source maps are only fetched by browser devtools; the prebuilt ui_builder ships 17 MB of them.
+#[exclude = "*.map"]
 struct Asset;
 pub struct StaticFile(Uri);
 
