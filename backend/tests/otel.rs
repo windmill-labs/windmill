@@ -761,7 +761,7 @@ fn test_otlp_resource_dedicated_overrides_win() {
     );
     assert_eq!(
         empty.get("service.version").map(String::as_str),
-        Some(windmill_common::utils::GIT_VERSION)
+        Some(&*windmill_common::utils::GIT_VERSION)
     );
 
     // With nothing set at all — the default deployment — SdkProvidedResourceDetector still
@@ -772,6 +772,6 @@ fn test_otlp_resource_dedicated_overrides_win() {
     );
     assert_eq!(
         unset.get("service.version").map(String::as_str),
-        Some(windmill_common::utils::GIT_VERSION)
+        Some(&*windmill_common::utils::GIT_VERSION)
     );
 }
