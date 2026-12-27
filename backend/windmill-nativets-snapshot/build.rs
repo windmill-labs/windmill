@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 deno_core::extension!(
     fetch,
     esm_entry_point = "ext:fetch/src/runtime.js",
-    esm = ["src/runtime.js"],
+    esm = ["ext:fetch/src/runtime.js" = "../windmill-runtime-nativets/src/runtime.js"],
 );
 
 // `extension_transpiler` callback for `deno_core::snapshot::create_snapshot`,
@@ -93,7 +93,7 @@ fn residual_table(
     files.sort_by_key(|f| f.specifier);
     files.dedup_by_key(|f| f.specifier);
 
-    let mut out = format!("pub static {name}: &[(&str, &str)] = &[\n");
+    let mut out = format!("static {name}: &[(&str, &str)] = &[\n");
     for file in files {
         let source = file
             .load()
@@ -112,9 +112,6 @@ fn residual_table(
 }
 
 fn main() {
-    println!("cargo:rustc-env=TARGET={}", env::var("TARGET").unwrap());
-    println!("cargo:rustc-env=PROFILE={}", env::var("PROFILE").unwrap());
-
     // Same list and order as `create_nativets_runtime`, which supplies their
     // state through `lazy_init_extensions`.
     let exts: Vec<Extension> = vec![
