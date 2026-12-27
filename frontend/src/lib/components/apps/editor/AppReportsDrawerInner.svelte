@@ -104,16 +104,15 @@
 				(schedule.args?.startup_duration as number) ?? appReportingStartupDuration
 			screenshotKind = (schedule.args?.kind as 'png' | 'pdf') ?? screenshotKind
 
-			selectedTab =
-				flow.value.modules[1]?.value.type === 'script'
-					? flow.value.modules[1].value.path === notificationScripts.email.path
-						? 'email'
-						: flow.value.modules[1].value.path === notificationScripts.slack.path
-							? 'slack'
-							: flow.value.modules[1].value.path === notificationScripts.discord.path
-								? 'discord'
-								: 'custom'
-					: 'custom'
+			const step = flow.value.modules[1]?.value
+			const stepPath = step?.type === 'script' ? step.path : undefined
+			selectedTab = sameHubScript(stepPath, notificationScripts.email.path)
+				? 'email'
+				: sameHubScript(stepPath, notificationScripts.slack.path)
+					? 'slack'
+					: sameHubScript(stepPath, notificationScripts.discord.path)
+						? 'discord'
+						: 'custom'
 
 			if (schedule.args?.customWidth) customWidth = schedule.args?.customWidth as number
 			if (schedule.args?.customHeight) customHeight = schedule.args?.customHeight as number
@@ -156,6 +155,13 @@
 		})
 		appReportingEnabled = false
 		sendUserToast('App reporting disabled')
+	}
+
+	// A saved report keeps the hub version it was created with, and the pins below move on each
+	// relock, so a stored step is recognized by its script's slug at any hub id.
+	function sameHubScript(path: string | undefined, pinned: string): boolean {
+		const slug = (p: string) => p.match(/^hub\/\d+\/(.+)$/)?.[1]
+		return path !== undefined && slug(path) !== undefined && slug(path) === slug(pinned)
 	}
 
 	const notificationScripts = {
