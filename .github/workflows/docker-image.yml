@@ -677,9 +677,11 @@ jobs:
           platforms: linux/amd64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileSlim"
+          target: slim
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+            features=ce
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
@@ -733,9 +735,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileSlimEe"
+          target: slim
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+            features=ee
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
@@ -786,9 +790,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileFull"
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+            IMAGE_RUNTIME=full_runtime
+            features=ce
           tags: |
             ${{ steps.meta-public.outputs.tags }}
           labels: |
@@ -840,9 +846,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileFullEe"
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+            IMAGE_RUNTIME=full_ee_runtime
+            features=ee
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
