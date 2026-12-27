@@ -68,8 +68,9 @@ services:
         condition: service_healthy
     volumes:
       - worker_logs:/tmp/windmill/logs
-      # Keeps the hub search embedding model the server downloads on first start.
-      - worker_dependency_cache:/tmp/windmill/cache
+      # Keeps the hub search embedding model the server downloads on first start. Not the
+      # workers' cache: job code writes there, and the server loads the model from it.
+      - server_cache:/tmp/windmill/cache
 
     logging: *default-logging
 
@@ -243,6 +244,7 @@ services:
 volumes:
   db_data: null
   worker_dependency_cache: null
+  server_cache: null
   worker_logs: null
   worker_memory: null
   windmill_index: null

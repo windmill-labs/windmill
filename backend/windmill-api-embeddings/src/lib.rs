@@ -665,7 +665,12 @@ impl ModelInstance {
                 }
             };
             let path = dir.join(f);
-            let partial = dir.join(format!("{f}.partial"));
+            // Servers sharing the cache volume may copy at once: each writes its own file.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or_default();
+            let partial = dir.join(format!("{f}.{}.{nanos}.partial", std::process::id()));
             let written = async {
                 tokio::fs::create_dir_all(dir).await?;
                 tokio::fs::write(&partial, &bytes).await?;
@@ -702,9 +707,22 @@ impl ModelInstance {
 
     pub async fn new() -> Result<Self> {
         tracing::info!("Loading embedding model...");
+        let files = Self::load_model_files().await?;
+        let loaded = Self::load(files.clone());
+        if loaded.is_err() {
+            // The local copy always wins over the object store and HuggingFace: a bad one
+            // (truncated, a git-lfs pointer) would fail every retry until removed by hand.
+            for path in [&files.0, &files.1, &files.2] {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+        loaded
+    }
+
+    fn load(
+        (config_filename, tokenizer_filename, weights_filename): (PathBuf, PathBuf, PathBuf),
+    ) -> Result<Self> {
         let device = Device::Cpu;
-        let (config_filename, tokenizer_filename, weights_filename) =
-            Self::load_model_files().await?;
         let config = std::fs::read_to_string(config_filename)?;
         let config: Config = serde_json::from_str(&config)?;
         let tokenizer = Tokenizer::from(
