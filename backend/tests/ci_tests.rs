@@ -440,6 +440,29 @@ mod ci_tests {
             assert_eq!(once["job_id"], once_job.to_string(), "{item}");
         }
 
+        let batch = http
+            .post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/ci_test_results_batch"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&serde_json::json!({ "items": items
+                .iter()
+                .map(|i| serde_json::json!({ "kind": i.kind, "path": i.path }))
+                .collect::<Vec<_>>() }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<HashMap<String, Vec<serde_json::Value>>>()
+            .await?;
+        for (item, results) in &batch {
+            let once = results
+                .iter()
+                .find(|r| r["test_script_path"] == "u/test-user/ci_once")
+                .expect("the once test is listed");
+            assert_eq!(once["job_id"], once_job.to_string(), "{item}");
+        }
+        assert_eq!(batch.len(), 2);
+
         Ok(())
     }
 
