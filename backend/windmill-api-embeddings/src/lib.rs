@@ -217,8 +217,16 @@ fn match_hub_scripts_by_text(
             let description = s.description.as_deref().unwrap_or_default();
             // A query that names the app ("zendesk") ranks its scripts above another app's that
             // share a verb ("Open a support ticket").
+            // A word inside the app's name counts only when it is most of it: "postgres" names
+            // `postgresql`, "post" does not, nor "send" `resend`.
             let app = s.app.to_lowercase();
-            let app_words = words.iter().filter(|w| word_score(w, &app) > 0.0).count();
+            let app_words = words
+                .iter()
+                .filter(|w| {
+                    let score = word_score(w, &app);
+                    score == 2.0 || (score > 0.0 && w.len() * 3 > app.len() * 2)
+                })
+                .count();
             (
                 text_match_score(&words, &name, description) + app_words as f32,
                 s,
@@ -270,14 +278,15 @@ fn search_words(text: &str) -> Vec<String> {
 }
 
 /// The word with a plural or verb ending taken off, so "tweets" finds "Tweet" and "sending"
-/// finds "send". The stem keeps at least 3 letters, 4 for "-ing" and "-ed": "string" is no "str".
+/// finds "send". The stem keeps at least 3 letters, 4 for "-ing", "-ed" and "-ies": "string" is
+/// no "str".
 fn word_stem(word: &str) -> Option<&str> {
     let stem = if let Some(stem) = word.strip_suffix("ing").filter(|s| s.len() >= 4) {
         stem
     } else if let Some(stem) = word.strip_suffix("ed").filter(|s| s.len() >= 4) {
         stem
-    } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() >= 2) {
-        // "entries" -> "entr", which still finds "entry".
+    } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() >= 4) {
+        // "entries" -> "entr", which still finds "entry"; "series" stays whole.
         stem
     } else if word.ends_with("ss") {
         return None;
@@ -546,15 +555,20 @@ const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetens
 #[cfg(feature = "embedding")]
 pub const MODEL_STORAGE_PREFIX: &str = "embedding_model/thenlper/gte-small";
 
+/// Set once files copied from the instance object store fail to load: retrying would copy the
+/// same bad files, so later attempts go to HuggingFace until the server restarts.
+#[cfg(feature = "embedding")]
+static SKIP_INSTANCE_STORAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(feature = "embedding")]
 impl ModelInstance {
     async fn get_hf_file(
         repo_api: &hf_hub::api::tokio::ApiRepo,
         filename: &str,
     ) -> Result<PathBuf> {
-        // HuggingFace downloads have no built-in retry, so a single transient
-        // network blip would fail the whole image build. Retry with exponential
-        // backoff (1s, 2s, 4s, 8s, capped at 8s) up to MAX_ATTEMPTS times.
+        // HuggingFace downloads have no built-in retry: retry a transient network blip with
+        // exponential backoff (1s, 2s, 4s, 8s, capped at 8s) up to MAX_ATTEMPTS times.
         const MAX_ATTEMPTS: u32 = 5;
         let mut attempt: u32 = 0;
         loop {
@@ -602,7 +616,7 @@ impl ModelInstance {
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
         let cache_dir = Self::model_cache_dir();
         let hf_cache = hf_hub::Cache::new(cache_dir.clone()).model(MODEL_REPO.to_string());
-        let storage_copy = cache_dir.join("from-instance-storage").join(MODEL_REPO);
+        let storage_copy = Self::storage_copy_dir(&cache_dir);
         let files = match MODEL_FILES
             .iter()
             .map(|f| hf_cache.get(f))
@@ -615,16 +629,28 @@ impl ModelInstance {
                 .collect::<Option<Vec<_>>>()
             {
                 Some(files) => files,
-                None => match Self::copy_from_instance_storage(&storage_copy).await {
-                    Some(files) => files,
-                    None => Self::download_from_hf(&cache_dir).await?,
-                },
+                None => {
+                    let from_storage =
+                        if SKIP_INSTANCE_STORAGE.load(std::sync::atomic::Ordering::Relaxed) {
+                            None
+                        } else {
+                            Self::copy_from_instance_storage(&storage_copy).await
+                        };
+                    match from_storage {
+                        Some(files) => files,
+                        None => Self::download_from_hf(&cache_dir).await?,
+                    }
+                }
             },
         };
         let [config, tokenizer, weights]: [PathBuf; 3] = files
             .try_into()
             .map_err(|_| anyhow!("expected the model's {} files", MODEL_FILES.len()))?;
         Ok((config, tokenizer, weights))
+    }
+
+    fn storage_copy_dir(cache_dir: &std::path::Path) -> PathBuf {
+        cache_dir.join("from-instance-storage").join(MODEL_REPO)
     }
 
     async fn download_from_hf(cache_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
@@ -700,7 +726,10 @@ impl ModelInstance {
         let (config, tokenizer, weights) = Self::load_model_files().await?;
         tokio::fs::create_dir_all(dir).await?;
         for (name, from) in MODEL_FILES.iter().zip([config, tokenizer, weights]) {
-            tokio::fs::copy(&from, dir.join(name)).await?;
+            // An interrupted run must not leave a truncated file to be copied to the store.
+            let partial = dir.join(format!("{name}.partial"));
+            tokio::fs::copy(&from, &partial).await?;
+            tokio::fs::rename(&partial, dir.join(name)).await?;
         }
         Ok(())
     }
@@ -709,11 +738,20 @@ impl ModelInstance {
         tracing::info!("Loading embedding model...");
         let files = Self::load_model_files().await?;
         let loaded = Self::load(files.clone());
-        if loaded.is_err() {
+        if let Err(e) = &loaded {
             // The local copy always wins over the object store and HuggingFace: a bad one
             // (truncated, a git-lfs pointer) would fail every retry until removed by hand.
             for path in [&files.0, &files.1, &files.2] {
                 let _ = tokio::fs::remove_file(path).await;
+            }
+            if files
+                .0
+                .starts_with(Self::storage_copy_dir(&Self::model_cache_dir()))
+            {
+                SKIP_INSTANCE_STORAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    "The embedding model files in the instance object store under {MODEL_STORAGE_PREFIX} failed to load ({e}): downloading from HuggingFace instead until the server restarts"
+                );
             }
         }
         loaded
@@ -1458,6 +1496,8 @@ mod text_match_tests {
             script(2, "postgresql", "Execute arbitrary Query"),
             script(3, "zendesk", "Create Ticket"),
             script(4, "twitter", "Post a Tweet"),
+            script(5, "postgresql", "Create table"),
+            script(6, "linkedin", "Create Post"),
         ];
         let first = |text: &str| {
             match_hub_scripts_by_text(&scripts, text, None, &ScriptFilter::default())
@@ -1467,6 +1507,7 @@ mod text_match_tests {
         assert_eq!(first("open a zendesk ticket"), Some(3));
         assert_eq!(first("post tweets"), Some(4));
         assert_eq!(first("query postgres"), Some(2));
+        assert_eq!(first("create post"), Some(6));
     }
 
     // Many services go by a short name; matching it inside other names would rank `ms365`

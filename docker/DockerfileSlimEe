@@ -118,7 +118,7 @@ RUN rm ${APP}/hubPaths.json
 RUN windmill cache-rt
 
 # Create directories and make world-accessible for arbitrary UID support
-RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/.cache && \
+RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/windmill/cache/huggingface /tmp/.cache && \
     chmod 777 /tmp/.cache && \
     find ${APP} /tmp/windmill -type d -exec chmod 777 {} +
 
