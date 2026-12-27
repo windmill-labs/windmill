@@ -98,6 +98,8 @@ ARG WM_BUILD_VERSION=""
 # Read more about macro in docker/dev.nu
 # -- MACRO-SPREAD-WASM-PARSER-DEV-ONLY -- #
 RUN npm run build
+# What the binary embeds. /frontend/build stays uncompressed for frontend_export.
+RUN node scripts/compress_for_embed.mjs build build_embed
 
 
 FROM rust_base AS planner
@@ -133,7 +135,7 @@ COPY ./backend ./
 
 RUN mkdir -p /frontend
 
-COPY --from=frontend /frontend/build /frontend/build
+COPY --from=frontend /frontend/build_embed /frontend/build
 COPY --from=frontend /backend/windmill-api/openapi-deref.yaml ./windmill-api/openapi-deref.yaml
 COPY .git/ .git/
 

@@ -19,6 +19,8 @@ use mime_guess::mime;
 #[cfg(feature = "static_frontend")]
 use rust_embed::RustEmbed;
 #[cfg(feature = "static_frontend")]
+use std::borrow::Cow;
+#[cfg(feature = "static_frontend")]
 use windmill_common::worker::CLOUD_HOSTED;
 
 // Content Security Policy configuration
@@ -40,12 +42,22 @@ pub async fn static_handler(OriginalUri(original_uri): OriginalUri) -> StaticFil
 struct Asset;
 pub struct StaticFile(Uri);
 
+/// An embedded file's bytes, and whether they are gzipped: image builds embed most files only as
+/// `<path>.gz` (`frontend/scripts/compress_for_embed.mjs`), other builds embed them as they are.
+#[cfg(feature = "static_frontend")]
+fn embedded(path: &str) -> Option<(Cow<'static, [u8]>, bool)> {
+    if let Some(file) = Asset::get(path) {
+        return Some((file.data, false));
+    }
+    Some((Asset::get(&format!("{path}.gz"))?.data, true))
+}
+
 /// Whether `path` names a file of the embedded frontend: a path that does not is answered with
 /// the SPA shell instead.
 pub fn is_embedded_file(path: &str) -> bool {
     #[cfg(feature = "static_frontend")]
     {
-        Asset::get(path.trim_start_matches('/')).is_some()
+        embedded(path.trim_start_matches('/')).is_some()
     }
     #[cfg(not(feature = "static_frontend"))]
     {
@@ -156,13 +168,19 @@ fn serve_path(path: &str, original_path: &str, query: Option<&str>) -> Response<
     }
 
     #[cfg(feature = "static_frontend")]
-    match Asset::get(path) {
-        Some(content) => {
-            let body = Body::from(content.data);
+    match embedded(path) {
+        Some((data, gzipped)) => {
+            let body = Body::from(data);
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             let mut res = Response::builder()
                 .header(header::CONTENT_TYPE, mime.as_ref())
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+
+            // Whatever the client accepts: decompressing here for one that doesn't take gzip
+            // would let unauthenticated requests burn CPU, and every browser and proxy takes it.
+            if gzipped {
+                res = res.header(header::CONTENT_ENCODING, "gzip");
+            }
 
             if needs_cross_origin_isolation(original_path, query) {
                 res = res
