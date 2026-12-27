@@ -9272,8 +9272,8 @@ async fn clone_ci_test_references(
     target_workspace_id: &str,
 ) -> Result<()> {
     sqlx::query!(
-        "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind)
-         SELECT $2, test_script_path, test_script_hash, tested_item_path, tested_item_kind
+        "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind, run_once)
+         SELECT $2, test_script_path, test_script_hash, tested_item_path, tested_item_kind, run_once
          FROM ci_test_reference WHERE workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
