@@ -234,7 +234,7 @@ pub async fn insert_ping(
                 tags.as_slice(),
                 dw,
                 dws.as_deref(),
-                windmill_common::utils::GIT_VERSION,
+                &*windmill_common::utils::GIT_VERSION,
                 vcpus,
                 memory,
                 job_isolation,

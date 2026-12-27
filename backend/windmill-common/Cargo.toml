@@ -68,7 +68,6 @@ tracing-appender.workspace = true
 gethostname.workspace = true
 itertools.workspace = true
 regex.workspace = true
-git-version.workspace = true
 cron.workspace = true
 magic-crypt.workspace = true
 prometheus = { workspace = true, optional = true }

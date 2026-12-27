@@ -17,7 +17,6 @@ use crate::worker::{EXIT_AFTER_N_JOBS, WORKER_SUFFIX};
 use crate::DB;
 use anyhow::Context;
 use gethostname::gethostname;
-use git_version::git_version;
 
 use chrono::Utc;
 use croner::Cron;
@@ -37,8 +36,37 @@ use url::Url;
 pub const MAX_PER_PAGE: usize = 10000;
 pub const DEFAULT_PER_PAGE: usize = 1000;
 
-pub const GIT_VERSION: &str =
-    git_version!(args = ["--tag", "--always"], fallback = "unknown-version");
+/// The `git describe` version of the running binary, which `main` hands over with [`GitVersion::set`].
+/// Do not resolve it with `git_version!` in a library crate: the macro makes `.git/index` and
+/// `.git/logs/HEAD` inputs of the crate, so every commit rebuilds it and all of its dependents.
+pub static GIT_VERSION: GitVersion = GitVersion(OnceLock::new());
+
+/// Reads as the crate version until [`GitVersion::set`] is called, which test binaries never do.
+pub struct GitVersion(OnceLock<&'static str>);
+
+impl GitVersion {
+    /// Call before anything reads the version: `GIT_SEM_VERSION` keeps the first value it sees.
+    pub fn set(&self, version: &'static str) {
+        let _ = self.0.set(version);
+    }
+}
+
+impl std::ops::Deref for GitVersion {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0
+            .get()
+            .copied()
+            .unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")))
+    }
+}
+
+impl Display for GitVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
 
 pub const AGENT_JWT_PREFIX: &str = "jwt_agent_";
 pub const WORKER_NAME_PREFIX: &str = "wk";
@@ -47,6 +75,7 @@ pub const AGENT_WORKER_NAME_PREFIX: &str = "ag";
 use crate::CRITICAL_ALERT_MUTE_UI_ENABLED;
 use std::panic::{self, AssertUnwindSafe, Location};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::worker::CLOUD_HOSTED;
 
@@ -94,7 +123,7 @@ lazy_static::lazy_static! {
         if GIT_VERSION.starts_with('v') {
             &GIT_VERSION[1..]
         } else {
-            GIT_VERSION
+            &GIT_VERSION
         }
     ).unwrap_or(Version::new(0, 1, 0));
 

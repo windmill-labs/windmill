@@ -293,6 +293,11 @@ async fn refresh_parse_payers(db: windmill_common::DB) {
 }
 
 pub fn main() -> anyhow::Result<()> {
+    GIT_VERSION.set(git_version::git_version!(
+        args = ["--tag", "--always"],
+        fallback = "unknown-version"
+    ));
+
     // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
     windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
