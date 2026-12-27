@@ -205,6 +205,9 @@ fn spawn_workers(
     port: u16,
     n: usize,
 ) -> (KillpillSender, Vec<tokio::task::JoinHandle<()>>) {
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     static WORKER_ID: AtomicUsize = AtomicUsize::new(0);
 

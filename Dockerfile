@@ -44,7 +44,7 @@ RUN rustup component add rustfmt
 
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install cargo-chef --version 0.1.68
 RUN cargo install sccache --version ^0.8
-# CE, EE and pull request builds share the volume, and fill sccache's default limit of 10 GB.
+# main, release and pull request builds share the volume, and overflow sccache's default of 10 GB.
 ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache SCCACHE_CACHE_SIZE=30G
 
 WORKDIR /windmill
