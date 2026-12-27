@@ -4,11 +4,12 @@ ARG BASE_IMAGE=ghcr.io/windmill-labs/windmill:dev
 FROM ${BASE_IMAGE} AS windmill_image
 
 # The same layer as the binary_layer stage of ../Dockerfile, so a node running this image and the
-# full one downloads the binary once. Keep both copies of this stage identical.
+# full one downloads the binary once. Keep all three copies of this stage identical.
 FROM windmill_image AS binary_layer
-RUN mkdir -p /layer/usr/src/app \
-    && cp /usr/src/app/windmill /layer/usr/src/app/windmill \
-    && chmod 755 /layer/usr/src/app/windmill \
+ARG APP=/usr/src/app
+RUN mkdir -p /layer${APP} \
+    && cp ${APP}/windmill /layer${APP}/windmill \
+    && chmod 755 /layer${APP}/windmill \
     && find /layer -exec touch -h -d @1767225600 {} +
 
 FROM debian:trixie-slim AS nsjail

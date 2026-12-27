@@ -159,14 +159,15 @@ COPY --from=builder /windmill/target/release/windmill.debug /windmill.debug
 FROM scratch AS frontend_export
 COPY --from=frontend /frontend/build /
 
-# The binary's layer, built so its bytes depend on the binary alone: docker/DockerfileSlim builds
-# the same layer with the same commands, so a node running both images downloads it once. COPY
-# stamps the directories it creates with the build's time, so the tree is made here with pinned
-# times and copied in from /. Keep both copies of this stage identical.
+# The binary's layer, built so its bytes depend on the binary alone: docker/DockerfileSlim and
+# docker/DockerfileSlimEe build the same layer with the same commands, so a node running both
+# images downloads it once. COPY stamps the directories it creates with the build's time, so the
+# tree is made here with pinned times and copied in from /. Keep all three copies identical.
 FROM builder AS binary_layer
-RUN mkdir -p /layer/usr/src/app \
-    && cp /windmill/target/release/windmill /layer/usr/src/app/windmill \
-    && chmod 755 /layer/usr/src/app/windmill \
+ARG APP=/usr/src/app
+RUN mkdir -p /layer${APP} \
+    && cp /windmill/target/release/windmill /layer${APP}/windmill \
+    && chmod 755 /layer${APP}/windmill \
     && find /layer -exec touch -h -d @1767225600 {} +
 
 FROM ${DEBIAN_IMAGE}
