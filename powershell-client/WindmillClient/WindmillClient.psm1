@@ -451,7 +451,7 @@ class Windmill {
     }
 
     # Deepest level of plain data (dictionaries, collections, custom objects) in $Value, capped at 100.
-    # .NET objects are not counted: serializing one such as a FileInfo at a high depth never finishes.
+    # .NET objects are not counted, see LimitObjects.
     hidden static [int] PlainDataDepth([object] $Value, [int] $Level) {
         if ($Level -ge 100) {
             return 100
@@ -496,16 +496,56 @@ class Windmill {
         return $deepest
     }
 
+    # Copy of plain data where .NET objects are cut at ConvertTo-Json's default depth of 2, counted from
+    # the root. Any deeper, a FileInfo grows until memory runs out and an ErrorRecord fails to serialize.
+    # [psobject] keeps the properties PowerShell adds to objects (such as Mode), which [object] drops.
+    hidden static [object] LimitObjects([psobject] $Value, [int] $Level) {
+        if ($null -eq $Value -or $Value -is [DBNull]) {
+            return $null
+        }
+        if ($Value -is [string] -or $Value -is [ValueType] -or
+            ($Value -is [array] -and $Value.GetType().GetElementType().IsPrimitive)) {
+            return $Value
+        }
+
+        if ($Value -is [System.Collections.IDictionary]) {
+            $copy = [System.Collections.Specialized.OrderedDictionary]::new()
+            foreach ($entry in $Value.GetEnumerator()) {
+                $copy.Add([string] $entry.Key, [Windmill]::LimitObjects($entry.Value, $Level + 1))
+            }
+            return $copy
+        }
+        if ($Value -is [System.Collections.ICollection]) {
+            $copy = [System.Collections.ArrayList]::new()
+            foreach ($item in $Value) {
+                [void] $copy.Add([Windmill]::LimitObjects($item, $Level + 1))
+            }
+            return $copy
+        }
+        if ($Value.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
+            $copy = [System.Collections.Specialized.OrderedDictionary]::new()
+            foreach ($property in $Value.PSObject.Properties) {
+                $copy.Add($property.Name, [Windmill]::LimitObjects($property.Value, $Level + 1))
+            }
+            return $copy
+        }
+
+        if ($Level -gt 2) {
+            return $Value.ToString()
+        }
+        return $Value | ConvertTo-Json -Depth (2 - $Level) -WarningAction SilentlyContinue | ConvertFrom-Json -AsHashtable
+    }
+
     hidden static [string] ToJson([object] $Data) {
         $depth = [Windmill]::PlainDataDepth($Data, 0)
 
         # 100 is the maximum ConvertTo-Json accepts. Reaching it means self-referencing data, whose
-        # output can double at every level, so keep the default depth of 2.
-        if ($depth -lt 2 -or $depth -ge 100) {
-            $depth = 2
+        # output can double at every level, so keep the default depth.
+        if ($depth -le 2 -or $depth -ge 100) {
+            return $Data | ConvertTo-Json
         }
 
-        return $Data | ConvertTo-Json -Depth $depth
+        return [Windmill]::LimitObjects($Data, 0) | ConvertTo-Json -Depth $depth
     }
 
     [Microsoft.PowerShell.Commands.BasicHtmlWebResponseObject] Post([string] $Endpoint, [Object] $Data, [boolean] $RaiseForStatus) {
