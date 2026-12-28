@@ -2,6 +2,7 @@ import type { HandleClientError } from '@sveltejs/kit'
 import { get } from 'svelte/store'
 import { navigating, page } from '$app/state'
 import { isChunkLoadError } from '$lib/chunkLoadError'
+import { hasPendingHandoff } from '$lib/handoffStore'
 
 const ATTEMPTS_KEY = 'wm-page-load-attempts'
 const MAX_ATTEMPTS = 6
@@ -14,6 +15,9 @@ const FORGET_AFTER_MS = 30_000
 export const handleError: HandleClientError = async ({ error, event, message }) => {
 	console.error(error)
 	if (!isChunkLoadError((error as Error | undefined)?.message)) return { message }
+	if (hasPendingHandoff()) {
+		return { message: 'Part of the page failed to load. Go back and try again in a few seconds.' }
+	}
 	const target = event.url.href
 	if (import.meta.env.PROD && isOpening(target) && takeAttempt(target)) {
 		await new Promise((resolve) => setTimeout(resolve, RETRY_AFTER_MS))

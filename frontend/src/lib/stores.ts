@@ -1,3 +1,4 @@
+import { handoffStore } from '$lib/handoffStore'
 import { BROWSER } from 'esm-env'
 import { derived, get, type Readable, writable } from 'svelte/store'
 
@@ -92,7 +93,7 @@ export const workerTags = writable<string[] | undefined>(undefined)
 // reads as one lets a failed or in-flight fetch render as "no executions used".
 export const usageStore = writable<number | undefined>(undefined)
 export const workspaceUsageStore = writable<number | undefined>(undefined)
-export const initialArgsStore = writable<any>(undefined)
+export const initialArgsStore = handoffStore<any>()
 export const oauthStore = writable<TokenResponse | undefined>(undefined)
 export const userStore = writable<UserExt | undefined>(undefined)
 export const workspaceStore = workspaceIdStore(persistedWorkspace || undefined)
