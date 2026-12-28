@@ -7,19 +7,23 @@ build time, instead of staying frozen at whatever versions the base tag shipped.
 
 ## Where the upgrade lives
 
-`apt-get upgrade -y` is applied in the first apt block of the three stages that
-establish a runtime Debian layer:
+`apt-get upgrade -y` is applied in the first apt block of the two stages of
+`Dockerfile` that establish a runtime Debian layer:
 
-- `Dockerfile` (the primary `windmill` / `windmill-ee` image)
-- `docker/DockerfileSlim` (`windmill-slim`)
-- `docker/DockerfileSlimEe` (`windmill-ee-slim`)
+- `runtime` (the primary `windmill` / `windmill-ee` image, and the base of
+  `full_runtime` and `full_ee_runtime`, the `windmill-full` / `windmill-ee-full`
+  images)
+- `slim_runtime` (`windmill-slim` / `windmill-ee-slim`)
 
 Every other runtime image inherits its base OS from one of these transitively,
 so patching here is sufficient:
 
-- `DockerfileFull`, `DockerfileFullEe`, `DockerfileCuda` build `FROM` the primary
-  `windmill` / `windmill-ee` image.
+- `DockerfileCuda` builds `FROM` the primary `windmill-ee` image.
 - `DockerfileExtra` builds `FROM windmill-ee-slim`.
+
+The full images' own apt installs (Java, Ruby, R, ...) sit on `runtime`, so the
+build cache keeps them until `runtime` changes: bumping `APT_REFRESH` refreshes
+them too.
 
 The nsjail *builder* stages are throwaway (only the compiled `nsjail` binary is
 copied out), so they are intentionally not upgraded. The CLI, Caddy-L4,
