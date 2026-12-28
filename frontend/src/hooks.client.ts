@@ -1,4 +1,5 @@
 import type { HandleClientError } from '@sveltejs/kit'
+import { get } from 'svelte/store'
 import { navigating } from '$app/state'
 import { isChunkLoadError } from '$lib/chunkLoadError'
 
@@ -20,12 +21,25 @@ export const handleError: HandleClientError = async ({ error, event }) => {
 		// The user may have gone elsewhere meanwhile.
 		if (!navigation || navigating.to?.url.href === target) {
 			if (target === location.href) location.reload()
-			else location.href = target
+			else {
+				if (event.route.id?.startsWith('/(root)/(logged)')) await keepWorkspace()
+				location.href = target
+			}
 		}
 		// SvelteKit draws its error page once this settles.
 		return new Promise(() => {})
 	}
 	return { message: 'Part of the page failed to load. Wait a few seconds, then reload it.' }
+}
+
+// Sign-in picks a workspace in memory only: the page being opened is what stores it. Imported
+// here so that the public app routes don't load the stores.
+async function keepWorkspace(): Promise<void> {
+	try {
+		const { workspaceStore } = await import('$lib/stores')
+		const workspace = get(workspaceStore)
+		if (workspace) sessionStorage.setItem('workspace', workspace)
+	} catch {}
 }
 
 function takeAttempt(): boolean {
