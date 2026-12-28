@@ -10,7 +10,7 @@
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import WorkspaceScopeTrigger from '$lib/components/WorkspaceScopeTrigger.svelte'
-	import { Badge, Button } from '$lib/components/common'
+	import { Badge, Button, Skeleton } from '$lib/components/common'
 	import { X } from 'lucide-svelte'
 	import type { Session } from './sessionState.svelte'
 	import type { useForkStaging } from './forkStaging.svelte'
@@ -98,5 +98,7 @@
 			stage={{ fork: staged, onStage: staging.save }}
 			onFinish={() => (settingsOpen = false)}
 		/>
+	{:else if settingsOpen}
+		<Skeleton layout={[[6], 1, [6], 1, [6]]} />
 	{/if}
 </Modal2>

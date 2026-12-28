@@ -18,6 +18,11 @@
 		return Number.isFinite(stored) && stored > 0 ? stored : undefined
 	}
 
+	/** Whether a remembered height is that of a composer resting open rather than on one line. */
+	export function isOpenComposerHeight(height: number | undefined): boolean {
+		return height !== undefined && height >= OPEN_MIN_HEIGHT
+	}
+
 	export function rememberComposerHeight(workspace: string | undefined, height: number) {
 		if (workspace && height > 0) storeLocalSetting(HEIGHT_SETTING + workspace, String(height))
 	}
@@ -39,7 +44,7 @@
 	// handful of items rests in.
 	let { height }: { height?: number } = $props()
 
-	const open = $derived(height !== undefined && height >= OPEN_MIN_HEIGHT)
+	const open = $derived(isOpenComposerHeight(height))
 	const suggestions = $derived(open && height! - BLOCK_MARGINS - SUGGESTIONS_ROW >= OPEN_BOX_MIN)
 	const boxClass = twMerge(composerBoxClass(), HERO_BOX_CLASS)
 </script>

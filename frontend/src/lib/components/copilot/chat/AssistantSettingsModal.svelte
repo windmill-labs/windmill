@@ -13,17 +13,14 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	import { lazyModule } from '$lib/lazyModule.svelte'
 
 	// These reach Monaco, and the chat that holds this modal sits on Home.
-	const editorSections = lazyModule(
-		async () => {
-			const [skills, instructions, mcp] = await Promise.all([
-				import('./AssistantSkillsSection.svelte'),
-				import('./AssistantInstructionsSection.svelte'),
-				import('./AssistantMcpSection.svelte')
-			])
-			return { Skills: skills.default, Instructions: instructions.default, Mcp: mcp.default }
-		},
-		{ prefetch: false }
-	)
+	const editorSections = lazyModule(async () => {
+		const [skills, instructions, mcp] = await Promise.all([
+			import('./AssistantSkillsSection.svelte'),
+			import('./AssistantInstructionsSection.svelte'),
+			import('./AssistantMcpSection.svelte')
+		])
+		return { Skills: skills.default, Instructions: instructions.default, Mcp: mcp.default }
+	})
 
 	export type AssistantSettingsSection =
 		| 'tools'
