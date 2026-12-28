@@ -1295,7 +1295,7 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
             // ~1 attempt/hour, while a private hub or object store configured
             // after start is still tried the same hour.
             const MAX_MODEL_RETRY_SECS: u64 = 3600;
-            let mut backoff_secs = *HUB_EMBEDDINGS_RETRY_INTERVAL_SECS;
+            let mut backoff_secs = (*HUB_EMBEDDINGS_RETRY_INTERVAL_SECS).min(MAX_MODEL_RETRY_SECS);
             loop {
                 match ModelInstance::new().await {
                     Ok(model_instance) => {
