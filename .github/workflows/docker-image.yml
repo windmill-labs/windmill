@@ -4,6 +4,10 @@ env:
     'workflow_dispatch' && github.repository || 'windmill-labs/windmill-test' }}
   DEV_SHA: ${{ github.event_name != 'pull_request' && github.event_name !=
     'workflow_dispatch' && 'dev' || github.event.inputs.tag || github.sha }}
+  # CE has its own Depot project; EE uses the one in depot.json. Both autoscale past one build per
+  # builder, and Depot discards what the extra builders cache. In one project, CE and EE start
+  # together on every push, so one of them would always lose its cache.
+  DEPOT_PROJECT_CE: k161qz86fg
 name: Build windmill:main
 on:
   push:
@@ -96,6 +100,7 @@ jobs:
         id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
@@ -673,6 +678,7 @@ jobs:
         id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64
           push: true
@@ -786,6 +792,7 @@ jobs:
         id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64,linux/arm64
           push: true

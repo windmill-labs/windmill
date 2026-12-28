@@ -25,7 +25,7 @@ mod cert_tests;
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
 // Re-export deno_telemetry for use by windmill-worker's otel proxy
@@ -93,20 +93,18 @@ use windmill_common::worker::{write_file, Connection, WINDMILL_DIR};
 
 // ── Snapshot-matched extensions ──────────────────────────────────────
 //
-// The snapshot (build.rs) is built from the deno_* extensions in their
+// The snapshot (windmill-nativets-snapshot) is built from the deno_* extensions in their
 // `lazy_init()` form followed by this local `fetch` ext. deno_core requires the
 // runtime's extension list to start with that same list in that same order; it
 // may append more, which is how the windmill `ext` carrying our own ops gets in.
 //
-// This declaration must exist in both build.rs and lib.rs. The ESM is already
+// This declaration must exist in both its build.rs and here. The ESM is already
 // in the snapshot, so `init()` at runtime only records the extension.
 deno_core::extension!(
     fetch,
     esm_entry_point = "ext:fetch/src/runtime.js",
     esm = ["src/runtime.js"],
 );
-
-include!(concat!(env!("OUT_DIR"), "/residual_lazy_sources.rs"));
 
 // ── Permissions ──────────────────────────────────────────────────────
 
@@ -252,7 +250,14 @@ impl Drop for IsolateDropGuard {
 
 // ── Statics ──────────────────────────────────────────────────────────
 
-static RUNTIME_SNAPSHOT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/FETCH_SNAPSHOT.bin"));
+type LazySources = &'static [(&'static str, &'static str)];
+
+/// The shape of `windmill_nativets_snapshot::SNAPSHOT`.
+pub type Snapshot = (&'static [u8], LazySources, LazySources);
+
+/// Handed over by `setup_deno_runtime`. This crate must not depend on the snapshot's: its bytes
+/// change on every build, which would recompile windmill-worker and windmill-api each time.
+static RUNTIME_SNAPSHOT: OnceLock<Snapshot> = OnceLock::new();
 
 pub(crate) const WINDMILL_CLIENT: &str = include_str!("./windmill-client.js");
 
@@ -384,10 +389,9 @@ fn load_pem_certs_from_path(path: &str) -> anyhow::Result<Vec<CertificateDer<'st
 
 // ── Public interface ─────────────────────────────────────────────────
 
-/// Set up the deno_core/V8 runtime. Idempotent — safe to call multiple times.
-/// Called automatically before JsRuntime creation, but can also be called
-/// eagerly at startup for predictable initialization order.
-pub fn setup_deno_runtime() -> anyhow::Result<()> {
+/// Set up the deno_core/V8 runtime with `windmill_nativets_snapshot::SNAPSHOT`.
+/// Idempotent, and required before any isolate is created.
+pub fn setup_deno_runtime(snapshot: Snapshot) -> anyhow::Result<()> {
     use std::sync::Once;
     static INIT: Once = Once::new();
 
@@ -416,6 +420,7 @@ pub fn setup_deno_runtime() -> anyhow::Result<()> {
         // See: https://github.com/denoland/deno_core/issues/952
         let platform = deno_core::v8::new_unprotected_default_platform(0, false).make_shared();
         deno_core::JsRuntime::init_platform(Some(platform));
+        let _ = RUNTIME_SNAPSHOT.set(snapshot);
     });
 
     if let Some(msg) = init_err {
@@ -681,7 +686,7 @@ pub(crate) fn create_nativets_runtime(
         ..Default::default()
     };
 
-    // Same list and order as the snapshot (build.rs); their state follows in
+    // Same list and order as the snapshot (windmill-nativets-snapshot/build.rs); their state follows in
     // `lazy_init_extensions` below, which must match it too.
     let exts: Vec<Extension> = vec![
         deno_telemetry::deno_telemetry::lazy_init(),
@@ -694,15 +699,20 @@ pub(crate) fn create_nativets_runtime(
         ext,
     ];
 
+    let &(snapshot, residual_lazy_js_sources, residual_lazy_esm_sources) =
+        RUNTIME_SNAPSHOT
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("setup_deno_runtime was not called at startup"))?;
+
     let options = RuntimeOptions {
         is_main: true,
         extensions: exts,
         create_params: Some(
             deno_core::v8::CreateParams::default().heap_limits(0, 1024 * 1024 * 128),
         ),
-        startup_snapshot: Some(RUNTIME_SNAPSHOT),
-        residual_lazy_js_sources: RESIDUAL_LAZY_JS,
-        residual_lazy_esm_sources: RESIDUAL_LAZY_ESM,
+        startup_snapshot: Some(snapshot),
+        residual_lazy_js_sources,
+        residual_lazy_esm_sources,
         module_loader: Some(Rc::new(module_loader::BuiltinModuleLoader)),
         validate_import_attributes_cb: Some(Box::new(module_loader::refuse_import_attributes)),
         extension_transpiler: None,
@@ -710,8 +720,6 @@ pub(crate) fn create_nativets_runtime(
     };
 
     let (memory_limit_tx, memory_limit_rx) = mpsc::unbounded_channel::<()>();
-
-    setup_deno_runtime().expect("V8 platform init failed");
 
     let mut js_runtime = {
         let _v8_lock = V8_ISOLATE_CREATE_LOCK

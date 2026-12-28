@@ -192,7 +192,7 @@ mod windows_service_ee;
 
 pub fn setup_deno_runtime() -> anyhow::Result<()> {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime()?;
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)?;
     Ok(())
 }
 
@@ -293,9 +293,17 @@ async fn refresh_parse_payers(db: windmill_common::DB) {
 }
 
 pub fn main() -> anyhow::Result<()> {
+    GIT_VERSION.set(git_version::git_version!(
+        args = ["--tag", "--always"],
+        fallback = "unknown-version"
+    ));
+
     // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
     windmill_jseval::register_helper_ops();
     windmill_parse_helper::run_as_helper_if_requested();
+
+    #[cfg(feature = "static_frontend")]
+    windmill_api::set_frontend_assets(windmill_frontend_assets::get);
 
     // On Windows with enterprise feature, check if running as a service
     #[cfg(all(windows, feature = "enterprise", feature = "private"))]
@@ -482,6 +490,7 @@ fn print_help() {
     println!("  version              Show Windmill version and exit");
     println!("  cache [hubPaths.json]  Pre-cache hub scripts (default: ./hubPaths.json)");
     println!("  cache-rt             Pre-cache hub resource types");
+    println!("  cache-embedding-model [dir]  Pre-download the hub search embedding model, which a server otherwise downloads on first start; with dir, also write its files there, for the instance object store");
     println!("  sync-config <file>   Sync instance config from a YAML file to the database");
     println!("  operator             Run the Kubernetes operator (watches a ConfigMap)");
     #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
@@ -627,19 +636,35 @@ async fn windmill_main() -> anyhow::Result<()> {
         }
         "cache" => {
             tracing_subscriber::fmt::init();
+            cache_hub_scripts(std::env::args().nth(2)).await?;
+            return Ok(());
+        }
+        "cache-embedding-model" => {
+            tracing_subscriber::fmt::init();
             #[cfg(feature = "embedding")]
             {
                 println!("Caching embedding model...");
-                windmill_api::embeddings::ModelInstance::load_model_files().await?;
-                println!("Cached embedding model");
+                match std::env::args().nth(2) {
+                    Some(dir) => {
+                        windmill_api::embeddings::ModelInstance::export_model_files(
+                            std::path::Path::new(&dir),
+                        )
+                        .await?;
+                        println!(
+                            "Wrote the embedding model to {dir}: copy its files to {}/ in the instance object store",
+                            windmill_api::embeddings::MODEL_STORAGE_PREFIX
+                        );
+                    }
+                    None => {
+                        windmill_api::embeddings::ModelInstance::load_model_files().await?;
+                        println!("Cached embedding model");
+                    }
+                }
             }
             #[cfg(not(feature = "embedding"))]
             {
                 println!("Embeddings are not enabled, ignoring...");
             }
-
-            cache_hub_scripts(std::env::args().nth(2)).await?;
-
             return Ok(());
         }
         "-v" | "--version" | "version" => {

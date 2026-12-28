@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(bool_or(run_once), false) AS \"run_once!\" FROM ci_test_reference WHERE workspace_id = $1 AND test_script_path = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_once!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1b45f368ae49a26a4cae4ba53c9b26f46a374dffb2a695a73ecd1f63276463f1"
+}

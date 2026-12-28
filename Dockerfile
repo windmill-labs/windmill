@@ -75,12 +75,15 @@ RUN rustup component add rustfmt
 
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install cargo-chef --version 0.1.68
 RUN cargo install sccache --version ^0.8
-ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache
+# main, release and pull request builds share the volume, and overflow sccache's default of 10 GB.
+ENV RUSTC_WRAPPER=sccache SCCACHE_DIR=/backend/sccache SCCACHE_CACHE_SIZE=30G
 
 WORKDIR /windmill
 
 ENV SQLX_OFFLINE=true
-# ENV CARGO_INCREMENTAL=1
+# backend/.cargo/config.toml turns incremental on for every profile, and sccache skips incremental
+# crates. The target directory is not kept between builds, so incremental has nothing to reuse here.
+ENV CARGO_INCREMENTAL=0
 
 FROM rust_base AS windmill_duckdb_ffi_internal_builder
 
@@ -129,6 +132,8 @@ ARG WM_BUILD_VERSION=""
 # Read more about macro in docker/dev.nu
 # -- MACRO-SPREAD-WASM-PARSER-DEV-ONLY -- #
 RUN npm run build
+# What the binary embeds. /frontend/build stays uncompressed for frontend_export.
+RUN node scripts/compress_for_embed.mjs build build_embed
 
 
 FROM rust_base AS planner
@@ -164,7 +169,7 @@ COPY ./backend ./
 
 RUN mkdir -p /frontend
 
-COPY --from=frontend /frontend/build /frontend/build
+COPY --from=frontend /frontend/build_embed /frontend/build
 COPY --from=frontend /backend/windmill-api/openapi-deref.yaml ./windmill-api/openapi-deref.yaml
 COPY .git/ .git/
 
@@ -436,7 +441,7 @@ RUN addgroup --gid 1000 windmill && \
     adduser --disabled-password --gecos "" --uid 1000 --gid 1000 windmill
 
 # /tmp/.cache may be created by earlier build steps with 755; chmod ensures any UID can write
-RUN mkdir -p -m 777 ${APP} /tmp/windmill/logs /tmp/windmill/search /tmp/.cache && chmod 777 /tmp/.cache
+RUN mkdir -p -m 777 ${APP} /tmp/windmill/logs /tmp/windmill/search /tmp/windmill/cache/huggingface /tmp/.cache && chmod 777 /tmp/.cache
 
 # Make directories world-accessible for any UID
 # (the runtime installs above already made their files a+rw, cache_nomount is read-only)
@@ -651,7 +656,7 @@ RUN ln -s /usr/bin/bun /usr/bin/node \
     && ln -s /root/.bun/bin/wmill /usr/bin/wmill
 
 # Create directories and make world-accessible for arbitrary UID support
-RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/.cache && \
+RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/windmill/cache/huggingface /tmp/.cache && \
     chmod 777 /tmp/.cache && \
     find ${APP} /tmp/windmill -type d -exec chmod 777 {} +
 

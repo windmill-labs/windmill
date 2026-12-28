@@ -13,10 +13,12 @@ doctest = false
 [features]
 default = []
 embedding = ["dep:tinyvector", "dep:hf-hub", "dep:tokenizers", "dep:candle-core", "dep:candle-transformers", "dep:candle-nn"]
+parquet = ["dep:windmill-object-store", "windmill-object-store/parquet"]
 
 [dependencies]
 windmill-common = { workspace = true, default-features = false }
 windmill-store.workspace = true
+windmill-object-store = { workspace = true, optional = true }
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true

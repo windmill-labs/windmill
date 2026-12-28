@@ -15901,9 +15901,11 @@ dependencies = [
  "windmill-autoscaling",
  "windmill-common",
  "windmill-dep-map",
+ "windmill-frontend-assets",
  "windmill-git-sync",
  "windmill-indexer",
  "windmill-jseval",
+ "windmill-nativets-snapshot",
  "windmill-object-store",
  "windmill-operator",
  "windmill-parse-helper",
@@ -16004,7 +16006,6 @@ dependencies = [
  "eventsource-stream",
  "flate2",
  "futures",
- "git-version",
  "hex",
  "hmac 0.12.1",
  "http 1.6.0",
@@ -16034,7 +16035,6 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rsa",
- "rust-embed",
  "rustls 0.23.40",
  "samael",
  "serde",
@@ -16265,6 +16265,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windmill-common",
+ "windmill-object-store",
  "windmill-store",
 ]
 
@@ -16714,7 +16715,6 @@ dependencies = [
  "futures",
  "futures-core",
  "gethostname",
- "git-version",
  "globset",
  "hex",
  "hkdf",
@@ -16821,6 +16821,13 @@ dependencies = [
  "windmill-common",
  "windmill-parse-helper",
  "windmill-queue",
+]
+
+[[package]]
+name = "windmill-frontend-assets"
+version = "1.921.2"
+dependencies = [
+ "rust-embed",
 ]
 
 [[package]]
@@ -16954,6 +16961,22 @@ dependencies = [
  "windmill-oauth",
  "windmill-queue",
  "windmill-store",
+]
+
+[[package]]
+name = "windmill-nativets-snapshot"
+version = "1.921.2"
+dependencies = [
+ "deno_ast",
+ "deno_core",
+ "deno_crypto",
+ "deno_error",
+ "deno_fetch",
+ "deno_net",
+ "deno_telemetry",
+ "deno_web",
+ "deno_webidl",
+ "winapi",
 ]
 
 [[package]]
@@ -17419,6 +17442,7 @@ dependencies = [
  "v8",
  "winapi",
  "windmill-common",
+ "windmill-nativets-snapshot",
  "windmill-parse-helper",
  "windmill-parser",
  "windmill-parser-ts",
@@ -17490,6 +17514,7 @@ dependencies = [
  "windmill-api-agent-workers",
  "windmill-api-client",
  "windmill-common",
+ "windmill-nativets-snapshot",
  "windmill-queue",
  "windmill-runtime-nativets",
  "windmill-worker",
@@ -17884,7 +17909,6 @@ dependencies = [
  "fs4",
  "futures",
  "gcp_auth",
- "git-version",
  "hex",
  "hmac 0.12.1",
  "hudsucker",

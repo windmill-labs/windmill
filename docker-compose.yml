@@ -68,6 +68,10 @@ services:
         condition: service_healthy
     volumes:
       - worker_logs:/tmp/windmill/logs
+      # Keeps the hub search embedding model the server downloads on first start. Only its
+      # folder: a volume over the whole cache would hide the hub scripts each new image bakes
+      # in. Not the workers' cache either: job code writes there.
+      - server_model_cache:/tmp/windmill/cache/huggingface
 
     logging: *default-logging
 
@@ -241,6 +245,7 @@ services:
 volumes:
   db_data: null
   worker_dependency_cache: null
+  server_model_cache: null
   worker_logs: null
   worker_memory: null
   windmill_index: null
