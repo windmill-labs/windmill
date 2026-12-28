@@ -1234,12 +1234,18 @@ mod tests {
             WebhookType::TikTok,
             WebhookType::Twitch,
             WebhookType::Zoom,
+            WebhookType::StandardWebhooks,
             WebhookType::Custom,
         ] {
             let json = serde_json::to_value(wt).unwrap();
             let deserialized: WebhookType = serde_json::from_value(json).unwrap();
             assert_eq!(wt, deserialized);
         }
+        // The `signature_auth` hub resource type offers this exact string.
+        assert_eq!(
+            serde_json::to_value(WebhookType::StandardWebhooks).unwrap(),
+            "StandardWebhooks"
+        );
     }
 
     #[test]
@@ -1250,6 +1256,9 @@ mod tests {
         assert!(WebhookType::TikTok.get_webhook_handler().is_some());
         assert!(WebhookType::Twitch.get_webhook_handler().is_some());
         assert!(WebhookType::Zoom.get_webhook_handler().is_some());
+        assert!(WebhookType::StandardWebhooks
+            .get_webhook_handler()
+            .is_some());
     }
 
     #[test]
