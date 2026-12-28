@@ -13,6 +13,7 @@
 		workspaceStore
 	} from '$lib/stores'
 	import { getUserExt, recheckUserExt } from '$lib/user'
+	import { isChunkLoadError } from '$lib/chunkLoadError'
 	import { sendUserToast } from '$lib/toast'
 	import { loginErrorDetail, TOTP_SETUP_REQUIRED } from '$lib/loginError'
 	import { USER_SETTINGS_HASH } from '$lib/components/sidebar/settings'
@@ -33,13 +34,6 @@
 
 	let { children }: Props = $props()
 
-	// A lazy chunk that failed to load: Chromium, Firefox, Safari, then Vite's CSS preload.
-	const chunkLoadErrors = [
-		'Failed to fetch dynamically imported',
-		'error loading dynamically imported module',
-		'Importing a module script failed',
-		'Unable to preload CSS'
-	]
 	// One failed component rejects once per chunk and stylesheet it needed: one toast per
 	// page, keyed on the path since this layout outlives client-side navigation.
 	let chunkLoadToastPath: string | undefined = undefined
@@ -238,7 +232,7 @@
 
 				// A chunk gone from the server, typically a tab left open across an upgrade: a
 				// component loaded on demand would otherwise silently never appear.
-				if (chunkLoadErrors.some((m) => message.startsWith(m))) {
+				if (isChunkLoadError(message)) {
 					console.warn(message)
 					// In dev nothing is ever stale: this is a compile error, already on Vite's overlay.
 					if (!import.meta.env.PROD || chunkLoadToastPath === location.pathname) return
