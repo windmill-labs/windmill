@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { OauthService, type ResourceType } from '$lib/gen'
-	import FilesetEditor from './FilesetEditor.svelte'
 	import { emptySchema, emptyString } from '$lib/utils'
 	import SchemaForm from './SchemaForm.svelte'
 	import Toggle from './Toggle.svelte'
@@ -341,7 +340,11 @@
 	</div>
 {:else if resourceTypeInfo?.is_fileset}
 	<h5 class="mt-1 inline-flex items-center gap-4"> Fileset </h5>
-	<FilesetEditor bind:args />
+	{#await import('./FilesetEditor.svelte')}
+		<Loader2 class="animate-spin" />
+	{:then Module}
+		<Module.default bind:args />
+	{/await}
 {:else if resourceTypeInfo?.format_extension}
 	<h5 class="mt-4 inline-flex items-center gap-4">
 		File content ({resourceTypeInfo.format_extension})
