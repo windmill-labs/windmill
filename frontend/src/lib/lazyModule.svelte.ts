@@ -5,18 +5,18 @@ import { BROWSER } from 'esm-env'
  * dynamically so it stays out of the shell's static imports: those all load and evaluate before
  * the first page renders.
  *
- * Every instance is also loaded once the browser is idle after the first paint (see
- * `prefetchLazyModulesWhenIdle`), so it is in memory by the time the user reaches for it and
- * `current` renders it in the same frame as the click.
+ * Unless created with `prefetch: false`, it is also loaded once the browser is idle after the
+ * first paint (see `prefetchLazyModulesWhenIdle`), so it is in memory by the time the user
+ * reaches for it and `current` renders it in the same frame as the click.
  */
 export class LazyModule<T> {
 	current: T | undefined = $state(undefined)
 	#loader: () => Promise<T>
 	#loading: Promise<T> | undefined
 
-	constructor(loader: () => Promise<T>) {
+	constructor(loader: () => Promise<T>, prefetch: boolean) {
 		this.#loader = loader
-		if (BROWSER) enqueue(this)
+		if (BROWSER && prefetch) enqueue(this)
 	}
 
 	load(): Promise<T> {
@@ -32,8 +32,13 @@ export class LazyModule<T> {
 	}
 }
 
-export function lazyModule<T>(loader: () => Promise<T>): LazyModule<T> {
-	return new LazyModule(loader)
+/** Pass `prefetch: false` for a module that reaches Monaco: on idle it would cost every page of
+ *  the shell a couple of megabytes. */
+export function lazyModule<T>(
+	loader: () => Promise<T>,
+	{ prefetch = true }: { prefetch?: boolean } = {}
+): LazyModule<T> {
+	return new LazyModule(loader, prefetch)
 }
 
 const queue: LazyModule<unknown>[] = []

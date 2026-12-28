@@ -10,6 +10,21 @@ The trigger sits in the composer next to the model pill; `open(section)` is for 
 callers that already know which section they mean, such as the "+" menu's Manage entries.
 -->
 <script lang="ts" module>
+	import { lazyModule } from '$lib/lazyModule.svelte'
+
+	// These reach Monaco, and the chat that holds this modal sits on Home.
+	const editorSections = lazyModule(
+		async () => {
+			const [skills, instructions, mcp] = await Promise.all([
+				import('./AssistantSkillsSection.svelte'),
+				import('./AssistantInstructionsSection.svelte'),
+				import('./AssistantMcpSection.svelte')
+			])
+			return { Skills: skills.default, Instructions: instructions.default, Mcp: mcp.default }
+		},
+		{ prefetch: false }
+	)
+
 	export type AssistantSettingsSection =
 		| 'tools'
 		| 'skills'
@@ -24,6 +39,7 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	import {
 		BookOpen,
 		ExternalLink,
+		Loader2,
 		Paperclip,
 		Plug,
 		ScrollText,
@@ -39,10 +55,10 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	import { getAiChatManager } from './aiChatManagerContext'
 	import { summarizeTools } from './agentContext'
 	import AssistantToolsSection from './AssistantToolsSection.svelte'
-	import AssistantSkillsSection from './AssistantSkillsSection.svelte'
-	import AssistantInstructionsSection from './AssistantInstructionsSection.svelte'
+	import type AssistantSkillsSection from './AssistantSkillsSection.svelte'
+	import type AssistantInstructionsSection from './AssistantInstructionsSection.svelte'
 	import { tick } from 'svelte'
-	import AssistantMcpSection from './AssistantMcpSection.svelte'
+	import type AssistantMcpSection from './AssistantMcpSection.svelte'
 	import AssistantFilesSection from './AssistantFilesSection.svelte'
 	import AssistantPermissionsSection from './AssistantPermissionsSection.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -176,6 +192,9 @@ callers that already know which section they mean, such as the "+" menu's Manage
 				.then((v) => (version = v))
 				.catch(() => {})
 		}
+		// Left uncaught, here and in `openFolder`: the root layout answers a failed chunk with a
+		// toast that offers a reload. Reopening is no retry, as Chromium remembers a failed import.
+		void editorSections.load()
 		refresh()
 		record('open')
 		record(target)
@@ -184,11 +203,15 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	let skillsSection: AssistantSkillsSection | undefined = $state()
 	let instructionsSection: AssistantInstructionsSection | undefined = $state()
 	let mcpSection: AssistantMcpSection | undefined = $state()
-	/** Opens on `target` focused on `root`. The sections mount with the modal. */
+	/** Opens on `target` focused on `root`. The sections mount once the modal is open and they
+	 * are loaded. */
 	export async function openFolder(target: AssistantSettingsSection, root: string) {
 		open(target)
 		focusRoot = root
+		await editorSections.load()
 		await tick()
+		// Reopened elsewhere while loading.
+		if (focusRoot !== root) return
 		skillsSection?.showFolder()
 		instructionsSection?.showFolder()
 		mcpSection?.showFolder()
@@ -288,39 +311,51 @@ callers that already know which section they mean, such as the "+" menu's Manage
 			<!-- Skills owns its own scrolling: its list and its editor are PagedContent pages
 			     laid over each other, and each keeps a scroll position of its own. -->
 			<div class="{section === 'skills' ? 'flex' : 'hidden'} grow min-h-0 flex-col overflow-hidden">
-				<AssistantSkillsSection
-					bind:this={skillsSection}
-					{ws}
-					{focusRoot}
-					active={section === 'skills'}
-					bind:count={skillCount}
-					bind:blocksClose={skillsBusy}
-				/>
+				{#if editorSections.current}
+					<editorSections.current.Skills
+						bind:this={skillsSection}
+						{ws}
+						{focusRoot}
+						active={section === 'skills'}
+						bind:count={skillCount}
+						bind:blocksClose={skillsBusy}
+					/>
+				{:else}
+					<Loader2 class="animate-spin" />
+				{/if}
 			</div>
 			<div
 				class="{section === 'instructions'
 					? 'flex'
 					: 'hidden'} grow min-h-0 flex-col overflow-hidden"
 			>
-				<AssistantInstructionsSection
-					bind:this={instructionsSection}
-					{ws}
-					{focusRoot}
-					active={section === 'instructions'}
-					bind:blocksClose={instructionsBusy}
-				/>
+				{#if editorSections.current}
+					<editorSections.current.Instructions
+						bind:this={instructionsSection}
+						{ws}
+						{focusRoot}
+						active={section === 'instructions'}
+						bind:blocksClose={instructionsBusy}
+					/>
+				{:else}
+					<Loader2 class="animate-spin" />
+				{/if}
 			</div>
 			<!-- Like Skills, MCP owns its own scrolling: its list and its connect form are
 			     PagedContent pages laid over each other. -->
 			<div class="{section === 'mcp' ? 'flex' : 'hidden'} grow min-h-0 flex-col overflow-hidden">
-				<AssistantMcpSection
-					bind:this={mcpSection}
-					{ws}
-					{focusRoot}
-					active={section === 'mcp'}
-					bind:count={mcpCount}
-					bind:blocksClose={mcpBusy}
-				/>
+				{#if editorSections.current}
+					<editorSections.current.Mcp
+						bind:this={mcpSection}
+						{ws}
+						{focusRoot}
+						active={section === 'mcp'}
+						bind:count={mcpCount}
+						bind:blocksClose={mcpBusy}
+					/>
+				{:else}
+					<Loader2 class="animate-spin" />
+				{/if}
 			</div>
 			<div class="{section === 'files' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2">
 				<AssistantFilesSection bind:count={fileCount} bind:blocksClose={filesBusy} />
