@@ -450,6 +450,15 @@ class Windmill {
         return $Response
     }
 
+    # Sets only implement the generic ICollection. Newtonsoft's JObject and JArray are ICollections, but
+    # copied as lists they would lose their keys and values.
+    hidden static [bool] IsCollection([object] $Value) {
+        if ($Value -is [System.Collections.ICollection]) {
+            return -not $Value.GetType().FullName.StartsWith('Newtonsoft.Json.Linq.')
+        }
+        return $null -ne $Value.GetType().GetInterface('ISet`1')
+    }
+
     # Deepest level of plain data (dictionaries, collections, custom objects) in $Value, capped at 100.
     # .NET objects are not counted, see CopyPlainData.
     hidden static [int] PlainDataDepth([object] $Value, [int] $Level) {
@@ -465,7 +474,7 @@ class Windmill {
         elseif ($Value -is [array] -and $Value.GetType().GetElementType().IsPrimitive) {
             return $Level
         }
-        elseif ($Value -is [System.Collections.ICollection]) {
+        elseif ([Windmill]::IsCollection($Value)) {
             $children = $Value
         }
         else {
@@ -484,7 +493,7 @@ class Windmill {
             }
 
             # "-is [PSCustomObject]" would match any PSObject-wrapped value, hence the full name on the base object
-            if ($child -is [System.Collections.ICollection] -or
+            if ([Windmill]::IsCollection($child) -or
                 $child.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
                 $deepest = [Math]::Max($deepest, [Windmill]::PlainDataDepth($child, $Level + 1))
                 if ($deepest -ge 100) {
@@ -517,7 +526,7 @@ class Windmill {
             }
             return $copy
         }
-        if ($Value -is [System.Collections.ICollection]) {
+        if ([Windmill]::IsCollection($Value)) {
             $copy = [System.Collections.ArrayList]::new()
             foreach ($item in $Value) {
                 [void] $copy.Add([Windmill]::CopyPlainData((, $item), $Level + 1, $Marker, $Fragments))
