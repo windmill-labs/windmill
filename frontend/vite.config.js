@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { searchForWorkspaceRoot } from 'vite'
 import mkcert from 'vite-plugin-mkcert'
+import { chunkLayers } from './chunkLayers.js'
 
 const file = fileURLToPath(new URL('package.json', import.meta.url))
 const json = readFileSync(file, 'utf8')
@@ -582,16 +583,17 @@ const config = {
 						{
 							name: 'gen-config',
 							test: /[\\/]src[\\/]lib[\\/]gen[\\/]core[\\/]OpenAPI\.ts$/,
-							priority: 1
+							priority: 11
 						},
 						// Imported by the generated client and by the public app routes alike, and
 						// importing nothing: left alone they land in a chunk those routes may not load.
 						{
 							name: 'url-helpers',
 							test: /[\\/]src[\\/]lib[\\/](apiPathParams|navigationTarget)\.ts$/,
-							priority: 1
+							priority: 11
 						},
-						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }
+						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/, priority: 10 },
+						...chunkLayers()
 					]
 				}
 			}
