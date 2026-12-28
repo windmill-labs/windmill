@@ -29,7 +29,10 @@
 	// connections made with an instance client registered for sign-in here too.
 	const nativeTrigger = !!state && !!decodeNativeOAuthState(state)
 
-	usePreloadHome()
+	const closeUponLogin =
+		getCookie('close') == 'true' || localStorage.getItem('closeUponLogin') == 'true'
+	// Neither of these windows goes on to Home.
+	if (!nativeTrigger && !closeUponLogin) usePreloadHome()
 
 	onMount(async () => {
 		if (nativeTrigger) return
@@ -38,8 +41,6 @@
 			localStorage.removeItem('rd')
 		}
 		const rd = toRedirectTarget(rawRd)
-		const closeUponLogin =
-			getCookie('close') == 'true' || localStorage.getItem('closeUponLogin') == 'true'
 		// "Finish account setup" sent a signed-in account with no credentials of its own to a
 		// provider. Whatever went wrong on the way back — the consent screen cancelled, an
 		// address mismatch, an unverified address, a domain rule — that session is the only
