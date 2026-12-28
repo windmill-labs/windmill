@@ -11,9 +11,9 @@ const FORGET_AFTER_MS = 30_000
 
 // A page asks for all its files at once, which a reverse proxy's rate limit can refuse in part.
 // What did load is cached, so each new attempt asks for less.
-export const handleError: HandleClientError = async ({ error, event }) => {
+export const handleError: HandleClientError = async ({ error, event, message }) => {
 	console.error(error)
-	if (!isChunkLoadError((error as Error | undefined)?.message)) return
+	if (!isChunkLoadError((error as Error | undefined)?.message)) return { message }
 	if (import.meta.env.PROD && takeAttempt()) {
 		const target = event.url.href
 		const navigation = navigating.to !== null
@@ -35,6 +35,8 @@ export const handleError: HandleClientError = async ({ error, event }) => {
 // Sign-in picks a workspace in memory only: the page being opened is what stores it. Imported
 // here so that the public app routes don't load the stores.
 async function keepWorkspace(): Promise<void> {
+	// A same-origin frame shares the tab's sessionStorage, and may show another workspace.
+	if (window.self !== window.top) return
 	try {
 		const { workspaceStore } = await import('$lib/stores')
 		const workspace = get(workspaceStore)
