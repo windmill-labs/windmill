@@ -760,8 +760,10 @@ jobs:
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_full:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build]
+    # Waits for the project's other builds: an overlapping one loses its cache writes, and the full
+    # toolchain layers rebuilt next release would be downloaded again. Their failure must not block it.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
+    needs: [build, build_slim]
     runs-on: ubicloud
     steps:
       - uses: actions/checkout@v4.4.0
@@ -815,8 +817,9 @@ jobs:
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_ee_full:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build_ee]
+    # See build_full.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
+    needs: [build_ee, build_ee_slim, build_ee_cuda]
     runs-on: ubicloud
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
