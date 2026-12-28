@@ -271,35 +271,73 @@ function assertAiEngineFreeAppShell() {
 	}
 }
 
+const SHELL_ENTRIES = ['/src/routes/+layout.svelte', '/src/routes/(root)/+layout.svelte']
+const HOME_ENTRIES = [
+	...SHELL_ENTRIES,
+	'/src/routes/(root)/(logged)/+layout.svelte',
+	'/src/routes/(root)/(logged)/+page.svelte'
+]
+
+const staticClosures = (ctx, bundle, entries, hint) => [
+	...new Set(entries.flatMap((entry) => staticClosure(ctx, bundle, entry, hint)))
+]
+
+/** Lists the files Home loads, largest first, for `preloadHome.ts` to fetch ahead of it. */
+function emitHomeFiles() {
+	let ssr = false
+	return {
+		name: 'wm-home-files',
+		configResolved(config) {
+			ssr = !!config.build.ssr
+		},
+		generateBundle(_options, bundle) {
+			if (ssr || !isClientBuild(bundle)) return
+			const js = staticClosures(this, bundle, HOME_ENTRIES, 'HOME_ENTRIES')
+			const css = new Set(js.flatMap((f) => [...(bundle[f].viteMetadata?.importedCss ?? [])]))
+			const size = (f) => (bundle[f]?.code ?? bundle[f]?.source ?? '').length
+			this.emitFile({
+				type: 'asset',
+				fileName: '_app/home-files.json',
+				source: JSON.stringify([...css, ...js].sort((a, b) => size(b) - size(a)))
+			})
+		}
+	}
+}
+
 /**
- * Fail the build if Home or login statically loads more than its budget.
+ * Fail the build if Home or a page on the way to it statically loads more than its budget.
  *
- * Every session starts on one of them, and all of it downloads before the page is usable. Growth
+ * Every session starts on them, and all of it downloads before the page is usable. Growth
  * comes one import at a time, so no single change looks like the cause. When this fails, load what
  * was added on first use (`lazyModule`); raise a budget only for code the first render needs.
  */
 function assertPageWeight() {
-	const shell = ['/src/routes/+layout.svelte', '/src/routes/(root)/+layout.svelte']
 	const budgets = [
 		{
 			page: 'Home',
-			entries: [
-				...shell,
-				'/src/routes/(root)/(logged)/+layout.svelte',
-				'/src/routes/(root)/(logged)/+page.svelte'
-			],
+			entries: HOME_ENTRIES,
 			maxFiles: 260,
 			maxKB: 2900
 		},
 		{
 			page: 'Login',
 			entries: [
-				...shell,
+				...SHELL_ENTRIES,
 				'/src/routes/(root)/(logged)/user/(user)/+layout@(root).svelte',
 				'/src/routes/(root)/(logged)/user/(user)/login/+page.svelte'
 			],
 			maxFiles: 35,
 			maxKB: 900
+		},
+		{
+			page: 'The workspace picker',
+			entries: [
+				...SHELL_ENTRIES,
+				'/src/routes/(root)/(logged)/user/(user)/+layout@(root).svelte',
+				'/src/routes/(root)/(logged)/user/(user)/workspaces/+page.svelte'
+			],
+			maxFiles: 170,
+			maxKB: 2500
 		}
 	]
 	let ssr = false
@@ -312,9 +350,7 @@ function assertPageWeight() {
 			// The server build emits browser assets too, so isClientBuild does not tell it apart.
 			if (ssr || !isClientBuild(bundle)) return
 			for (const { page, entries, maxFiles, maxKB } of budgets) {
-				const files = [
-					...new Set(entries.flatMap((e) => staticClosure(this, bundle, e, 'assertPageWeight')))
-				]
+				const files = staticClosures(this, bundle, entries, 'assertPageWeight')
 				const bytes = (file) => Buffer.byteLength(bundle[file].code)
 				const kB = Math.round(files.reduce((sum, file) => sum + bytes(file), 0) / 1000)
 				const measured = `${page} statically loads ${files.length} files, ${kB} kB before compression`
@@ -614,6 +650,7 @@ const config = {
 		assertMonacoFreeAppShell(),
 		assertAiEngineFreeAppShell(),
 		assertPageWeight(),
+		emitHomeFiles(),
 		keepZodLocale(),
 		assertZodMessagesKept()
 	],

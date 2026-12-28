@@ -16,6 +16,7 @@
 	import { isCloudHosted } from '$lib/cloud'
 	import { getCookie } from '$lib/cookies'
 	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
+	import { usePreloadHome } from '$lib/preloadHome'
 	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
 	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 	// import { getAndDeleteCookie } from '$lib/cookies'
@@ -27,6 +28,8 @@
 	// A provider that allows one redirect URI per client (Nextcloud) sends integration trigger
 	// connections made with an instance client registered for sign-in here too.
 	const nativeTrigger = !!state && !!decodeNativeOAuthState(state)
+
+	usePreloadHome()
 
 	onMount(async () => {
 		if (nativeTrigger) return

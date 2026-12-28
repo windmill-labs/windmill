@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte'
+	import { tick, untrack } from 'svelte'
 	import { run } from 'svelte/legacy'
 
 	import { goto } from '$lib/navigation'
@@ -20,8 +20,14 @@
 	} from '$lib/stores'
 	import { Button, Skeleton } from '$lib/components/common'
 	import Toggle from '$lib/components/Toggle.svelte'
-	import AccountSettingsDrawers from '$lib/components/account/AccountSettingsDrawers.svelte'
-	import SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
+	import type AccountSettingsDrawers from '$lib/components/account/AccountSettingsDrawers.svelte'
+	import type SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
+	import {
+		parseAccountSettingsHash,
+		type AccountSettingsPanel
+	} from '$lib/components/sidebar/settings'
+	import { lazyModule } from '$lib/lazyModule.svelte'
+	import { usePreloadHome } from '$lib/preloadHome'
 	import WindmillIcon from '$lib/components/icons/WindmillIcon.svelte'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import { switchWorkspace } from '$lib/storeUtils'
@@ -61,6 +67,24 @@
 
 	let userSettings: AccountSettingsDrawers | undefined = $state()
 	let superadminSettings: SuperadminSettings | undefined = $state()
+	// The instance settings hold the code editor, several MB.
+	const userSettingsModule = lazyModule(
+		() => import('$lib/components/account/AccountSettingsDrawers.svelte')
+	)
+	const superadminSettingsModule = lazyModule(
+		() => import('$lib/components/SuperadminSettings.svelte')
+	)
+	async function openUserSettings(panel: AccountSettingsPanel) {
+		await userSettingsModule.load()
+		await tick()
+		userSettings?.open(panel)
+	}
+	async function openInstanceSettings() {
+		await superadminSettingsModule.load()
+		await tick()
+		superadminSettings?.openDrawer()
+	}
+	usePreloadHome()
 
 	// Sanitized here rather than at each hand-off below: all four send an absolute `rd` to
 	// `window.location.href`, which unlike `goto` leaves the origin, and a fourth weaker copy
@@ -70,7 +94,8 @@
 	let rd = $derived(toRedirectTarget($page.url.searchParams.get('rd')))
 
 	run(() => {
-		userSettings?.openFromHash($page.url.hash)
+		const panel = parseAccountSettingsHash($page.url.hash)
+		if (panel) void openUserSettings(panel)
 	})
 
 	async function loadInvites() {
@@ -259,7 +284,8 @@
 	}
 </script>
 
-{#if $superadmin}
+{#if $superadmin && superadminSettingsModule.current}
+	{@const SuperadminSettings = superadminSettingsModule.current.default}
 	<SuperadminSettings bind:this={superadminSettings} />
 {/if}
 
@@ -533,12 +559,12 @@
 					<Button
 						variant="default"
 						unifiedSize="sm"
-						onClick={superadminSettings?.openDrawer}
+						onClick={openInstanceSettings}
 						startIcon={{ icon: Settings }}
 						dropdownItems={[
 							{
 								label: 'User settings',
-								onClick: () => userSettings?.open('profile'),
+								onClick: () => openUserSettings('profile'),
 								icon: User
 							},
 							{ label: 'Log out', onClick: () => logout(), icon: LogOut }
@@ -550,7 +576,7 @@
 					<Button
 						variant="default"
 						unifiedSize="sm"
-						onClick={() => userSettings?.open('profile')}
+						onClick={() => openUserSettings('profile')}
 						startIcon={{ icon: Settings }}
 						dropdownItems={[{ label: 'Log out', onClick: () => logout(), icon: LogOut }]}
 					>
@@ -571,4 +597,7 @@
 		</p>
 	</div>
 </div> -->
-<AccountSettingsDrawers bind:this={userSettings} />
+{#if userSettingsModule.current}
+	{@const AccountSettingsDrawers = userSettingsModule.current.default}
+	<AccountSettingsDrawers bind:this={userSettings} />
+{/if}
