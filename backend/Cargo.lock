@@ -16265,6 +16265,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windmill-common",
+ "windmill-object-store",
  "windmill-store",
 ]
 

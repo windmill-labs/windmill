@@ -19,7 +19,7 @@ use candle_nn::VarBuilder;
 #[cfg(feature = "embedding")]
 use candle_transformers::models::bert::{BertModel, Config, DTYPE};
 #[cfg(feature = "embedding")]
-use hf_hub::api::tokio::Api;
+use hf_hub::api::tokio::ApiBuilder;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "embedding")]
 use sqlx::{Pool, Postgres};
@@ -215,7 +215,22 @@ fn match_hub_scripts_by_text(
         .map(|s| {
             let name = format!("{} {}", s.app, s.summary);
             let description = s.description.as_deref().unwrap_or_default();
-            (text_match_score(&words, &name, description), s)
+            // A query that names the app ("zendesk") ranks its scripts above another app's that
+            // share a verb ("Open a support ticket").
+            // A word inside the app's name counts only when it is most of it: "postgres" names
+            // `postgresql`, "post" does not, nor "send" `resend`.
+            let app = s.app.to_lowercase();
+            let app_words = words
+                .iter()
+                .filter(|w| {
+                    let score = word_score(w, &app);
+                    score == 2.0 || (score > 0.0 && w.len() * 3 > app.len() * 2)
+                })
+                .count();
+            (
+                text_match_score(&words, &name, description) + app_words as f32,
+                s,
+            )
         })
         // One common word of a long query ("send") says nothing about a script.
         .filter(|(score, _)| *score > 0.0 && *score * 2.0 >= words.len() as f32)
@@ -241,12 +256,44 @@ fn match_hub_scripts_by_text(
         .collect()
 }
 
+/// The query's words, without the ones that say nothing about a script or a type: as a name
+/// part, "a" and "to" match half the hub. A query of only such words keeps them.
 fn search_words(text: &str) -> Vec<String> {
-    text.to_lowercase()
+    const FILLER: &[&str] = &[
+        "a", "an", "the", "to", "of", "in", "on", "for", "with", "and", "or", "from", "into", "by",
+        "at", "my", "me", "i", "is", "it", "its", "this", "that", "using", "via", "how",
+    ];
+    let mut words: Vec<String> = text
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_string)
-        .collect()
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    words.retain(|w| seen.insert(w.clone()));
+    if words.iter().any(|w| !FILLER.contains(&w.as_str())) {
+        words.retain(|w| !FILLER.contains(&w.as_str()));
+    }
+    words
+}
+
+/// The word with a plural or verb ending taken off, so "tweets" finds "Tweet" and "sending"
+/// finds "send". The stem keeps at least 3 letters, 4 for "-ing", "-ed" and "-ies": "string" is
+/// no "str".
+fn word_stem(word: &str) -> Option<&str> {
+    let stem = if let Some(stem) = word.strip_suffix("ing").filter(|s| s.len() >= 4) {
+        stem
+    } else if let Some(stem) = word.strip_suffix("ed").filter(|s| s.len() >= 4) {
+        stem
+    } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() >= 4) {
+        // "entries" -> "entr", which still finds "entry"; "series" is not "ser".
+        stem
+    } else if word.ends_with("ss") {
+        return None;
+    } else {
+        word.strip_suffix('s').filter(|s| s.len() >= 3)?
+    };
+    Some(stem)
 }
 
 #[derive(Deserialize)]
@@ -351,32 +398,48 @@ async fn match_resource_types_by_text(
         .collect())
 }
 
-/// A word found in the name counts twice a word found in the description: names are what
-/// a query for a service spells out ("postgres" in `postgresql`, "sheets" in `gsheets`).
-/// A word under 3 characters ("s3", "ai") would sit inside too many names, so it counts only
-/// as a whole name or one of the parts punctuation or spaces separate.
+/// A word found in the name counts more than one found in the description: names are what a
+/// query for a service spells out. See [`word_score`] for how a word is found in a name.
 fn text_match_score(words: &[String], name: &str, description: &str) -> f32 {
     let name = name.to_lowercase();
     let description = description.to_lowercase();
     words
         .iter()
         .map(|word| {
-            let short = word.len() < 3;
-            let in_name = if short {
-                name.split(|c: char| !c.is_alphanumeric())
-                    .any(|part| part == word)
-            } else {
-                name.contains(word.as_str())
-            };
-            if in_name {
-                2.0
-            } else if !short && description.contains(word.as_str()) {
+            let in_name = word_score(word, &name);
+            if in_name > 0.0 {
+                in_name
+            } else if word.len() >= 3
+                && (description.contains(word.as_str())
+                    || word_stem(word).is_some_and(|stem| description.contains(stem)))
+            {
                 1.0
             } else {
                 0.0
             }
         })
         .sum()
+}
+
+/// 2 for a whole part of the lowercased `name` (the parts punctuation and spaces separate), 1.5
+/// for a word inside a part ("postgres" in `postgresql`, "sheets" in `gsheets`), so "post" ranks
+/// a script posting something above `postgresql`. The word's stem counts like the word. A word
+/// under 3 characters ("s3", "ai") would sit inside too many names, so it counts only whole.
+fn word_score(word: &str, name: &str) -> f32 {
+    let stem = word_stem(word);
+    let is_part = |w: &str| {
+        name.split(|c: char| !c.is_alphanumeric())
+            .any(|part| part == w)
+    };
+    if is_part(word) || stem.is_some_and(is_part) {
+        2.0
+    } else if word.len() >= 3
+        && (name.contains(word) || stem.is_some_and(|stem| name.contains(stem)))
+    {
+        1.5
+    } else {
+        0.0
+    }
 }
 
 #[cfg(feature = "embedding")]
@@ -484,14 +547,49 @@ pub struct ModelInstance {
 }
 
 #[cfg(feature = "embedding")]
+const MODEL_REPO: &str = "thenlper/gte-small";
+#[cfg(feature = "embedding")]
+const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
+/// Where the instance object store holds the model's files for servers that cannot reach
+/// HuggingFace. The self-hosting docs give this path: keep them in step.
+#[cfg(feature = "embedding")]
+pub const MODEL_STORAGE_PREFIX: &str = "embedding_model/thenlper/gte-small";
+
+/// Set once files copied from the instance object store fail to load: retrying would copy the
+/// same bad files, so later attempts go to HuggingFace until the server restarts.
+#[cfg(feature = "embedding")]
+static SKIP_INSTANCE_STORAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Where `locate_model_files` got the model's files.
+#[cfg(feature = "embedding")]
+#[derive(Clone, Copy, PartialEq)]
+enum ModelSource {
+    Local,
+    InstanceStorage,
+    HuggingFace,
+    PrivateHub,
+}
+
+/// Only an EE instance with a private hub downloads the model from it, and only once neither the
+/// object store nor HuggingFace had it, so the hub serves the few servers that cannot get it
+/// otherwise. A CE build never sets a license key id.
+#[cfg(feature = "embedding")]
+fn private_hub_may_serve_model(hub: &str) -> bool {
+    use windmill_common::ee_oss::{LICENSE_KEY_ID, LICENSE_KEY_VALID};
+    hub != DEFAULT_HUB_BASE_URL
+        && !LICENSE_KEY_ID.load().is_empty()
+        && LICENSE_KEY_VALID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "embedding")]
 impl ModelInstance {
     async fn get_hf_file(
         repo_api: &hf_hub::api::tokio::ApiRepo,
         filename: &str,
     ) -> Result<PathBuf> {
-        // HuggingFace downloads have no built-in retry, so a single transient
-        // network blip would fail the whole image build. Retry with exponential
-        // backoff (1s, 2s, 4s, 8s, capped at 8s) up to MAX_ATTEMPTS times.
+        // HuggingFace downloads have no built-in retry: retry a transient network blip with
+        // exponential backoff (1s, 2s, 4s, 8s, capped at 8s) up to MAX_ATTEMPTS times.
         const MAX_ATTEMPTS: u32 = 5;
         let mut attempt: u32 = 0;
         loop {
@@ -522,24 +620,223 @@ impl ModelInstance {
         }
     }
 
+    /// The image does not ship the model: a server downloads it on first start, into a folder a
+    /// volume of its own can keep across restarts (one over the whole cache root would hide what
+    /// each new image bakes in). `HF_HOME` overrides it, and `HF_ENDPOINT` points the download
+    /// at a mirror.
+    fn model_cache_dir() -> PathBuf {
+        match std::env::var("HF_HOME") {
+            Ok(home) => PathBuf::from(home).join("hub"),
+            Err(_) => {
+                PathBuf::from(&*windmill_common::worker::ROOT_CACHE_DIR).join("huggingface/hub")
+            }
+        }
+    }
+
+    /// The model's files, first from the local cache, then from the instance object store, where
+    /// an operator can put them for servers that cannot reach HuggingFace, then from HuggingFace,
+    /// then on EE from the private hub. Loaded first as a server would: a copy that fails to load
+    /// is deleted rather than returned, so running it again fetches a new one.
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
-        let api = Api::new()?;
-        let repo_api = api.model("thenlper/gte-small".to_string());
+        Self::new().await?;
+        Ok(Self::locate_model_files().await?.0)
+    }
 
-        let (config_filename, tokenizer_filename, weights_filename) = (
-            Self::get_hf_file(&repo_api, "config.json").await?,
-            Self::get_hf_file(&repo_api, "tokenizer.json").await?,
-            Self::get_hf_file(&repo_api, "model.safetensors").await?,
-        );
+    async fn locate_model_files() -> Result<((PathBuf, PathBuf, PathBuf), ModelSource)> {
+        let cache_dir = Self::model_cache_dir();
+        let hf_cache = hf_hub::Cache::new(cache_dir.clone()).model(MODEL_REPO.to_string());
+        let copy_dir = Self::copy_dir(&cache_dir);
+        let local = MODEL_FILES
+            .iter()
+            .map(|f| hf_cache.get(f))
+            .collect::<Option<Vec<_>>>()
+            .or_else(|| {
+                MODEL_FILES
+                    .iter()
+                    .map(|f| Some(copy_dir.join(f)).filter(|p| p.is_file()))
+                    .collect()
+            });
+        let (files, source) = match local {
+            Some(files) => (files, ModelSource::Local),
+            None => {
+                let from_storage =
+                    if SKIP_INSTANCE_STORAGE.load(std::sync::atomic::Ordering::Relaxed) {
+                        None
+                    } else {
+                        Self::copy_from_instance_storage(&copy_dir).await
+                    };
+                match from_storage {
+                    Some(files) => (files, ModelSource::InstanceStorage),
+                    None => match Self::download_from_hf(&cache_dir).await {
+                        Ok(files) => (files, ModelSource::HuggingFace),
+                        Err(e) => match Self::download_from_private_hub(&copy_dir).await {
+                            Some(files) => (files, ModelSource::PrivateHub),
+                            None => return Err(e),
+                        },
+                    },
+                }
+            }
+        };
+        let [config, tokenizer, weights]: [PathBuf; 3] = files
+            .try_into()
+            .map_err(|_| anyhow!("expected the model's {} files", MODEL_FILES.len()))?;
+        Ok(((config, tokenizer, weights), source))
+    }
 
-        Ok((config_filename, tokenizer_filename, weights_filename))
+    /// Where files copied from the object store or the private hub go.
+    fn copy_dir(cache_dir: &std::path::Path) -> PathBuf {
+        cache_dir.join("copied").join(MODEL_REPO)
+    }
+
+    /// Writes one copied file whole before renaming it into place. Servers sharing the cache
+    /// volume may copy at once: each writes its own partial file.
+    async fn write_copy(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+        let path = dir.join(name);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        let partial = dir.join(format!("{name}.{}.{nanos}.partial", std::process::id()));
+        let written = async {
+            tokio::fs::create_dir_all(dir).await?;
+            tokio::fs::write(&partial, bytes).await?;
+            tokio::fs::rename(&partial, &path).await
+        };
+        match written.await {
+            Ok(()) => Some(path),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to write the embedding model file {}: {e}",
+                    path.display()
+                );
+                let _ = tokio::fs::remove_file(&partial).await;
+                None
+            }
+        }
+    }
+
+    /// `None` unless `private_hub_may_serve_model` and the hub serves every file.
+    async fn download_from_private_hub(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        let hub = (**HUB_BASE_URL.load()).clone();
+        if !private_hub_may_serve_model(&hub) {
+            return None;
+        }
+        tracing::info!("Downloading the embedding model from the private hub at {hub}");
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            // The client's 30s timeout is too short for the 67 MB of weights.
+            let mut request = HTTP_CLIENT
+                .get(format!("{hub}/embeddings/model/{f}"))
+                .timeout(std::time::Duration::from_secs(600))
+                // Without JSON here the hub answers a wrong secret with a redirect to its login
+                // page, whose HTML would be saved as the model.
+                .header("Accept", "application/octet-stream, application/json");
+            if let Some(secret) = (**windmill_common::utils::HUB_API_SECRET.load()).clone() {
+                request = request.header("X-api-secret", secret);
+            }
+            let bytes = async { request.send().await?.error_for_status()?.bytes().await };
+            match bytes.await {
+                Ok(bytes) => files.push(Self::write_copy(dir, f, &bytes).await?),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to download {f} of the embedding model from the private hub: {e}"
+                    );
+                    return None;
+                }
+            }
+        }
+        tracing::info!("Downloaded the embedding model from the private hub");
+        Some(files)
+    }
+
+    async fn download_from_hf(cache_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+        let api = ApiBuilder::from_env()
+            .with_cache_dir(cache_dir.to_path_buf())
+            .build()?;
+        let repo_api = api.model(MODEL_REPO.to_string());
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            files.push(Self::get_hf_file(&repo_api, f).await?);
+        }
+        Ok(files)
+    }
+
+    /// `None` when there is no instance object store, or it lacks a file: the caller then
+    /// downloads from HuggingFace. A file is renamed into place once written whole.
+    #[cfg(feature = "parquet")]
+    async fn copy_from_instance_storage(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        use windmill_object_store::object_store_reexports::{ObjectStoreError, Path};
+
+        let store = windmill_object_store::get_object_store().await?;
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            let key = format!("{MODEL_STORAGE_PREFIX}/{f}");
+            let bytes = match store.get(&Path::from(key.as_str())).await {
+                Ok(object) => object.bytes().await,
+                Err(e) => Err(e),
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    tracing::info!("No {key} in the instance object store, downloading the embedding model from HuggingFace");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to read {key} from the instance object store, downloading the embedding model from HuggingFace: {e}");
+                    return None;
+                }
+            };
+            files.push(Self::write_copy(dir, f, &bytes).await?);
+        }
+        tracing::info!("Read the embedding model from the instance object store");
+        Some(files)
+    }
+
+    #[cfg(not(feature = "parquet"))]
+    async fn copy_from_instance_storage(_dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// Writes the model's files to `dir` under the names the instance object store expects them
+    /// at (`MODEL_STORAGE_PREFIX`), loading them first like a server does.
+    pub async fn export_model_files(dir: &std::path::Path) -> Result<()> {
+        let (config, tokenizer, weights) = Self::load_model_files().await?;
+        tokio::fs::create_dir_all(dir).await?;
+        for (name, from) in MODEL_FILES.iter().zip([config, tokenizer, weights]) {
+            // An interrupted run must not leave a truncated file to be copied to the store.
+            let partial = dir.join(format!("{name}.partial"));
+            tokio::fs::copy(&from, &partial).await?;
+            tokio::fs::rename(&partial, dir.join(name)).await?;
+        }
+        Ok(())
     }
 
     pub async fn new() -> Result<Self> {
         tracing::info!("Loading embedding model...");
+        let (files, source) = Self::locate_model_files().await?;
+        let loaded = Self::load(files.clone());
+        if let Err(e) = &loaded {
+            // The local copy always wins over every download: a bad one (truncated, a git-lfs
+            // pointer) would fail every retry until removed by hand.
+            for path in [&files.0, &files.1, &files.2] {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            // Only a copy this attempt made says the store's files are bad: an older one may
+            // have been damaged on disk since.
+            if source == ModelSource::InstanceStorage {
+                SKIP_INSTANCE_STORAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    "The embedding model files in the instance object store under {MODEL_STORAGE_PREFIX} failed to load ({e}): downloading from HuggingFace instead until the server restarts"
+                );
+            }
+        }
+        loaded
+    }
+
+    fn load(
+        (config_filename, tokenizer_filename, weights_filename): (PathBuf, PathBuf, PathBuf),
+    ) -> Result<Self> {
         let device = Device::Cpu;
-        let (config_filename, tokenizer_filename, weights_filename) =
-            Self::load_model_files().await?;
         let config = std::fs::read_to_string(config_filename)?;
         let config: Config = serde_json::from_str(&config)?;
         let tokenizer = Tokenizer::from(
@@ -993,10 +1290,12 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
         tokio::spawn(async move {
             // Keep retrying model init: a transient failure here must not
             // permanently disable embeddings until the next process restart.
-            // Backoff decays to the pulling interval so an environment where it
-            // can never succeed (e.g. air-gapped, embeddings left enabled)
-            // settles into ~1 attempt/interval rather than a tight error loop.
-            let mut backoff_secs = *HUB_EMBEDDINGS_RETRY_INTERVAL_SECS;
+            // Backoff grows to an hour so an environment where it can never
+            // succeed (e.g. air-gapped, embeddings left enabled) settles into
+            // ~1 attempt/hour, while a private hub or object store configured
+            // after start is still tried the same hour.
+            const MAX_MODEL_RETRY_SECS: u64 = 3600;
+            let mut backoff_secs = (*HUB_EMBEDDINGS_RETRY_INTERVAL_SECS).min(MAX_MODEL_RETRY_SECS);
             loop {
                 match ModelInstance::new().await {
                     Ok(model_instance) => {
@@ -1011,9 +1310,7 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
                             backoff_secs
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                        backoff_secs = backoff_secs
-                            .saturating_mul(2)
-                            .min(*HUB_EMBEDDINGS_PULLING_INTERVAL_SECS);
+                        backoff_secs = backoff_secs.saturating_mul(2).min(MAX_MODEL_RETRY_SECS);
                     }
                 }
             }
@@ -1246,13 +1543,47 @@ mod text_match_tests {
         let words = vec!["postgres".to_string(), "database".to_string()];
         assert_eq!(
             text_match_score(&words, "PostgreSQL", "PostgreSQL connection"),
-            2.0
+            1.5
         );
         assert_eq!(
             text_match_score(&words, "mysql", "MySQL database credentials"),
             1.0
         );
         assert_eq!(text_match_score(&words, "slack", "Slack bot token"), 0.0);
+    }
+
+    // Each of these ranked another app's script first: "a" matched as a name part, "tweets"
+    // missed "Tweet", "post" inside `postgresql` scored like a word, and naming the app counted
+    // for no more than a shared verb.
+    #[test]
+    fn ranks_the_named_app_and_whole_words_first() {
+        let script = |id: i64, app: &str, summary: &str| ListedHubScript {
+            ask_id: id,
+            id,
+            version_id: id,
+            summary: summary.to_string(),
+            description: None,
+            app: app.to_string(),
+            kind: "script".to_string(),
+            read_only: false,
+        };
+        let scripts = [
+            script(1, "linode", "Open a support ticket"),
+            script(2, "postgresql", "Execute arbitrary Query"),
+            script(3, "zendesk", "Create Ticket"),
+            script(4, "twitter", "Post a Tweet"),
+            script(5, "postgresql", "Create table"),
+            script(6, "linkedin", "Create Post"),
+        ];
+        let first = |text: &str| {
+            match_hub_scripts_by_text(&scripts, text, None, &ScriptFilter::default())
+                .first()
+                .map(|r| r.ask_id)
+        };
+        assert_eq!(first("open a zendesk ticket"), Some(3));
+        assert_eq!(first("post tweets"), Some(4));
+        assert_eq!(first("query postgres"), Some(2));
+        assert_eq!(first("create post"), Some(6));
     }
 
     // Many services go by a short name; matching it inside other names would rank `ms365`

@@ -369,7 +369,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
             .as_ref()
             .is_some_and(|x| x == &ScriptLang::Deno)
         {
-            let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, Uuid::new_v4());
+            let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, cache_init_job_id(path));
             create_dir_all(&job_dir)?;
             let _ = windmill_worker::generate_deno_lock(
                 &Uuid::nil(),
@@ -386,7 +386,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
             .await?;
             tokio::fs::remove_dir_all(job_dir).await?;
         } else if res.language.as_ref().is_some_and(|x| x == &ScriptLang::Bun) {
-            let job_id = Uuid::new_v4();
+            let job_id = cache_init_job_id(path);
             let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, job_id);
             create_dir_all(&job_dir)?;
             if let Some(lock) = res.lockfile {
@@ -451,6 +451,14 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Named after the script, not at random: bundling writes the job directory into the bundle, and
+/// the image's pre-cache layer is only reused across releases while its bytes stay the same.
+fn cache_init_job_id(path: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.as_bytes());
+    Uuid::from_slice(&digest[..16]).expect("16 bytes make a uuid")
+}
+
 async fn cache_hub_resource_types() -> anyhow::Result<()> {
     println!("Caching resource types from hub...");
 
@@ -482,6 +490,7 @@ fn print_help() {
     println!("  version              Show Windmill version and exit");
     println!("  cache [hubPaths.json]  Pre-cache hub scripts (default: ./hubPaths.json)");
     println!("  cache-rt             Pre-cache hub resource types");
+    println!("  cache-embedding-model [dir]  Pre-download the hub search embedding model, which a server otherwise downloads on first start; with dir, also write its files there, for the instance object store");
     println!("  sync-config <file>   Sync instance config from a YAML file to the database");
     println!("  operator             Run the Kubernetes operator (watches a ConfigMap)");
     #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
@@ -627,19 +636,35 @@ async fn windmill_main() -> anyhow::Result<()> {
         }
         "cache" => {
             tracing_subscriber::fmt::init();
+            cache_hub_scripts(std::env::args().nth(2)).await?;
+            return Ok(());
+        }
+        "cache-embedding-model" => {
+            tracing_subscriber::fmt::init();
             #[cfg(feature = "embedding")]
             {
                 println!("Caching embedding model...");
-                windmill_api::embeddings::ModelInstance::load_model_files().await?;
-                println!("Cached embedding model");
+                match std::env::args().nth(2) {
+                    Some(dir) => {
+                        windmill_api::embeddings::ModelInstance::export_model_files(
+                            std::path::Path::new(&dir),
+                        )
+                        .await?;
+                        println!(
+                            "Wrote the embedding model to {dir}: copy its files to {}/ in the instance object store",
+                            windmill_api::embeddings::MODEL_STORAGE_PREFIX
+                        );
+                    }
+                    None => {
+                        windmill_api::embeddings::ModelInstance::load_model_files().await?;
+                        println!("Cached embedding model");
+                    }
+                }
             }
             #[cfg(not(feature = "embedding"))]
             {
                 println!("Embeddings are not enabled, ignoring...");
             }
-
-            cache_hub_scripts(std::env::args().nth(2)).await?;
-
             return Ok(());
         }
         "-v" | "--version" | "version" => {

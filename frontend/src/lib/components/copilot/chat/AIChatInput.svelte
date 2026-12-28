@@ -10,9 +10,10 @@
 		isSameContextElement,
 		type ContextElement
 	} from './context'
-	import { CHAT_INPUT_PADDING, getAiChatManager } from './aiChatManagerContext'
+	import { getAiChatManager } from './aiChatManagerContext'
 	import { getChatViewHost } from './chatViewHost'
 	import {
+		CHAT_INPUT_PADDING,
 		composerBoxClass,
 		COMPOSER_FIELD_RESET,
 		globalComposerSuggestion,

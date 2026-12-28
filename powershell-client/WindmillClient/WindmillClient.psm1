@@ -450,9 +450,127 @@ class Windmill {
         return $Response
     }
 
+    # Sets only implement the generic ICollection. Newtonsoft's JObject and JArray are ICollections, but
+    # copied as lists they would lose their keys and values.
+    hidden static [bool] IsCollection([object] $Value) {
+        if ($Value -is [System.Collections.ICollection]) {
+            return -not $Value.GetType().FullName.StartsWith('Newtonsoft.Json.Linq.')
+        }
+        return $null -ne $Value.GetType().GetInterface('ISet`1')
+    }
+
+    # Deepest level of plain data (dictionaries, collections, custom objects) in $Value, capped at 100.
+    # .NET objects are not counted, see CopyPlainData.
+    hidden static [int] PlainDataDepth([object] $Value, [int] $Level) {
+        if ($Level -ge 100) {
+            return 100
+        }
+
+        # Assign collections whole: collecting them as statement output would unroll a lone nested array.
+        # get_Values() rather than .Values, which a "Values" key would shadow.
+        if ($Value -is [System.Collections.IDictionary]) {
+            $children = $Value.get_Values()
+        }
+        elseif ($Value -is [array] -and $Value.GetType().GetElementType().IsPrimitive) {
+            return $Level
+        }
+        elseif ([Windmill]::IsCollection($Value)) {
+            $children = $Value
+        }
+        else {
+            $children = [System.Collections.ArrayList]::new()
+            foreach ($property in $Value.PSObject.Properties) {
+                if ($property.MemberType -eq 'NoteProperty') {
+                    [void] $children.Add($property.Value)
+                }
+            }
+        }
+
+        $deepest = $Level
+        foreach ($child in $children) {
+            if ($null -eq $child -or $child -is [string] -or $child -is [ValueType]) {
+                continue
+            }
+
+            # "-is [PSCustomObject]" would match any PSObject-wrapped value, hence the full name on the base object
+            if ([Windmill]::IsCollection($child) -or
+                $child.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
+                $deepest = [Math]::Max($deepest, [Windmill]::PlainDataDepth($child, $Level + 1))
+                if ($deepest -ge 100) {
+                    break
+                }
+            }
+        }
+
+        return $deepest
+    }
+
+    # Copy of plain data where each .NET object is replaced by "$Marker<index>" and its JSON added to
+    # $Fragments, cut at ConvertTo-Json's default depth of 2 from the root. Any deeper, a FileInfo grows
+    # until memory runs out and an ErrorRecord fails to serialize.
+    # $Boxed is a one-element array: a parameter would drop the properties PowerShell adds to an object
+    # (such as Mode) if typed [object], and add some to a bare value (such as a Guid) if typed [psobject].
+    hidden static [object] CopyPlainData([object[]] $Boxed, [int] $Level, [string] $Marker, [System.Collections.ArrayList] $Fragments) {
+        $Value = $Boxed[0]
+
+        # IConvertible: strings, numbers, booleans, dates, enums
+        if ($null -eq $Value -or $Value -is [System.IConvertible] -or
+            ($Value -is [array] -and $Value.GetType().GetElementType().IsPrimitive)) {
+            return $Value
+        }
+
+        if ($Value -is [System.Collections.IDictionary]) {
+            $copy = [System.Collections.Specialized.OrderedDictionary]::new()
+            foreach ($entry in $Value.GetEnumerator()) {
+                $copy.Add([string] $entry.Key, [Windmill]::CopyPlainData((, $entry.Value), $Level + 1, $Marker, $Fragments))
+            }
+            return $copy
+        }
+        if ([Windmill]::IsCollection($Value)) {
+            $copy = [System.Collections.ArrayList]::new()
+            foreach ($item in $Value) {
+                [void] $copy.Add([Windmill]::CopyPlainData((, $item), $Level + 1, $Marker, $Fragments))
+            }
+            return $copy
+        }
+        if ($Value.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
+            $copy = [System.Collections.Specialized.OrderedDictionary]::new()
+            foreach ($property in $Value.PSObject.Properties) {
+                $copy.Add($property.Name, [Windmill]::CopyPlainData((, $property.Value), $Level + 1, $Marker, $Fragments))
+            }
+            return $copy
+        }
+
+        # Serialized inside a dictionary, as ConvertTo-Json treats a piped collection or a root object differently
+        $json = @{ "v" = $Value } | ConvertTo-Json -Compress -Depth ([Math]::Max(0, 3 - $Level)) -WarningAction SilentlyContinue
+        $index = $Fragments.Add($json.Substring(5, $json.Length - 6)) # strip {"v": and }
+        return "$Marker$index"
+    }
+
+    hidden static [string] ToJson([object] $Data) {
+        $depth = [Windmill]::PlainDataDepth($Data, 0)
+
+        # 100 is the maximum ConvertTo-Json accepts. Reaching it means self-referencing data, whose
+        # output can double at every level, so keep the default depth.
+        if ($depth -le 2 -or $depth -ge 100) {
+            return $Data | ConvertTo-Json
+        }
+
+        $marker = "$([guid]::NewGuid()):"
+        $fragments = [System.Collections.ArrayList]::new()
+        $json = [Windmill]::CopyPlainData((, $Data), 0, $marker, $fragments) | ConvertTo-Json -Depth $depth
+
+        # The capture group puts the indexes at the odd positions
+        $parts = [regex]::Split($json, "`"$marker(\d+)`"")
+        for ($i = 1; $i -lt $parts.Length; $i += 2) {
+            $parts[$i] = $fragments[[int] $parts[$i]]
+        }
+        return -join $parts
+    }
+
     [Microsoft.PowerShell.Commands.BasicHtmlWebResponseObject] Post([string] $Endpoint, [Object] $Data, [boolean] $RaiseForStatus) {
         $Url = "$($this.BaseUrl)/$($Endpoint.TrimStart('/'))"
-        $Response = Invoke-WebRequest -Uri $Url -Method "POST" -Headers $this.Headers -Body ($Data | ConvertTo-Json) -SkipHttpErrorCheck -ContentType "application/json"
+        $Response = Invoke-WebRequest -Uri $Url -Method "POST" -Headers $this.Headers -Body ([Windmill]::ToJson($Data)) -SkipHttpErrorCheck -ContentType "application/json"
         if ($RaiseForStatus -and -not $Response.BaseResponse.IsSuccessStatusCode) {
             throw "Request failed with status code $($Response.StatusCode)"
         }

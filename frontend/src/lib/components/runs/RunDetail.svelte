@@ -496,7 +496,6 @@
 					sendUserToast('Could not determine the hub flow to fork', true)
 					return
 				}
-				$initialArgsStore = job?.args
 				window.open(`/flows/add?hub=${encodeURIComponent(hubFlowId)}`)
 				return
 			}
@@ -514,7 +513,6 @@
 			}
 			window.open('/flows/add?fork=true')
 		} else {
-			$initialArgsStore = job?.args
 			let n: NewScript = {
 				path: job?.script_path + '_fork',
 				summary: 'Fork of preview of ' + job?.script_path,

@@ -1,14 +1,5 @@
 <script lang="ts" module>
-	import type HomeSessionStarterComponent from '../sessions/HomeSessionStarter.svelte'
 	import { lazyModule } from '$lib/lazyModule.svelte'
-
-	// The starter is a full AIChat, which reaches monaco, and the build refuses monaco in Home's
-	// static imports. Kept once loaded, so a return to Home renders it in its first frame
-	// instead of a skeleton.
-	let loadedStarter: typeof HomeSessionStarterComponent | undefined
-	function loadStarter() {
-		return import('../sessions/HomeSessionStarter.svelte').then((m) => (loadedStarter = m.default))
-	}
 
 	// Its token form reaches the MCP scope catalog; opened only from the CLI/MCP row.
 	const connectDrawerModule = lazyModule(() => import('./HomeConnectDrawer.svelte'))
@@ -25,8 +16,10 @@
 	import { useReducedMotion } from '$lib/svelte5Utils.svelte'
 	import { BROWSER } from 'esm-env'
 	import type HomeConnectDrawer from './HomeConnectDrawer.svelte'
+	import HomeComposer from './HomeComposer.svelte'
 	import HomeComposerSkeleton, {
 		composerHeight,
+		isOpenComposerHeight,
 		rememberComposerHeight
 	} from './HomeComposerSkeleton.svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
@@ -51,11 +44,8 @@
 
 	const reducedMotion = useReducedMotion()
 
-	let HomeSessionStarter = $state(loadedStarter)
-	if (!loadedStarter) void loadStarter().then((c) => (HomeSessionStarter = c))
-	// The starter waits on the workspace's item count before it mounts, and its suggestions on
-	// the other signals; asked alongside its code rather than once the code has loaded, they
-	// are no extra wait.
+	// The composer draws its resting shape from the item count, and the chat its suggestions from
+	// the other signals: asked before the sessions have loaded, they are no extra wait.
 	if ($workspaceStore) prefetchComposerSignals($workspaceStore)
 
 	// Whether Home's own workspace hides the assistant, read for that workspace rather than from
@@ -72,19 +62,20 @@
 <div class="w-full {showComposer ? 'mt-2' : 'mb-1'}">
 	<div class="relative group/composer" data-wm-snapshot-slot>
 		{#if showComposer}
-			<!-- The block is a session's chat, so it waits for the sessions it might reuse. Keyed on
+			<!-- The block is a session's draft, so it waits for the sessions it might reuse. Keyed on
 			     the workspace family, not the workspace: another family needs its own draft, but a
 			     fork shares its parent's, and remounting for it only flashes the block. Also keyed
 			     on the asks for another draft (New session, a draft picked in the session list). -->
-			{#if HomeSessionStarter && sessionState.hydrated}
+			{#if sessionState.hydrated}
 				{#key `${$currentWorkspaceRootId}:${homeDraft.requests}`}
-					<HomeSessionStarter
-						{placeholder}
+					<HomeComposer
+						restsOpen={isOpenComposerHeight(composerHeight($workspaceStore ?? undefined))}
+						skeleton={placeholder}
 						onSettled={(height) => rememberComposerHeight($workspaceStore ?? undefined, height)}
 					/>
 				{/key}
-				<!-- What a reload draws here until the starter's code loads, kept for the snapshot of
-				     Home painted before boot (homeSnapshot.ts), which shows it in the starter's place
+				<!-- What a reload draws here until the sessions load, kept for the snapshot of
+				     Home painted before boot (homeSnapshot.ts), which shows it in the composer's place
 				     so the hand-over to the live page changes nothing. -->
 				<div hidden data-wm-snapshot-stand-in>{@render placeholder()}</div>
 			{:else}
@@ -125,6 +116,7 @@
 				unifiedSize="xs"
 				btnClasses="!text-2xs !text-hint"
 				startIcon={{ icon: PlugZap }}
+				onpointerenter={() => connectDrawerModule.warm()}
 				onClick={() => void openConnectDrawer()}
 			>
 				MCP / CLI

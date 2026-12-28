@@ -685,7 +685,8 @@ corresponds to; the check reflects that fork's current results on the PR head.
   the current head's check.
 - **Conclude** — the verdict is the head's own suite. Once the fork reflects the head (below)
   and its dependency jobs settled, every CI test the fork declares is dispatched once, one
-  run per `ci_test_reference` row the way a deploy of that item would (`trigger_all_ci_tests`,
+  run per `ci_test_reference` row (one in all for a `test once:` test) the way a deploy of that
+  item would (`trigger_all_ci_tests`,
   each run as its test script's own identity; a run that cannot be queued, because that
   identity is missing, disabled or cannot write the tested item, queues none of the suite
   and concludes the check as failure naming it; and without the per-item
