@@ -394,7 +394,7 @@ RUN addgroup --gid 1000 windmill && \
     adduser --disabled-password --gecos "" --uid 1000 --gid 1000 windmill
 
 # /tmp/.cache may be created by earlier build steps with 755; chmod ensures any UID can write
-RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/.cache && chmod 777 /tmp/.cache
+RUN mkdir -p -m 777 /tmp/windmill/logs /tmp/windmill/search /tmp/windmill/cache/huggingface /tmp/.cache && chmod 777 /tmp/.cache
 
 # Make directories world-accessible for any UID
 # (the runtime installs above already made their files a+rw, cache_nomount is read-only)
