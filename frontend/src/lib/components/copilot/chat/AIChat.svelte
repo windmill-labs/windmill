@@ -105,6 +105,10 @@
 		await aiChatDisplay?.attachContext(element)
 	}
 
+	export async function attachFiles(files: File[]) {
+		await aiChatDisplay?.attachFiles(files)
+	}
+
 	const historyManager = aiChatManager.historyManager
 
 	let aiChatDisplay: AIChatDisplay | undefined = $state(undefined)

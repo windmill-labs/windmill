@@ -28,6 +28,7 @@ is the session's draft, which the chat starts from.
 		workspaceCopilotInfoFailed
 	} from '$lib/aiStore'
 	import { aiUserDisabled, userStore, workspaceStore } from '$lib/stores'
+	import { sendUserToast } from '$lib/toast'
 	import Button from '../common/button/Button.svelte'
 	import ChatModelSettings from '../copilot/ChatModelSettings.svelte'
 	import ComposerPlaceholder from '../copilot/chat/ComposerPlaceholder.svelte'
@@ -41,6 +42,7 @@ is the session's draft, which the chat starts from.
 	} from '../copilot/chat/composerBox'
 	import { sessionModelButton } from '../copilot/chat/sessionModelButton'
 	import { StarterPrompts } from '../copilot/chat/starter/starterPrompts.svelte'
+	import { asksForComposer, isComposerOverlay } from '../copilot/chat/starter/composerCollapse'
 	import { AIWorkMode } from '../copilot/chat/workMode'
 	import { homeComposerContext } from '../sessions/homeComposerContext.svelte'
 	import type { HomeChat } from '../sessions/homeComposerContext.svelte'
@@ -95,6 +97,7 @@ is the session's draft, which the chat starts from.
 		(knownOnce ||= (!!info || infoFailed) && starterPrompts.empty !== undefined)
 	)
 	const usable = $derived(info?.enabled === true)
+	const off = $derived(infoFailed || info?.enabled === false)
 
 	// Typed or attached earlier, or a scope whose chip the resting field does not draw.
 	const attachments = getSessionDraftAttachments(sessionId)
@@ -114,8 +117,11 @@ is the session's draft, which the chat starts from.
 
 	let text = $state('')
 	let selection: ComposerSelection | undefined = $state()
+	// Held like the chat's own: a press on Home's lists takes the caret but not the composer, whose
+	// attach buttons there show only while it is open.
+	let opened = $state(false)
 	let composing = $state(false)
-	// Between a press and its release the browser is still placing the caret in the field.
+	// Until its click has been handled, a press on the field or on a list button still needs both.
 	let pressing = $state(false)
 	let sending = $state(false)
 	let field: ComposerPlaceholder | undefined = $state()
@@ -127,8 +133,11 @@ is the session's draft, which the chat starts from.
 	let chat: HomeChat | undefined = $state.raw()
 	let resolveChat: (ready: HomeChat) => void
 	const chatReady = new Promise<HomeChat>((resolve) => (resolveChat = resolve))
+	// What the chat is awaited for may be part of the message, so the field cannot send it alone.
+	let awaitingChat = $state(false)
 	function useChat(): Promise<HomeChat> {
 		asked = true
+		awaitingChat = true
 		return chatReady
 	}
 	function onChatReady(ready: HomeChat) {
@@ -168,7 +177,36 @@ is the session's draft, which the chat starts from.
 		field?.focus()
 	}
 
-	const scopeResources = useScopeResources(() => workspace)
+	function hasFiles(data: DataTransfer | null) {
+		return Array.from(data?.types ?? []).includes('Files')
+	}
+	function attachFiles(files: File[]) {
+		if (files.length > 0) void useChat().then((c) => c.attachFiles(files))
+	}
+	// Claimed even with nothing to attach: the browser would otherwise leave Windmill for the file.
+	function onDrop(e: DragEvent) {
+		if (!hasFiles(e.dataTransfer)) return
+		e.preventDefault()
+		const dropped = Array.from(e.dataTransfer?.items ?? [])
+			.filter((item) => item.kind === 'file')
+			.map((item) => ({ file: item.getAsFile(), folder: item.webkitGetAsEntry()?.isDirectory }))
+		if (dropped.some((d) => d.folder)) {
+			asked = true
+			sendUserToast('The chat was still loading. Drop the folder again to attach it.', true)
+		}
+		attachFiles(dropped.flatMap((d) => (d.file && !d.folder ? [d.file] : [])))
+	}
+	// Files only without text, as in the chat: a copied cell range carries a picture of itself.
+	function onPaste(e: ClipboardEvent) {
+		const files = Array.from(e.clipboardData?.files ?? [])
+		if (files.length === 0 || e.clipboardData?.getData('text/plain').trim()) return
+		e.preventDefault()
+		attachFiles(files)
+	}
+
+	// A chat already loaded mounts at once and loads its own.
+	const chatAtOnce = !!loadedStarter
+	const scopeResources = useScopeResources(() => (chatAtOnce ? undefined : workspace))
 	onMount(() => {
 		const unregister = homeComposerContext.register({
 			sessionId,
@@ -207,7 +245,7 @@ is the session's draft, which the chat starts from.
 	const shape = $derived(
 		showChat
 			? 'chat'
-			: known && !usable && !asked
+			: known && off
 				? 'unavailable'
 				: !selection && (seeded || (known ? starterPrompts.empty : restsOpen))
 					? 'skeleton'
@@ -228,7 +266,12 @@ is the session's draft, which the chat starts from.
 </script>
 
 <svelte:window
-	onpointerup={() => (pressing = false)}
+	onpointerdown={(e) => {
+		pressing = true
+		if (!opened || text.trim() || block?.contains(e.target as Node)) return
+		if (!isComposerOverlay(e.target) && !asksForComposer(e.target)) opened = false
+	}}
+	onpointerup={() => setTimeout(() => (pressing = false))}
 	onpointercancel={() => (pressing = false)}
 	onkeydown={(e) => {
 		// AIChat's own shortcut, once it is there.
@@ -242,7 +285,7 @@ is the session's draft, which the chat starts from.
 {#if session}
 	{#if showChat && Starter}
 		<div bind:this={block}>
-			<Starter {sessionId} {starterPrompts} onReady={onChatReady} />
+			<Starter {sessionId} {starterPrompts} {opened} onReady={onChatReady} />
 		</div>
 	{:else if shape === 'skeleton'}
 		{@render skeleton()}
@@ -277,14 +320,26 @@ is the session's draft, which the chat starts from.
 		<div
 			bind:this={block}
 			data-session-composer
-			data-composer-open={selection ? '' : undefined}
+			data-composer-open={opened ? '' : undefined}
 			class="flex flex-col pb-2"
 			onpointerenter={onHover}
 			onpointerleave={() => clearTimeout(hoverTimer)}
-			onpointerdown={() => (pressing = true)}
 			onclick={() => field?.focus()}
+			ondragenter={(e) => {
+				if (!hasFiles(e.dataTransfer)) return
+				e.preventDefault()
+				asked = true
+			}}
+			ondragover={(e) => {
+				if (!hasFiles(e.dataTransfer)) return
+				e.preventDefault()
+				if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+			}}
+			ondrop={onDrop}
+			onpaste={onPaste}
 			onkeydown={(e) => {
 				if (e.key === 'Escape' && !e.isComposing && !text.trim()) {
+					opened = false
 					;(document.activeElement as HTMLElement | null)?.blur()
 				}
 			}}
@@ -296,10 +351,14 @@ is the session's draft, which the chat starts from.
 				autofocus={homeDraft.focus}
 				onSelectionChange={(s) => {
 					selection = s
-					if (s) asked = true
+					if (!s) return
+					asked = true
+					opened = true
+					// Answered here: the chat must not take the focus again once the user has moved on.
+					homeDraft.focus = false
 				}}
 				onCompositionChange={(c) => (composing = c)}
-				onSend={send}
+				onSend={usable && !awaitingChat ? send : undefined}
 			>
 				{#snippet oneLine()}
 					<!-- A picture of the button until the chat brings its menu: a click on it opens the

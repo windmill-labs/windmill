@@ -37,6 +37,7 @@ export function itemContextElement(item: {
 /** The chat behind Home's composer, once loaded. */
 export type HomeChat = {
 	attach: Attach
+	attachFiles: (files: File[]) => Promise<void>
 	focus: (selection?: ComposerSelection) => void
 	/** The box's accent outline, for a composer the user is sent to without it moving. */
 	flash: () => void | Promise<void>
@@ -49,7 +50,7 @@ export type HomeChat = {
 }
 
 /** The same, from a composer that loads the chat first where an action needs it. */
-type Registration = Omit<HomeChat, 'focus'> & {
+type Registration = Omit<HomeChat, 'focus' | 'attachFiles'> & {
 	/** The draft the composer shows. */
 	sessionId: string
 	focus: () => void

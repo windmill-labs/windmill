@@ -30,10 +30,13 @@
 	let {
 		sessionId,
 		starterPrompts,
+		opened,
 		onReady
 	}: {
 		sessionId: string
 		starterPrompts: StarterPrompts
+		/** Whether the user had the composer open when the chat took over. */
+		opened: boolean
 		onReady: (chat: HomeChat) => void
 	} = $props()
 
@@ -94,6 +97,9 @@
 			attach: async (element) => {
 				await aiChat?.attachContext(element)
 			},
+			attachFiles: async (files) => {
+				await aiChat?.attachFiles(files)
+			},
 			focus: (selection) => aiChat?.focusInput(selection),
 			flash: () => aiChat?.flashComposer(),
 			prefill: (text) => aiChat?.prefill(text),
@@ -144,7 +150,8 @@
 		onAttachmentsChange={(a) => setSessionDraftAttachments(sessionId, a)}
 		starter={{
 			suggestions: starterPrompts.suggestions,
-			restsOpen: starterPrompts.empty ?? false
+			restsOpen: starterPrompts.empty ?? false,
+			opened
 		}}
 		{onSent}
 		{actingOn}
