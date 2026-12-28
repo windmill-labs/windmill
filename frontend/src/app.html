@@ -324,6 +324,20 @@
 				get('/api/ee_license')
 			})()
 		</script>
+		<script>
+			// A logged-out visitor opening the bare domain starts on the login page: Home would be
+			// downloaded only to send them there. A stored workspace means a user who has not logged
+			// out, so a session without the hint cookie (`session_hint.rs`), one authenticated by a
+			// reverse proxy for instance, still opens Home; login itself forwards any other.
+			;(function () {
+				if (location.pathname !== '/' || location.search || location.hash) return
+				try {
+					if (/(^|;\s*)wm_session=[^;]/.test(document.cookie)) return
+					if (sessionStorage.getItem('workspace') || localStorage.getItem('workspace')) return
+					history.replaceState(null, '', '/user/login')
+				} catch (_) {}
+			})()
+		</script>
 		%sveltekit.head%
 		<script id="wm-home-snapshot-head">
 			// A reload of Home paints the last rendered Home (homeSnapshot.ts) in place of the splash

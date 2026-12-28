@@ -74,14 +74,22 @@
 	const superadminSettingsModule = lazyModule(
 		() => import('$lib/components/SuperadminSettings.svelte')
 	)
+	let loadingSettings = $state(false)
+	async function loadSettings(module: { load: () => Promise<unknown> }) {
+		loadingSettings = true
+		try {
+			await module.load()
+			await tick()
+		} finally {
+			loadingSettings = false
+		}
+	}
 	async function openUserSettings(panel: AccountSettingsPanel) {
-		await userSettingsModule.load()
-		await tick()
+		await loadSettings(userSettingsModule)
 		userSettings?.open(panel)
 	}
 	async function openInstanceSettings() {
-		await superadminSettingsModule.load()
-		await tick()
+		await loadSettings(superadminSettingsModule)
 		superadminSettings?.openDrawer()
 	}
 	usePreloadHome()
@@ -560,6 +568,7 @@
 						variant="default"
 						unifiedSize="sm"
 						onClick={openInstanceSettings}
+						loading={loadingSettings}
 						startIcon={{ icon: Settings }}
 						dropdownItems={[
 							{
@@ -577,6 +586,7 @@
 						variant="default"
 						unifiedSize="sm"
 						onClick={() => openUserSettings('profile')}
+						loading={loadingSettings}
 						startIcon={{ icon: Settings }}
 						dropdownItems={[{ label: 'Log out', onClick: () => logout(), icon: LogOut }]}
 					>

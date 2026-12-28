@@ -6,6 +6,8 @@ import { version } from '$app/environment'
 // makes it refuse some, and the page then fails to open.
 const BATCH = 6
 const BATCH_EVERY_MS = 100
+const REFUSED_PAUSE_MS = 1000
+const MAX_REFUSALS = 5
 
 const PROGRESS_KEY = 'wm-home-preload'
 
@@ -36,15 +38,22 @@ async function preload(stopped: () => boolean): Promise<void> {
 	const files: string[] = await res.json()
 	const [savedVersion, savedCount] = (sessionStorage.getItem(PROGRESS_KEY) ?? '').split(' ')
 	let done = savedVersion === version ? Number(savedCount) : 0
+	let refusals = 0
 	while (done < files.length && !stopped()) {
-		const pause = new Promise((resolve) => setTimeout(resolve, BATCH_EVERY_MS))
+		const pause = sleep(BATCH_EVERY_MS)
 		const loaded = await Promise.all(files.slice(done, done + BATCH).map(cache))
-		if (loaded.includes(false)) return
+		if (loaded.includes(false)) {
+			if (++refusals > MAX_REFUSALS) return
+			await sleep(REFUSED_PAUSE_MS)
+			continue
+		}
 		done += BATCH
 		sessionStorage.setItem(PROGRESS_KEY, `${version} ${done}`)
 		await pause
 	}
 }
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function cache(file: string): Promise<boolean> {
 	const res = await fetch(`/${file}`, { priority: 'low' })
