@@ -1,6 +1,6 @@
 import type { HandleClientError } from '@sveltejs/kit'
 import { get } from 'svelte/store'
-import { navigating } from '$app/state'
+import { navigating, page } from '$app/state'
 import { isChunkLoadError } from '$lib/chunkLoadError'
 
 const ATTEMPTS_KEY = 'wm-page-load-attempts'
@@ -30,10 +30,11 @@ export const handleError: HandleClientError = async ({ error, event, message }) 
 	return { message: 'Part of the page failed to load. Wait a few seconds, then reload it.' }
 }
 
-// SvelteKit reports a failed page even after the user went elsewhere. `navigating` is empty during
-// the first load, whose URL is already the current one.
+// SvelteKit reports a failed page even after the user went elsewhere. Until a first page shows,
+// there is no elsewhere, and a redirect from `load` leaves the URL first asked for in place.
 function isOpening(target: string): boolean {
-	return (navigating.to?.url.href ?? location.href) === target
+	if (navigating.to) return navigating.to.url.href === target
+	return page.route.id === null || location.href === target
 }
 
 // Sign-in picks a workspace in memory only: the page being opened is what stores it. Imported
@@ -46,19 +47,24 @@ async function keepWorkspace(): Promise<void> {
 	} catch {}
 }
 
+// The error page's own file can be refused too, which reports the same page again.
+let gaveUpOn: string | undefined
+
 function takeAttempt(target: string): boolean {
 	// A same-origin frame shares the tab's sessionStorage, and the sandboxed app viewer would lose
 	// its proxy's cookie by reloading.
 	if (window.self !== window.top) return false
-	// `app.html` replaces blocked storage with one that a reload empties: nothing would bound the
-	// reloads.
-	if ('__hydrate' in sessionStorage) return false
+	if (gaveUpOn === target) return false
 	try {
+		// `app.html` replaces blocked storage with one that a reload empties: nothing would bound
+		// the reloads.
+		if ('__hydrate' in sessionStorage) return false
 		const last = JSON.parse(sessionStorage.getItem(ATTEMPTS_KEY) ?? 'null')
 		const recent = last?.target === target && Date.now() - last.at < FORGET_AFTER_MS
 		const made = recent ? last.count : 0
 		if (made >= MAX_ATTEMPTS) {
 			// The user's own reload starts over.
+			gaveUpOn = target
 			sessionStorage.removeItem(ATTEMPTS_KEY)
 			return false
 		}
