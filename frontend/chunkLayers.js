@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'fs'
+import { existsSync, readdirSync, readFileSync } from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 
@@ -16,6 +16,7 @@ const publicApp = [...root, `${routes}/public/[workspace]/[...secret]/+page.svel
 const signedInRoot = [...root, `${routes}/(root)/+layout.svelte`]
 const login = [...signedInRoot, `${routes}/(root)/(logged)/user/(user)/login/+page.svelte`]
 const appShell = [...signedInRoot, `${routes}/(root)/(logged)/+layout.svelte`]
+const home = [...appShell, `${routes}/(root)/(logged)/+page.svelte`]
 
 /** Folders of pages that should not download the app shell. */
 const lightFolders = [
@@ -45,15 +46,46 @@ function pageFiles(folder) {
 
 // These re-export every icon, whichever ones the importer names.
 const iconBarrel = /\/lucide-svelte\/dist\/(lucide-svelte|icons\/index|aliases\/[^/]+)\.js$/
+const isIcon = (id) => /\/lucide-svelte\/dist\/icons\/[^/]+\.svelte$/.test(id)
+
+/** The icon files a module imports by name through the barrel. */
+function namedIcons(ctx, info, barrelId) {
+	const icons = path.posix.join(path.posix.dirname(barrelId), 'icons')
+	const names = [
+		...(info.code ?? '').matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]lucide-svelte['"]/g)
+	]
+		.flatMap((m) => m[1].split(','))
+		.map((name) => name.trim().split(/\s+as\s+/)[0])
+	return names.map((name) => iconFiles(icons).get(name)).filter((id) => id && ctx.getModuleInfo(id))
+}
+
+let iconFileByName
+function iconFiles(icons) {
+	if (iconFileByName) return iconFileByName
+	iconFileByName = new Map()
+	for (const barrel of ['index.js', '../aliases/aliases.js']) {
+		const code = readFileSync(`${icons}/${barrel}`, 'utf8')
+		for (const [, name, file] of code.matchAll(
+			/default as (\w+) \} from '.*\/([^/]+)\.(?:js|svelte)'/g
+		)) {
+			iconFileByName.set(name, `${icons}/${file}.svelte`)
+		}
+	}
+	return iconFileByName
+}
 
 function closure(ctx, entries) {
 	const seen = new Set()
 	const queue = [...entries]
 	while (queue.length) {
 		const id = queue.pop()
-		if (seen.has(id) || iconBarrel.test(id)) continue
+		if (seen.has(id)) continue
 		seen.add(id)
-		queue.push(...(ctx.getModuleInfo(id)?.importedIds ?? []))
+		const info = ctx.getModuleInfo(id)
+		for (const imported of info?.importedIds ?? []) {
+			if (iconBarrel.test(imported)) queue.push(...namedIcons(ctx, info, imported))
+			else queue.push(imported)
+		}
 	}
 	return seen
 }
@@ -66,7 +98,7 @@ function layerByModule(ctx) {
 		`${routes}/(styled)/+layout.svelte`,
 		...lightFolders.flatMap(pageFiles)
 	]
-	for (const id of [...publicApp, ...light, ...appShell]) {
+	for (const id of [...publicApp, ...light, ...home]) {
 		if (!ctx.getModuleInfo(id)) throw new Error(`${id} is not in the build; update chunkLayers.js`)
 	}
 	const [inLogin, inShell] = [closure(ctx, login), closure(ctx, appShell)]
@@ -80,6 +112,12 @@ function layerByModule(ctx) {
 	const layerOf = new Map()
 	for (const [layer, ids] of Object.entries(layers)) {
 		for (const id of ids) if (!layerOf.has(id)) layerOf.set(id, layer)
+	}
+	// An icon imports only the `root` and `icon-base` groups, so any grouping of icons is free of
+	// cycles. Merging them by size (`entriesAwareMergeThreshold`) is not an option: it varies between
+	// builds of the same source, and the amd64 and arm64 images must serve the same file names.
+	for (const id of closure(ctx, home)) {
+		if (isIcon(id) && !inLogin.has(id)) layerOf.set(id, 'icons')
 	}
 	return layerOf
 }
@@ -100,21 +138,12 @@ export function chunkLayers() {
 	})
 	// By priority: a group also takes what its modules import, so an earlier layer comes first.
 	return [
-		layer('root', { priority: 7 }),
-		{ name: 'icon-base', test: /[\\/]lucide-svelte[\\/]dist[\\/]Icon\.svelte$/, priority: 6 },
-		// One chunk per set of pages, small ones merged. Merging by size is safe only because a single
-		// icon imports nothing but the two groups above: keep the barrels out.
-		{
-			name: 'icons',
-			test: /[\\/]lucide-svelte[\\/]dist[\\/]icons[\\/][^\\/]+\.svelte$/,
-			priority: 5,
-			entriesAware: true,
-			entriesAwareMergeThreshold: 30_000
-		},
+		layer('root', { priority: 6 }),
+		{ name: 'icon-base', test: /[\\/]lucide-svelte[\\/]dist[\\/]Icon\.svelte$/, priority: 5 },
 		layer('public-and-login', { priority: 4 }),
 		layer('login', { priority: 3 }),
-		// One chunk per set of pages: in a single one, each light page would load all of it. A merge
-		// threshold here could create cycles.
+		layer('icons', { priority: 3 }),
+		// One chunk per set of pages: in a single one, each light page would load all of it.
 		layer('light', { priority: 2, entriesAware: true }),
 		layer('shell', { priority: 1 })
 	]
