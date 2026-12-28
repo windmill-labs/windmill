@@ -274,4 +274,9 @@ function composerItem(item: RunnableItem, path = item.path): ComposerItem {
 
 /** What turns an empty chat into Home's block that starts a session, collapsed to one line at
  * rest unless `restsOpen`. */
-export type ChatStarter = { suggestions: ComposerSuggestion[]; restsOpen: boolean }
+export type ChatStarter = {
+	suggestions: ComposerSuggestion[]
+	restsOpen: boolean
+	/** Whether the user already had the composer open when this chat took over. */
+	opened?: boolean
+}

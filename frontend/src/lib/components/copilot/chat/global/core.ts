@@ -87,7 +87,7 @@ import {
 } from '../flow/aiAgentProviderCatalog'
 import { formatAiAgentProvidersPrompt } from '../flow/aiAgentProviders'
 import { resourceTypeSyncBlock, searchNpmPackagesTool, type ResourceTypeSync } from '../script/core'
-import type { McpServer } from './mcpTools'
+import type { McpServer } from '$lib/components/mcp/loadServers'
 import { logFeatureUsage } from '$lib/utils/featureUsage'
 import { isSkillEnabled } from '../skills/enabledSkills'
 import { listSkillResources, skillNameFromPath, truncateChars } from '../skills/skillResources'

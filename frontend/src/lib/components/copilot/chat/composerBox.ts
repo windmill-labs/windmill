@@ -33,6 +33,12 @@ export const HERO_BOX_CLASS =
 export const COMPOSER_FIELD_RESET =
 	'!border-transparent !bg-transparent !shadow-none focus:!border-transparent focus:!ring-0 disabled:cursor-not-allowed disabled:placeholder:text-disabled'
 
+// Padding profile shared by every chat input textarea / mirror layer.
+// `!pr-10` reserves space for the absolute-positioned send/stop button at
+// `bottom-1 right-1`; changing the button geometry means updating this
+// constant in one place rather than four.
+export const CHAT_INPUT_PADDING = '!pl-3 !pr-10 !py-2'
+
 /** The placeholder of a composer that opens a session. */
 export const STARTER_PLACEHOLDER = 'Ask about this workspace, or describe what to build…'
 

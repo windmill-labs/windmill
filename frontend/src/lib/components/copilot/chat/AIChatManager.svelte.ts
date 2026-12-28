@@ -172,7 +172,7 @@ import {
 import type { GroupingTools } from './toolGroups'
 import { chatGroupingTools } from './groupingTools'
 import { formatChatJobCompletion } from './datatableTools'
-import { loadMcpServers, type McpServer } from './global/mcpTools'
+import { loadMcpServers, type McpServer } from '$lib/components/mcp/loadServers'
 import { isPinnable, pinFor, pinKey, type PinnedMessage } from './pinnedMessages'
 import { randomUUID } from '$lib/utils/uuid'
 import type { PipelineAIChatHelpers } from './pipeline/core'

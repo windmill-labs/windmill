@@ -1,22 +1,17 @@
-import { BROWSER } from 'esm-env'
-
 /**
- * A module the app shell reaches only on a click (a drawer, a modal, the AI engine), imported
- * dynamically so it stays out of the shell's static imports: those all load and evaluate before
- * the first page renders.
- *
- * Unless created with `prefetch: false`, it is also loaded once the browser is idle after the
- * first paint (see `prefetchLazyModulesWhenIdle`), so it is in memory by the time the user
- * reaches for it and `current` renders it in the same frame as the click.
+ * A module the app shell reaches only on a click (a drawer, a modal), imported dynamically so it
+ * stays out of the shell's static imports: those all load and evaluate before the first page
+ * renders. Nothing loads it ahead of its use: preloading every one of them would cost each visit
+ * hundreds of requests for drawers it never opens. Call `warm` where the user is about to reach
+ * for it, such as the hover on its button.
  */
 export class LazyModule<T> {
 	current: T | undefined = $state(undefined)
 	#loader: () => Promise<T>
 	#loading: Promise<T> | undefined
 
-	constructor(loader: () => Promise<T>, prefetch: boolean) {
+	constructor(loader: () => Promise<T>) {
 		this.#loader = loader
-		if (BROWSER && prefetch) enqueue(this)
 	}
 
 	load(): Promise<T> {
@@ -30,50 +25,13 @@ export class LazyModule<T> {
 		)
 		return this.#loading
 	}
+
+	/** Load it without reporting a failure: the `load` of the click that follows does. */
+	warm(): void {
+		this.load().catch(() => {})
+	}
 }
 
-/** Pass `prefetch: false` for a module that reaches Monaco: on idle it would cost every page of
- *  the shell a couple of megabytes. */
-export function lazyModule<T>(
-	loader: () => Promise<T>,
-	{ prefetch = true }: { prefetch?: boolean } = {}
-): LazyModule<T> {
-	return new LazyModule(loader, prefetch)
-}
-
-const queue: LazyModule<unknown>[] = []
-let started = false
-let draining = false
-
-function enqueue(m: LazyModule<unknown>) {
-	queue.push(m)
-	if (started) drain()
-}
-
-function whenIdle(fn: () => void) {
-	if ('requestIdleCallback' in window) window.requestIdleCallback(fn, { timeout: 2000 })
-	else setTimeout(fn, 50)
-}
-
-// One module per idle callback, so warming never holds the main thread for long.
-function drain() {
-	if (draining) return
-	draining = true
-	whenIdle(function next() {
-		const m = queue.shift()
-		if (!m) {
-			draining = false
-			return
-		}
-		m.load().catch(() => {})
-		whenIdle(next)
-	})
-}
-
-/** Start warming every lazy module, after the next frame has painted. Called once the shell
- *  has mounted; earlier, the imports would compete with the page's own chunks. */
-export function prefetchLazyModulesWhenIdle(): void {
-	if (!BROWSER || started) return
-	started = true
-	requestAnimationFrame(() => setTimeout(drain))
+export function lazyModule<T>(loader: () => Promise<T>): LazyModule<T> {
+	return new LazyModule(loader)
 }

@@ -2,6 +2,7 @@
 	import AIChatDisplay from './AIChatDisplay.svelte'
 	import { aiUserDisabled, userStore, workspaceStore } from '$lib/stores'
 	import { getAiChatManager } from './aiChatManagerContext'
+	import { aiUnavailableMessage } from './aiUnavailable'
 
 	const aiChatManager = getAiChatManager()
 	import type { ComposerSelection } from './composerBox'
@@ -61,10 +62,6 @@
 	// composer locks, and the chat re-reads the shared record when the turn ends.
 	const runHeldElsewhere = $derived(aiChatManager.runHeldElsewhere)
 	const disabled = $derived(forceDisabled || runHeldElsewhere || !hasCopilot)
-	// A spent free grant is not an unconfigured workspace: AIChatDisplay already shows an
-	// in-thread banner naming the real cause and linking to the key settings, so the generic
-	// "enable Windmill AI" line would both duplicate it and misstate why the chat is off.
-	const freeTierExhausted = $derived(aiInfo?.freeTier?.exhausted === true)
 	const disabledMessage = $derived(
 		forceDisabled
 			? forceDisabledMessage
@@ -72,19 +69,11 @@
 				? // The typing indicator and the composer placeholder already carry
 					// this state; a footer note would say it a third time.
 					''
-				: freeTierExhausted || !aiInfo
-					? !aiInfo && aiChatManager.aiInfoFailed
-						? "Couldn't load this workspace's AI settings. Reload the page to try again."
-						: ''
-					: !hasCopilot
-						? aiInfo.workspaceDisabled
-							? 'Windmill AI is hidden in this workspace'
-							: $aiUserDisabled
-								? 'Windmill AI is disabled in your account settings'
-								: isAdmin
-									? 'Enable Windmill AI in your [workspace settings](/workspace_settings?tab=ai) to use this chat, or hide AI sessions there'
-									: 'Ask an admin to enable Windmill AI in this workspace to use this chat'
-						: ''
+				: aiUnavailableMessage(aiInfo, {
+						failed: aiChatManager.aiInfoFailed,
+						userDisabled: $aiUserDisabled,
+						isAdmin: !!isAdmin
+					})
 	)
 
 	export function focusInput(selection?: ComposerSelection) {
@@ -114,6 +103,10 @@
 
 	export async function attachContext(element: import('./context').ContextElement) {
 		await aiChatDisplay?.attachContext(element)
+	}
+
+	export async function attachFiles(files: File[]) {
+		await aiChatDisplay?.attachFiles(files)
 	}
 
 	const historyManager = aiChatManager.historyManager
