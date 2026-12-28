@@ -450,9 +450,67 @@ class Windmill {
         return $Response
     }
 
+    # Deepest level of plain data (dictionaries, collections, custom objects) in $Value, capped at 100.
+    # .NET objects are not counted: serializing one such as a FileInfo at a high depth never finishes.
+    hidden static [int] PlainDataDepth([object] $Value, [int] $Level) {
+        if ($Level -ge 100) {
+            return 100
+        }
+
+        # Assign collections whole: collecting them as statement output would unroll a lone nested array.
+        # get_Values() rather than .Values, which a "Values" key would shadow.
+        if ($Value -is [System.Collections.IDictionary]) {
+            $children = $Value.get_Values()
+        }
+        elseif ($Value -is [array] -and $Value.GetType().GetElementType().IsPrimitive) {
+            return $Level
+        }
+        elseif ($Value -is [System.Collections.ICollection]) {
+            $children = $Value
+        }
+        else {
+            $children = [System.Collections.ArrayList]::new()
+            foreach ($property in $Value.PSObject.Properties) {
+                if ($property.MemberType -eq 'NoteProperty') {
+                    [void] $children.Add($property.Value)
+                }
+            }
+        }
+
+        $deepest = $Level
+        foreach ($child in $children) {
+            if ($null -eq $child -or $child -is [string] -or $child -is [ValueType]) {
+                continue
+            }
+
+            # "-is [PSCustomObject]" would match any PSObject-wrapped value, hence the full name on the base object
+            if ($child -is [System.Collections.ICollection] -or
+                $child.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
+                $deepest = [Math]::Max($deepest, [Windmill]::PlainDataDepth($child, $Level + 1))
+                if ($deepest -ge 100) {
+                    break
+                }
+            }
+        }
+
+        return $deepest
+    }
+
+    hidden static [string] ToJson([object] $Data) {
+        $depth = [Windmill]::PlainDataDepth($Data, 0)
+
+        # 100 is the maximum ConvertTo-Json accepts. Reaching it means self-referencing data, whose
+        # output can double at every level, so keep the default depth of 2.
+        if ($depth -lt 2 -or $depth -ge 100) {
+            $depth = 2
+        }
+
+        return $Data | ConvertTo-Json -Depth $depth
+    }
+
     [Microsoft.PowerShell.Commands.BasicHtmlWebResponseObject] Post([string] $Endpoint, [Object] $Data, [boolean] $RaiseForStatus) {
         $Url = "$($this.BaseUrl)/$($Endpoint.TrimStart('/'))"
-        $Response = Invoke-WebRequest -Uri $Url -Method "POST" -Headers $this.Headers -Body ($Data | ConvertTo-Json) -SkipHttpErrorCheck -ContentType "application/json"
+        $Response = Invoke-WebRequest -Uri $Url -Method "POST" -Headers $this.Headers -Body ([Windmill]::ToJson($Data)) -SkipHttpErrorCheck -ContentType "application/json"
         if ($RaiseForStatus -and -not $Response.BaseResponse.IsSuccessStatusCode) {
             throw "Request failed with status code $($Response.StatusCode)"
         }
