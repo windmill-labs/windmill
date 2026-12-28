@@ -137,30 +137,32 @@ function assertAcyclicChunks() {
 	}
 }
 
+const idsOf = (chunk) => chunk.moduleIds ?? Object.keys(chunk.modules ?? {})
+
+/** The files that loading the module whose id includes `entry` loads statically, itself included. */
+function staticClosure(ctx, bundle, entry, hint) {
+	const seen = new Set(
+		Object.entries(bundle)
+			.filter(([, c]) => c.type === 'chunk' && idsOf(c).some((id) => id.includes(entry)))
+			.map(([file]) => file)
+	)
+	if (!seen.size) ctx.error(`No chunk contains ${entry}; update ${hint}`)
+	// A Set visits what is added while it is iterated.
+	for (const file of seen) {
+		for (const dep of bundle[file].imports ?? []) if (bundle[dep]) seen.add(dep)
+	}
+	return [...seen]
+}
+
 /**
  * Fail the build if a chunk statically reachable from one containing `entry` contains a module
  * whose id includes one of `forbidden`. Only static imports count: a dynamic import is the
  * fix, not the problem.
  */
 function assertStaticClosureExcludes(ctx, bundle, entry, forbidden, hint) {
-	const chunks = Object.entries(bundle).filter(([, c]) => c.type === 'chunk')
-	const idsOf = (c) => c.moduleIds ?? Object.keys(c.modules ?? {})
-	const starts = chunks
-		.filter(([, c]) => idsOf(c).some((id) => id.includes(entry)))
-		.map(([file]) => file)
-	if (!starts.length) ctx.error(`No chunk contains ${entry}; update ${hint}`)
-	const seen = new Set(starts)
-	const queue = [...starts]
-	while (queue.length) {
-		const chunk = bundle[queue.shift()]
-		if (!chunk) continue
-		const hit = idsOf(chunk).find((id) => forbidden.some((f) => id.includes(f)))
+	for (const file of staticClosure(ctx, bundle, entry, hint)) {
+		const hit = idsOf(bundle[file]).find((id) => forbidden.some((f) => id.includes(f)))
 		if (hit) ctx.error(`${entry} statically loads ${hit}; import it lazily (see ${hint})`)
-		for (const dep of chunk.imports ?? []) {
-			if (seen.has(dep)) continue
-			seen.add(dep)
-			queue.push(dep)
-		}
 	}
 }
 
@@ -263,6 +265,73 @@ function assertAiEngineFreeAppShell() {
 					entry,
 					forbidden,
 					'sessionRuntimeRegistry.svelte.ts'
+				)
+			}
+		}
+	}
+}
+
+/**
+ * Fail the build if Home or login statically loads more than its budget.
+ *
+ * Every session starts on one of them, and all of it downloads before the page is usable. Growth
+ * comes one import at a time, so no single change looks like the cause. When this fails, load what
+ * was added on first use (`lazyModule`); raise a budget only for code the first render needs.
+ */
+function assertPageWeight() {
+	const shell = ['/src/routes/+layout.svelte', '/src/routes/(root)/+layout.svelte']
+	const budgets = [
+		{
+			page: 'Home',
+			entries: [
+				...shell,
+				'/src/routes/(root)/(logged)/+layout.svelte',
+				'/src/routes/(root)/(logged)/+page.svelte'
+			],
+			maxFiles: 260,
+			maxKB: 2900
+		},
+		{
+			page: 'Login',
+			entries: [
+				...shell,
+				'/src/routes/(root)/(logged)/user/(user)/+layout@(root).svelte',
+				'/src/routes/(root)/(logged)/user/(user)/login/+page.svelte'
+			],
+			maxFiles: 35,
+			maxKB: 900
+		}
+	]
+	let ssr = false
+	return {
+		name: 'wm-assert-page-weight',
+		configResolved(config) {
+			ssr = !!config.build.ssr
+		},
+		generateBundle(_options, bundle) {
+			// The server build emits browser assets too, so isClientBuild does not tell it apart.
+			if (ssr || !isClientBuild(bundle)) return
+			for (const { page, entries, maxFiles, maxKB } of budgets) {
+				const files = [
+					...new Set(entries.flatMap((e) => staticClosure(this, bundle, e, 'assertPageWeight')))
+				]
+				const bytes = (file) => Buffer.byteLength(bundle[file].code)
+				const kB = Math.round(files.reduce((sum, file) => sum + bytes(file), 0) / 1000)
+				const measured = `${page} statically loads ${files.length} files, ${kB} kB before compression`
+				if (files.length <= maxFiles && kB <= maxKB) {
+					this.info(`${measured} (budget: ${maxFiles} files, ${maxKB} kB)`)
+					continue
+				}
+				const largest = files
+					.sort((a, b) => bytes(b) - bytes(a))
+					.slice(0, 15)
+					.map((file) => {
+						const own = idsOf(bundle[file]).map((id) => id.split(/\/(?:src|node_modules)\//).pop())
+						const more = own.length > 3 ? `, +${own.length - 3} more` : ''
+						return `  ${Math.round(bytes(file) / 1000)} kB  ${own.slice(0, 3).join(', ')}${more}`
+					})
+				this.error(
+					`${measured}, over its budget of ${maxFiles} files and ${maxKB} kB. Load what was added on first use, see assertPageWeight in vite.config.js. Largest files:\n${largest.join('\n')}`
 				)
 			}
 		}
@@ -544,6 +613,7 @@ const config = {
 		assertLeanPublicAppRoutes(),
 		assertMonacoFreeAppShell(),
 		assertAiEngineFreeAppShell(),
+		assertPageWeight(),
 		keepZodLocale(),
 		assertZodMessagesKept()
 	],
