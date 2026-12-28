@@ -10,5 +10,5 @@ export function handoffStore<T>(): Writable<T | undefined> {
 }
 
 export function hasPendingHandoff(): boolean {
-	return handoffs.some((store) => get(store) !== undefined)
+	return handoffs.some((store) => !!get(store))
 }

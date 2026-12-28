@@ -15,7 +15,8 @@ const FORGET_AFTER_MS = 30_000
 export const handleError: HandleClientError = async ({ error, event, message }) => {
 	console.error(error)
 	if (!isChunkLoadError((error as Error | undefined)?.message)) return { message }
-	if (hasPendingHandoff()) {
+	// Only editors receive a handoff: one never picked up must not stop other pages' retries.
+	if (/\/(add|edit)(\/|$)/.test(event.route.id ?? '') && hasPendingHandoff()) {
 		return { message: 'Part of the page failed to load. Go back and try again in a few seconds.' }
 	}
 	const target = event.url.href
