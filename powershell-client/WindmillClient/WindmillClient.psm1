@@ -451,7 +451,7 @@ class Windmill {
     }
 
     # Deepest level of plain data (dictionaries, collections, custom objects) in $Value, capped at 100.
-    # .NET objects are not counted, see LimitObjects.
+    # .NET objects are not counted, see CopyPlainData.
     hidden static [int] PlainDataDepth([object] $Value, [int] $Level) {
         if ($Level -ge 100) {
             return 100
@@ -496,14 +496,16 @@ class Windmill {
         return $deepest
     }
 
-    # Copy of plain data where .NET objects are cut at ConvertTo-Json's default depth of 2, counted from
-    # the root. Any deeper, a FileInfo grows until memory runs out and an ErrorRecord fails to serialize.
-    # [psobject] keeps the properties PowerShell adds to objects (such as Mode), which [object] drops.
-    hidden static [object] LimitObjects([psobject] $Value, [int] $Level) {
-        if ($null -eq $Value -or $Value -is [DBNull]) {
-            return $null
-        }
-        if ($Value -is [string] -or $Value -is [ValueType] -or
+    # Copy of plain data where each .NET object is replaced by "$Marker<index>" and its JSON added to
+    # $Fragments, cut at ConvertTo-Json's default depth of 2 from the root. Any deeper, a FileInfo grows
+    # until memory runs out and an ErrorRecord fails to serialize.
+    # $Boxed is a one-element array: a parameter would drop the properties PowerShell adds to an object
+    # (such as Mode) if typed [object], and add some to a bare value (such as a Guid) if typed [psobject].
+    hidden static [object] CopyPlainData([object[]] $Boxed, [int] $Level, [string] $Marker, [System.Collections.ArrayList] $Fragments) {
+        $Value = $Boxed[0]
+
+        # IConvertible: strings, numbers, booleans, dates, enums
+        if ($null -eq $Value -or $Value -is [System.IConvertible] -or
             ($Value -is [array] -and $Value.GetType().GetElementType().IsPrimitive)) {
             return $Value
         }
@@ -511,29 +513,29 @@ class Windmill {
         if ($Value -is [System.Collections.IDictionary]) {
             $copy = [System.Collections.Specialized.OrderedDictionary]::new()
             foreach ($entry in $Value.GetEnumerator()) {
-                $copy.Add([string] $entry.Key, [Windmill]::LimitObjects($entry.Value, $Level + 1))
+                $copy.Add([string] $entry.Key, [Windmill]::CopyPlainData((, $entry.Value), $Level + 1, $Marker, $Fragments))
             }
             return $copy
         }
         if ($Value -is [System.Collections.ICollection]) {
             $copy = [System.Collections.ArrayList]::new()
             foreach ($item in $Value) {
-                [void] $copy.Add([Windmill]::LimitObjects($item, $Level + 1))
+                [void] $copy.Add([Windmill]::CopyPlainData((, $item), $Level + 1, $Marker, $Fragments))
             }
             return $copy
         }
         if ($Value.PSObject.BaseObject -is [System.Management.Automation.PSCustomObject]) {
             $copy = [System.Collections.Specialized.OrderedDictionary]::new()
             foreach ($property in $Value.PSObject.Properties) {
-                $copy.Add($property.Name, [Windmill]::LimitObjects($property.Value, $Level + 1))
+                $copy.Add($property.Name, [Windmill]::CopyPlainData((, $property.Value), $Level + 1, $Marker, $Fragments))
             }
             return $copy
         }
 
-        if ($Level -gt 2) {
-            return $Value.ToString()
-        }
-        return $Value | ConvertTo-Json -Depth (2 - $Level) -WarningAction SilentlyContinue | ConvertFrom-Json -AsHashtable
+        # Serialized inside a dictionary, as ConvertTo-Json treats a piped collection or a root object differently
+        $json = @{ "v" = $Value } | ConvertTo-Json -Compress -Depth ([Math]::Max(0, 3 - $Level)) -WarningAction SilentlyContinue
+        $index = $Fragments.Add($json.Substring(5, $json.Length - 6)) # strip {"v": and }
+        return "$Marker$index"
     }
 
     hidden static [string] ToJson([object] $Data) {
@@ -545,7 +547,16 @@ class Windmill {
             return $Data | ConvertTo-Json
         }
 
-        return [Windmill]::LimitObjects($Data, 0) | ConvertTo-Json -Depth $depth
+        $marker = "$([guid]::NewGuid()):"
+        $fragments = [System.Collections.ArrayList]::new()
+        $json = [Windmill]::CopyPlainData((, $Data), 0, $marker, $fragments) | ConvertTo-Json -Depth $depth
+
+        # The capture group puts the indexes at the odd positions
+        $parts = [regex]::Split($json, "`"$marker(\d+)`"")
+        for ($i = 1; $i -lt $parts.Length; $i += 2) {
+            $parts[$i] = $fragments[[int] $parts[$i]]
+        }
+        return -join $parts
     }
 
     [Microsoft.PowerShell.Commands.BasicHtmlWebResponseObject] Post([string] $Endpoint, [Object] $Data, [boolean] $RaiseForStatus) {
