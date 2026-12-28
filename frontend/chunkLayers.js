@@ -63,12 +63,20 @@ let iconFileByName
 function iconFiles(icons) {
 	if (iconFileByName) return iconFileByName
 	iconFileByName = new Map()
-	for (const barrel of ['index.js', '../aliases/aliases.js']) {
-		const code = readFileSync(`${icons}/${barrel}`, 'utf8')
-		for (const [, name, file] of code.matchAll(
-			/default as (\w+) \} from '.*\/([^/]+)\.(?:js|svelte)'/g
-		)) {
-			iconFileByName.set(name, `${icons}/${file}.svelte`)
+	const read = (file) => readFileSync(`${icons}/${file}`, 'utf8')
+	for (const barrel of [
+		'index',
+		'../aliases/aliases',
+		'../aliases/prefixed',
+		'../aliases/suffixed'
+	]) {
+		const exports = read(`${barrel}.js`).matchAll(/default as (\w+) \} from '.*\/([^/']+)'/g)
+		for (const [, name, file] of exports) {
+			// Aliases go through a `.js` file, which for a renamed icon points at another name.
+			const icon = file.endsWith('.js')
+				? read(file).match(/from ['"]\.\/([^'"]+\.svelte)['"]/)?.[1]
+				: file
+			iconFileByName.set(name, `${icons}/${icon}`)
 		}
 	}
 	return iconFileByName
