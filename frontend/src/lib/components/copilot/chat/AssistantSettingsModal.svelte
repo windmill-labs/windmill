@@ -50,7 +50,6 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	import Button from '$lib/components/common/button/Button.svelte'
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import SidebarNavigation from '$lib/components/common/sidebar/SidebarNavigation.svelte'
-	import { sendUserToast } from '$lib/toast'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 	import { SettingsService } from '$lib/gen'
 	import { getAiChatManager } from './aiChatManagerContext'
@@ -193,12 +192,9 @@ callers that already know which section they mean, such as the "+" menu's Manage
 				.then((v) => (version = v))
 				.catch(() => {})
 		}
-		editorSections.load().catch(() => {
-			sendUserToast(
-				'Could not load the assistant settings. Close and reopen them to try again.',
-				true
-			)
-		})
+		// Left uncaught, here and in `openFolder`: the root layout answers a failed chunk with a
+		// toast that offers a reload. Reopening is no retry, as Chromium remembers a failed import.
+		void editorSections.load()
 		refresh()
 		record('open')
 		record(target)
@@ -212,11 +208,7 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	export async function openFolder(target: AssistantSettingsSection, root: string) {
 		open(target)
 		focusRoot = root
-		try {
-			await editorSections.load()
-		} catch {
-			return
-		}
+		await editorSections.load()
 		await tick()
 		// Reopened elsewhere while loading.
 		if (focusRoot !== root) return
