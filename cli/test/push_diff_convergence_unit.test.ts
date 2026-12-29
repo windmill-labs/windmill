@@ -627,3 +627,25 @@ test("push into a fork: a trigger's mode is never listed", async () => {
   expect(await diff(mine, theirs, skips)).toEqual([`edited ${file}`]);
   expect(await diff(mine, theirs, skips, () => false)).toEqual([]);
 });
+
+test("push: settings.yaml compares the way the server applies it", async () => {
+  const skips = { includeSettings: true };
+  const settings = (yaml: string) => local({ "settings.yaml": "name: prod\n" + yaml });
+  const remote = settings(
+    "webhook: https://a\nerror_handler: null\nmute_critical_alerts: false\n" +
+      "operator_settings:\n  runs: true\n  builder_apps: false\nrole_overrides: {}\n",
+  );
+  // An omitted setting stands until a stated one changes; a null one is cleared.
+  expect(await diff(settings("error_handler: null\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("webhook: null\n"), remote, skips)).toEqual(["edited settings.yaml"]);
+  expect(await diff(settings("default_scripts: null\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("mute_critical_alerts: null\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("operator_settings:\n  runs: true\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("operator_settings:\n  runs: false\n"), remote, skips)).toEqual([
+    "edited settings.yaml",
+  ]);
+  // Stated roles hold the operator's rights, and the older key beside them is not read.
+  expect(
+    await diff(settings("operator_settings:\n  runs: false\nrole_overrides: null\n"), remote, skips),
+  ).toEqual([]);
+});

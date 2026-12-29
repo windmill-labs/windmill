@@ -2792,6 +2792,18 @@ export function preservePendingScriptLocks(
 // applies its color and auto_invite.instance_groups only when the local file
 // carries them (see pushWorkspaceSettings), so on a push the fields it would not
 // apply must compare equal, or the row is listed on every run.
+const SETTINGS_FALSE_WHEN_UNSET = [
+  "mute_critical_alerts",
+  "add_admins_and_developers_to_forks",
+  "error_handler_fallback_to_instance_alerts",
+];
+/** The stored value of one of these stands when `operator_settings` leaves it out. */
+const OPERATOR_WRITE_RIGHTS = [
+  "builder_flows",
+  "builder_apps",
+  "manage_schedules",
+  "manage_triggers",
+];
 const isWorkspaceSettingsFile = (p: string) =>
   /^settings(\.[^./\\]+)?\.(yaml|json)$/.test(p);
 function stripUnappliedSettingsFields(local: any, remote: any) {
@@ -2801,13 +2813,53 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
     delete local?.[key];
     delete remote?.[key];
   }
-  for (const key of ["operator_settings", ...SETTINGS_MANAGED_ONLY_WHEN_PRESENT]) {
-    if (local?.[key] === undefined) delete remote?.[key];
+  if (!isPlainObject(local) || !isPlainObject(remote)) return;
+  // The server clears an omitted setting only along with a change to a stated one, so on its
+  // own an omission is nothing to push.
+  const onlyWhenStated: readonly string[] = [
+    "operator_settings",
+    "color",
+    "auto_invite",
+    ...SETTINGS_MANAGED_ONLY_WHEN_PRESENT,
+  ];
+  const omitted = Object.keys(remote).filter((key) => local[key] === undefined);
+  const keptSet = omitted.filter((key) =>
+    remote[key] != null && remote[key] !== false && !onlyWhenStated.includes(key)
+  );
+  if (keptSet.length > 0) {
+    log.warn(
+      `settings.yaml does not mention ${keptSet.join(", ")}, set in the workspace. A push clears them only along with a change to another setting; set them to null in the file to clear them.`,
+    );
   }
-  // push clears an omitted mute_critical_alerts to false
-  if (local?.mute_critical_alerts == null && remote?.mute_critical_alerts === false) {
-    delete local?.mute_critical_alerts;
-    delete remote.mute_critical_alerts;
+  for (const key of omitted) delete remote[key];
+  // The operator role's rights are applied through role_overrides when the file has them.
+  if (local.role_overrides !== undefined && remote.role_overrides !== undefined) {
+    delete local.operator_settings;
+    delete remote.operator_settings;
+    local.role_overrides ??= {};
+  }
+  if (local.operator_settings == null) {
+    delete local.operator_settings;
+    delete remote.operator_settings;
+  } else if (remote.operator_settings) {
+    for (const right of OPERATOR_WRITE_RIGHTS) {
+      if (local.operator_settings[right] === undefined) {
+        delete remote.operator_settings[right];
+      }
+    }
+  }
+  for (const settings of [local, remote]) {
+    for (const key of SETTINGS_FALSE_WHEN_UNSET) settings[key] ??= false;
+    const handler = settings.error_handler;
+    if (isPlainObject(handler)) {
+      handler.muted_on_cancel ??= false;
+      handler.muted_on_user_path ??= false;
+      if (!handler.muted_on_ui_runs) delete handler.muted_on_ui_runs;
+    }
+    // The export leaves some unset settings out and writes others as null.
+    for (const key of Object.keys(settings)) {
+      if (settings[key] === null) delete settings[key];
+    }
   }
   if (local?.color == null) {
     delete local?.color;

@@ -18,9 +18,14 @@ const SERVER_FIELDS = [
   "workspace_id",
   "path",
   "created_by",
+  "created_at",
   "edited_by",
   "edited_at",
   "error",
+  "is_draft",
+  "draft_only",
+  "inherited_labels",
+  "starred",
 ];
 
 const RUN_AS_FIELDS = ["email", "has_permissioned_as"];
@@ -253,6 +258,7 @@ export const SYNCED_FIELDS = {
   },
   flow: {
     defaults: {
+      archived: false,
       summary: "",
       description: "",
       labels: [],
@@ -267,8 +273,9 @@ export const SYNCED_FIELDS = {
     keptIfOmitted: ["value"],
     neverApplied: [
       ...SERVER_FIELDS,
-      "draft_only",
       "delete_after_use",
+      "version_id",
+      "lock_error_logs",
       ...FLOW_VALUE_SETTINGS,
     ],
   },
@@ -281,10 +288,19 @@ export const SYNCED_FIELDS = {
       extra_perms: {},
     },
     keptIfOmitted: ["value", "icon", "sandbox"],
-    neverApplied: [...SERVER_FIELDS, "draft_only"],
+    neverApplied: [
+      ...SERVER_FIELDS,
+      "id",
+      "versions",
+      "raw_app",
+      "bundle_secret",
+      "execution_mode",
+    ],
   },
   script: {
     defaults: {
+      archived: false,
+      deleted: false,
       summary: "",
       description: "",
       lock: null,
@@ -322,7 +338,10 @@ export const SYNCED_FIELDS = {
       "is_template",
       "no_main_func",
       "auto_kind",
-      "draft_only",
+      "language",
+      "assets",
+      "lock_error_logs",
+      "parent_hashes",
       "hash",
       "parent_hash",
     ],
@@ -429,6 +448,10 @@ function normalize(kind: SyncedKind, item: any): any {
   }
   if (kind === "folder") dropEmptyFolderAccess(out);
   for (const key of fields.neverApplied) delete out[key];
+  for (const key of ["paused_until", "value_valid_until"]) {
+    const time = out[key] ? new Date(out[key]).getTime() : NaN;
+    if (!Number.isNaN(time)) out[key] = new Date(time).toISOString();
+  }
   for (const key of Object.keys(out)) {
     if (out[key] == null && NULL_IS_STATED[kind] !== key) {
       delete out[key];

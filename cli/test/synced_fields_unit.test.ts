@@ -125,3 +125,9 @@ test("a push says when it starts, retargets or clears something", () => {
   expect(pushEffects("websocket_trigger", { mode: "enabled", labels: ["l"] }, remote, true)).toEqual([]);
   expect(pushEffects("websocket_trigger", { url: "v", labels: ["m"] }, remote)).toEqual([]);
 });
+
+test("a timestamp compares by the time it names", () => {
+  const remote = { paused_until: "2030-01-01T00:00:00Z" };
+  expect(listed("schedule", { paused_until: "2030-01-01" }, remote)).toBe(false);
+  expect(listed("schedule", { paused_until: "2030-01-02" }, remote)).toBe(true);
+});
