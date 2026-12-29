@@ -5455,6 +5455,7 @@ pub async fn resume_suspended_flow_as_owner(
         &flow,
         value,
         Some(authed.username.clone()),
+        Some(&authed.email),
         true,
         &mut tx,
     )
@@ -5637,6 +5638,7 @@ async fn resume_suspended(
         &flow,
         value,
         approver_value.clone(),
+        opt_authed.as_ref().map(|a| a.email.as_str()),
         approved,
         &mut tx,
     )
@@ -6507,7 +6509,7 @@ async fn list_waiting_approvals(
                (SELECT count(*) FROM resume_job r WHERE r.job IN (j.id, (w.m->>'job')::uuid))
                    AS "approvals!",
                EXISTS(SELECT 1 FROM resume_job r
-                      WHERE r.job IN (j.id, (w.m->>'job')::uuid) AND r.approver = $2)
+                      WHERE r.job IN (j.id, (w.m->>'job')::uuid) AND r.answered_by = $2)
                    AS "approved_by_me!"
         FROM v2_job_queue q
         JOIN v2_job j ON j.id = q.id
@@ -6532,7 +6534,7 @@ async fn list_waiting_approvals(
         LIMIT $3
         "#,
         &w_id,
-        &authed.username,
+        &authed.email,
         WAITING_APPROVALS_SCAN,
         scope_tags.as_deref(),
         query.all.unwrap_or(false),
@@ -6967,6 +6969,12 @@ async fn resume_suspended_job_internal(
         ));
     }
 
+    // A link naming its approver answers for that person, whoever opens it: one service may
+    // relay several people's answers with its own token, so the account is not the approver.
+    let answered_by = authed
+        .as_ref()
+        .filter(|_| approver.approver.as_deref().is_none_or(str::is_empty))
+        .map(|a| a.email.as_str());
     let approver_value = if authed.as_ref().is_none()
         || (approver
             .approver
@@ -6983,6 +6991,12 @@ async fn resume_suspended_job_internal(
     // next one in between, so a stale request would wake that later step instead.
     if is_wac {
         reject_mismatched_wac_approval(&mut tx, flow_info.id, resume_id).await?;
+    } else if !is_flow_level
+        && classic_flow_status(&flow_info).is_some_and(|s| !step_takes_answer(&s, job_id))
+    {
+        return Err(Error::BadRequest(
+            "this approval link is for a step that is not awaiting approval".to_string(),
+        ));
     }
 
     let deny_reason = (!approved).then(|| deny_reason(&value)).flatten();
@@ -6992,6 +7006,7 @@ async fn resume_suspended_job_internal(
         &flow_info,
         value,
         approver_value.clone(),
+        answered_by,
         approved,
         &mut tx,
     )
@@ -7158,15 +7173,88 @@ fn deny_reason(value: &serde_json::Value) -> Option<String> {
     (!reason.is_empty()).then(|| reason.to_string())
 }
 
+/// `None` for a workflow-as-code job or an agent, whose approvals are not steps of a flow.
+fn classic_flow_status(flow: &FlowInfo) -> Option<FlowStatus> {
+    serde_json::from_value(flow.flow_status.clone()?).ok()
+}
+
+/// The step an answer sent now counts for: the one the flow waits on, or the one running, since a
+/// step may answer itself, or be answered, before it suspends the flow.
+fn answerable_step(status: &FlowStatus) -> Option<&FlowStatusModule> {
+    match status.current_step()? {
+        // The step before has completed and the worker has yet to suspend the flow on it.
+        FlowStatusModule::WaitingForPriorSteps { .. } => usize::try_from(status.step - 1)
+            .ok()
+            .and_then(|i| status.modules.get(i)),
+        current => Some(current),
+    }
+}
+
+/// An answer addressed to any other step would end the wait of a step it never named.
+fn step_takes_answer(status: &FlowStatus, job_id: Uuid) -> bool {
+    answerable_step(status).is_some_and(|m| step_jobs(m).contains(&job_id))
+}
+
+/// Every job an answer to this step can be addressed to: its own, and those of its iterations or
+/// branches, the last of which becomes the step's own once it completes.
+fn step_jobs(module: &FlowStatusModule) -> Vec<Uuid> {
+    module
+        .job()
+        .into_iter()
+        .chain(module.flow_jobs().unwrap_or_default())
+        .collect()
+}
+
+/// `required_events` counts approvers, so an account answers a step once, whether through the
+/// step or the flow (`job = flow_id`), whose answers count for each of its steps. The caller
+/// holds the flow's queue row lock, without which two concurrent answers would both pass.
+/// `flow` is matched as an empty branch or loop has the nil job, in every flow.
+async fn require_first_answer(
+    tx: &mut Transaction<'_, Postgres>,
+    flow_id: Uuid,
+    step_jobs: &[Uuid],
+    email: &str,
+) -> error::Result<()> {
+    let answered = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+            SELECT 1 FROM resume_job
+            WHERE ((flow = $1 AND job = ANY($2)) OR job = $1) AND answered_by = $3
+        ) AS "e!""#,
+        flow_id,
+        step_jobs,
+        email,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if answered {
+        return Err(Error::Generic(
+            StatusCode::CONFLICT,
+            "you have already answered this approval step".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// `approver` is the name shown for the answer, which a link can set to anything. `answered_by`
+/// is the email of the account that gave it, if signed in.
 async fn insert_resume_job<'c>(
     resume_id: u32,
     job_id: Uuid,
     flow: &FlowInfo,
     value: serde_json::Value,
     approver: Option<String>,
+    answered_by: Option<&str>,
     approved: bool,
     tx: &mut Transaction<'c, Postgres>,
 ) -> error::Result<()> {
+    if let (Some(email), Some(status)) = (answered_by, classic_flow_status(flow)) {
+        let step_jobs = if job_id == flow.id {
+            answerable_step(&status).map(step_jobs).unwrap_or_default()
+        } else {
+            vec![job_id]
+        };
+        require_first_answer(tx, flow.id, &step_jobs, email).await?;
+    }
     // The approver, possibly anonymous, writes this payload and the approver name, and later
     // steps receive them as `resume` and `approvers`, interpolated with the flow's own token.
     let approver_interpolates = approver.as_ref().is_some_and(|a| {
@@ -7190,8 +7278,8 @@ async fn insert_resume_job<'c>(
     sqlx::query!(
         r#"
             INSERT INTO resume_job
-                        (id, resume_id, job, flow, value, approver, approved)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                        (id, resume_id, job, flow, value, approver, approved, answered_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             "#,
         Uuid::from_u128(job_id.as_u128() ^ resume_id as u128),
         resume_id as i32,
@@ -7199,7 +7287,8 @@ async fn insert_resume_job<'c>(
         flow.id,
         value,
         approver,
-        approved
+        approved,
+        answered_by
     )
     .execute(&mut **tx)
     .await?;
@@ -14971,6 +15060,36 @@ mod approval_step_status_tests {
 
     fn m(v: serde_json::Value) -> FlowStatusModule {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn step_takes_answers_until_the_flow_moves_past_it() {
+        let flow: FlowValue = serde_json::from_value(serde_json::json!({ "modules": [
+            { "id": "a", "value": { "type": "identity" }, "suspend": {} },
+            { "id": "b", "value": { "type": "identity" } }
+        ]}))
+        .unwrap();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let takes = |step: i32, first: &str, second: &str, second_job: Uuid| {
+            let mut status = FlowStatus::new(&flow);
+            status.step = step;
+            status.modules = vec![
+                m(serde_json::json!({"type": first, "id": "a", "job": a, "skipped": false})),
+                m(serde_json::json!({"type": second, "id": "b", "job": second_job, "count": 1})),
+            ];
+            step_takes_answer(&status, a)
+        };
+        assert!(takes(0, "InProgress", "WaitingForPriorSteps", b));
+        // Completed, and the worker has yet to suspend the flow on it.
+        assert!(takes(1, "Success", "WaitingForPriorSteps", b));
+        assert!(takes(1, "Success", "WaitingForEvents", a));
+        assert!(!takes(1, "Success", "InProgress", b));
+
+        // A parallel step runs under the flow's own id, its iterations under theirs.
+        let parallel = m(serde_json::json!({
+            "type": "InProgress", "id": "a", "job": b, "flow_jobs": [a], "parallel": true
+        }));
+        assert_eq!(step_jobs(&parallel), vec![b, a]);
     }
 
     #[test]
