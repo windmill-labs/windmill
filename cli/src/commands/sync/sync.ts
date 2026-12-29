@@ -106,8 +106,10 @@ import {
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
   preCheckPermissionedAs,
 } from "../../core/permissioned_as.ts";
+import { dropEmptyHandlers } from "../schedule/schedule.ts";
 import {
   fromWorkspaceSpecificPath,
   toWorkspaceSpecificPath,
@@ -3047,6 +3049,16 @@ export async function compareDynFSElement(
 
   const codebaseChanges: Record<string, string> = {};
 
+  // Sets aside what a push would not apply from a local schedule or trigger file.
+  const ignoredOwnerPaths: string[] = [];
+  function dropUnappliedLocalFields(k: string, local: any) {
+    if (isEls1Remote !== false) return;
+    const typ = getTypeStrFromPath(k);
+    if (typ !== "schedule" && !typ.endsWith("_trigger")) return;
+    if (dropIgnoredPermissionedAs(local)) ignoredOwnerPaths.push(k);
+    if (typ === "schedule") dropEmptyHandlers(local);
+  }
+
   for (let [k, v] of Object.entries(m1)) {
     const isScriptMetadata =
       k.endsWith(".script.yaml") || k.endsWith(".script.json");
@@ -3096,6 +3108,7 @@ export async function compareDynFSElement(
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
           stripUnappliedSettingsFields(parsedV, parsedM2);
         }
+        dropUnappliedLocalFields(k, parsedV);
         if (deepEqual(parsedV, parsedM2)) {
           continue;
         }
@@ -3113,6 +3126,7 @@ export async function compareDynFSElement(
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
           stripUnappliedSettingsFields(after, before);
         }
+        dropUnappliedLocalFields(k, after);
         if (
           deepEqual(before, after) ||
           (isScriptMetadata && sameScriptMetadataModuloTar(before, after))
@@ -3146,6 +3160,13 @@ export async function compareDynFSElement(
         codebase: codebaseChanges[k],
       });
     }
+  }
+
+  if (ignoredOwnerPaths.length > 0) {
+    log.warn(
+      `Ignoring permissioned_as in ${ignoredOwnerPaths.length} schedule/trigger file(s), e.g. ${ignoredOwnerPaths[0]}: ` +
+        `a push does not apply it. Remove it from the files, and change an owner with 'wmill schedule set-permissioned-as' or 'wmill trigger set-permissioned-as'.`,
+    );
   }
 
   const remoteCodebase: Record<string, string> = {};

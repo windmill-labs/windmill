@@ -41,7 +41,10 @@ import { getCurrentGitBranch } from "../../utils/git.ts";
 import { requireLogin } from "../../core/auth.ts";
 import { validatePath, resolveWorkspace } from "../../core/context.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
-import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
+import {
+  buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
+} from "../../core/permissioned_as.ts";
 import { readEffectiveSyncBehavior } from "../../core/conf.ts";
 
 type Trigger = {
@@ -179,6 +182,7 @@ export async function pushTrigger<K extends TriggerType>(
 
   // Strip CLI-only boolean marker before sending to API
   delete (localTrigger as any).has_permissioned_as;
+  dropIgnoredPermissionedAs(localTrigger);
 
   const preserveFields: { permissioned_as?: string; preserve_permissioned_as?: boolean } = {};
   if (permissionedAsContext?.userIsAdminOrDeployer) {

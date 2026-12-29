@@ -50,6 +50,19 @@ export async function buildPermissionedAsContext(
   };
 }
 
+/**
+ * Exports never carry `permissioned_as`, and the server ignores one written without
+ * `preserve_permissioned_as`: a schedule or trigger file stating it would otherwise
+ * differ from the remote on every push. Returns whether one was dropped.
+ */
+export function dropIgnoredPermissionedAs(file: any): boolean {
+  if (file?.permissioned_as === undefined || file.preserve_permissioned_as) {
+    return false;
+  }
+  delete file.permissioned_as;
+  return true;
+}
+
 async function ensureUserCache(
   workspace: string,
   cache: Map<string, { username: string; email: string }>
