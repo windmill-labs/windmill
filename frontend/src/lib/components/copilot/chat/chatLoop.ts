@@ -476,6 +476,17 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 			return [systemMessage, ...sanitizeToolCallArguments(visibleMessages)]
 		}
 		let messageParams = buildMessageParams()
+		// The prompt and tools follow the session (plan mode, attached files, open editors), and
+		// thinking is only valid behind the ones it was produced with. True when the request is
+		// worth resending.
+		const dropStaleThinking = (err: unknown): boolean => {
+			if (!isStaleThinkingError(err) || !dropReplayedThinking(messages)) {
+				return false
+			}
+			console.warn('Replayed thinking rejected; retrying without it:', err)
+			messageParams = buildMessageParams()
+			return true
+		}
 		let toolDefs = tools.map((t) => t.def)
 		// Losing the provider's own search (it refused the tool, or the Responses API is off)
 		// makes the toolset offer the workspace's search tools, and the retry of this same
@@ -668,12 +679,7 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 						markWebSearchUnsupported(webSearchCacheKey, err, config.onWebSearchUnavailable)
 						useWebSearch = false
 						await reloadToolsWithoutWebSearch()
-					} else if (isStaleThinkingError(err) && dropReplayedThinking(messages)) {
-						// The prompt and tools follow the session (plan mode, attached files, open
-						// editors), and thinking is only valid behind the ones it was produced with.
-						console.warn('Replayed thinking rejected; retrying without it:', err)
-						messageParams = buildMessageParams()
-					} else {
+					} else if (!dropStaleThinking(err)) {
 						throw err
 					}
 				}
@@ -682,12 +688,17 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 				break
 			}
 		} else {
-			const completion = await getCompletion(messageParams, abortController, toolDefs, {
-				forceModelProvider: modelProvider,
-				openaiClient: clients.openai,
-				reasoningEffort,
-				promptCaching: true,
-				info
+			const requestCompletion = () =>
+				getCompletion(messageParams, abortController, toolDefs, {
+					forceModelProvider: modelProvider,
+					openaiClient: clients.openai,
+					reasoningEffort,
+					promptCaching: true,
+					info
+				})
+			const completion = await requestCompletion().catch((err) => {
+				if (dropStaleThinking(err)) return requestCompletion()
+				throw err
 			})
 			if (completion) {
 				const continueCompletion = await parseOpenAICompletion(

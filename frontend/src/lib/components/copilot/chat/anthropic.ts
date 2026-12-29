@@ -494,6 +494,13 @@ export function dropReplayedThinking(messages: ChatCompletionMessageParam[]): bo
 			delete message._anthropicThinkingBlocks
 			dropped = true
 		}
+		// Claude on Bedrock: the proxy carries the block on the turn's first tool call.
+		for (const call of message.tool_calls ?? []) {
+			if (call.extra_content?.bedrock) {
+				delete call.extra_content.bedrock
+				dropped = true
+			}
+		}
 		const content = message._anthropicContent
 		if (!Array.isArray(content)) continue
 		const kept = content.filter((b) => b.type !== 'thinking' && b.type !== 'redacted_thinking')
