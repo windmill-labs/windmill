@@ -171,6 +171,7 @@ adam.com.au
 add3000.pp.ua
 addcom.de
 address.com
+addy.io
 adelphia.net
 adexec.com
 adfarrow.com
@@ -4040,6 +4041,7 @@ mfsa.ru
 miatadriver.com
 mierdamail.com
 miesto.sk
+migadu.com
 mighty.co.za
 migmail.net
 migmail.pl
@@ -5277,6 +5279,7 @@ sul.com.br
 sunmail1.com
 sunpoint.net
 sunrise-sunset.com
+sunrise.ch
 sunsgame.com
 sunumail.sn
 suomi24.fi
@@ -5379,6 +5382,7 @@ teleworm.com
 teleworm.us
 telfort.nl
 telfortglasvezel.nl
+telia.com
 telinco.net
 telkom.net
 telpage.net
