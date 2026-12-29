@@ -2252,12 +2252,36 @@ async fn get_secondary_storage_names(
     Ok(Json(result))
 }
 
-pub const BANNED_DOMAINS: &str = include_str!("../../windmill-api/banned_domains.txt");
+/// Public mailbox providers and shared domains, one per line. Anyone can get an address there, so
+/// a workspace must not auto-invite or auto-add a whole such domain.
+const BANNED_DOMAINS: &str = include_str!("../../windmill-api/banned_domains.txt");
 pub const MAX_CUSTOM_PROMPT_LENGTH: usize = 5000;
+
+/// Compares whole lines: a substring search would also refuse company domains such as `ups.com`,
+/// which `googlegroups.com` contains.
+pub(crate) fn is_banned_auto_domain(domain: &str) -> bool {
+    BANNED_DOMAINS
+        .lines()
+        .any(|banned| banned.trim().eq_ignore_ascii_case(domain))
+}
 
 async fn is_allowed_auto_domain(ApiAuthed { email, .. }: ApiAuthed) -> JsonResult<bool> {
     let domain = email.split('@').last().unwrap();
-    return Ok(Json(!BANNED_DOMAINS.contains(domain)));
+    Ok(Json(!is_banned_auto_domain(domain)))
+}
+
+#[cfg(test)]
+mod banned_auto_domain_tests {
+    use super::is_banned_auto_domain;
+
+    #[test]
+    fn matches_whole_domains_only() {
+        assert!(is_banned_auto_domain("gmail.com"));
+        assert!(is_banned_auto_domain("Gmail.com"));
+        assert!(is_banned_auto_domain("hey.com"));
+        assert!(is_banned_auto_domain("googlegroups.com"));
+        assert!(!is_banned_auto_domain("ups.com"));
+    }
 }
 
 async fn edit_auto_invite(
