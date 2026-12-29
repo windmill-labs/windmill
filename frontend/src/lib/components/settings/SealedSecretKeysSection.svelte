@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { UserService, type EncryptionKeys } from '$lib/gen'
 	import { Button } from '$lib/components/common'
-	import { usersWorkspaceStore } from '$lib/stores'
+	import { enterpriseLicense, usersWorkspaceStore } from '$lib/stores'
 	import { sendUserToast } from '$lib/toast'
 	import { Trash } from 'lucide-svelte'
 	import { b64urlDecode, fingerprint } from '$lib/sealedSecrets/crypto'
@@ -38,6 +38,12 @@
 {#if keys !== undefined}
 	<div class="flex flex-col gap-1 w-120">
 		<span class="text-xs text-emphasis font-semibold">Sealed secret keys</span>
+		{#if !$enterpriseLicense}
+			<span class="text-xs text-secondary font-normal">
+				Without an enterprise license, sealed secrets are for one user of the instance: the first
+				to set up their keys.
+			</span>
+		{/if}
 		{#if !passkeysSupported()}
 			<span class="text-xs text-secondary font-normal">
 				This browser does not support passkeys, or the page is not served over HTTPS.

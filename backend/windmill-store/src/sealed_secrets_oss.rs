@@ -18,6 +18,6 @@ pub async fn check_write(
     _authed: &windmill_api_auth::ApiAuthed,
 ) -> Result<()> {
     Err(Error::BadRequest(
-        "Sealed secrets are an enterprise feature".to_string(),
+        "This build of Windmill does not support sealed secrets".to_string(),
     ))
 }
