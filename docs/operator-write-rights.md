@@ -74,8 +74,8 @@ An editor who may not choose the run-as identity becomes it when they save, exce
 changes only when the schedule runs or how it is described (`kept_permissioned_as`): changing a
 production cron must not move the job to the editor's permissions. The target, the args, the
 handlers, the retry, the tag and the skip condition all decide what runs, so changing any of them
-hands the run to the editor. An author who is no longer an active member is not kept either: saving
-again is how a schedule is taken over from them. Triggers have no such exception.
+hands the run to the editor. An author whose runs are refused (disabled or removed, in the workspace
+or on the instance) is not kept either: saving again is how a schedule is taken over from them. Triggers have no such exception.
 
 ## Deploy rules, per kind
 

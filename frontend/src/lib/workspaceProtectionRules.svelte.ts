@@ -239,7 +239,9 @@ export function isRuleUnconditionallyActiveInRulesets(
 			ruleset.rules.includes(ruleKind) &&
 			ruleset.bypass_users.length === 0 &&
 			ruleset.bypass_groups.length === 0 &&
-			Object.keys(ruleset.bypass_by_kind ?? {}).length === 0
+			// Kind bypassers pass the deploy rules only.
+			((ruleKind !== 'DisableDirectDeployment' && ruleKind !== 'RestrictDeployToDeployers') ||
+				Object.keys(ruleset.bypass_by_kind ?? {}).length === 0)
 	)
 }
 

@@ -1,34 +1,43 @@
 import { deepEqual } from 'fast-equals'
 
-/** What an edit can change without deciding what the schedule runs, or with what input. */
-const TIMING_AND_DESCRIPTION = [
-	'schedule',
-	'timezone',
-	'cron_version',
-	'paused_until',
-	'no_flow_overlap',
-	'summary',
-	'description',
-	'labels',
-	// Neither is part of a save's effect on the run: the path never changes on an edit, and the
-	// rest is set by its own routes.
-	'path',
-	'enabled',
-	'extra_perms',
-	'permissioned_as',
-	'preserve_permissioned_as'
-]
+type Fields = Record<string, any>
 
-/** Whether saving `cfg` over `deployed` leaves the schedule running as it does for an editor who
- * may not choose its run-as identity. Mirrors `runs_the_same` in
- * `backend/windmill-api-schedule/src/lib.rs`. */
-export function keepsRunAs(
-	cfg: Record<string, any>,
-	deployed: Record<string, any> | undefined
-): boolean {
-	if (!deployed) return false
-	const fields = new Set([...Object.keys(cfg), ...Object.keys(deployed)])
-	return [...fields]
-		.filter((f) => !TIMING_AND_DESCRIPTION.includes(f))
-		.every((f) => deepEqual(cfg[f], deployed[f]))
+/** Unset, as the server reads it. */
+function set(v: unknown): unknown {
+	const empty =
+		v === null ||
+		v === false ||
+		v === '' ||
+		(typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0)
+	return empty ? undefined : v
+}
+
+/** Whether saving `cfg` over `stored`, the schedule as the server returned it, leaves it running as
+ * it does for an editor who may not choose its run-as identity: only its timing or description
+ * changed. Mirrors `runs_the_same` in `backend/windmill-api-schedule/src/lib.rs`: change both.
+ * The server also hands over a schedule whose author's runs are refused, which is not known here. */
+export function keepsRunAs(cfg: Fields, stored: Fields | undefined): boolean {
+	if (!stored) return false
+	const same = (f: string) => deepEqual(set(cfg[f]), set(stored[f]))
+	const sameTimes = (f: string) => (cfg[f] ?? 1) === (stored[f] ?? 1)
+	return (
+		[
+			'script_path',
+			'is_flow',
+			'args',
+			'ws_error_handler_muted',
+			'retry',
+			'tag',
+			'dynamic_skip',
+			'on_failure',
+			'on_recovery',
+			'on_success'
+		].every(same) &&
+		(!stored.on_failure ||
+			(sameTimes('on_failure_times') &&
+				same('on_failure_exact') &&
+				same('on_failure_extra_args'))) &&
+		(!stored.on_recovery || (sameTimes('on_recovery_times') && same('on_recovery_extra_args'))) &&
+		(!stored.on_success || same('on_success_extra_args'))
+	)
 }

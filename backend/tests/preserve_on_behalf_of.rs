@@ -2487,8 +2487,8 @@ async fn test_schedule_timing_edit_keeps_permissioned_as(db: Pool<Postgres>) -> 
         .json(&body);
         let db = db.clone();
         async move {
-            // Every case starts from a schedule running as the admin.
-            sqlx::query("UPDATE schedule SET permissioned_as = 'u/test-user', email = 'test@windmill.dev', args = '{\"x\": 1}', on_failure = 'script/u/a/handler' WHERE path = $1")
+            // Every case starts from a schedule running as another member.
+            sqlx::query("UPDATE schedule SET permissioned_as = 'u/original-user', email = 'original@windmill.dev', args = '{\"x\": 1}', on_failure = 'script/u/a/handler' WHERE path = $1")
                 .bind(path)
                 .execute(&db)
                 .await
@@ -2505,7 +2505,7 @@ async fn test_schedule_timing_edit_keeps_permissioned_as(db: Pool<Postgres>) -> 
         }
     };
     let row = |p: &str, e: &str| (p.to_string(), e.to_string(), "test-user-2".to_string());
-    let kept = row("u/test-user", "test@windmill.dev");
+    let kept = row("u/original-user", "original@windmill.dev");
     let taken = row("u/test-user-2", "test2@windmill.dev");
 
     assert_eq!(
@@ -2530,15 +2530,26 @@ async fn test_schedule_timing_edit_keeps_permissioned_as(db: Pool<Postgres>) -> 
         assert_eq!(edit(change.clone()).await, taken, "{change}");
     }
 
-    // Saving again is how a schedule is taken over from someone who left.
-    sqlx::query("UPDATE usr SET disabled = true WHERE workspace_id = 'test-workspace' AND username = 'test-user'")
-        .execute(&db)
-        .await?;
-    sqlx::query("UPDATE schedule SET tag = NULL, dynamic_skip = NULL, ws_error_handler_muted = false WHERE path = $1")
-        .bind(path)
-        .execute(&db)
-        .await?;
-    assert_eq!(edit(json!({"schedule": "0 0 */4 * * *"})).await, taken);
+    // Saving again is how a schedule is taken over from someone whose runs are refused, whether
+    // the workspace or the instance disabled them.
+    for disable in [
+        "UPDATE usr SET disabled = true WHERE workspace_id = 'test-workspace' AND username = 'original-user'",
+        "UPDATE password SET disabled = true WHERE email = 'original@windmill.dev'",
+    ] {
+        sqlx::query("UPDATE schedule SET ws_error_handler_muted = false WHERE path = $1")
+            .bind(path)
+            .execute(&db)
+            .await?;
+        sqlx::query(disable).execute(&db).await?;
+        assert_eq!(
+            edit(json!({"schedule": "0 0 */4 * * *"})).await,
+            taken,
+            "{disable}"
+        );
+        sqlx::query("UPDATE usr SET disabled = false WHERE workspace_id = 'test-workspace'")
+            .execute(&db)
+            .await?;
+    }
 
     Ok(())
 }

@@ -94,8 +94,8 @@ async fn resolve_permissioned_as_for_create(
 /// The identity an edit leaves the schedule running as when its editor may not choose one: the
 /// stored one, as long as the edit changes only when the schedule runs or how it is described.
 /// Anything that decides what runs, or with what input, must hand the run to the editor, or a
-/// writer of the row would run it as someone else. A user who is no longer an active member is
-/// not kept, so saving the schedule again takes it over.
+/// writer of the row would run it as someone else. An identity whose runs are refused is not
+/// kept, so saving the schedule again takes it over.
 ///
 /// `before` must have been read under a row lock held until the update.
 async fn kept_permissioned_as(
@@ -110,20 +110,21 @@ async fn kept_permissioned_as(
     if !runs_the_same(es, before) {
         return Ok(None);
     }
-    if let Some(username) = stored.strip_prefix("u/") {
-        let active = sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND username = $2 AND NOT disabled)",
-            w_id,
-            username
-        )
-        .fetch_one(&mut *tx)
-        .await?
-        .unwrap_or(false);
-        if !active {
-            return Ok(None);
-        }
+    // The resolver a run goes through, so an identity is kept exactly when its runs can start.
+    // A bare principal is a superadmin's email, which it accepts for any address.
+    let bare = !stored.contains('/');
+    match windmill_common::auth::fetch_authed_from_permissioned_as(
+        stored,
+        if bare { stored } else { "" },
+        w_id,
+        &mut *tx,
+    )
+    .await
+    {
+        Ok(run_as) if !bare || run_as.is_admin => Ok(Some(stored.to_string())),
+        Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(Some(stored.to_string()))
 }
 
 /// Whether `es` keeps everything but the timing and description of `before`, a stored row. The
