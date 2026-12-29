@@ -29,13 +29,8 @@ vi.mock('$lib/stores', () => ({
 	userStore: { subscribe: (run: (v: unknown) => void) => (run({ ...session }), () => {}) }
 }))
 
-import {
-	clearMcpToolsCache,
-	createMcpTools,
-	loadMcpServers,
-	splitMcpResult,
-	type McpServer
-} from './mcpTools'
+import { clearMcpToolsCache, createMcpTools, splitMcpResult } from './mcpTools'
+import { loadMcpServers, type McpServer } from '$lib/components/mcp/loadServers'
 import { mcpUnavailableMessage } from './mcpUnavailable'
 import { setMcpEnabled } from '$lib/components/mcp/enabledServers'
 

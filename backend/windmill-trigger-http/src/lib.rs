@@ -152,6 +152,17 @@ pub enum AuthenticationMethod {
     Signature,
 }
 
+impl AuthenticationMethod {
+    /// Whether Windmill runs the route for any caller. A custom script checks the request itself,
+    /// or does not, so it counts as open.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            AuthenticationMethod::None | AuthenticationMethod::CustomScript
+        )
+    }
+}
+
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct HttpConfig {
     pub route_path: String,

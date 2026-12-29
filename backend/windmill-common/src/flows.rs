@@ -205,6 +205,10 @@ pub async fn resolve_module(
                 .await?;
             }
         }
+        TryCatch { try_modules, try_node, catch, catch_node, .. } => {
+            resolve_modules(db, workspace_id, try_modules, try_node.take(), with_code).await?;
+            resolve_modules(db, workspace_id, catch, catch_node.take(), with_code).await?;
+        }
         _ => {}
     }
     *value = to_raw_value(&val);
@@ -324,6 +328,10 @@ fn collect_named_runnables(
             for branch in branches {
                 modules(&branch.modules, refs)?;
             }
+        }
+        FlowModuleValue::TryCatch { try_modules, catch, .. } => {
+            modules(try_modules, refs)?;
+            modules(catch, refs)?;
         }
         FlowModuleValue::AIAgent { tools, .. } => {
             for tool in tools {
@@ -476,6 +484,13 @@ fn check_module_value_is_composition_only(
         FlowModuleValue::BranchAll { branches, .. } => {
             check_branches_are_composition_only(branches, id, refs)?
         }
+        FlowModuleValue::TryCatch { try_modules, try_node, catch, catch_node, .. } => {
+            refuse_node(try_node)?;
+            refuse_node(catch_node)?;
+            for module in try_modules.iter().chain(catch) {
+                check_module_is_composition_only(module, refs)?;
+            }
+        }
         FlowModuleValue::AIAgent { tools, tag, agent, tool_inputs, .. } => {
             // A linked agent's tools are resolved from its resource at run time, outside this
             // walk. That is safe only because an operator's every write of an agent passes this
@@ -556,6 +571,9 @@ pub fn step_naming(value: &FlowValue, is_flow: bool, path: &str) -> Option<Strin
             FlowModuleValue::BranchAll { branches, .. } => branches
                 .iter()
                 .find_map(|b| in_modules(&b.modules, is_flow, path)),
+            FlowModuleValue::TryCatch { try_modules, catch, .. } => {
+                in_modules(try_modules.iter().chain(catch), is_flow, path)
+            }
             FlowModuleValue::AIAgent { tools, .. } => {
                 tools.iter().find_map(|tool| match &tool.value {
                     ToolValue::FlowModule(v) => in_value(v, &tool.id, is_flow, path),

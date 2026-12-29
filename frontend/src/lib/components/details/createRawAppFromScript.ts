@@ -1,4 +1,4 @@
-import { forbiddenIds } from '$lib/components/flows/idUtils'
+import { runnableIdFromPath } from '$lib/components/raw_apps/runnableId'
 import { react19Template, themeCss } from '$lib/components/raw_apps/templates'
 import { AGENT_CHAT_SCHEMA } from '$lib/components/flows/conversations/agentEditorChat'
 
@@ -130,15 +130,6 @@ const JS_KEYWORDS = [
 	'with',
 	'yield'
 ]
-
-/** `u/admin/my_script` -> `my_script`, sanitized to the identifier the raw-app
- *  editor accepts as a runnable id (letters, digits, underscores). */
-function runnableIdFromPath(path: string): string {
-	const segment = path.split('/').filter(Boolean).pop() ?? ''
-	const cleaned = segment.replace(/[^A-Za-z0-9_]/g, '_')
-	const id = /^[A-Za-z_]/.test(cleaned) ? cleaned : `run_${cleaned}`
-	return cleaned === '' || forbiddenIds.includes(id) ? 'a' : id
-}
 
 /** Reserves a state variable and its setter together: an argument named `foo`
  *  claims both `foo` and `setFoo`, so a sibling argument named `setFoo` is

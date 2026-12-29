@@ -211,7 +211,9 @@
 			: undefined
 	let selected: Selected | undefined = $state(initialSelected)
 
-	let logsContent: Record<string, { content?: string; error?: string }> = $state({})
+	let logsContent: Record<string, { content?: string; error?: string; expired?: boolean }> = $state(
+		{}
+	)
 	// Files are fetched from the render path, which runs again before a fetch returns.
 	const fetchingFiles = new Set<string>()
 
@@ -232,7 +234,7 @@
 			const res = await ServiceLogsService.getLogFile({ path: key })
 			logsContent[key] = { content: res }
 		} catch (e) {
-			logsContent[key] = { error: `${e.message}: ${e.body}` }
+			logsContent[key] = { error: `${e.message}: ${e.body}`, expired: e.status === 410 }
 		} finally {
 			fetchingFiles.delete(key)
 		}
@@ -1105,7 +1107,14 @@
 												<div class="p-3"><Skeleton layout={[[4]]} /></div>
 											{:else if entry.error}
 												<div class="p-3">
-													{#if entry.error?.startsWith('Not Found')}
+													{#if entry.expired}
+														<Alert type="info" size="xs" title="Log file expired">
+															Each host keeps only its latest 20 log files on disk, one per minute,
+															and this one is no longer there. To keep future logs readable for
+															longer, set up the EE object storage for logs in the instance
+															settings.
+														</Alert>
+													{:else if entry.error?.startsWith('Not Found')}
 														<Alert type="info" size="xs" title="Log file not reachable">
 															Servers and workers need a shared log volume, or the EE object storage
 															for logs set in the instance settings, for their log files to be

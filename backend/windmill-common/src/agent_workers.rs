@@ -177,17 +177,36 @@ pub const AGENT_JWT_PREFIX: &str = "jwt_agent_";
 pub const AGENT_WORKLOAD_IDENTITY_PREFIX: &str = "wid_agent_";
 pub const AGENT_WORKLOAD_IDENTITY_SEPARATOR: char = ':';
 
+fn agent_jwt_bearer(worker_suffix: &str, agent_token: &str) -> String {
+    format!(
+        "{}{}_{}",
+        AGENT_JWT_PREFIX,
+        worker_suffix,
+        agent_token.trim_start_matches(AGENT_JWT_PREFIX)
+    )
+}
+
+/// Splits what follows `jwt_agent_` in an agent's bearer token into its worker suffix and
+/// its JWT. Both may contain `_` (a `WORKER_SUFFIX` label, base64url) and the suffix may
+/// contain `.` (a hostname), so the JWT is found from the right: its last two `.` start its
+/// payload and signature, and its header, which for the HS256 tokens
+/// `encode_with_internal_secret` issues never contains `_`, follows the last `_` before them.
+pub fn split_agent_jwt_bearer(rest: &str) -> Option<(&str, &str)> {
+    let mut parts = rest.rsplitn(3, '.');
+    let (_signature, _payload) = (parts.next()?, parts.next()?);
+    let (suffix, header) = parts.next()?.rsplit_once('_')?;
+    if header.is_empty() {
+        return None;
+    }
+    Some((suffix, &rest[suffix.len() + 1..]))
+}
+
 pub fn build_agent_http_client(
     worker_suffix: &str,
     agent_token: &str,
     base_internal_url: &str,
 ) -> HttpClient {
-    let token = format!(
-        "{}{}_{}",
-        AGENT_JWT_PREFIX,
-        worker_suffix,
-        agent_token.trim_start_matches(AGENT_JWT_PREFIX)
-    );
+    let token = agent_jwt_bearer(worker_suffix, agent_token);
     build_agent_http_client_inner(base_internal_url, Some(token), |builder| builder)
 }
 
@@ -248,3 +267,35 @@ pub struct PingJobStatusResponse {
 // pub struct PullJobRequest {
 //     pub worker_name: String,
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_jwt_bearer_round_trips_labelled_suffixes() {
+        let claims = AgentAuth {
+            worker_group: "win".to_string(),
+            suffix: None,
+            tags: vec!["powershell".to_string()],
+            exp: None,
+        };
+        let jwt = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+        )
+        .unwrap();
+        let token = format!("{AGENT_JWT_PREFIX}{jwt}");
+        for suffix in [
+            "host-ab12c",
+            "host-ab12c_1",
+            "host-ab12c_eyJ_x",
+            "1.ec2.internal-ab12c_a_b",
+        ] {
+            let bearer = agent_jwt_bearer(suffix, &token);
+            let rest = bearer.strip_prefix(AGENT_JWT_PREFIX).unwrap();
+            assert_eq!(split_agent_jwt_bearer(rest), Some((suffix, jwt.as_str())));
+        }
+    }
+}

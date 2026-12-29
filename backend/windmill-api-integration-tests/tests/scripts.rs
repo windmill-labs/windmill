@@ -1139,3 +1139,74 @@ async fn test_dedicated_code_is_admin_only(db: Pool<Postgres>) -> anyhow::Result
     assert_eq!(resp.status(), 403);
     Ok(())
 }
+
+/// The path comes from the URL, so the token's path scope must be applied in the handler and not
+/// only at the route's `domain:action`.
+#[cfg(feature = "enterprise")]
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_toggle_error_handler_follows_token_path_scope(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let w = format!("http://localhost:{port}/api/w/test-workspace");
+
+    let resp = authed(client().post(format!("{w}/folders/create")))
+        .json(&json!({ "name": "a" }))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200, "create folder: {}", resp.text().await?);
+    for path in ["f/a/x", "f/a/y"] {
+        let script = new_script(path, "", "export async function main() {}");
+        let flow = json!({ "path": path, "summary": "", "value": { "modules": [] } });
+        for (kind, body) in [("scripts", script), ("flows", flow)] {
+            let resp = authed(client().post(format!("{w}/{kind}/create")))
+                .json(&body)
+                .send()
+                .await?;
+            assert_eq!(resp.status(), 201, "{kind} {path}: {}", resp.text().await?);
+        }
+    }
+    sqlx::query(
+        "UPDATE workspace_settings SET error_handler = '{\"path\": \"script/f/a/x\"}'
+         WHERE workspace_id = 'test-workspace'",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, token, email, label, super_admin, scopes) VALUES
+         (encode(sha256('PATH_TOKEN'::bytea), 'hex'), 'PATH_TOKE', 'PATH_TOKEN', 'test@windmill.dev', 'path', true,
+          ARRAY['scripts:write:f/a/x', 'flows:write:f/a/x'])",
+    )
+    .execute(&db)
+    .await?;
+
+    for (path, expected) in [("f/a/x", 200), ("f/a/y", 403)] {
+        for route in [
+            "scripts/toggle_workspace_error_handler/p",
+            "flows/toggle_workspace_error_handler",
+        ] {
+            let resp = client()
+                .post(format!("{w}/{route}/{path}"))
+                .header("Authorization", "Bearer PATH_TOKEN")
+                .json(&json!({ "muted": true }))
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                expected,
+                "{route}/{path}: {}",
+                resp.text().await?
+            );
+        }
+    }
+    let muted: Vec<String> = sqlx::query_scalar(
+        "SELECT 'script ' || path FROM script WHERE ws_error_handler_muted
+         UNION ALL SELECT 'flow ' || path FROM flow WHERE ws_error_handler_muted ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await?;
+    assert_eq!(muted, ["flow f/a/x", "script f/a/x"]);
+    Ok(())
+}

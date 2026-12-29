@@ -1,5 +1,6 @@
 <script lang="ts">
 	import {
+		CHAT_INPUT_PADDING,
 		composerBoxClass,
 		COMPOSER_FIELD_RESET,
 		HERO_BOX_CLASS,
@@ -15,7 +16,7 @@
 	import Portal from '$lib/components/Portal.svelte'
 	import { zIndexes } from '$lib/zIndexes'
 	import { twMerge } from 'tailwind-merge'
-	import { CHAT_INPUT_PADDING, getAiChatManager } from './aiChatManagerContext'
+	import { getAiChatManager } from './aiChatManagerContext'
 	import {
 		MENTION_RE,
 		mentionTitle,

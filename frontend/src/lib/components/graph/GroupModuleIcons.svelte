@@ -98,6 +98,7 @@
 		if (type === 'whileloopflow') return 'While loop'
 		if (type === 'branchone') return 'Run one branch'
 		if (type === 'branchall') return 'Run all branches'
+		if (type === 'trycatch') return 'Try/catch'
 		if (type === 'flow') return 'Flow'
 		if (type === 'identity') return 'Identity'
 		if (type === 'aiagent') return 'AI Agent'

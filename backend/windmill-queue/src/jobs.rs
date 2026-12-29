@@ -42,8 +42,8 @@ use windmill_common::auth::JobPerms;
 use windmill_common::bench::BenchmarkIter;
 use windmill_common::jobs::{
     args_contain_nul, normalize_nul_in_args, sanitize_untrusted_args, script_path_to_payload,
-    JobTriggerKind, TriggerKindLabel, EMAIL_ERROR_HANDLER_USER_EMAIL, FLOW_TIMEOUT_CANCELER,
-    MODULES_ARG, TEMP_SCRIPT_REFS_ARG,
+    JobTriggerKind, TriggerKindLabel, CAUGHT_ERROR_ARG, EMAIL_ERROR_HANDLER_USER_EMAIL,
+    FLOW_TIMEOUT_CANCELER, MODULES_ARG, TEMP_SCRIPT_REFS_ARG,
 };
 use windmill_common::min_version::{
     MIN_VERSION_SUPPORTS_DEBOUNCING, MIN_VERSION_SUPPORTS_DEBOUNCING_V2,
@@ -7204,6 +7204,9 @@ async fn push_inner<'c, 'd>(
     // viewer's, as the later of two equal keys. The final strip stays, harmless once this
     // has run.
     let normalized_args;
+    // Only the worker sets a caught error, on the jobs of a flow's steps. A caller may name a
+    // `parent_job`, but no step.
+    let forged_caught_error = flow_step_id.is_none() && args.args.contains_key(CAUGHT_ERROR_ARG);
     let mut args = {
         let mut extra = args.extra;
         if let Some(extra) = extra.as_mut() {
@@ -7214,11 +7217,20 @@ async fn push_inner<'c, 'd>(
             // dropped from both and only the `JobPayload::Code` arm below sets it, from the
             // server-side `RawCode::modules`.
             extra.remove(MODULES_ARG);
+            if flow_step_id.is_none() {
+                extra.remove(CAUGHT_ERROR_ARG);
+            }
         }
-        let args = if args_contain_nul(args.args) || args.args.contains_key(MODULES_ARG) {
+        let args = if args_contain_nul(args.args)
+            || args.args.contains_key(MODULES_ARG)
+            || forged_caught_error
+        {
             let mut stripped = args.args.clone();
             normalize_nul_in_args(&mut stripped);
             stripped.remove(MODULES_ARG);
+            if flow_step_id.is_none() {
+                stripped.remove(CAUGHT_ERROR_ARG);
+            }
             normalized_args = stripped;
             &normalized_args
         } else {
@@ -9297,6 +9309,8 @@ fn create_restarted_module(
                 flow_jobs_duration: new_flow_jobs_timeline,
                 flow_jobs_labels: None,
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: false,
                 branchall: Some(BranchAllStatus {
                     branch: branch_or_iteration_n - 1,
                     len: branches.len(),
@@ -9352,6 +9366,8 @@ fn create_restarted_module(
                 flow_jobs_duration: new_flow_jobs_timeline,
                 flow_jobs_labels: new_flow_jobs_labels,
                 branch_chosen: None,
+                caught_job: None,
+                uncatchable: false,
                 branchall: None,
                 parallel,
                 while_loop: false,
@@ -9417,6 +9433,7 @@ fn reuse_completed_zombie_module(module: FlowStatusModule) -> FlowStatusModule {
             flow_jobs_duration,
             flow_jobs_labels,
             branch_chosen,
+            caught_job,
             agent_actions,
             agent_actions_success,
             ..
@@ -9431,6 +9448,7 @@ fn reuse_completed_zombie_module(module: FlowStatusModule) -> FlowStatusModule {
             flow_jobs_duration,
             flow_jobs_labels,
             branch_chosen,
+            caught_job,
             approvers: vec![],
             failed_retries: vec![],
             skipped: false,

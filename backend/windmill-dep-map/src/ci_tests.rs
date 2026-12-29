@@ -297,10 +297,8 @@ pub async fn trigger_ci_tests_for_batch(
         return Ok(CiTestBatchOutcome { pending, ..Default::default() });
     }
 
-    let mut runs = CiTestRuns::default();
-    for item in items {
-        runs.extend(trigger_ci_tests_for_item(db, w_id, &item.path, &item.kind).await?);
-    }
+    let items: Vec<CiTestBatchItem> = items.into_iter().collect();
+    let runs = trigger_ci_tests_for_items(db, w_id, &items).await?;
     Ok(CiTestBatchOutcome { pending, job_ids: runs.job_ids, skipped: runs.skipped })
 }
 
@@ -320,6 +318,15 @@ pub async fn trigger_ci_tests_after_lock(
     _w_id: &str,
     _script_path: &str,
     _relocked_by_import: bool,
+) -> error::Result<CiTestRuns> {
+    Ok(CiTestRuns::default())
+}
+
+#[cfg(not(feature = "private"))]
+pub async fn trigger_ci_tests_for_items(
+    _db: &sqlx::Pool<sqlx::Postgres>,
+    _w_id: &str,
+    _items: &[CiTestBatchItem],
 ) -> error::Result<CiTestRuns> {
     Ok(CiTestRuns::default())
 }

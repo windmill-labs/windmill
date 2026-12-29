@@ -1002,11 +1002,9 @@ pub async fn setup_mcp_server(
         "/{*path}",
         axum::routing::any({
             let service = service.clone();
-            let db = db.clone();
             let user_db = user_db.clone();
             move |mut request: Request<axum::body::Body>| {
                 let service = service.clone();
-                let db = db.clone();
                 let user_db = user_db.clone();
                 async move {
                     use axum::http::StatusCode;
@@ -1043,21 +1041,6 @@ pub async fn setup_mcp_server(
                             "Token does not grant access to this MCP toolset",
                         )
                             .into_response();
-                    }
-
-                    match super::role_access::mcp_limit(&db, &authed, &workspace_id).await {
-                        Ok(Some(windmill_mcp::common::scope::McpLimit::Off)) => {
-                            return (
-                                StatusCode::FORBIDDEN,
-                                format!("MCP access is disabled for your role in workspace `{workspace_id}`"),
-                            )
-                                .into_response();
-                        }
-                        Err(e) => {
-                            return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                                .into_response();
-                        }
-                        _ => {}
                     }
 
                     let toolset = match super::toolsets::fetch_mcp_toolset_for_authed(

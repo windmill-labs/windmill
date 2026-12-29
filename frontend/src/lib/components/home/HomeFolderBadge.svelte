@@ -11,10 +11,9 @@ one button each, counted. A click opens that section of Assistant settings on th
 
 	let { root }: { root: string } = $props()
 
-	const manager = $derived(homeComposerContext.runtime?.manager)
-	const row = $derived(
-		manager ? scopeOption(root, manager.scopeIdentity, manager.scopeResources) : undefined
-	)
+	const resources = $derived(homeComposerContext.scopeResources)
+	// Only the counts are read, which take no identity.
+	const row = $derived(resources && scopeOption(root, undefined, resources))
 	const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 	const parts = $derived(
 		row

@@ -521,6 +521,7 @@ pub async fn gen_bun_lockfile(
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     temp_script_refs: &Option<HashMap<String, String>>,
     quiet: bool,
+    package_caches: &[std::path::PathBuf],
 ) -> Result<Option<String>> {
     let common_bun_proc_envs: HashMap<String, String> = get_common_bun_proc_envs(None).await;
 
@@ -623,7 +624,7 @@ pub async fn gen_bun_lockfile(
         if !npm_mode && !MIN_VERSION_SUPPORTS_BUN_LOCKFILE_V2.met_conservatively() {
             seed_v1_bun_lockfile(job_dir).await?;
         }
-        install_bun_lockfile(
+        install_bun_lockfile_with_packages(
             mem_peak,
             canceled_by,
             job_id,
@@ -635,6 +636,7 @@ pub async fn gen_bun_lockfile(
             npm_mode,
             occupancy_metrics,
             quiet,
+            package_caches,
         )
         .await?;
     } else {
@@ -1042,6 +1044,7 @@ fn new_empty_dir(path: &str) -> std::io::Result<()> {
 
 /// Copy the regular files and directories of `src` into the existing directory `dst`,
 /// leaving out the entries of `src` named in `skip`. A symlink is left out, never followed.
+/// Directories already in `dst` are merged into: two bun caches can both hold a `.tmp`.
 fn copy_for_install(
     src: &std::path::Path,
     dst: &std::path::Path,
@@ -1054,7 +1057,7 @@ fn copy_for_install(
             continue;
         }
         if typ.is_dir() {
-            fs::create_dir(dst.join(&name))?;
+            fs::create_dir_all(dst.join(&name))?;
             copy_for_install(&entry.path(), &dst.join(name), &[])?;
         } else if typ.is_file() {
             fs::copy(entry.path(), dst.join(name))?;
@@ -1404,6 +1407,39 @@ pub async fn install_bun_lockfile(
     occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
     quiet: bool,
 ) -> Result<()> {
+    install_bun_lockfile_with_packages(
+        mem_peak,
+        canceled_by,
+        job_id,
+        w_id,
+        db,
+        job_dir,
+        worker_name,
+        common_bun_proc_envs,
+        npm_mode,
+        occupancy_metrics,
+        quiet,
+        &[],
+    )
+    .await
+}
+
+/// `package_caches` are bun caches whose packages a jailed install, which starts from an empty
+/// cache, need not download.
+async fn install_bun_lockfile_with_packages(
+    mem_peak: &mut i32,
+    canceled_by: &mut Option<CanceledBy>,
+    job_id: &Uuid,
+    w_id: &str,
+    db: Option<&Connection>,
+    job_dir: &str,
+    worker_name: &str,
+    common_bun_proc_envs: HashMap<String, String>,
+    npm_mode: bool,
+    occupancy_metrics: &mut Option<&mut OccupancyMetrics>,
+    quiet: bool,
+    package_caches: &[std::path::PathBuf],
+) -> Result<()> {
     let package_manager = if npm_mode { &*NPM_PATH } else { &*BUN_PATH };
     // The install runs the lifecycle scripts of dependencies (npm >= 12: those its allowScripts
     // policy covers; bun: its default trusted list and `trustedDependencies`), so when
@@ -1581,6 +1617,13 @@ pub async fn install_bun_lockfile(
             new_empty_dir(&format!("{job_dir}/{INSTALL_NPM_CACHE}"))?;
         } else {
             new_empty_dir(&jail_cache)?;
+            // Copied, not linked: the install's package scripts can write to this cache.
+            for cache in package_caches {
+                let (cache, jail_cache) = (cache.clone(), std::path::PathBuf::from(&jail_cache));
+                tokio::task::spawn_blocking(move || copy_for_install(&cache, &jail_cache, &[]))
+                    .await
+                    .map_err(|e| error::Error::internal_err(format!("copying packages: {e:#}")))??;
+            }
             staging = bun_staging_dir(&jail_cache, job_dir);
         }
         let install_dir = staging.as_ref().map_or(job_dir, |s| s.path.as_str());
@@ -1619,8 +1662,7 @@ pub async fn install_bun_lockfile(
                     ],
                 )?;
                 if !npm_mode {
-                    let _ = fs::remove_dir_all(&jail_cache);
-                    fs::create_dir(format!("{copy}/{BUN_JAIL_CACHE}"))?;
+                    fs::rename(&jail_cache, format!("{copy}/{BUN_JAIL_CACHE}"))?;
                 }
                 install_mounts.push_str(&bind(&copy, job_dir, true));
                 npm_logs_dir = format!("{copy}/{NPM_LOGS_DIR}");
@@ -2809,7 +2851,14 @@ async fn collect_transitive_import_versions(
             Ok(Some(hash)) => hash,
             // Not a deployed script at this path (deleted, or not a script):
             // excluded from the key, matching what the bundler can inline.
-            Ok(None) => continue,
+            Ok(None) => {
+                // Not a warning: a companion module file (`./helper.ts`) lands here every run.
+                tracing::debug!(
+                    "import {path} of {script_path} matches no deployed script in {w_id}; \
+                    left out of the bundle cache key"
+                );
+                continue;
+            }
             Err(e) => {
                 tracing::warn!(
                     "could not resolve import {path} while computing bundle cache key for \
@@ -2904,20 +2953,20 @@ pub async fn compute_bundle_local_and_remote_path_for(
     let mut input_src = format!("{version}\0{w_id}\0{script_path}\0{inner_content}{lock}");
 
     if let Some(db) = db {
+        // Imports must resolve from the same path as in `render_relative_loader`, or the key
+        // misses scripts the bundle inlines. `input_src` keeps the job's own path.
+        let root_path = crate::common::use_flow_root_path(script_path);
         // The bundle inlines the whole transitive relative-import closure, so a
         // new deployed version of ANY script in it must change the key.
         for (path, hash) in
-            collect_transitive_import_versions(db, w_id, script_path, inner_content).await
+            collect_transitive_import_versions(db, w_id, &root_path, inner_content).await
         {
             input_src.push_str(&path);
             input_src.push_str(&hash.to_string());
         }
         // Modules are inlined too, and so is every deployed script they import: those are
         // reached through the module files, never through the entrypoint's own imports.
-        let dir = script_path
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("");
+        let dir = root_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         let mut module_entries = modules.into_iter().flatten().collect_vec();
         module_entries.sort_by(|a, b| a.0.cmp(b.0));
         for (key, module) in module_entries {
@@ -3065,6 +3114,7 @@ pub async fn handle_bun_job(
     precomputed_agent_info: Option<PrecomputedAgentInfo>,
     has_stream: &mut bool,
     modules: &Option<std::collections::HashMap<String, windmill_common::scripts::ScriptModule>>,
+    package_caches: &[std::path::PathBuf],
 ) -> error::Result<Box<RawValue>> {
     let mut annotation = windmill_common::worker::TypeScriptAnnotations::parse(inner_content);
     let node_env = match &precomputed_agent_info {
@@ -3286,7 +3336,7 @@ pub async fn handle_bun_job(
                         write_lock(bun_lock, job_dir, is_binary).await?;
                     }
 
-                    install_bun_lockfile(
+                    install_bun_lockfile_with_packages(
                         mem_peak,
                         canceled_by,
                         &job.id,
@@ -3298,6 +3348,7 @@ pub async fn handle_bun_job(
                         annotation.npm,
                         &mut Some(occupancy_metrics),
                         wac_replay_info.is_some(),
+                        package_caches,
                     )
                     .await?;
                 }
@@ -3325,6 +3376,7 @@ pub async fn handle_bun_job(
                     &mut Some(occupancy_metrics),
                     &temp_script_refs,
                     wac_replay_info.is_some(),
+                    package_caches,
                 )
                 .await?;
 
@@ -6123,6 +6175,7 @@ pub async fn start_worker(
             &mut None,
             &None,
             false,
+            &[],
         )
         .await?;
     }
@@ -6297,6 +6350,22 @@ pub(crate) async fn dedicated_bun_command<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caches_sharing_a_directory_are_merged() {
+        let root = std::env::temp_dir().join(format!("wm-caches-{}", Uuid::new_v4()));
+        for name in ["claude", "codex"] {
+            fs::create_dir_all(root.join(name).join(".tmp")).unwrap();
+            fs::write(root.join(name).join(".tmp").join(name), name).unwrap();
+        }
+        let dst = root.join("dst");
+        fs::create_dir(&dst).unwrap();
+        for name in ["claude", "codex"] {
+            copy_for_install(&root.join(name), &dst, &[]).unwrap();
+            assert!(dst.join(".tmp").join(name).is_file());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn aot_skips_scripts_that_read_their_own_location() {

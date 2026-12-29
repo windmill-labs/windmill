@@ -324,24 +324,41 @@ async fn render_etc_mounts(job_dir: &str) -> String {
     block
 }
 
-/// Refuses a `# volume` target that the image's tree would steer: a volume is mounted after
-/// the rootfs binds, so its destination is walked like [`result_mount_dst`]'s. A relative target
-/// sits under `/tmp`, which is the jail's own and never comes from the image.
-async fn check_volume_destinations(job_dir: &str, content: &str) -> Result<(), Error> {
-    for volume in windmill_worker_volumes::parse_volume_annotations(content, "#") {
-        let components: Vec<&str> = volume
-            .target
+/// Refuses a mount (a volume, a binary) whose destination the image's tree would steer: they
+/// are placed after the rootfs binds, so each is walked like [`result_mount_dst`]'s.
+///
+/// Reads the mounts nsjail is given, never the script's annotations again: a second reading
+/// that differs from the first would leave a mount unchecked.
+async fn check_mount_destinations(job_dir: &str, mounts: &str) -> Result<(), Error> {
+    let destinations: Vec<&str> = mounts
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("dst:"))
+        .map(str::trim)
+        .collect();
+    if destinations.len() != mounts.matches("mount {").count() {
+        return Err(Error::internal_err(
+            "could not read the destinations of the job's mounts".to_string(),
+        ));
+    }
+    for quoted in destinations {
+        let target = quoted.trim_matches('"');
+        let components: Vec<&str> = target
             .split('/')
             .filter(|c| !c.is_empty() && *c != ".")
             .collect();
-        if !volume.target.starts_with('/') || components.first() == Some(&"tmp") {
+        let has_parent = components.contains(&"..");
+        // `/tmp` is the jail's own and never comes from the image.
+        if components.first() == Some(&"tmp") && !has_parent {
             continue;
         }
-        if components.contains(&"..") || !rootfs_path_is_plain(job_dir, &components).await {
+        // An escaped character would make the path walked here another one than nsjail's.
+        if has_parent
+            || target.contains('\\')
+            || !rootfs_path_is_plain(job_dir, &components).await
+        {
             return Err(Error::ExecutionErr(format!(
-                "Volume target '{}' cannot be mounted in this image: a component of it is a \
-                 symlink in the image",
-                volume.target
+                "'{target}' cannot be mounted in this image: a component of it is a symlink in \
+                 the image, or has a special character"
             )));
         }
     }
@@ -1348,7 +1365,7 @@ pub async fn handle_docker_v2_job(
     // Render the nsjail profile: dynamic per-entry rootfs binds + image WorkingDir.
     let nsjail_timeout = resolve_nsjail_timeout(conn, &job.workspace_id, job.id, job.timeout).await;
     let rootfs_mounts = generate_rootfs_mounts(&rootfs).await?;
-    check_volume_destinations(job_dir, content).await?;
+    check_mount_destinations(job_dir, shared_mount).await?;
     // Bind source for `./result.json` inside the container; empty means "no result".
     write_file(job_dir, "result.json", "")?;
     let result_dst = result_mount_dst(job_dir, working_dir).await;
@@ -1524,6 +1541,28 @@ mod tests {
 
     // The rootfs symlinks this plants have no Windows equivalent; the runtime is
     // Linux-only (nsjail) anyway.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mount_destinations_through_an_image_symlink_are_refused() {
+        let job = tempfile::tempdir().unwrap();
+        let job_dir = job.path().to_str().unwrap();
+        std::fs::create_dir_all(format!("{job_dir}/rootfs/opt")).unwrap();
+        std::os::unix::fs::symlink("/etc", format!("{job_dir}/rootfs/opt/link")).unwrap();
+        let check = |dst: &str| {
+            // After a mount that passes, so that every one has to be looked at.
+            let mounts = ["/tmp/shared", dst]
+                .map(|d| format!("\nmount {{\n    src: \"/x\"\n    dst: {}\n}}\n", proto_str(d)));
+            async move { super::check_mount_destinations(job_dir, &mounts.concat()).await }
+        };
+
+        for ok in ["/opt/data", "/tmp/link/x", "/data/new"] {
+            assert!(check(ok).await.is_ok(), "{ok}");
+        }
+        for refused in ["/opt/link/x", "/opt/link", "/tmp/../opt/link", "/opt/{x}"] {
+            assert!(check(refused).await.is_err(), "{refused}");
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn result_mount_dst_rejects_escapes() {

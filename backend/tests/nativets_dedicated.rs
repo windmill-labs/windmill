@@ -73,7 +73,8 @@ mod prewarmed_isolate_tests {
         script: &str,
         jobs: Vec<serde_json::Value>,
     ) -> Vec<Result<serde_json::Value, String>> {
-        windmill_runtime_nativets::setup_deno_runtime().expect("V8 init failed");
+        windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+            .expect("V8 init failed");
 
         let (_ts, js, arg_names) = bundle_script(script).await;
         let ann = default_annotation();
@@ -175,7 +176,8 @@ export async function main(x: number): Promise<number> {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_prewarmed_pipeline() {
-        windmill_runtime_nativets::setup_deno_runtime().expect("V8 init failed");
+        windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+            .expect("V8 init failed");
 
         let script = r#"
 export function main(n: number): number {

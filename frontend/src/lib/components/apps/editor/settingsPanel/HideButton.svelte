@@ -60,7 +60,7 @@
 	}
 </script>
 
-<Popover>
+<Popover notClickable class="inline-flex">
 	{#snippet text()}
 		{#if usePopoverOverride && popoverOverride}
 			{@render popoverOverride?.()}
@@ -77,6 +77,7 @@
 	<div class={hidden ? 'bg-surface-selected rounded-md' : ''}>
 		<Button
 			iconOnly
+			aria-label={`${hidden ? 'Show' : 'Hide'} ${panelName ?? direction} panel`}
 			startIcon={hidden
 				? (customHiddenIcon ?? {
 						icon: OpenIconMap[direction]
