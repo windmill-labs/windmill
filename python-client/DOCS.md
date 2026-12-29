@@ -23,7 +23,7 @@ Following the same pattern as the TypeScript client:
 The Python client documentation follows the same pattern as the TypeScript client:
 
 1. **Docs are checked into git** - The `docs/` directory is committed to the repository
-2. **Built during releases** - When `./build.sh` runs (on releases or manually), it calls `./build_pdoc.sh`
+2. **Built manually** - `./build.sh` calls `./build_pdoc.sh`
 3. **Copied during Docker build** - The Dockerfile copies pre-built docs to the frontend
 
 ### Locally
@@ -49,11 +49,7 @@ git commit -m "Update Python client documentation"
 
 ### In CI/CD
 
-The documentation is built automatically during the release process:
-
-1. **On release** (`pypi_on_release.yml` workflow triggers on version tags)
-2. Runs `./publish.sh` → calls `./build.sh` → calls `./build_pdoc.sh`
-3. Docs are generated and should be committed separately or before the release
+The release workflow (`pypi_on_release.yml`) does not build the documentation: run `./build_pdoc.sh` and commit `docs/`.
 
 ### In Docker Build
 

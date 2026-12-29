@@ -8,21 +8,24 @@ on:
 permissions:
   contents: read
 
+# A dispatch on a branch only checks the build.
 jobs:
-  publish_pypi:
-    # openapi-python-client peaks near 32 GB on the dereferenced spec
-    runs-on: ubicloud-standard-16
-    permissions:
-      contents: read
-      packages: read # the builder image is private
-    if: startsWith(github.ref, 'refs/tags/v')
-    container:
-      image: ghcr.io/windmill-labs/python-client-builder
+  publish_wmill:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
-      - name: Upload python client
-        env:
-          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        with:
+          persist-credentials: false
+      - name: Build
+        working-directory: python-client/wmill
         run: |
-          cd python-client
-          ./publish.sh
+          # an old build is committed there
+          rm -rf dist
+          pipx run poetry==2.2.1 build
+          ls -l dist
+      - name: Upload
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+        run: pipx run twine==7.0.0 upload --skip-existing python-client/wmill/dist/*
