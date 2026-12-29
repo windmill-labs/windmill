@@ -330,7 +330,8 @@
 						<div class="relative text-primary flex-1 max-w-48">
 							<TextInput
 								inputProps={{
-									placeholder: 'Search workspaces...'
+									placeholder: 'Search workspaces...',
+									'aria-label': 'Search workspaces'
 								}}
 								size="sm"
 								bind:value={workspaceSearchFilter}
