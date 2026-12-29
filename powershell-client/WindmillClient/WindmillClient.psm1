@@ -548,6 +548,10 @@ class Windmill {
     }
 
     hidden static [string] ToJson([object] $Data) {
+        if ($null -eq $Data) {
+            return 'null'
+        }
+
         $depth = [Windmill]::PlainDataDepth($Data, 0)
 
         # 100 is the maximum ConvertTo-Json accepts. Reaching it means self-referencing data, whose
