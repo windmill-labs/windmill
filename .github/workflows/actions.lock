@@ -211,11 +211,7 @@ workflows:
         - 'actions/checkout@v4.4.0'
         - 'actions/download-artifact@v4.3.0'
         - 'actions/upload-artifact@v4.6.2'
-<<<<<<< HEAD
-        - 'docker/login-action@v3.7.0'
         - 'pypa/gh-action-pypi-publish@v1.14.3'
-=======
->>>>>>> ci-release-hardening
     '.github/workflows/refresh-docs-snapshot.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/create-github-app-token@v2.2.2'
