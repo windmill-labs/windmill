@@ -12,6 +12,9 @@ jobs:
   # A dispatch on a branch only checks the build.
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read # the builder image is private
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -24,6 +27,11 @@ jobs:
           f=$(ls /mnt/swap-build /swap-build 2>/dev/null | head -1)
           sudo chmod 600 "$f" && sudo mkswap "$f" && sudo swapon "$f"
           free -g
+      - uses: docker/login-action@v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build
         run: |
           docker run --rm -v "$PWD:/src" -w /src/python-client \
