@@ -2254,33 +2254,33 @@ async fn get_secondary_storage_names(
 
 /// Public mailbox providers and shared domains, one per line. Anyone can get an address there, so
 /// a workspace must not auto-invite or auto-add a whole such domain.
-const BANNED_DOMAINS: &str = include_str!("../../windmill-api/banned_domains.txt");
+const PUBLIC_EMAIL_DOMAINS: &str = include_str!("../../windmill-api/public_email_domains.txt");
 pub const MAX_CUSTOM_PROMPT_LENGTH: usize = 5000;
 
 /// Compares whole lines: a substring search would also refuse company domains such as `ups.com`,
 /// which `googlegroups.com` contains.
-pub(crate) fn is_banned_auto_domain(domain: &str) -> bool {
-    BANNED_DOMAINS
+pub(crate) fn is_public_email_domain(domain: &str) -> bool {
+    PUBLIC_EMAIL_DOMAINS
         .lines()
-        .any(|banned| banned.trim().eq_ignore_ascii_case(domain))
+        .any(|listed| listed.trim().eq_ignore_ascii_case(domain))
 }
 
 async fn is_allowed_auto_domain(ApiAuthed { email, .. }: ApiAuthed) -> JsonResult<bool> {
     let domain = email.split('@').last().unwrap();
-    Ok(Json(!is_banned_auto_domain(domain)))
+    Ok(Json(!is_public_email_domain(domain)))
 }
 
 #[cfg(test)]
-mod banned_auto_domain_tests {
-    use super::is_banned_auto_domain;
+mod public_email_domain_tests {
+    use super::is_public_email_domain;
 
     #[test]
     fn matches_whole_domains_only() {
-        assert!(is_banned_auto_domain("gmail.com"));
-        assert!(is_banned_auto_domain("Gmail.com"));
-        assert!(is_banned_auto_domain("hey.com"));
-        assert!(is_banned_auto_domain("googlegroups.com"));
-        assert!(!is_banned_auto_domain("ups.com"));
+        assert!(is_public_email_domain("gmail.com"));
+        assert!(is_public_email_domain("Gmail.com"));
+        assert!(is_public_email_domain("hey.com"));
+        assert!(is_public_email_domain("googlegroups.com"));
+        assert!(!is_public_email_domain("ups.com"));
     }
 }
 
