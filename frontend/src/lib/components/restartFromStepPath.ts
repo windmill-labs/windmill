@@ -2,12 +2,19 @@ import type { FlowModule } from '$lib/gen'
 
 export type NestedRestartStep = { step_id: string; branch_or_iteration_n?: number }
 
-export type ContainerType = 'branchone' | 'forloopflow' | 'flow' | 'whileloopflow' | 'branchall'
+export type ContainerType =
+	| 'branchone'
+	| 'forloopflow'
+	| 'flow'
+	| 'whileloopflow'
+	| 'branchall'
+	| 'trycatch'
 
 export type AncestorEntry = {
 	stepId: string
 	type: ContainerType
-	/** For BranchOne: -1 means default branch, 0..N-1 means branches[i] */
+	/** For BranchOne: -1 means default branch, 0..N-1 means branches[i]. For a try/catch: 0 means
+	 * `try`, 1 means `catch`. */
 	branchIndex?: number
 	/** True for parallel ForLoop / BranchAll — backend rejects nested restart
 	 * inside parallel containers, so the caller should hide the restart button. */
@@ -56,6 +63,16 @@ export function findStepPath(modules: FlowModule[], targetId: string): StepPath 
 					return {
 						target: sub.target,
 						ancestors: [{ stepId: mod.id, type: 'branchone', branchIndex: idx }, ...sub.ancestors]
+					}
+				}
+			}
+		} else if (value.type === 'trycatch') {
+			for (const [branchIndex, side] of [value.try, value.catch].entries()) {
+				const sub = findStepPath(side, targetId)
+				if (sub) {
+					return {
+						target: sub.target,
+						ancestors: [{ stepId: mod.id, type: 'trycatch', branchIndex }, ...sub.ancestors]
 					}
 				}
 			}
@@ -168,7 +185,7 @@ function branchOneMatchesOriginal(
  *
  * Returns `null` when the step is top-level (caller handles that separately), the
  * leaf can't be located, or an unsupported container (parallel ForLoop/BranchAll,
- * WhileLoop, or a BranchOne branch the run didn't take) sits on the path.
+ * WhileLoop, the `catch` of a try/catch, or a BranchOne branch the run didn't take) sits on the path.
  */
 export function buildNestedRestartPath(opts: {
 	selectedJobStep: string
@@ -251,6 +268,8 @@ export function buildNestedRestartPath(opts: {
 				a.type === 'branchall' ||
 				a.type === 'whileloopflow' ||
 				a.parallel === true ||
+				// `catch` needs the error it handled, so only `try` has restart points.
+				(a.type === 'trycatch' && a.branchIndex === 1) ||
 				(a.type === 'branchone' &&
 					i === 0 &&
 					!branchOneMatchesOriginal(flowStatusModules, a.stepId, a.branchIndex))

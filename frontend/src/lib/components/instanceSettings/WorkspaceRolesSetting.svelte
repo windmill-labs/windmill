@@ -269,6 +269,9 @@
 						/>
 						<RoleMcpAccessEditor
 							setting={row.mcp}
+							savedSetting={(savedValue as RoleDefinition[] | undefined)?.find(
+								(r) => r.name === row.name
+							)?.mcp}
 							baseName={row.name === DEVELOPER_ROLE ? 'developer default' : 'operator default'}
 							{caps}
 							frozen={unlicensed}

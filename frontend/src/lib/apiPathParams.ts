@@ -13,6 +13,11 @@ const SINGLE_SEGMENT_PARAMS = new Set([
 	'client'
 ])
 
+/** A `remoteDeployWorkspace` value: a workspace followed by the proxy prefix, whose slashes must
+ * stay literal for the backend to match the proxy route. The backend checks the key, so a value
+ * crafted to look like this one reaches nothing. */
+const REMOTE_DEPLOY_WORKSPACE = /^([^/]+)(\/remote_deploy\/proxy\/[A-Za-z0-9]+)$/
+
 export class InvalidPathParamError extends Error {
 	constructor(name: string) {
 		super(`Invalid value for path parameter "${name}"`)
@@ -58,6 +63,8 @@ export function apiPath(strings: TemplateStringsArray, ...values: unknown[]): st
  * but every segment is encoded and `.`/`..` segments are refused. */
 export function encodePathParam(name: string, value: string): string {
 	if (SINGLE_SEGMENT_PARAMS.has(name)) {
+		const remote = name === 'workspace' ? value.match(REMOTE_DEPLOY_WORKSPACE) : null
+		if (remote) return encodePathParam(name, remote[1]) + remote[2]
 		if (isDotSegment(value)) throw new InvalidPathParamError(name)
 		return encodeURIComponent(value)
 	}

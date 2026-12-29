@@ -15,7 +15,8 @@ use windmill_common::{
 };
 
 use windmill_api_auth::{
-    build_scope_path_filter, build_scope_path_predicate, ApiAuthed, ScopePathFilter,
+    build_scope_path_filter, build_scope_path_predicate, is_effectively_unscoped, ApiAuthed,
+    ScopePathFilter,
 };
 
 // Partition-range backfill preview. The logic (producer resolution, range
@@ -121,6 +122,133 @@ struct PartitionsQuery {
     path: String,
 }
 
+// Which of `paths` are scripts the caller can read. `tx` must be the caller's `user_db`
+// transaction: the answer comes from the RLS on `script`.
+async fn readable_scripts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    paths: &[String],
+) -> windmill_common::error::Result<std::collections::HashSet<String>> {
+    let scope_allowed = build_scope_path_predicate(authed, "scripts", "read");
+    Ok(sqlx::query_scalar!(
+        "SELECT DISTINCT path FROM script
+         WHERE workspace_id = $1 AND path = ANY($2) AND archived = false AND deleted = false",
+        w_id,
+        paths,
+    )
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .filter(|p| scope_allowed(p))
+    .collect())
+}
+
+// The deployed scripts declaring a write to the asset. Scripts writing through the SDK helpers
+// declare none (the parsers cannot see that write), so this only stands in where no recorded
+// `script_path` is available.
+async fn declared_writers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    w_id: &str,
+    asset_kind: AssetKind,
+    asset_path: &str,
+) -> windmill_common::error::Result<Vec<String>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT usage_path FROM asset
+         WHERE workspace_id = $1 AND kind = $2 AND path = $3
+           AND usage_kind = 'script' AND usage_access_type IN ('w', 'rw')",
+        w_id,
+        asset_kind as AssetKind,
+        asset_path,
+    )
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
+// Whether the caller can read a flow declaring a write to the asset. Same `tx` requirement as
+// `readable_scripts`, for the RLS on `flow`.
+async fn reads_writing_flow(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    asset_kind: AssetKind,
+    asset_path: &str,
+) -> windmill_common::error::Result<bool> {
+    let scope_allowed = build_scope_path_predicate(authed, "flows", "read");
+    Ok(sqlx::query_scalar!(
+        "SELECT a.usage_path FROM asset a
+         JOIN flow f ON f.workspace_id = a.workspace_id AND f.path = a.usage_path
+         WHERE a.workspace_id = $1 AND a.kind = $2 AND a.path = $3
+           AND a.usage_kind = 'flow' AND a.usage_access_type IN ('w', 'rw')
+           AND f.archived = false",
+        w_id,
+        asset_kind as AssetKind,
+        asset_path,
+    )
+    .fetch_all(&mut **tx)
+    .await?
+    .iter()
+    .any(|p| scope_allowed(p)))
+}
+
+// Keeps the recorded rows the caller may read: those of a script it can read, and those recorded
+// by a job it can see. A row naming no script (a preview, an inline flow step, a job purged before
+// the column existed) falls back to the scripts and flows declaring a write to the
+// asset.
+async fn retain_readable<T>(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    asset_path: &str,
+    mut rows: Vec<T>,
+    recorded_by: impl Fn(&T) -> (Option<&String>, Option<uuid::Uuid>),
+) -> windmill_common::error::Result<Vec<T>> {
+    let unscoped = is_effectively_unscoped(authed.scopes.as_deref());
+    if rows.is_empty() || (authed.is_admin && unscoped) {
+        return Ok(rows);
+    }
+    let declared = declared_writers(tx, w_id, AssetKind::Ducklake, asset_path).await?;
+    let mut paths: Vec<String> = rows
+        .iter()
+        .filter_map(|r| recorded_by(r).0.cloned())
+        .collect();
+    paths.extend(declared.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    let scripts = readable_scripts(tx, authed, w_id, &paths).await?;
+    let reads_declared = rows.iter().any(|r| recorded_by(r).0.is_none())
+        && (declared.iter().any(|p| scripts.contains(p))
+            || reads_writing_flow(tx, authed, w_id, AssetKind::Ducklake, asset_path).await?);
+    let by_script = |r: &T| match recorded_by(r).0 {
+        Some(path) => scripts.contains(path),
+        None => reads_declared,
+    };
+    // Job RLS knows nothing of token scopes, so a scoped token gets no access through a job.
+    let job_ids: Vec<uuid::Uuid> = if unscoped {
+        rows.iter()
+            .filter(|r| !by_script(r))
+            .filter_map(|r| recorded_by(r).1)
+            .collect()
+    } else {
+        vec![]
+    };
+    let jobs: std::collections::HashSet<uuid::Uuid> = if job_ids.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_scalar!(
+            "SELECT id FROM v2_job WHERE workspace_id = $1 AND id = ANY($2)",
+            w_id,
+            &job_ids,
+        )
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    rows.retain(|r| by_script(r) || recorded_by(r).1.is_some_and(|id| jobs.contains(&id)));
+    Ok(rows)
+}
+
 // Per-partition materialization status for a ducklake asset — drives the
 // partition-status grid and the backfill worklist. Materialization targets are
 // ducklake-only in v1, so the kind is fixed.
@@ -137,6 +265,10 @@ async fn list_partitions(
         AssetKind::Ducklake,
         &q.path,
     )
+    .await?;
+    let rows = retain_readable(&mut tx, &authed, &w_id, &q.path, rows, |r| {
+        (r.script_path.as_ref(), r.job_id)
+    })
     .await?;
     tx.commit().await?;
     Ok(Json(rows))
@@ -209,6 +341,10 @@ async fn list_asset_schemas(
         &q.path,
     )
     .await?;
+    let rows = retain_readable(&mut tx, &authed, &w_id, &q.path, rows, |r| {
+        (r.script_path.as_ref(), r.job_id)
+    })
+    .await?;
     tx.commit().await?;
     Ok(Json(rows))
 }
@@ -217,16 +353,67 @@ async fn list_asset_schemas(
 // helper running as a pipeline step. The DuckDB `// materialize` engine records
 // this itself; the SDK helpers post here instead so SDK-materialized slices show
 // up in the grid identically. When the helper also captured the output schema,
-// that schema version is upserted too. RLS-scoped to the caller's workspace.
+// that schema version is upserted too.
+//
+// The helpers record only from a deployed script's job, so that job's token is required and the
+// recorded `job_id` is the token's, never the body's. State another script recorded can only be
+// overwritten by a caller able to read one of the scripts that recorded it.
 async fn record_materialization(
     authed: ApiAuthed,
     Path(w_id): Path<String>,
     Extension(user_db): Extension<UserDB>,
+    Extension(db): Extension<windmill_common::DB>,
     Json(req): Json<windmill_common::materialization::RecordMaterializationRequest>,
 ) -> JsonResult<()> {
-    let mut tx = user_db.clone().begin(&authed).await?;
+    let script_path = match authed.job_id {
+        Some(job_id) => sqlx::query_scalar!(
+            "SELECT runnable_path FROM v2_job
+             WHERE id = $1 AND workspace_id = $2 AND kind = 'script'",
+            job_id,
+            &w_id,
+        )
+        .fetch_optional(&db)
+        .await?
+        .flatten(),
+        None => None,
+    };
+    let Some(script_path) = script_path else {
+        return Err(windmill_common::error::Error::NotAuthorized(
+            "materializations can only be recorded by the job of a deployed script".to_string(),
+        ));
+    };
+    // Only scripts that still exist: a deleted one must not lock the asset for good.
+    let mut producers = sqlx::query_scalar!(
+        r#"SELECT DISTINCT m.script_path AS "script_path!" FROM materialized_partition m
+           WHERE m.workspace_id = $1 AND m.asset_kind = $2 AND m.asset_path = $3
+             AND EXISTS (SELECT 1 FROM script s
+                         WHERE s.workspace_id = $1 AND s.path = m.script_path
+                           AND s.archived = false AND s.deleted = false)"#,
+        &w_id,
+        req.asset_kind as AssetKind,
+        &req.asset_path,
+    )
+    .fetch_all(&db)
+    .await?;
+    let mut tx = user_db.begin(&authed).await?;
+    if producers.is_empty() {
+        producers = declared_writers(&mut tx, &w_id, req.asset_kind, &req.asset_path).await?;
+    }
+    let allowed = producers.is_empty()
+        || producers.contains(&script_path)
+        || !readable_scripts(&mut tx, &authed, &w_id, &producers)
+            .await?
+            .is_empty();
+    tx.commit().await?;
+    if !allowed {
+        return Err(windmill_common::error::Error::NotAuthorized(format!(
+            "{script_path} does not produce this asset"
+        )));
+    }
+    // Recorded on the server's own connection: the insert reads the job's script, which the job
+    // RLS could hide from the identity the job runs as.
     windmill_common::materialization::record_materialization(
-        &mut *tx,
+        &db,
         &w_id,
         req.asset_kind,
         &req.asset_path,
@@ -234,11 +421,10 @@ async fn record_materialization(
         req.status,
         req.snapshot_id,
         req.row_count,
-        req.job_id,
+        authed.job_id,
         req.error.as_deref(),
     )
     .await?;
-    tx.commit().await?;
     // Schema capture is independently best-effort (its own transaction for the
     // per-asset advisory lock) and must never roll back the partition record
     // above — mirroring the worker's `record_mat`. A lost schema version
@@ -251,7 +437,7 @@ async fn record_materialization(
     );
     if let (true, Some(columns)) = (is_materialized, req.schema.as_ref()) {
         let res: windmill_common::error::Result<()> = async {
-            let mut tx = user_db.clone().begin(&authed).await?;
+            let mut tx = db.begin().await?;
             windmill_common::materialization::record_asset_schema(
                 &mut tx,
                 &w_id,
@@ -259,7 +445,7 @@ async fn record_materialization(
                 &req.asset_path,
                 columns,
                 req.snapshot_id,
-                req.job_id,
+                authed.job_id,
             )
             .await?;
             tx.commit().await?;

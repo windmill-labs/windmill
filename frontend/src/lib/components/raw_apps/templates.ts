@@ -74,8 +74,8 @@ function GreetDemo() {
   return (
     <Card
       step="1"
-      title="Call a backend runnable"
-      description="Runnables are scripts that run on Windmill workers. Call them like async functions; context fields add who is calling."
+      title="Call a backend function"
+      description="Backend functions are scripts that run on Windmill workers. Call them like async functions; context fields add who is calling."
       code="const res = await backend.greet({ name })"
     >
       <form
@@ -129,7 +129,7 @@ function StatsDemo() {
     <Card
       step="2"
       title="Use any language"
-      description="Each runnable picks its own language. This one is Python, called the same way."
+      description="Each backend function picks its own language. This one is Python, called the same way."
       code="const stats = await backend.word_stats({ text })"
     >
       <textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} />
@@ -234,7 +234,7 @@ function StreamDemo() {
     <Card
       step="4"
       title="Stream results"
-      description="A runnable can yield its output bit by bit. Render it as it arrives, like an LLM answer."
+      description="A backend function can yield its output bit by bit. Render it as it arrives, like an LLM answer."
       code="await streamJob(id, (u) => append(u.new_result_stream))"
     >
       <div className="row">
@@ -265,8 +265,8 @@ const App = () => {
         <span className="eyebrow">Windmill app{ctx.workspace ? ' · ' + ctx.workspace : ''}</span>
         <h1>{firstName ? 'Welcome, ' + firstName : 'Welcome'}</h1>
         <p className="muted">
-          A React frontend wired to backend runnables. Each card shows one thing an app can do.
-          Edit App.tsx and the runnables to make it yours, or ask the AI to build on it.
+          A React frontend wired to backend functions. Each card shows one thing an app can do.
+          Edit App.tsx and the backend functions to make it yours, or ask the AI to build on it.
         </p>
       </header>
       <div className="grid">
@@ -296,7 +296,7 @@ const appSvelte = `<script lang="ts">
     return e?.message ?? (typeof e === 'string' ? e : JSON.stringify(e))
   }
 
-  // 1. Call a backend runnable
+  // 1. Call a backend function
   let name = $state(firstName || 'world')
   let greeting = $state<{ message: string; ran_at: string }>()
   let greetError = $state<string>()
@@ -397,14 +397,14 @@ const appSvelte = `<script lang="ts">
     <span class="eyebrow">Windmill app{ctx.workspace ? ' · ' + ctx.workspace : ''}</span>
     <h1>{firstName ? 'Welcome, ' + firstName : 'Welcome'}</h1>
     <p class="muted">
-      A Svelte frontend wired to backend runnables. Each card shows one thing an app can do.
-      Edit App.svelte and the runnables to make it yours, or ask the AI to build on it.
+      A Svelte frontend wired to backend functions. Each card shows one thing an app can do.
+      Edit App.svelte and the backend functions to make it yours, or ask the AI to build on it.
     </p>
   </header>
 
   <div class="grid">
     <section class="card">
-      {@render header('1', 'Call a backend runnable', 'Runnables are scripts that run on Windmill workers. Call them like async functions; context fields add who is calling.')}
+      {@render header('1', 'Call a backend function', 'Backend functions are scripts that run on Windmill workers. Call them like async functions; context fields add who is calling.')}
       <div class="card-body">
         <form class="row" onsubmit={greet}>
           <input bind:value={name} placeholder="Your name" />
@@ -427,7 +427,7 @@ const appSvelte = `<script lang="ts">
     </section>
 
     <section class="card">
-      {@render header('2', 'Use any language', 'Each runnable picks its own language. This one is Python, called the same way.')}
+      {@render header('2', 'Use any language', 'Each backend function picks its own language. This one is Python, called the same way.')}
       <div class="card-body">
         <textarea rows="4" bind:value={text}></textarea>
         <div class="row">
@@ -483,7 +483,7 @@ const job = await getJob(id)</code></pre>
     </section>
 
     <section class="card">
-      {@render header('4', 'Stream results', 'A runnable can yield its output bit by bit. Render it as it arrives, like an LLM answer.')}
+      {@render header('4', 'Stream results', 'A backend function can yield its output bit by bit. Render it as it arrives, like an LLM answer.')}
       <div class="card-body">
         <div class="row">
           <button onclick={stream} disabled={streaming}>
@@ -975,7 +975,7 @@ const BUILDER_STEPS = [
 	},
 	{
 		title: 'Show it on the page',
-		description: 'Each runnable becomes a function the page can call by its id.',
+		description: 'It becomes a backend function the page can call by its id.',
 		note: 'Working with an AI assistant? Tell it the id and what to show. This is the line it writes.',
 		code: "import { backend } from './wmill'\n\nconst res = await backend.a({ name: 'world' })"
 	},

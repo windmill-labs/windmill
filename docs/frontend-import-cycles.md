@@ -52,13 +52,30 @@ The fix is to keep that leaf whole, in `frontend/vite.config.js`:
 
 ```js
 build: { rollupOptions: { output: {
-  advancedChunks: { groups: [{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }] }
+  advancedChunks: { groups: [{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/, priority: 10 }] }
 } } }
 ```
 
 A barrel file (`export * from ...`) over a large generated module is the shape to watch:
 it gives every importer of the barrel an edge to the re-exported module, wherever the
 bundler decides to put it.
+
+## Grouping chunks without creating a cycle
+
+Left alone, the bundler makes one chunk per set of pages that share a module, which gave Home
+several hundred files, most under 1 KB. `frontend/chunkLayers.js` puts most of what login and the
+app shell load in a few large chunks (`light` stays split by the pages that use it).
+Its layers cannot form a cycle because each one is everything some pages statically import, minus
+the layers before it, so imports only ever point to the same layer or an earlier one. A group chosen by folder or by size has no such guarantee: grouping all shared
+modules by size did create cycles.
+
+- A group also takes the modules its own modules import, so **priorities must follow the layer
+  order**, and a layer that is missing an entry pulls a later layer into pages that never needed it.
+- Avoid `entriesAwareMergeThreshold`: its result varies between builds of the same source. The amd64
+  and arm64 images each build the frontend, and a cluster mixing them returns 404 for a chunk only
+  the other image has. To check, build twice with the same `WM_BUILD_VERSION` and compare the files.
+- A page that must stay small (login, public apps, OAuth callbacks) belongs in `light`. After
+  changing the layers, compare how many files and bytes those pages load, not only Home.
 
 ## When the build fails
 

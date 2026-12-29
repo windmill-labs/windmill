@@ -10,9 +10,3 @@ const AI_CHAT_MANAGER_CONTEXT_KEY = 'aiChatManager'
 export function getAiChatManager(): AIChatManager {
 	return getContext<AIChatManager>(AI_CHAT_MANAGER_CONTEXT_KEY) ?? singletonAiChatManager
 }
-
-// Padding profile shared by every chat input textarea / mirror layer.
-// `!pr-10` reserves space for the absolute-positioned send/stop button at
-// `bottom-1 right-1`; changing the button geometry means updating this
-// constant in one place rather than four.
-export const CHAT_INPUT_PADDING = '!pl-3 !pr-10 !py-2'

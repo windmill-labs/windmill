@@ -492,7 +492,8 @@ pub fn spawn_test_worker(
     port: u16,
 ) -> (KillpillSender, tokio::task::JoinHandle<()>) {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime().expect("V8 init failed");
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
 
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -542,7 +543,8 @@ pub fn spawn_test_worker_dedicated(
     dedicated_workers: Vec<windmill_common::worker::WorkspacedPath>,
 ) -> (KillpillSender, tokio::task::JoinHandle<()>) {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime().expect("V8 init failed");
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
 
     std::fs::DirBuilder::new()
         .recursive(true)

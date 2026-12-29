@@ -34,3 +34,28 @@ async fn test_service_logs_2xx(db: Pool<Postgres>) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// The service logs page tells an expired file from an unreachable host by this status.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_missing_log_file_status(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+    let host = format!("test-{}", uuid::Uuid::new_v4());
+    let url = format!(
+        "http://localhost:{port}/api/service_logs/get_log_file/{host}/{host}.log.2026-01-01-00-00"
+    );
+
+    let unreachable = authed(client().get(&url)).send().await?.status();
+
+    let host_dir = format!(
+        "{}{host}",
+        *windmill_common::tracing_init::TMP_WINDMILL_LOGS_SERVICE
+    );
+    std::fs::create_dir_all(&host_dir)?;
+    let expired = authed(client().get(&url)).send().await?.status();
+    std::fs::remove_dir(&host_dir)?;
+
+    assert_eq!((unreachable.as_u16(), expired.as_u16()), (404, 410));
+    Ok(())
+}

@@ -1,21 +1,22 @@
 // sandbox
 // volume: pi .pi
 
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai/models";
-import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
-import { AssistantEntry, createRegistry, Harness, watchEvents } from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
-import { CodingTools } from "@earendil-works/pi-durable/tools";
+// Pi's API changes between releases: update these versions together.
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord@1.11.0/context";
+import { createModels } from "@earendil-works/pi-ai@1.11.0/models";
+import { anthropicProvider } from "@earendil-works/pi-ai@1.11.0/providers/anthropic";
+import { AssistantEntry, createRegistry, Harness } from "@earendil-works/pi-durable@1.11.0";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable@1.11.0/env/node";
+import { openNodeJsonlStorage } from "@earendil-works/pi-durable@1.11.0/storage/jsonl/node";
+import { CodingTools } from "@earendil-works/pi-durable@1.11.0/tools";
 
 export async function main(anthropic: RT.Anthropic, instructions?: string) {
-  // Any pi-ai provider works: import it from "@earendil-works/pi-ai/providers/<name>",
+  // Any pi-ai provider works: import it as above from "providers/<name>",
   // set the API key env var it reads, and name it in `model` below.
   process.env.ANTHROPIC_API_KEY = anthropic.apiKey;
   const models = createModels();
   models.setProvider(anthropicProvider());
-  const model = { provider: "anthropic", modelId: "claude-opus-5-5" };
+  const model = { provider: "anthropic", modelId: "claude-opus-5-6" };
 
   // read, write, edit and bash, running in this job's sandbox
   const registry = createRegistry();
@@ -34,18 +35,26 @@ export async function main(anthropic: RT.Anthropic, instructions?: string) {
     const root = await harness.root(context);
     await root.configure({ model, instructions: instructions ?? null }, context);
 
-    const isResume = (await root.viewState(context)).value.entries.length > 0;
+    const watch = await root.watch(context);
+    const isResume = watch.value.entries.length > 0;
 
     // you can hardcode the prompt or pass it as input.
     const prompt = !isResume ?
       "What is the fastest OSS workflow engine?" :
       "What did I ask you before?"
 
-    const events = await watchEvents(harness, root.id, context);
-    events.start(async (batch) => {
-      for (const event of batch) {
-        if (event.type === "tool_execution_start") {
-          console.log(`${event.toolName} ${JSON.stringify(event.args)}`);
+    // Log each tool call as Pi makes it
+    const seen = new Set(watch.value.entries.map((e) => e.id));
+    watch.start(async (call) => {
+      if (call.kind !== "value") return;
+      for (const entry of call.value.entries) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        for (const message of entry.model ?? []) {
+          if (message.role !== "assistant") continue;
+          for (const block of message.content) {
+            if (block.type === "toolCall") console.log(`${block.name} ${JSON.stringify(block.arguments)}`);
+          }
         }
       }
     });
@@ -57,7 +66,7 @@ export async function main(anthropic: RT.Anthropic, instructions?: string) {
     }
 
     const answer = await root.commit((tx) => tx.entry(AssistantEntry, settled.answer), context);
-    const response = (answer?.model?.[0]?.content ?? [])
+    const response = ([answer?.model?.[0]?.content ?? []].flat() as any[])
       .filter((b: any) => b.type === "text")
       .map((b: any) => b.text)
       .join("");

@@ -6,6 +6,7 @@ import { join, sep } from "node:path";
 import {
   checkoutInlineNames,
   compareDynFSElement,
+  skipForkCustomPaths,
   ZipFSElement,
 } from "../src/commands/sync/sync.ts";
 import { changedCustomPath } from "../src/commands/app/app.ts";
@@ -153,7 +154,7 @@ test("push into a fork: a schedule the parent also has compares without `enabled
 
 const SUMMARY = "process one mail end-to-end (spam check, classify)";
 
-function remoteFlow(content: string) {
+function remoteFlow(content: string, language = "python3") {
   const zip = new JSZip();
   zip.file(
     "f/mail/flow_v2.flow.json",
@@ -169,7 +170,7 @@ function remoteFlow(content: string) {
               type: "rawscript",
               content,
               input_transforms: {},
-              language: "python3",
+              language,
             },
           },
         ],
@@ -182,18 +183,25 @@ function remoteFlow(content: string) {
   return zip;
 }
 
-function localFlow(content: string) {
+function localFlow(
+  content: string,
+  file = "process_mail.inline_script.py",
+  language = "python3",
+) {
   return local({
-    "f/mail/flow_v2.flow/flow.yaml": `summary: Flow V2\ndescription: ''\nvalue:\n  modules:\n    - id: a\n      summary: ${SUMMARY}\n      value:\n        type: rawscript\n        content: '!inline process_mail.inline_script.py'\n        input_transforms: {}\n        language: python3\nschema:\n  type: object\n  properties: {}\n`,
-    "f/mail/flow_v2.flow/process_mail.inline_script.py": content,
+    "f/mail/flow_v2.flow/flow.yaml": `summary: Flow V2\ndescription: ''\nvalue:\n  modules:\n    - id: a\n      summary: ${SUMMARY}\n      value:\n        type: rawscript\n        content: '!inline ${file}'\n        input_transforms: {}\n        language: ${language}\nschema:\n  type: object\n  properties: {}\n`,
+    [`f/mail/flow_v2.flow/${file}`]: content,
   });
 }
 
 // The checkout's `!inline` references, as `push` reads them from its flow.yaml.
 const checkoutNames = async (flowDir: string) =>
   slashPath(flowDir) === "f/mail/flow_v2.flow"
-    ? { a: "process_mail.inline_script.py" }
-    : {};
+    ? {
+        names: { a: "process_mail.inline_script.py" },
+        languages: { a: "python3" },
+      }
+    : { names: {}, languages: {} };
 
 test("push: an inline script the checkout names differently from the step summary is not a rename", async () => {
   const skips = { includeSchedules: false };
@@ -237,6 +245,38 @@ test("push: an inline script the checkout names differently from the step summar
       skips,
     ),
   ).toEqual(["edited f/mail/flow_v2.flow/process_mail.inline_script.py"]);
+});
+
+test("only a checkout name of the shape sync writes, for an unchanged language, is kept", async () => {
+  const skips = { includeSchedules: false };
+  const content = "export function main() {}\n";
+  const rowsFor = (file: string, remoteLanguage: string) =>
+    diff(
+      localFlow(content, file, "bun"),
+      ZipFSElement(
+        remoteFlow(content, remoteLanguage),
+        true,
+        "bun",
+        {},
+        {},
+        false,
+        true,
+        async () => ({ names: { a: file }, languages: { a: "bun" } }),
+      ) as any,
+      skips,
+    );
+  const summaryName =
+    "deleted f/mail/flow_v2.flow/process_one_mail_end-to-end_(spam_check,_classify).inline_script";
+
+  // A name sync wrote for an earlier summary is kept.
+  expect(await rowsFor("old_summary.inline_script.ts", "bun")).toEqual([]);
+  // A hand-picked name is not: the differ might not compare it.
+  expect(await rowsFor("handler.ts", "bun")).toContain(`${summaryName}.ts`);
+  expect(await rowsFor("handler.mjs", "bun")).toContain(`${summaryName}.ts`);
+  // Nor is one whose step changed language.
+  expect(await rowsFor("old_summary.inline_script.ts", "python3")).toContain(
+    `${summaryName}.py`,
+  );
 });
 
 test("push: a checkout name that collides with another step's summary-derived name keeps two files", async () => {
@@ -292,12 +332,12 @@ test("push: checkout inline names stay inside the flow folder", async () => {
     flowYaml,
     `summary: x\nvalue:\n  modules:\n    - id: a\n      value:\n        type: rawscript\n        content: '!inline a.inline_script.py'\n        language: python3\n    - id: b\n      value:\n        type: rawscript\n        content: '!inline ../shared/b.py'\n        language: python3\n    - id: c\n      value:\n        type: rawscript\n        content: '!inline /tmp/c.py'\n        language: python3\n`,
   );
-  expect(await checkoutInlineNames(flowYaml)).toEqual({
+  expect((await checkoutInlineNames(flowYaml)).names).toEqual({
     a: "a.inline_script.py",
   });
   expect(
     await checkoutInlineNames(join(process.cwd(), "missing.yaml")),
-  ).toEqual({});
+  ).toEqual({ names: {}, languages: {} });
 });
 
 // A push never applies the workspace's display name and applies its color only
@@ -377,11 +417,17 @@ async function rendered(el: Mock): Promise<Record<string, string>> {
 }
 
 // Workspace-named as push and pull name it, without any specificItems.
-async function diffIn(ws: string, localEl: Mock, remoteEl: Mock, pull: boolean) {
+async function diffIn(
+  ws: string,
+  localEl: Mock,
+  remoteEl: Mock,
+  pull: boolean,
+  ignore = noIgnore,
+) {
   const { changes } = await compareDynFSElement(
     (pull ? remoteEl : localEl) as any,
     (pull ? localEl : remoteEl) as any,
-    noIgnore,
+    ignore,
     false,
     {} as any,
     !pull,
@@ -483,6 +529,9 @@ test("an in-file custom path converges on push", async () => {
     "edited f/test/myapp.raw_app/raw_app.yaml",
     "added f/test/myapp.custom_path.yaml",
   ]);
+  // Lifted only where custom-path files are synced: not into a parent's fork.
+  const fork = skipForkCustomPaths(noIgnore, "wm-fork-x", false);
+  expect(await diffIn("prod", inFile("other"), remoteRawApp("my-dashboard"), false, fork)).toEqual([]);
 });
 
 test("push: an unchanged custom_path is not sent", () => {
@@ -519,4 +568,45 @@ test("push: a multi-output bundle's `.tar` digest matches the local codebase dig
       {},
     ),
   ).toEqual(["edited f/c/multi.script.yaml"]);
+});
+
+test("push: a schedule or trigger's `permissioned_as` is not a change unless it is preserved", async () => {
+  const path = "f/mail/nightly.schedule.yaml";
+  const remote = local({ [path]: SCHEDULE("true") });
+  const owned = SCHEDULE("true") + "permissioned_as: u/alice\n";
+  expect(await diff(local({ [path]: owned }), remote, { includeSchedules: true })).toEqual([]);
+  expect(
+    await diff(
+      local({ [path]: owned + "preserve_permissioned_as: true\n" }),
+      remote,
+      { includeSchedules: true },
+    ),
+  ).toEqual([`edited ${path}`]);
+
+  const trigger = "f/mail/hook.http_trigger.yaml";
+  const route = "script_path: f/mail/flow\nis_flow: true\nroute_path: hook\n";
+  expect(
+    await diff(
+      local({ [trigger]: route + "permissioned_as: u/alice\n" }),
+      local({ [trigger]: route }),
+      { includeTriggers: true },
+    ),
+  ).toEqual([]);
+});
+
+test("push: an empty schedule handler counts as none", async () => {
+  const path = "f/mail/nightly.schedule.yaml";
+  const plain = SCHEDULE("true");
+  const empty = plain + "on_failure: ''\n";
+  const skips = { includeSchedules: true };
+  expect(await diff(local({ [path]: empty }), local({ [path]: plain }), skips)).toEqual([]);
+  expect(
+    await diff(local({ [path]: plain + "on_failure:\n" }), local({ [path]: plain }), skips),
+  ).toEqual([]);
+  // Stored empty, it breaks the schedule's error handling: listed so the push clears it.
+  for (const file of [plain, empty]) {
+    expect(await diff(local({ [path]: file }), local({ [path]: empty }), skips)).toEqual([
+      `edited ${path}`,
+    ]);
+  }
 });

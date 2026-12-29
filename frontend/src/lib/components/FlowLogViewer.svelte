@@ -1,6 +1,7 @@
 <script lang="ts">
 	import {
 		GitBranch,
+		ShieldAlert,
 		Repeat,
 		Code,
 		ArrowDownToLine,
@@ -200,6 +201,15 @@
 					}
 				}
 
+				if (module.value.type === 'trycatch') {
+					for (const side of [module.value.try, module.value.catch]) {
+						if (traverseModules(side, module.id)) {
+							currentEntryHasError = true
+							parentsWithErrors.add(module.id)
+						}
+					}
+				}
+
 				// Check if this entry itself has an error (but don't flag it - only its parents)
 				const stepStatus = localModuleStates[module.id]?.type
 				if (stepStatus === 'Failure') {
@@ -360,7 +370,8 @@
 			module.value.type === 'forloopflow' ||
 			module.value.type === 'whileloopflow' ||
 			module.value.type === 'branchall' ||
-			module.value.type === 'branchone'
+			module.value.type === 'branchone' ||
+			module.value.type === 'trycatch'
 		)
 	}
 
@@ -394,6 +405,13 @@
 			}
 		}
 
+		if (module.value.type === 'trycatch') {
+			subflows.push(
+				{ modules: module.value.try, label: 'try', flowId: `${module.id}-subflow-try` },
+				{ modules: module.value.catch, label: 'catch', flowId: `${module.id}-subflow-catch` }
+			)
+		}
+
 		return subflows
 	}
 
@@ -414,6 +432,16 @@
 		branchChosen: number | undefined,
 		moduleType: FlowModuleValue['type']
 	) {
+		// The failed `try` of a try/catch step whose own job is then the one of its `catch`.
+		const caughtJob = localModuleStates[moduleId]?.caught_job
+		if (moduleType === 'trycatch' && idx === 0 && caughtJob) {
+			return {
+				id: caughtJob,
+				type: 'CompletedJob' as Job['type'],
+				success: false
+			}
+		}
+
 		// if a branch is chosen, ignore the other branches
 		if (branchChosen !== undefined && branchChosen !== idx) {
 			return undefined
@@ -666,7 +694,7 @@
 								{@const jobId = localModuleStates[module.id]?.job_id}
 								{@const moduleItems = timelineItems?.[module.id]}
 								{@const branchChosen =
-									module.value.type === 'branchone'
+									module.value.type === 'branchone' || module.value.type === 'trycatch'
 										? (localModuleStates[module.id]?.branchChosen ?? 0)
 										: undefined}
 								<FlowLogRow
@@ -711,6 +739,8 @@
 															Branch to all
 														{:else if module.value.type === 'branchone'}
 															Branch to one
+														{:else if module.value.type === 'trycatch'}
+															Try/catch
 														{:else if module.value.type === 'flow'}
 															Subflow
 														{:else}
@@ -1019,6 +1049,8 @@
 			<Repeat size={10} class={classes} />
 		{:else if stepType === 'branchall' || stepType === 'branchone'}
 			<GitBranch size={10} class={classes} />
+		{:else if stepType === 'trycatch'}
+			<ShieldAlert size={10} class={classes} />
 		{:else}
 			<Code strokeWidth={2.5} size={10} class={classes} />
 		{/if}

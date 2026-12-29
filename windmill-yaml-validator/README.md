@@ -8,7 +8,7 @@ The windmill-yaml-validator provides runtime validation for Windmill YAML files.
 
 - `flow.yaml` / `flow.yml`
 - `*.schedule.yaml` / `*.schedule.yml`
-- `*.{http|websocket|kafka|nats|postgres|mqtt|sqs|gcp}_trigger.yaml` (or `.yml`)
+- `*.{http|websocket|kafka|nats|postgres|mqtt|amqp|sqs|gcp|azure|email}_trigger.yaml` (or `.yml`)
 
 ## Features
 
@@ -138,7 +138,7 @@ Validates a YAML document against the selected target schema.
 - `target` (`ValidationTarget`):
   - `{ type: "flow" }`
   - `{ type: "schedule" }`
-  - `{ type: "trigger", triggerKind: "http" | "websocket" | "kafka" | "nats" | "postgres" | "mqtt" | "sqs" | "gcp" | "email" }`
+  - `{ type: "trigger", triggerKind: "http" | "websocket" | "kafka" | "nats" | "postgres" | "mqtt" | "amqp" | "sqs" | "gcp" | "azure" | "email" }`
 
 **Returns:**
 

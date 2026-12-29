@@ -35,7 +35,7 @@ export function scriptHashItems(opts: {
 				tooltip: 'Always use this specific version',
 				action: () => onSetHash(latestHash)
 			},
-			{ displayName: 'Reload latest hash', icon: RefreshCw, action: onReload }
+			{ displayName: 'Refresh source', icon: RefreshCw, action: onReload }
 		)
 	}
 	return items

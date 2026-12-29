@@ -953,8 +953,11 @@ async fn eval_quickjs_inner(
             }
         }
 
-        // Set up error extraction if needed
-        if expr.contains("error") && context_keys.contains(&"previous_result".to_string()) {
+        // Set up error extraction if needed. The steps of a `catch` are given `error` itself.
+        if expr.contains("error")
+            && !context_keys.iter().any(|k| k == "error")
+            && context_keys.contains(&"previous_result".to_string())
+        {
             let error_setup = r#"
                 let error = previous_result?.error;
                 if (!error) {

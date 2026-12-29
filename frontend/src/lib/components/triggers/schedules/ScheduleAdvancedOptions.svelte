@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { SettingService, type Retry } from '$lib/gen'
+	import { ScheduleService, type Retry } from '$lib/gen'
 	import {
 		handlerDraftFromStored,
 		handlerDraftToStored,
@@ -57,11 +57,14 @@
 	 * and success handlers, where it sets them. */
 	export async function loadDefaultScheduleAdvanced(wsId: string): Promise<ScheduleAdvancedState> {
 		const a = emptyScheduleAdvanced()
-		const [err, rec, suc] = (await Promise.all(
-			['error', 'recovery', 'success'].map((k) =>
-				SettingService.getGlobal({ key: `default_${k}_handler_${wsId}` })
-			)
-		)) as any[]
+		const {
+			error: err,
+			recovery: rec,
+			success: suc
+		} = (await ScheduleService.getDefaultScheduleHandlers({ workspace: wsId })) as Record<
+			'error' | 'recovery' | 'success',
+			any
+		>
 		if (err) {
 			a.wsErrorHandlerMuted = err.wsErrorHandlerMuted
 			a.errorHandler = scheduleHandlerDraft(
@@ -124,7 +127,6 @@
 	import Label from '$lib/components/Label.svelte'
 	import WorkerTagPicker from '$lib/components/WorkerTagPicker.svelte'
 	import FlowRetries from '$lib/components/flows/content/FlowRetries.svelte'
-	import { ScheduleService } from '$lib/gen'
 	import { enterpriseLicense } from '$lib/stores'
 	import { emptyString, sendUserToast } from '$lib/utils'
 	import { Loader2, Save } from 'lucide-svelte'

@@ -1139,6 +1139,7 @@
 				draft: boolean
 				schedule?: string
 				timezone?: string
+				cron_version?: string
 				summary?: string
 				// First target script (drives the per-script create/edit flows).
 				runnable_path?: string
@@ -1159,6 +1160,7 @@
 			runnable_path?: string,
 			schedule?: string,
 			timezone?: string,
+			cron_version?: string,
 			summary?: string
 		) {
 			const prev = triggerSourceNodes.get(id)
@@ -1171,6 +1173,7 @@
 					draft,
 					schedule,
 					timezone,
+					cron_version,
 					summary,
 					runnable_path,
 					runnable_paths: runnable_path ? [runnable_path] : []
@@ -1230,6 +1233,7 @@
 				t.runnable_path,
 				t.schedule,
 				t.timezone,
+				t.cron_version,
 				t.summary
 			)
 			edges.push({
@@ -1261,6 +1265,7 @@
 					draft: info.draft,
 					schedule: info.schedule,
 					timezone: info.timezone,
+					cron_version: info.cron_version,
 					summary: info.summary,
 					runnable_path: info.runnable_path,
 					runnable_paths: info.runnable_paths,
@@ -1340,7 +1345,8 @@
 		const style = TRIGGER_NODE_STYLE[kind]
 		const label =
 			t.kind === 'schedule' && t.data?.schedule
-				? (describeSchedule(t.data.schedule, t.data.timezone) ?? `Schedule (${t.data.schedule})`)
+				? (describeSchedule(t.data.schedule, t.data.cron_version, t.data.timezone) ??
+						`Schedule (${t.data.schedule})`)
 				: (style?.label ?? t.kind)
 		const rowless = kind === 'webhook' || kind === 'data_upload'
 		const missing = !!t.data?.missing && !rowless

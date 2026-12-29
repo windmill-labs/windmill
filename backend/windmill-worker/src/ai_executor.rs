@@ -2566,6 +2566,13 @@ pub async fn run_agent(
                             ..credentials.clone()
                         });
                     let credentials = vertex_credentials.as_ref().unwrap_or(&credentials);
+                    let azure_credentials = credentials.azure_workload_identity_token().await?.map(
+                        |token| windmill_ai::credentials::ProviderCredentials {
+                            access_token: Some(token),
+                            ..credentials.clone()
+                        },
+                    );
+                    let credentials = azure_credentials.as_ref().unwrap_or(credentials);
                     let api_key = credentials.api_key.as_deref().unwrap_or(api_key);
 
                     // A worker cannot run the client credentials exchange, so an OAuth resource

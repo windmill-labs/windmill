@@ -28,6 +28,8 @@ declare global {
 	interface Window {
 		/** Responses `app.html` requested before any module loaded, keyed by URL. */
 		__wmPublicAppPrefetch?: Record<string, Promise<Response>>
+		/** In the sandboxed viewer frame, the theme of the page embedding it (`wm_embed_theme`). */
+		__wmEmbedDark?: boolean
 	}
 }
 
@@ -155,6 +157,19 @@ export function applyViewerDarkMode(): void {
 	const mode =
 		window.localStorage.getItem('dark-mode') ??
 		(window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-	document.documentElement.classList.toggle('dark', mode === 'dark')
+	document.documentElement.classList.toggle('dark', window.__wmEmbedDark ?? mode === 'dark')
 	applyDarkModeVariant()
+}
+
+let appSetsTheme = false
+/** Called with the `darkMode` of the low-code app on the page: unset means it follows the viewer. */
+export function setAppDarkMode(darkMode: boolean | null | undefined): void {
+	appSetsTheme = darkMode != null
+}
+
+/** The embedding page's theme, received by the sandboxed viewer when it loads and on each change.
+ * An app that sets its own theme keeps it. */
+export function onEmbedTheme(dark: boolean): void {
+	window.__wmEmbedDark = dark
+	if (!appSetsTheme) applyViewerDarkMode()
 }

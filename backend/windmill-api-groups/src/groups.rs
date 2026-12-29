@@ -6,7 +6,9 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use windmill_api_auth::{check_scopes, require_super_admin, ApiAuthed};
+use std::collections::HashSet;
+
+use windmill_api_auth::{check_scopes, require_devops_role, require_super_admin, ApiAuthed};
 use windmill_common::DB;
 
 use axum::{
@@ -1138,6 +1140,7 @@ async fn add_user_igroup(
 struct IGroup {
     name: String,
     summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     emails: Option<Vec<String>>,
     instance_role: Option<String>,
     external_id: Option<String>,
@@ -1161,7 +1164,92 @@ struct WorkspaceInfo {
     workspace_name: String,
     role: String,
 }
-async fn list_igroups(Extension(db): Extension<DB>) -> JsonResult<Vec<IGroup>> {
+
+/// Which instance groups a caller without an instance-level role can read.
+///
+/// `affecting` holds the groups that decide access in one of the caller's workspaces, plus the
+/// caller's own. Instance roles, IdP ids and other workspaces' mappings are never theirs to read.
+struct IGroupVisibility {
+    affecting: HashSet<String>,
+    workspaces: HashSet<String>,
+    /// A workspace admin picks from every group when attaching one, so gets their names.
+    lists_all_names: bool,
+}
+
+impl IGroupVisibility {
+    /// `None` when the caller reads every instance group in full.
+    async fn of(db: &DB, authed: &ApiAuthed) -> Result<Option<Self>> {
+        match require_devops_role(db, authed).await {
+            Ok(()) => return Ok(None),
+            Err(Error::NotAuthorized(_)) => {}
+            Err(e) => return Err(e),
+        }
+
+        let memberships = sqlx::query!(
+            "SELECT usr.workspace_id, usr.is_admin FROM usr
+             INNER JOIN workspace w ON w.id = usr.workspace_id AND w.deleted = false
+             WHERE usr.email = $1 AND usr.disabled = false",
+            &authed.email
+        )
+        .fetch_all(db)
+        .await?;
+        let lists_all_names =
+            !*CLOUD_HOSTED && !authed.admin_withheld && memberships.iter().any(|m| m.is_admin);
+        let workspaces: Vec<String> = memberships.into_iter().map(|m| m.workspace_id).collect();
+
+        // A workspace group of the same name is taken over by the instance group, whose members
+        // then hold its grants. `all` is the exception: it always means the whole workspace.
+        let affecting = sqlx::query_scalar!(
+            r#"
+            SELECT ig.name FROM instance_group ig
+            WHERE EXISTS (SELECT 1 FROM email_to_igroup e WHERE e.igroup = ig.name AND e.email = $1)
+                OR EXISTS (SELECT 1 FROM workspace_settings ws
+                    WHERE ws.workspace_id = ANY($2) AND ws.auto_invite->'instance_groups' ? ig.name)
+                OR EXISTS (SELECT 1 FROM group_ g
+                    WHERE g.workspace_id = ANY($2) AND g.name = ig.name AND g.name <> 'all')
+            "#,
+            &authed.email,
+            &workspaces
+        )
+        .fetch_all(db)
+        .await?;
+
+        Ok(Some(Self {
+            affecting: affecting.into_iter().collect(),
+            workspaces: workspaces.into_iter().collect(),
+            lists_all_names,
+        }))
+    }
+
+    fn restrict(&self, group: IGroup) -> Option<IGroup> {
+        let affecting = self.affecting.contains(&group.name);
+        (affecting || self.lists_all_names).then(|| IGroup {
+            emails: group.emails.filter(|_| affecting),
+            instance_role: None,
+            external_id: None,
+            scim_managed: group.scim_managed && affecting,
+            ..group
+        })
+    }
+
+    fn restrict_with_workspaces(
+        &self,
+        mut group: IGroupWithWorkspaces,
+    ) -> Option<IGroupWithWorkspaces> {
+        if !self.affecting.contains(&group.name) {
+            return None;
+        }
+        group.instance_role = None;
+        group.external_id = None;
+        group
+            .workspaces
+            .retain(|w| self.workspaces.contains(&w.workspace_id));
+        Some(group)
+    }
+}
+
+async fn list_igroups(authed: ApiAuthed, Extension(db): Extension<DB>) -> JsonResult<Vec<IGroup>> {
+    let visibility = IGroupVisibility::of(&db, &authed).await?;
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
 
     let groups = sqlx::query_as!(
@@ -1172,12 +1260,18 @@ async fn list_igroups(Extension(db): Extension<DB>) -> JsonResult<Vec<IGroup>> {
     .await?;
 
     tx.commit().await?;
+    let groups = match visibility {
+        Some(v) => groups.into_iter().filter_map(|g| v.restrict(g)).collect(),
+        None => groups,
+    };
     return Ok(Json(groups));
 }
 
 async fn list_igroups_with_workspaces(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<IGroupWithWorkspaces>> {
+    let visibility = IGroupVisibility::of(&db, &authed).await?;
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
 
     // Get all instance groups with their emails first
@@ -1246,13 +1340,22 @@ async fn list_igroups_with_workspaces(
     }
 
     tx.commit().await?;
+    let result = match visibility {
+        Some(v) => result
+            .into_iter()
+            .filter_map(|g| v.restrict_with_workspaces(g))
+            .collect(),
+        None => result,
+    };
     return Ok(Json(result));
 }
 
 async fn get_igroup(
+    authed: ApiAuthed,
     Path(name): Path<String>,
     Extension(db): Extension<DB>,
 ) -> JsonResult<IGroupWithWorkspaces> {
+    let visibility = IGroupVisibility::of(&db, &authed).await?;
     let group = sqlx::query_as!(
         IGroup,
         "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role, external_id, scim_display_name IS NOT NULL AS \"scim_managed!\" FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup WHERE name = $1 GROUP BY name",
@@ -1290,7 +1393,7 @@ async fn get_igroup(
         })
         .collect();
 
-    return Ok(Json(IGroupWithWorkspaces {
+    let group = IGroupWithWorkspaces {
         name: group.name,
         summary: group.summary,
         emails: group.emails,
@@ -1298,7 +1401,12 @@ async fn get_igroup(
         external_id: group.external_id,
         scim_managed: group.scim_managed,
         workspaces,
-    }));
+    };
+    let group = match visibility {
+        Some(v) => v.restrict_with_workspaces(group),
+        None => Some(group),
+    };
+    Ok(Json(not_found_if_none(group, "IGroup", &name)?))
 }
 
 async fn remove_user_igroup(

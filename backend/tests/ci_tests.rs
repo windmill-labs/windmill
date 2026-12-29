@@ -64,7 +64,10 @@ mod ci_tests {
             .iter()
             .map(|r| {
                 (
-                    r["test_script_path"].as_str().unwrap_or_default().to_string(),
+                    r["test_script_path"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
                     r["skipped_reason"].as_str().map(str::to_string),
                 )
             })
@@ -222,7 +225,10 @@ mod ci_tests {
         assert_eq!(runs.skipped.len(), 1);
         let panel = ci_test_panel(port, W, admin_item).await?;
         assert!(
-            panel[0].1.as_deref().is_some_and(|r| r.contains("Give u/test-user-2 write access")),
+            panel[0]
+                .1
+                .as_deref()
+                .is_some_and(|r| r.contains("Give u/test-user-2 write access")),
             "{panel:?}"
         );
 
@@ -343,6 +349,119 @@ mod ci_tests {
         let suite = windmill_dep_map::ci_tests::trigger_all_ci_tests(&db, W).await?;
         assert!(suite.skipped.is_empty(), "{:?}", suite.skipped);
         assert_eq!(suite.job_ids.len(), 3);
+
+        Ok(())
+    }
+
+    /// A batch changing two items queues a test naming both once per item, and a `test once:`
+    /// test naming both once, with no trigger, which both items report as their result.
+    #[sqlx::test(fixtures("base"))]
+    async fn test_ci_test_once_runs_once_per_batch(db: Pool<Postgres>) -> anyhow::Result<()> {
+        const W: &str = "test-workspace";
+        let (_client, port, _s) = init_client(db.clone()).await;
+        let http = reqwest::Client::new();
+        for (content, path) in [
+            ("export function main() { return 1 }", "u/test-user/item_a"),
+            ("export function main() { return 2 }", "u/test-user/item_b"),
+            (
+                "// test:\n// script/u/test-user/item_a\n// script/u/test-user/item_b\nexport function main() { return true }",
+                "u/test-user/ci_per_item",
+            ),
+            (
+                "// test once:\n// script/u/test-user/item_a\n// script/u/test-user/item_b\nexport function main() { return true }",
+                "u/test-user/ci_once",
+            ),
+        ] {
+            http.post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/create?skip_ci_tests=true"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&NewScript { language: ScriptLang::Bun, ..quick_ns(content, path, None) })
+            .send()
+            .await?
+            .error_for_status()?;
+        }
+
+        let items: Vec<windmill_dep_map::ci_tests::CiTestBatchItem> = ["item_a", "item_b"]
+            .iter()
+            .map(|p| windmill_dep_map::ci_tests::CiTestBatchItem {
+                kind: "script".to_string(),
+                path: format!("u/test-user/{p}"),
+            })
+            .collect();
+        let runs = windmill_dep_map::ci_tests::trigger_ci_tests_for_items(&db, W, &items).await?;
+        assert!(runs.skipped.is_empty(), "{:?}", runs.skipped);
+        let queued = sqlx::query!(
+            "SELECT runnable_path AS \"path!\", trigger FROM v2_job WHERE id = ANY($1) \
+             ORDER BY runnable_path, trigger",
+            &runs.job_ids
+        )
+        .fetch_all(&db)
+        .await?
+        .into_iter()
+        .map(|r| (r.path, r.trigger))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            queued,
+            [
+                ("u/test-user/ci_once".to_string(), None),
+                (
+                    "u/test-user/ci_per_item".to_string(),
+                    Some("script/u/test-user/item_a".to_string())
+                ),
+                (
+                    "u/test-user/ci_per_item".to_string(),
+                    Some("script/u/test-user/item_b".to_string())
+                ),
+            ]
+        );
+        let once_job = sqlx::query_scalar!(
+            "SELECT id FROM v2_job WHERE id = ANY($1) AND runnable_path = 'u/test-user/ci_once'",
+            &runs.job_ids
+        )
+        .fetch_one(&db)
+        .await?;
+
+        for item in ["item_a", "item_b"] {
+            let panel = http
+                .get(format!(
+                    "http://localhost:{port}/api/w/{W}/scripts/ci_test_results/script/u/test-user/{item}"
+                ))
+                .bearer_auth("SECRET_TOKEN")
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Vec<serde_json::Value>>()
+                .await?;
+            let once = panel
+                .iter()
+                .find(|r| r["test_script_path"] == "u/test-user/ci_once")
+                .expect("the once test is listed");
+            assert_eq!(once["job_id"], once_job.to_string(), "{item}");
+        }
+
+        let batch = http
+            .post(format!(
+                "http://localhost:{port}/api/w/{W}/scripts/ci_test_results_batch"
+            ))
+            .bearer_auth("SECRET_TOKEN")
+            .json(&serde_json::json!({ "items": items
+                .iter()
+                .map(|i| serde_json::json!({ "kind": i.kind, "path": i.path }))
+                .collect::<Vec<_>>() }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<HashMap<String, Vec<serde_json::Value>>>()
+            .await?;
+        for (item, results) in &batch {
+            let once = results
+                .iter()
+                .find(|r| r["test_script_path"] == "u/test-user/ci_once")
+                .expect("the once test is listed");
+            assert_eq!(once["job_id"], once_job.to_string(), "{item}");
+        }
+        assert_eq!(batch.len(), 2);
 
         Ok(())
     }

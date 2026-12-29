@@ -101,7 +101,12 @@ pub fn refuse_anonymous_app_off_public_domain(anonymous: bool) -> Result<()> {
 /// Whether this request is one anonymous apps are kept from: on the cloud, off the public app
 /// domain.
 pub fn anonymous_apps_confined_away() -> bool {
-    anonymous_app_domain().is_some() && !ON_PUBLIC_APP_DOMAIN.try_with(|v| *v).unwrap_or(false)
+    anonymous_app_domain().is_some() && !on_public_app_domain()
+}
+
+/// Whether this request came in on the public app domain.
+pub fn on_public_app_domain() -> bool {
+    ON_PUBLIC_APP_DOMAIN.try_with(|v| *v).unwrap_or(false)
 }
 
 /// What an anonymous app's embedder gets off the public app domain, on the cloud: where the app
@@ -168,9 +173,17 @@ const SESSION_ROUTES: &[&str] = &[
     "/api/workspaces/users",
 ];
 
-fn is_public_route_allowed(path: &str, allows_sign_in: bool) -> bool {
-    (allows_sign_in && SESSION_ROUTES.iter().any(|p| matches_pattern(path, p)))
-        || is_public_route_whitelisted(path)
+/// HTTP routes, served on the public app domain on the cloud only. Which of them answer there is
+/// decided per route (`triggers::http::handler::check_route_host`).
+const HTTP_ROUTES: &str = "/api/r/*";
+
+fn is_public_route_allowed(path: &str, self_hosted: bool) -> bool {
+    let extra = if self_hosted {
+        SESSION_ROUTES.iter().any(|p| matches_pattern(path, p))
+    } else {
+        matches_pattern(path, HTTP_ROUTES)
+    };
+    extra || is_public_route_whitelisted(path)
 }
 
 fn is_public_route_whitelisted(path: &str) -> bool {

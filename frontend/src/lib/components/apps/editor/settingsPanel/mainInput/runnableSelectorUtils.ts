@@ -1,5 +1,5 @@
 import type { Schema } from '$lib/common'
-import type { PathRunType, Runnable, StaticAppInput } from '$lib/components/apps/inputType'
+import type { PathRunType, RunnableByPath, StaticAppInput } from '$lib/components/apps/inputType'
 import { schemaToInputsSpec } from '$lib/components/apps/utils'
 import { defaultIfEmptyString } from '$lib/utils'
 
@@ -15,7 +15,7 @@ export function buildPathRunnableSelection(
 	defaultUserInput: boolean,
 	rawApps: boolean
 ): {
-	runnable: Runnable
+	runnable: RunnableByPath
 	fields: Record<string, StaticAppInput>
 } {
 	return {
