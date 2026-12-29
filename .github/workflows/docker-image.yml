@@ -302,9 +302,9 @@ jobs:
           subject-path: release/*
 
       - name: Attach binary to release
-        uses: softprops/action-gh-release@v2.6.2
-        with:
-          files: release/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber release/*
 
   # attach_arm64_binary_to_release:
   #   needs: [build, build_ee]
@@ -522,12 +522,9 @@ jobs:
             --severity CRITICAL,HIGH -o "/out/${{ matrix.image }}.cves.txt" "/out/${{ matrix.image }}.trivy.json"
 
       - name: Attach scan results to the release
-        uses: softprops/action-gh-release@v2.6.2
-        with:
-          files: |
-            scan/${{ matrix.image }}.openvex.json
-            scan/${{ matrix.image }}.trivy.json
-            scan/${{ matrix.image }}.cves.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "scan/${{ matrix.image }}.openvex.json" "scan/${{ matrix.image }}.trivy.json" "scan/${{ matrix.image }}.cves.txt"
 
       - uses: sigstore/cosign-installer@v4.1.2
         with:

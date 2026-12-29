@@ -1,0 +1,53 @@
+name: Publish release
+
+# release-please creates each release as a draft. Published releases are immutable, so this
+# publishes one only when the workflows that attach its assets are done and every asset is there.
+# If an asset is missing the release stays a draft: re-run the failed jobs, which triggers this
+# again, or dispatch this with `allow_missing` to publish without the missing assets.
+on:
+  workflow_run:
+    workflows: ["Build windmill:main", "Publish windmill-extra", "Build and Publish Windows Worker"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish, e.g. v1.922.2"
+        required: true
+        type: string
+      allow_missing:
+        description: "Publish even if assets are missing. They can never be added afterwards."
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-release-${{ inputs.tag || github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v') &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      # An App token rather than GITHUB_TOKEN, whose events do not trigger helmchart_on_release.yml.
+      - uses: actions/create-github-app-token@v2.2.2
+        id: app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - run: .github/scripts/publish-release.sh
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RUNS_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+          ALLOW_MISSING: ${{ inputs.allow_missing || false }}
