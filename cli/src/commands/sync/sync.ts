@@ -2819,6 +2819,27 @@ function withoutNullMembers(value: any): any {
       ]),
   );
 }
+/**
+ * As the server stores it: `admin` is always a role, and is the default one unless the file
+ * says otherwise, with `default_role: null` for none.
+ */
+function normalizedDatatablePermissions(value: any): any {
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as object)
+      .filter(([, entry]) => entry !== null)
+      .map(([name, entry]) => [
+        name,
+        isPlainObject(entry)
+          ? {
+            ...withoutNullMembers(entry),
+            default_role: entry.default_role === undefined ? "admin" : entry.default_role,
+            roles: { admin: [], ...withoutNullMembers(entry.roles ?? {}) },
+          }
+          : entry,
+      ]),
+  );
+}
 function stripUnappliedSettingsFields(local: any, remote: any) {
   // Connecting Slack sets its two keys; no push writes them.
   for (const key of ["name", "slack_team_id", "slack_name", ...RETIRED_SETTINGS]) {
@@ -2878,6 +2899,8 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
     for (const [key, value] of Object.entries(settings)) {
       if (value === null) {
         delete settings[key];
+      } else if (key === "datatable_permissions") {
+        settings[key] = normalizedDatatablePermissions(value);
       } else if (key !== "auto_invite") {
         settings[key] = withoutNullMembers(value);
       }

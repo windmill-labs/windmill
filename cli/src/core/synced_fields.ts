@@ -149,8 +149,10 @@ export const SYNCED_FIELDS = {
   ),
   postgres_trigger: trigger(
     {},
-    ["postgres_resource_path", "publication_name", "replication_slot_name"],
-    ["publication", "basic_mode"],
+    // `publication` is applied but never exported, so a file stating it is pushed every time:
+    // whether it matches the source database cannot be told here.
+    ["postgres_resource_path", "publication_name", "replication_slot_name", "publication"],
+    ["basic_mode"],
   ),
   mqtt_trigger: trigger(
     { client_id: null, client_version: "v5", v3_config: null, v5_config: null },

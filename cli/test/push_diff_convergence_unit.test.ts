@@ -648,6 +648,12 @@ test("push: settings.yaml compares the way the server applies it", async () => {
   expect(await diff(handler("  muted_on_user_path: true\n"), connected, skips)).toEqual([
     "edited settings.yaml",
   ]);
+  const roles = (more: string) =>
+    settings("datatable_permissions:\n  main:\n    roles:\n      reader: [u/a]\n" + more);
+  expect(await diff(roles(""), roles("      admin: []\n    default_role: admin\n"), skips)).toEqual([]);
+  expect(await diff(roles(""), roles("    default_role: null\n"), skips)).toEqual([
+    "edited settings.yaml",
+  ]);
   expect(await diff(settings("default_scripts: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("mute_critical_alerts: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("operator_settings:\n  runs: true\n"), remote, skips)).toEqual([]);

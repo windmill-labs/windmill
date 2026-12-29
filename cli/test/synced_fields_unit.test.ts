@@ -139,7 +139,7 @@ test("a GCP subscription may be named without its project", () => {
   expect(listed("gcp_trigger", { subscription_id: "projects/q/subscriptions/s" }, remote)).toBe(true);
 });
 
-test("a setting the server never exports does not keep a trigger listed", () => {
-  expect(listed("postgres_trigger", { publication: { transaction_to_track: ["insert"] } }, {})).toBe(false);
-  expect(withResets("postgres_trigger", { publication: { a: 1 } }, {})).toHaveProperty("publication");
+test("a Postgres trigger stating its publication is pushed, as the export cannot tell it changed", () => {
+  expect(listed("postgres_trigger", { publication: { transaction_to_track: ["insert"] } }, {})).toBe(true);
+  expect(listed("postgres_trigger", { basic_mode: false }, {})).toBe(false);
 });

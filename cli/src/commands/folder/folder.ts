@@ -63,6 +63,8 @@ async function newFolder(opts: GlobalOptions & { summary?: string }, name: strin
   const template: FolderFile = {
     summary: opts.summary ?? "",
     display_name: name,
+    owners: [],
+    extra_perms: {},
   };
   await mkdir(dirPath, { recursive: true });
   await writeFile(filePath, yamlStringify(template as Record<string, any>), {
