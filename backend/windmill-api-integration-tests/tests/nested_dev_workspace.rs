@@ -508,3 +508,71 @@ async fn test_attach_ignores_a_disabled_admin_membership(db: Pool<Postgres>) -> 
     );
     Ok(())
 }
+
+/// The fork's branch is created before its workspace row, so the label its branch is rooted on has
+/// to come from the workspace being forked: here `c-dev-dev` ('staging'), not its own parent ('dev').
+#[cfg(all(feature = "enterprise", feature = "private"))]
+#[sqlx::test(migrations = "../migrations", fixtures("base", "nested_dev_workspace"))]
+async fn test_fork_of_dev_branch_job_carries_parent_label(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO script (workspace_id, hash, path, summary, description, content, created_by, \
+                             language, kind, lock) \
+         SELECT w, 4242, 'u/test-user/sync', '', '', 'export function main() {}', 'test-user', \
+                'bun', 'script', '' \
+         FROM unnest(ARRAY['prod-c', 'c-dev-dev']) w",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "UPDATE workspace_settings SET git_sync = $1 WHERE workspace_id IN ('prod-c', 'c-dev-dev')",
+    )
+    .bind(json!({
+        "include_type": ["script"],
+        "include_path": ["**"],
+        "repositories": [{
+            "script_path": "u/test-user/sync",
+            "git_repo_resource_path": "$res:u/test-user/repo",
+            "use_individual_branch": false,
+            "group_by_folder": false
+        }]
+    }))
+    .execute(&db)
+    .await?;
+
+    for (parent, label) in [("c-dev-dev", Some("staging")), ("prod-c", None)] {
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://localhost:{port}/api/w/{parent}/workspaces/create_workspace_fork_branch"
+            ))
+            .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .json(&json!({ "id": format!("wm-fork-of-{parent}"), "name": "fork" }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        assert!(status.is_success(), "{parent}: {status} {body}");
+        let jobs: Vec<sqlx::types::Uuid> = serde_json::from_str(&body)?;
+        assert_eq!(jobs.len(), 1, "{parent}: {body}");
+
+        let args: serde_json::Value = sqlx::query_scalar("SELECT args FROM v2_job WHERE id = $1")
+            .bind(jobs[0])
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(args["parent_workspace_id"], json!(parent), "{args}");
+        assert_eq!(
+            args.get("parent_dev_workspace_label")
+                .and_then(|v| v.as_str()),
+            label,
+            "{args}"
+        );
+        // The fork itself is not a dev workspace: its parent's label must not name its branch.
+        assert!(args.get("dev_workspace_label").is_none(), "{args}");
+    }
+    Ok(())
+}
