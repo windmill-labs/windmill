@@ -8,12 +8,10 @@ on:
 permissions:
   contents: read
 
-# A dispatch on a branch only checks the builds.
+# A dispatch on a branch only checks the build.
 # PyPI trusted publishing (OIDC): it matches this file name and the `pypi` environment, so
 # changing either breaks releases. There is no token to fall back on.
 jobs:
-  # Built and uploaded in one job on a GitHub-hosted runner: nothing another job of this run
-  # produces goes into the package.
   publish_wmill:
     runs-on: ubuntu-latest
     # the environment only admits v* tags
@@ -37,45 +35,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@v1.14.3
         with:
           packages-dir: python-client/wmill/dist/
-          skip-existing: true
-
-  # The raw generated client, which wmill does not use. openapi-python-client peaks near 32 GB on
-  # the dereferenced spec, more than a GitHub-hosted runner has, so it is generated on a
-  # third-party runner that holds no publishing credential.
-  build_windmill_api:
-    runs-on: ubicloud-standard-16
-    permissions:
-      contents: read
-      packages: read # the builder image is private
-    container:
-      image: ghcr.io/windmill-labs/python-client-builder
-    steps:
-      - uses: actions/checkout@v4.4.0
-        with:
-          persist-credentials: false
-      - name: Build
-        run: cd python-client && ./build.sh
-      - uses: actions/upload-artifact@v4.6.2
-        with:
-          name: windmill-api-dist
-          path: python-client/windmill-api/dist/
-          if-no-files-found: error
-          retention-days: 1
-
-  publish_windmill_api:
-    needs: [build_windmill_api]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4.3.0
-        with:
-          name: windmill-api-dist
-          path: dist
-      - name: Upload
-        uses: pypa/gh-action-pypi-publish@v1.14.3
-        with:
-          packages-dir: dist/
           skip-existing: true
