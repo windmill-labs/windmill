@@ -44,7 +44,7 @@ RUN make
 # arm64 build from failing to resolve it (arm64 downloads the zip below).
 FROM --platform=linux/amd64 ghcr.io/oracle/oraclelinux9-instantclient:23 AS oracle-instantclient-amd64
 
-FROM alpine:3.14 AS oracledb-client
+FROM alpine:3.25 AS oracledb-client
 
 ARG TARGETPLATFORM
 
