@@ -2043,9 +2043,29 @@ async fn get_secondary_storage_names(
 pub const BANNED_DOMAINS: &str = include_str!("../../windmill-api/banned_domains.txt");
 pub const MAX_CUSTOM_PROMPT_LENGTH: usize = 5000;
 
+fn is_banned_domain(domain: &str) -> bool {
+    // Match whole lines so substrings like `xmail.com` inside `foxmail.com` are not rejected.
+    BANNED_DOMAINS
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(domain))
+}
+
 async fn is_allowed_auto_domain(ApiAuthed { email, .. }: ApiAuthed) -> JsonResult<bool> {
     let domain = email.split('@').last().unwrap();
-    return Ok(Json(!BANNED_DOMAINS.contains(domain)));
+    Ok(Json(!is_banned_domain(domain)))
+}
+
+#[cfg(test)]
+mod banned_domain_tests {
+    use super::is_banned_domain;
+
+    #[test]
+    fn matches_whole_domain_not_substring() {
+        assert!(!is_banned_domain("xmail.com"));
+        assert!(!is_banned_domain("XMAIL.COM"));
+        assert!(is_banned_domain("apexmail.com"));
+        assert!(is_banned_domain("foxmail.com"));
+    }
 }
 
 async fn edit_auto_invite(
