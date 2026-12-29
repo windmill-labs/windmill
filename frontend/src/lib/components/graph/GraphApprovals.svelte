@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { useSvelteFlow } from '@xyflow/svelte'
-	import type { Job } from '$lib/gen'
+	import type { FlowModule, Job } from '$lib/gen'
+	import { dfs } from '../flows/dfs'
 	import FlowApprovalWaitingRow from '../runs/FlowApprovalWaitingRow.svelte'
 	import { approvalWaits } from '../runs/approvalWaits'
 
@@ -13,13 +14,22 @@
 
 	let { job, suspendStatus, isOwner, onSelectStep }: Props = $props()
 
-	const { getInternalNode, getZoom, setCenter } = useSvelteFlow()
+	const { getInternalNode, getNodes, getZoom, setCenter } = useSvelteFlow()
 
 	let waits = $derived(approvalWaits(job, suspendStatus))
 
+	/** A step in a collapsed group has no node of its own: the group's stands for it. */
+	function nodeShowing(stepId: string) {
+		const holds = (modules: FlowModule[]) => dfs(modules, (m) => m.id).includes(stepId)
+		const group = getNodes().find(
+			(n) => n.type === 'collapsedGroup' && holds(n.data.modules as FlowModule[])
+		)
+		return getInternalNode(group?.id ?? stepId)
+	}
+
 	function showStep(stepId: string) {
 		onSelectStep(stepId)
-		const node = getInternalNode(stepId)
+		const node = nodeShowing(stepId)
 		if (!node) return
 		const { x, y } = node.internals.positionAbsolute
 		setCenter(x + (node.measured.width ?? 0) / 2, y + (node.measured.height ?? 0) / 2, {
