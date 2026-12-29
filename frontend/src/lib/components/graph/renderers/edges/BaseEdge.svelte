@@ -134,7 +134,12 @@
 	})
 </script>
 
-<EdgeLabel x={sourceX} y={centerY} class="base-edge" style="">
+<EdgeLabel
+	x={sourceX}
+	y={centerY}
+	class={waitingForEvents ? 'base-edge !z-50' : 'base-edge'}
+	style=""
+>
 	{#if waitingForEvents && flowJob && flowJob.type === 'QueuedJob'}
 		<div
 			class="px-2 py-0.5 rounded-md bg-surface shadow-md text-violet-700 dark:text-violet-400 text-xs flex items-center gap-1"
@@ -147,7 +152,7 @@
 			</div>
 		</div>
 		<div
-			class={'fixed top-1/2 -translate-y-1/2 left-[170px] h-fit w-fit rounded-md bg-surface flex items-center justify-center p-2 ml-2 shadow-md'}
+			class="absolute top-full left-1/2 -translate-x-1/2 mt-1 h-fit w-fit rounded-md bg-surface flex items-center justify-center p-2 shadow-md"
 		>
 			{#if flowJob && flowJob.flow_status?.modules?.[flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
 				<FlowStatusWaitingForEvents
