@@ -6,7 +6,6 @@
 	import { NoteColor, NOTE_COLORS } from '../../noteColors'
 	import { NODE } from '../../util'
 	import { Hourglass } from 'lucide-svelte'
-	import FlowStatusWaitingForEvents from '$lib/components/FlowStatusWaitingForEvents.svelte'
 	import { dfs } from '$lib/components/flows/dfs'
 	import { getFlowRunStatusContext } from '../../flowRunStatus.svelte'
 
@@ -63,7 +62,7 @@
 			{/if}
 		</div>
 
-		{#if waitingForEvents && flowRunStatus?.flowJob && flowRunStatus.flowJob.type === 'QueuedJob'}
+		{#if waitingForEvents && flowRunStatus?.flowJob?.type === 'QueuedJob'}
 			<div
 				class="absolute top-1/2 -translate-y-1/2 left-full ml-2 flex items-center gap-2 nodrag nowheel"
 			>
@@ -76,27 +75,6 @@
 						<span class="dot">.</span>
 						<span class="dot">.</span>
 					</div>
-				</div>
-				<div class="rounded-md bg-surface flex items-center justify-center p-2 shadow-md">
-					{#if flowRunStatus?.flowJob?.flow_status?.modules?.[flowRunStatus.flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
-						<FlowStatusWaitingForEvents
-							job={flowRunStatus.flowJob}
-							workspaceId={flowRunStatus.flowJob.workspace_id}
-							isOwner={data.isOwner}
-							light
-						/>
-					{:else if flowRunStatus?.suspendStatus && Object.keys(flowRunStatus.suspendStatus).length > 0}
-						<div class="flex gap-2 flex-col">
-							{#each Object.values(flowRunStatus.suspendStatus) as suspendCount (suspendCount.job.id)}
-								<FlowStatusWaitingForEvents
-									job={suspendCount.job}
-									workspaceId={suspendCount.job.workspace_id}
-									isOwner={data.isOwner}
-									light
-								/>
-							{/each}
-						</div>
-					{/if}
 				</div>
 			</div>
 		{/if}

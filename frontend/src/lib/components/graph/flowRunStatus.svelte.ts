@@ -5,8 +5,6 @@ import type { GraphModuleState } from './model'
 
 const FLOW_RUN_STATUS_KEY = 'FlowRunStatus'
 
-export type SuspendStatus = Record<string, { job: Job; nb: number }>
-
 /**
  * Run status is read straight from here by the node and edge renderers rather than
  * being carried in their `data`. Baking it into `data` means the only way to show a
@@ -16,7 +14,6 @@ export type SuspendStatus = Record<string, { job: Job; nb: number }>
 export class FlowRunStatus {
 	#moduleStates = new SvelteMap<string, GraphModuleState>()
 	flowJob = $state.raw<Job | undefined>(undefined)
-	suspendStatus = $state.raw<SuspendStatus>({})
 	/** Whether the graph draws a run, as opposed to a flow definition with no run states. */
 	showsRun = $state(false)
 	/** The run has finished, so a step with no state never ran rather than not yet. */

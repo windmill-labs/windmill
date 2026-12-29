@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import GraphZoomControls from './GraphZoomControls.svelte'
+	import GraphApprovals from './GraphApprovals.svelte'
 	import FlowPanelPlacementPicker from '$lib/components/flows/common/FlowPanelPlacementPicker.svelte'
 	import { overlayStack } from '$lib/components/common/overlayHost.svelte'
 	import { FlowService, type FlowModule, type FlowNote, type Job, type OpenFlow } from '../../gen'
@@ -175,7 +176,7 @@
 		/** The run the graph shows has finished, so a step without a state never ran. */
 		runDone?: boolean
 		showJobStatus?: boolean
-		suspendStatus?: Record<string, { job: Job; nb: number }>
+		suspendStatus?: Record<string, { job: Job; nb: number; prefix?: string }>
 		noteMode?: boolean
 		notes?: FlowNote[]
 		groups?: FlowGroup[]
@@ -391,9 +392,6 @@
 	const flowRunStatus = setFlowRunStatusContext()
 	$effect(() => {
 		flowRunStatus.flowJob = flowJob
-	})
-	$effect(() => {
-		flowRunStatus.suspendStatus = suspendStatus
 	})
 	$effect(() => {
 		flowRunStatus.showsRun = flowModuleStates !== undefined
@@ -1509,6 +1507,15 @@
 
 				<!-- SelectionTool for handling selection changes and filtering -->
 				<SelectionTool {selectionManager} />
+
+				{#if showJobStatus && flowJob?.type === 'QueuedJob'}
+					<GraphApprovals
+						job={flowJob}
+						{suspendStatus}
+						{isOwner}
+						onSelectStep={(id) => selectionManager.selectId(id)}
+					/>
+				{/if}
 
 				{#if leftHeader}
 					<div class="absolute top-2 left-2 z-10">
