@@ -388,7 +388,7 @@ export const gcpTriggerRequestSchema = z.object({
 	"subscription_mode": z.enum(["existing", "create_update"]).describe("The mode of subscription. 'existing' means using an existing GCP subscription, while 'create_update' involves creating or updating a new subscription."),
 	"topic_id": z.string().describe("Google Cloud Pub/Sub topic ID to subscribe to. Accepts a bare ID or a fully qualified name (projects/<project>/topics/<id>)."),
 	"subscription_id": z.string().describe("Google Cloud Pub/Sub subscription ID. Accepts a bare ID or a fully qualified name (projects/<project>/subscriptions/<id>).").optional(),
-	"base_endpoint": z.string().describe("Base URL for push delivery endpoint.").optional(),
+	"base_endpoint": z.string().describe("Base URL for push delivery endpoint. Omitted, a new trigger uses the instance's API base URL and an existing one keeps the URL its subscription has.").optional(),
 	"delivery_type": z.enum(["push", "pull"]).describe("Delivery mode for messages. 'push' for HTTP push delivery where messages are sent to a webhook endpoint, 'pull' for polling where the trigger actively fetches messages.").optional(),
 	"delivery_config": z.object({
 		"audience": z.string().describe("The audience claim for OIDC tokens used in push authentication.").optional(),
@@ -428,7 +428,7 @@ export const azureTriggerRequestSchema = z.object({
 	"scope_resource_id": z.string(),
 	"topic_name": z.string().nullable().optional(),
 	"subscription_name": z.string(),
-	"base_endpoint": z.string().describe("Base URL for push delivery endpoints (push modes only).").optional(),
+	"base_endpoint": z.string().describe("Base URL for push delivery endpoints (push modes only). Omitted, a new trigger uses the instance's API base URL and an existing one keeps the URL its subscription has.").optional(),
 	"event_type_filters": z.array(z.string()).optional(),
 	"path": z.string().describe("The unique Windmill path for this trigger. Must be of the form `u/<user>/<path>` or `f/<folder>/<path>`. This is the trigger object path, not the HTTP route path."),
 	"script_path": z.string(),

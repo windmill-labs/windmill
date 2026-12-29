@@ -39273,7 +39273,7 @@ components:
           description: "Google Cloud Pub/Sub subscription ID. Accepts a bare ID or a fully qualified name (projects/<project>/subscriptions/<id>)."
         base_endpoint:
           type: string
-          description: "Base URL for push delivery endpoint."
+          description: "Base URL for push delivery endpoint. Omitted, a new trigger uses the instance's API base URL and an existing one keeps the URL its subscription has."
         delivery_type:
           $ref: "#/components/schemas/DeliveryType"
         delivery_config:
@@ -39447,7 +39447,7 @@ components:
           type: string
         base_endpoint:
           type: string
-          description: "Base URL for push delivery endpoints (push modes only)."
+          description: "Base URL for push delivery endpoints (push modes only). Omitted, a new trigger uses the instance's API base URL and an existing one keeps the URL its subscription has."
         event_type_filters:
           type: array
           items:

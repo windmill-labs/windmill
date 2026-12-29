@@ -55,7 +55,7 @@ use windmill_common::{
     flow_status::{FlowStatus, FlowStatusModule},
     global_settings::{
         get_or_create_jwt_secret, load_value_from_global_settings, API_BASE_URL,
-        API_BASE_URL_APPLIES_TO_MCP, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
+        API_BASE_URL_APPLIES_TO, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
         AUDIT_LOG_RETENTION_DAYS_SETTING, BASE_URL_SETTING, BUNFIG_INSTALL_SCOPES_SETTING,
         BUN_INSTALL_MIN_RELEASE_AGE_SETTING, BUN_PRODUCTION_MODE_SETTING,
         CONCURRENCY_KEY_MAX_QUEUED_SETTING, CONCURRENCY_LIMIT_IN_ORDER_SETTING,
@@ -1909,12 +1909,17 @@ pub async fn load_api_base_url_applies_to(db: &DB) {
 }
 
 pub fn apply_api_base_url_applies_to(value: Option<serde_json::Value>) {
-    let mcp = match value {
-        Some(serde_json::Value::Array(items)) => items.iter().any(|i| i.as_str() == Some("mcp")),
-        None => true,
+    let surfaces = match value {
+        Some(serde_json::Value::Array(items)) => Some(Arc::new(
+            items
+                .iter()
+                .filter_map(|i| i.as_str().map(str::to_string))
+                .collect(),
+        )),
+        None => None,
         _ => return,
     };
-    API_BASE_URL_APPLIES_TO_MCP.store(mcp, Ordering::Relaxed);
+    API_BASE_URL_APPLIES_TO.store(surfaces);
 }
 
 struct LogFile {
