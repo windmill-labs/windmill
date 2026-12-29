@@ -48,20 +48,30 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # PyPI trusted publishing (OIDC): it matches this file name and the `pypi` environment, so
+  # changing either breaks releases. There is no token to fall back on.
   publish_pypi:
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4.3.0
         with:
           name: python-dist
           path: dist
+      - run: |
+          mkdir api client
+          mv dist/windmill_api-* api/
+          mv dist/wmill-* client/
       # windmill-api first: wmill depends on it.
-      - name: Upload python client
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
-        run: |
-          pipx run twine==7.0.0 upload --skip-existing dist/windmill_api-*
-          pipx run twine==7.0.0 upload --skip-existing dist/wmill-*
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: api/
+          skip-existing: true
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: client/
+          skip-existing: true
