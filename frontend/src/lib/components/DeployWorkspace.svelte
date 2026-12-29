@@ -603,6 +603,11 @@
 		<ParentWorkspaceProtectionAlert
 			parentWorkspaceId={workspaceToDeployTo}
 			displayName={destinationLabel}
+			kinds={(dependencies ?? [])
+				.filter((d) => d.include)
+				.map((d) =>
+					d.kind === 'trigger' ? (additionalInformation?.triggers?.kind ?? d.kind) : d.kind
+				)}
 			onUpdateCanDeploy={(canDeploy) => {
 				canDeployToWorkspace = canDeploy
 			}}

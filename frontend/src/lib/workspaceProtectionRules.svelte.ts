@@ -31,6 +31,16 @@ export const BYPASS_KINDS = [
 ] as const
 export type BypassKind = (typeof BYPASS_KINDS)[number]
 
+/** The name a ruleset gives an item kind. Drafts spell a trigger kind `trigger_http`,
+ * comparisons `http_trigger`, the deploy drawer `routes` or `schedules`. */
+export function bypassKindOf(kind: string): BypassKind | undefined {
+	const name = kind.replace(/^trigger_|_trigger$/, '')
+	const spelled =
+		{ routes: 'http', schedules: 'schedule', emails: 'email', websockets: 'websocket' }[name] ??
+		name
+	return BYPASS_KINDS.find((k) => k === spelled)
+}
+
 /**
  * Internal reactive state using Svelte 5 $state rune
  */

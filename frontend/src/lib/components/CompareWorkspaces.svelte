@@ -1715,6 +1715,7 @@
 					{#if mergeIntoParent}
 						<ParentWorkspaceProtectionAlert
 							{parentWorkspaceId}
+							kinds={selectedDiffs.map((d) => d.kind)}
 							onUpdateCanDeploy={(canDeploy) => {
 								canDeployToParent = canDeploy
 							}}

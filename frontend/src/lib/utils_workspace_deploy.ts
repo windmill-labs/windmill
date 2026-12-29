@@ -29,6 +29,7 @@ import { roleCanAuthor } from '$lib/editRights'
 import type { ProtectionRuleset, RoleCapabilities } from '$lib/gen'
 import {
 	BYPASS_KINDS,
+	bypassKindOf,
 	fetchProtectionRulesForWorkspace,
 	canUserBypassRuleKindInRulesets,
 	type BypassKind
@@ -823,9 +824,8 @@ export function deployPermissionForKind(
 	if (perm.refusedBy === 'DisableDirectDeployment' && !kindGatedByDeployRules(kind)) {
 		return { ok: true }
 	}
-	// Drafts spell a trigger kind `trigger_http`, comparisons `http_trigger`.
-	const bypassKind = kind.replace(/^trigger_|_trigger$/, '')
-	if (perm.openKinds?.some((k) => k === bypassKind)) return { ok: true }
+	const bypassKind = bypassKindOf(kind)
+	if (bypassKind && perm.openKinds?.includes(bypassKind)) return { ok: true }
 	return perm
 }
 

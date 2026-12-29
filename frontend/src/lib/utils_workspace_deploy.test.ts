@@ -225,7 +225,7 @@ describe('workspace-level deploy permission', () => {
 		)
 	})
 
-	// Drafts and comparisons spell a trigger kind differently; both must match the ruleset's name.
+	// Drafts, comparisons and the deploy drawer spell a trigger kind differently.
 	it('opens only the kinds a member bypasses in every ruleset', async () => {
 		const ops = { ...member, groups: ['ops'] }
 		const lock = {
@@ -235,8 +235,10 @@ describe('workspace-level deploy permission', () => {
 		const perm = await permission(ops, [lock])
 		const ok = (p: DeployPermission, kind: string) => deployPermissionForKind(p, kind as any).ok
 		expect(
-			['schedule', 'trigger_schedule', 'http_trigger', 'trigger_http'].map((k) => ok(perm, k))
-		).toEqual([true, true, true, true])
+			['schedule', 'trigger_schedule', 'http_trigger', 'trigger_http', 'routes'].filter(
+				(k) => !ok(perm, k)
+			)
+		).toEqual([])
 		expect(['script', 'kafka_trigger', 'variable'].map((k) => ok(perm, k))).toEqual([
 			false,
 			false,
