@@ -221,7 +221,7 @@ pub const SECRET_BACKEND_SETTING: &str = "secret_backend";
 pub const EXTERNAL_SECRETS_SETTING: &str = "external_secrets";
 pub const MIN_KEEP_ALIVE_VERSION_SETTING: &str = "min_keep_alive_version";
 pub const GITHUB_ENTERPRISE_APP_SETTING: &str = "github_enterprise_app";
-/// Base URL GitHub delivers git-sync repository webhooks to. Falls back to
+/// Base URL GitHub delivers git-sync and GitHub trigger webhooks to. Falls back to
 /// `base_url` when unset; set it when the browser-facing URL is not reachable
 /// from GitHub and a separate ingress fronts the API for inbound webhooks.
 pub const GITHUB_APP_WEBHOOK_BASE_URL_SETTING: &str = "github_app_webhook_base_url";
@@ -763,6 +763,25 @@ pub fn push_triggers_base_url() -> String {
     surface_base_url("push_triggers")
         .trim_end_matches('/')
         .to_string()
+}
+
+/// [`GITHUB_APP_WEBHOOK_BASE_URL_SETTING`] when set, else `base_url`. A read failure is an error
+/// rather than "not set": the hook would be registered at an address GitHub cannot reach.
+pub async fn github_webhook_base_url(_db: &Pool<Postgres>) -> error::Result<String> {
+    #[cfg(feature = "enterprise")]
+    {
+        let configured =
+            load_value_from_global_settings(_db, GITHUB_APP_WEBHOOK_BASE_URL_SETTING).await?;
+        if let Some(url) = configured
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(url.to_string());
+        }
+    }
+    Ok(crate::BASE_URL.load().to_string())
 }
 
 /// [`API_BASE_URL_SETTING`] when it applies to `surface`, one of [`API_BASE_URL_SURFACES`],

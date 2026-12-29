@@ -1445,7 +1445,7 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Webhook base url',
 			description:
-				'Base url GitHub delivers git sync webhooks to, without trailing slash. Leave empty to use the instance base url. Set it when GitHub cannot reach the base url and a separate ingress fronts this instance for inbound webhooks.',
+				'Base url GitHub delivers git sync and GitHub trigger webhooks to, without trailing slash. Leave empty to use the instance base url. Set it when GitHub cannot reach the base url and a separate ingress fronts this instance for inbound webhooks. Existing GitHub triggers move to it when saved again.',
 			key: 'github_app_webhook_base_url',
 			fieldType: 'webhook_base_url',
 			placeholder: 'https://windmill-webhooks.company.com',
