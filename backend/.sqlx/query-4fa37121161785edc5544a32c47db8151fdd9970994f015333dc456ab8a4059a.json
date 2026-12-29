@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE resource_version f\n         SET version = p.version, created_by = p.created_by, created_at = p.created_at\n         FROM UNNEST($2::text[], $3::bigint[], $4::text[], $5::timestamptz[])\n             AS p(path, version, created_by, created_at)\n         WHERE f.workspace_id = $1 AND f.path = p.path",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Int8Array",
+        "TextArray",
+        "TimestamptzArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4fa37121161785edc5544a32c47db8151fdd9970994f015333dc456ab8a4059a"
+}

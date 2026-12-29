@@ -8351,7 +8351,7 @@ async fn clone_workspace_data(
     clone_resource_types(tx, source_workspace_id, target_workspace_id).await?;
 
     // Clone resources
-    clone_resources(tx, source_workspace_id, target_workspace_id, authed).await?;
+    clone_resources(tx, source_workspace_id, target_workspace_id).await?;
 
     // Clone variables (including external secret backend replication)
     clone_variables(tx, db, source_workspace_id, target_workspace_id).await?;
@@ -8376,17 +8376,27 @@ async fn clone_workspace_data(
 
     progress.step("Copying flows");
     // Clone flows with new versions
-    clone_flows(tx, source_workspace_id, target_workspace_id).await?;
+    let flow_version_mapping = clone_flows(tx, source_workspace_id, target_workspace_id).await?;
 
     // Clone flow nodes
     clone_flow_nodes(tx, source_workspace_id, target_workspace_id).await?;
 
     progress.step("Copying apps");
     // Clone apps with new IDs and app scripts
-    let _app_id_mapping = clone_apps(tx, source_workspace_id, target_workspace_id, authed).await?;
+    let app_version_mapping =
+        clone_apps(tx, source_workspace_id, target_workspace_id, authed).await?;
 
     // Clone raw apps
     clone_raw_apps(tx, source_workspace_id, target_workspace_id).await?;
+
+    clone_deployment_messages(
+        tx,
+        source_workspace_id,
+        target_workspace_id,
+        &flow_version_mapping,
+        &app_version_mapping,
+    )
+    .await?;
 
     progress.step("Copying drafts and dependencies");
     // Clone the forker's own per-user drafts (plus the legacy NULL-email
@@ -8981,30 +8991,62 @@ async fn clone_resource_types(
     Ok(())
 }
 
-/// An agent's value carries the identity it runs as, re-pointed at the fork's creator when they
-/// may not preserve someone else's, as `clone_apps` does an app's policy. The rest is swept by
-/// `repoint_unresolvable_cloned_identities` once the fork's membership is final.
 async fn clone_resources(
     tx: &mut Transaction<'_, Postgres>,
     source_workspace_id: &str,
     target_workspace_id: &str,
-    authed: &ApiAuthed,
 ) -> Result<()> {
-    let repoint = (!windmill_common::can_preserve_on_behalf_of(authed))
-        .then(|| username_to_permissioned_as(&authed.username));
-    sqlx::query!(
-        "INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)
-         SELECT $2, path,
-                CASE WHEN $3::text IS NOT NULL AND resource_type = 'ai_agent'
-                          AND jsonb_typeof(value) = 'object' AND value ? 'on_behalf_of'
-                     THEN jsonb_set(value, '{on_behalf_of}', to_jsonb($3::text))
-                     ELSE value END,
-                description, resource_type, extra_perms, edited_at, created_by, labels
-         FROM resource
-         WHERE workspace_id = $1",
+    // Returns each path's newest version when it describes the value copied. Read by the same
+    // statement, since the parent can be edited meanwhile, and compared, since a write under the
+    // `state` or `cache` type records no version. A wrong author here is a security matter: it
+    // decides whether an MCP server may be sent a secret.
+    let newest_versions = sqlx::query!(
+        "WITH copied AS (
+             INSERT INTO resource (workspace_id, path, value, description, resource_type, extra_perms, edited_at, created_by, labels)
+             SELECT $2, path, value, description, resource_type, extra_perms, edited_at, created_by, labels
+             FROM resource
+             WHERE workspace_id = $1
+         )
+         SELECT r.path, v.version, v.created_by, v.created_at
+         FROM resource r
+         CROSS JOIN LATERAL (
+             SELECT version, value, created_by, created_at
+             FROM resource_version
+             WHERE workspace_id = $1 AND path = r.path
+             ORDER BY version DESC
+             LIMIT 1
+         ) v
+         WHERE r.workspace_id = $1 AND v.value IS NOT DISTINCT FROM r.value",
         source_workspace_id,
         target_workspace_id,
-        repoint,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut paths = vec![];
+    let mut versions = vec![];
+    let mut authors = vec![];
+    let mut dates = vec![];
+    for v in newest_versions {
+        paths.push(v.path);
+        versions.push(v.version);
+        authors.push(v.created_by);
+        dates.push(v.created_at);
+    }
+    // The copy recorded a v1 per path (`record_resource_version`), which becomes the parent's
+    // newest version. Older values stay out: clearing a history to remove a secret from it reaches
+    // one workspace, so every fork would keep that secret readable.
+    sqlx::query!(
+        "UPDATE resource_version f
+         SET version = p.version, created_by = p.created_by, created_at = p.created_at
+         FROM UNNEST($2::text[], $3::bigint[], $4::text[], $5::timestamptz[])
+             AS p(path, version, created_by, created_at)
+         WHERE f.workspace_id = $1 AND f.path = p.path",
+        target_workspace_id,
+        &paths,
+        &versions,
+        &authors as &[Option<String>],
+        &dates,
     )
     .execute(&mut **tx)
     .await?;
@@ -9488,7 +9530,8 @@ pub async fn repoint_unresolvable_draft_identities(
 /// Re-point the identities a fork clones verbatim at its creator when they name nobody in the fork,
 /// once its membership is final so copied members keep theirs. Unlike scripts and flows these
 /// cannot drop the identity: an app deploy rejects a preserved one that does not resolve, and
-/// publisher apps, schedules and triggers need one to run.
+/// publisher apps, schedules and triggers need one to run. An agent's goes to the creator as well
+/// when they may not preserve someone else's, as `clone_apps` does an app's policy.
 async fn repoint_unresolvable_cloned_identities(
     tx: &mut Transaction<'_, Postgres>,
     target_workspace_id: &str,
@@ -9541,11 +9584,12 @@ async fn repoint_unresolvable_cloned_identities(
         "UPDATE resource SET value = jsonb_set(value, '{{on_behalf_of}}', to_jsonb($2::text))
          WHERE workspace_id = $1 AND resource_type = 'ai_agent'
            AND jsonb_typeof(value) = 'object' AND value ? 'on_behalf_of'
-           AND NOT ({})",
+           AND ($3 OR NOT ({}))",
         principal_resolves_sql("(value->>'on_behalf_of')")
     ))
     .bind(target_workspace_id)
     .bind(&principal)
+    .bind(!windmill_common::can_preserve_on_behalf_of(authed))
     .execute(&mut **tx)
     .await?;
 
@@ -9564,11 +9608,12 @@ async fn repoint_unresolvable_cloned_identities(
 }
 
 /// Carries over the recorded principal under the rule spelled out on [`clone_scripts`].
+/// Returns each source flow version id mapped to its copy's id.
 async fn clone_flows(
     tx: &mut Transaction<'_, Postgres>,
     source_workspace_id: &str,
     target_workspace_id: &str,
-) -> Result<()> {
+) -> Result<HashMap<i64, i64>> {
     // First, clone flows without versions
     sqlx::query!(
         "INSERT INTO flow (
@@ -9629,6 +9674,7 @@ async fn clone_flows(
     .fetch_all(&mut **tx)
     .await?;
 
+    let mut version_id_mapping = HashMap::new();
     for version in flow_versions {
         let new_version_id = sqlx::query_scalar!(
             "INSERT INTO flow_version (workspace_id, path, value, schema, created_by, created_at)
@@ -9655,9 +9701,11 @@ async fn clone_flows(
         )
         .execute(&mut **tx)
         .await?;
+
+        version_id_mapping.insert(version.id, new_version_id);
     }
 
-    Ok(())
+    Ok(version_id_mapping)
 }
 
 async fn clone_flow_nodes(
@@ -9699,6 +9747,7 @@ fn repoint_cloned_app_identity(policy: &mut serde_json::Value, authed: &ApiAuthe
     );
 }
 
+/// Returns each source app version id mapped to its copy's id.
 async fn clone_apps(
     tx: &mut Transaction<'_, Postgres>,
     source_workspace_id: &str,
@@ -10019,7 +10068,7 @@ async fn clone_apps(
     .execute(&mut **tx)
     .await?;
 
-    Ok(app_id_mapping)
+    Ok(version_id_mapping)
 }
 
 /// Points every `inlineScript.id` of a cloned lite app value at the fork's copy of that row.
@@ -10062,6 +10111,57 @@ async fn clone_raw_apps(
     .execute(&mut **tx)
     .await?;
 
+    Ok(())
+}
+
+/// Copies the deployment messages of every version the fork holds. A script keeps its hash in the
+/// fork, while flow and app versions get new ids. Only rows with a message: the dependency and
+/// git sync job ids a row also carries name jobs of the parent, which the fork cannot open.
+async fn clone_deployment_messages(
+    tx: &mut Transaction<'_, Postgres>,
+    source_workspace_id: &str,
+    target_workspace_id: &str,
+    flow_version_mapping: &HashMap<i64, i64>,
+    app_version_mapping: &HashMap<i64, i64>,
+) -> Result<()> {
+    let (flow_old, flow_new): (Vec<i64>, Vec<i64>) = flow_version_mapping.iter().unzip();
+    let (app_old, app_new): (Vec<i64>, Vec<i64>) = app_version_mapping.iter().unzip();
+    // One arm per kind, each joined on the kind's column: the table's only indexes on the
+    // workspace are partial on those columns, and without them every workspace's rows are read.
+    //
+    // Each version's newest row only, under the path its item has now: a rename leaves the rows
+    // under the old path, and editing a message after it adds a row, which lists the version twice.
+    sqlx::query!(
+        "INSERT INTO deployment_metadata
+            (workspace_id, path, script_hash, flow_version, app_version, deployment_msg)
+         SELECT $2, s.path, s.hash, NULL::bigint, NULL::bigint, dm.deployment_msg
+         FROM deployment_metadata dm
+         JOIN script s ON s.workspace_id = $2 AND s.hash = dm.script_hash
+         WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+         UNION ALL
+         (SELECT DISTINCT ON (fv.id) $2, fv.path, NULL, fv.id, NULL, dm.deployment_msg
+          FROM deployment_metadata dm
+          JOIN UNNEST($3::bigint[], $4::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.flow_version
+          JOIN flow_version fv ON fv.id = v.new_id
+          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+          ORDER BY fv.id, dm.id DESC)
+         UNION ALL
+         (SELECT DISTINCT ON (av.id) $2, a.path, NULL, NULL, av.id, dm.deployment_msg
+          FROM deployment_metadata dm
+          JOIN UNNEST($5::bigint[], $6::bigint[]) AS v(old_id, new_id) ON v.old_id = dm.app_version
+          JOIN app_version av ON av.id = v.new_id
+          JOIN app a ON a.id = av.app_id
+          WHERE dm.workspace_id = $1 AND dm.deployment_msg IS NOT NULL
+          ORDER BY av.id, dm.id DESC)",
+        source_workspace_id,
+        target_workspace_id,
+        &flow_old,
+        &flow_new,
+        &app_old,
+        &app_new,
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -11787,6 +11887,13 @@ async fn write_workspace_fork(
     progress.step("Copying triggers and schedules");
     clone_triggers_and_schedules(&mut tx, &parent_workspace_id, &forked_id).await?;
 
+    // `record_resource_version` names this user as the author of a resource rewritten from here on.
+    // Set only once the resources are copied: an MCP server is checked against the access of its
+    // last author, which copying one without history must not turn into the fork's creator.
+    sqlx::query("SELECT set_config('session.user', $1, true)")
+        .bind(&authed.username)
+        .execute(&mut *tx)
+        .await?;
     repoint_unresolvable_cloned_identities(&mut tx, &forked_id, &authed).await?;
 
     // Held until the fork commits, as settings saves naming these databases hold it: an entry

@@ -86,6 +86,20 @@ async fn test_fork_repoints_app_identity_for_unprivileged_creator(
         .await?,
         "u/test-user-2"
     );
+    // The history says who chose which identity: the parent's version is copied as its author
+    // wrote it, and the fork's creator is the author of the change.
+    assert_eq!(
+        sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT version, created_by, value->>'on_behalf_of' FROM resource_version
+             WHERE workspace_id = 'wm-fork-app' ORDER BY version"
+        )
+        .fetch_all(&db)
+        .await?,
+        [
+            (1, "test-user".to_string(), "u/test-user".to_string()),
+            (2, "test-user-2".to_string(), "u/test-user-2".to_string()),
+        ]
+    );
 
     assert_eq!(policy["on_behalf_of"], json!("u/test-user-2"));
     assert_eq!(policy["on_behalf_of_email"], json!("test2@windmill.dev"));
