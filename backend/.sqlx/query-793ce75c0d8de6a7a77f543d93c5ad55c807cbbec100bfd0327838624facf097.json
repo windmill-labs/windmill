@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM sealed_secret_request WHERE created_at < now() - interval '1 day'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "793ce75c0d8de6a7a77f543d93c5ad55c807cbbec100bfd0327838624facf097"
+}

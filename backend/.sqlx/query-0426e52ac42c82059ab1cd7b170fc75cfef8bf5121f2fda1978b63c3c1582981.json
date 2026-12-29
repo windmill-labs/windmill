@@ -1,0 +1,89 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.path, r.scope, r.job_id, r.ephemeral_public_key, r.created_at,\n                  r.expires_at, v.value AS \"value?\", j.runnable_path AS \"runnable_path?\",\n                  j.kind::text AS \"kind?\", j.permissioned_as_email AS \"run_as_email?\",\n                  j.created_by AS \"created_by?\"\n           FROM sealed_secret_request r\n           JOIN sealed_vault_member m\n             ON m.workspace_id = r.workspace_id AND m.scope = r.scope AND m.email = $2\n           LEFT JOIN variable v ON v.workspace_id = r.workspace_id AND v.path = r.path\n           LEFT JOIN v2_job j ON j.id = r.job_id\n           WHERE r.workspace_id = $1 AND r.status = 'pending' AND r.expires_at > now()\n           ORDER BY r.created_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "path",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "scope",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 3,
+        "name": "job_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 4,
+        "name": "ephemeral_public_key",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 6,
+        "name": "expires_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 7,
+        "name": "value?",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 8,
+        "name": "runnable_path?",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 9,
+        "name": "kind?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "run_as_email?",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 11,
+        "name": "created_by?",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "0426e52ac42c82059ab1cd7b170fc75cfef8bf5121f2fda1978b63c3c1582981"
+}

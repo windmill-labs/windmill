@@ -349,6 +349,30 @@ pub async fn transform_json<'a>(
     job: &MiniPulledJob,
     db: &Connection,
 ) -> error::Result<Option<HashMap<String, Box<RawValue>>>> {
+    transform_json_with(client, workspace, vs, job, db, InterpolationBudget::new()).await
+}
+
+/// `transform_json` for a flow's `flow_env`, resolved at each step: a sealed `$var:` is left to
+/// the step that reads it, which asks a vault member once.
+pub async fn transform_flow_env<'a>(
+    client: &AuthedClient,
+    workspace: &str,
+    vs: &'a HashMap<String, Box<RawValue>>,
+    job: &MiniPulledJob,
+    db: &Connection,
+) -> error::Result<Option<HashMap<String, Box<RawValue>>>> {
+    transform_json_with(client, workspace, vs, job, db, InterpolationBudget::deferring_sealed())
+        .await
+}
+
+async fn transform_json_with<'a>(
+    client: &AuthedClient,
+    workspace: &str,
+    vs: &'a HashMap<String, Box<RawValue>>,
+    job: &MiniPulledJob,
+    db: &Connection,
+    budget: InterpolationBudget,
+) -> error::Result<Option<HashMap<String, Box<RawValue>>>> {
     let mut has_match = false;
     for (_, v) in vs {
         let inner_vs = v.get();
@@ -360,7 +384,6 @@ pub async fn transform_json<'a>(
     if !has_match {
         return Ok(None);
     }
-    let budget = InterpolationBudget::new();
     let mut r = HashMap::new();
     for (k, v) in vs {
         let inner_vs = v.get();
@@ -456,18 +479,24 @@ pub async fn transform_json_value(
         Value::String(y) if y.starts_with("$var:") => {
             let path = y.strip_prefix("$var:").unwrap();
             budget.lookup()?;
-            let v = client.get_variable_value(path).await.map_err(|e| {
-                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-            })?;
+            let Some(v) =
+                crate::sealed_secrets::get_variable_value(client, path, name, job, conn, budget)
+                    .await?
+            else {
+                return Ok(Value::String(y));
+            };
             budget.charge_variable(path, v.len())?;
             Ok(json!(v))
         }
         Value::String(y) if y.starts_with("$jsonvar:") => {
             let path = y.strip_prefix("$jsonvar:").unwrap();
             budget.lookup()?;
-            let v = client.get_variable_value(path).await.map_err(|e| {
-                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
-            })?;
+            let Some(v) =
+                crate::sealed_secrets::get_variable_value(client, path, name, job, conn, budget)
+                    .await?
+            else {
+                return Ok(Value::String(y));
+            };
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
                 Error::internal_err(format!("Failed to parse $jsonvar value as JSON: {e}"))

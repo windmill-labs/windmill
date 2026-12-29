@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE worker_ping SET ping_at = now(), current_job_id = q.id,\n                current_job_workspace_id = q.workspace_id\n         FROM v2_job_queue q WHERE q.id = $1 AND worker_ping.worker = q.worker",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8eac3c40b7c1076517b4836e1d161f2401916d4a42d82efe4b13c9a722f90b95"
+}

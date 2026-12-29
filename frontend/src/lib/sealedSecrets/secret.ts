@@ -58,6 +58,24 @@ export async function sealValue(plaintext: string, vault: PublicVault): Promise<
 	return `${PREFIX}${vault.vault_id}:${vault.key_version}:${b64urlEncode(ct)}`
 }
 
+/**
+ * A value sealed to a job's one-time public key, bound to its request: the worker opens it with the
+ * same info (`request_info` in `windmill-common/src/sealed_secrets.rs`).
+ */
+export async function sealForJob(
+	plaintext: string,
+	requestId: string,
+	jobPublicKey: string
+): Promise<string> {
+	const ct = await hpkeSeal(
+		b64urlDecode(jobPublicKey),
+		enc.encode(`windmill/sealed-secrets/v1/request\0${requestId}`),
+		new Uint8Array(0),
+		enc.encode(plaintext)
+	)
+	return b64urlEncode(ct)
+}
+
 export async function openValue(value: string, vault: VaultKey): Promise<string> {
 	const e = parseEnvelope(value)
 	if (e.vaultId != vault.vaultId || e.keyVersion != vault.keyVersion) {

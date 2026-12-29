@@ -165,6 +165,45 @@ impl AuthedClient {
         make_basic_get_request(self, &url, None, Some("decoding variable value as json")).await
     }
 
+    /// Asks the members of the variable's vault to approve this job reading it.
+    pub async fn create_sealed_request(
+        &self,
+        path: &str,
+        req: &crate::sealed_secrets::NewSealedRequest,
+    ) -> anyhow::Result<crate::sealed_secrets::SealedRequestCreated> {
+        let url = format!(
+            "{}/api/w/{}/variables/sealed/request/{}",
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
+        );
+        let response = self
+            .force_client
+            .as_ref()
+            .unwrap_or(&HTTP_CLIENT)
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await?;
+        match response.status().as_u16() {
+            200u16 => Ok(response.json().await?),
+            _ => Err(anyhow::anyhow!(response.text().await.unwrap_or_default())),
+        }
+    }
+
+    /// Waits a while on a request, ending early once it is decided.
+    pub async fn wait_sealed_request(
+        &self,
+        id: uuid::Uuid,
+    ) -> anyhow::Result<crate::sealed_secrets::SealedRequestState> {
+        let url = format!(
+            "{}/api/w/{}/variables/sealed/request_wait/{id}",
+            self.base_internal_url, self.workspace
+        );
+        make_basic_get_request(self, &url, None, Some("decoding sealed request state")).await
+    }
+
     pub async fn get_resource_value_interpolated<T: DeserializeOwned>(
         &self,
         path: &str,

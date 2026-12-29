@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sealed_secret_request SET status = 'denied', decided_by = $2, decided_at = now()\n         WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ec30f08c68e6921c7df6659e3b703a830bcfc95cb2db19059060945431ce3981"
+}

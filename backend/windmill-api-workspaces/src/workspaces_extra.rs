@@ -958,6 +958,14 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query!(
+        "UPDATE sealed_secret_request SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     // Re-push jobs for enabled schedules in the new workspace (same transaction)
     info!(
         "Re-pushing jobs for {} enabled schedules",
@@ -2475,6 +2483,7 @@ pub(crate) const WORKSPACE_ROWS: &[(&str, &str)] = &[
     ("raw_app", "workspace_id"),
     ("input", "workspace_id"),
     ("sealed_vault_member", "workspace_id"),
+    ("sealed_secret_request", "workspace_id"),
     ("sealed_vault", "workspace_id"),
     ("variable", "workspace_id"),
     ("resource_version", "workspace_id"),

@@ -197,6 +197,8 @@ sealed_vault: workspace_id(char), scope(char), vault_id(uuid), key_version(int),
 sealed_vault_member: workspace_id(char), scope(char), email(char), key_version(int), wrapped_key(bytea), added_by(char), created_at(timestamptz)
   FK: (email) -> user_encryption_key(email), (workspace_id, scope) -> sealed_vault(workspace_id, scope)
   INDEX: sealed_vault_member_email_idx (email)
+sealed_secret_request: id(uuid), workspace_id(char), path(char), scope(char), job_id(uuid), ephemeral_public_key(bytea), status(char), decided_by(char), response(bytea), created_at(timestamptz), expires_at(timestamptz), decided_at(timestamptz)
+  INDEX: sealed_secret_request_pending_idx (workspace_id, scope), sealed_secret_request_created_at_idx (created_at)
 skip_workspace_diff_tally: workspace_id(char), added_at(ts)
 slack_agent_channel: slack_team_id(char), channel_id(char), channel_name(char), workspace_id(char), agent_path(char), is_default(bool)
   FK: (workspace_id, agent_path) -> resource(workspace_id, path)

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sealed_secret_request SET status = 'collected', response = NULL\n                     FROM (SELECT response FROM sealed_secret_request WHERE id = $1 FOR UPDATE) old\n                     WHERE sealed_secret_request.id = $1 AND status = 'approved'\n                     RETURNING old.response",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "response",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "070109f1f27e26fd87299c7fa8ddf6be0c2a8b47fead178bdafa7a09e5575f3b"
+}

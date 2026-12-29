@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sealed_secret_request\n            (id, workspace_id, path, scope, job_id, ephemeral_public_key, expires_at)\n         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))\n         RETURNING expires_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "Uuid",
+        "Bytea",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2dd6962ae2943b21d6d8e42a92f077e9a657d811bb6b00237a6a82ca73ffc7d9"
+}
