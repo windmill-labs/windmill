@@ -610,3 +610,11 @@ test("push: an empty schedule handler counts as none", async () => {
     ]);
   }
 });
+
+test("a push lists what it would apply, a pull every difference", async () => {
+  const file = "f/a/x.flow/flow.yaml";
+  const mine = local({ [file]: "summary: s\ntimeout: 30\nvalue: {}\n" });
+  const theirs = local({ [file]: "summary: s\ndescription: ''\nvalue: {}\n" });
+  expect(await diff(mine, theirs, {})).toEqual([]);
+  expect(await diff(mine, theirs, {}, undefined, true)).toEqual([`edited ${file}`]);
+});

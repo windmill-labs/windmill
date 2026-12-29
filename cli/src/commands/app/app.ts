@@ -11,7 +11,8 @@ import { yamlParseFile } from "../../utils/yaml.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import { AppIcon, ListableApp, Policy } from "../../../gen/types.gen.ts";
 
-import { GlobalOptions, isSuperset } from "../../types.ts";
+import { GlobalOptions } from "../../types.ts";
+import { isUpToDate, withoutIgnoredFields, withResets } from "../../core/synced_fields.ts";
 import {
   getWmillYamlPath,
   mergeConfigWithConfigFile,
@@ -443,15 +444,15 @@ export async function pushApp(
     frontend_api: _frontendApi,
     custom_path: localCustomPath,
     ...localAppBody
-  } = localApp as AppFile & {
+  } = withoutIgnoredFields("app", localApp) as AppFile & {
     extra_perms?: Record<string, boolean>;
   };
   const customPath = customPathFromFile ? localCustomPath : undefined;
 
   if (app) {
-    const { policy: localPolicy, ...localTracked } = localAppBody;
+    const { policy: localPolicy, icon: _icon, ...localTracked } = localAppBody;
     if (
-      isSuperset(localTracked, app) &&
+      isUpToDate("app", localTracked, app) &&
       iconUpToDate(localApp.icon, app) &&
       policyUpToDate(localPolicy, deployedPolicy) &&
       changedCustomPath(customPath, app) === undefined &&
@@ -465,7 +466,7 @@ export async function pushApp(
         path: remotePath,
         requestBody: {
           deployment_message: message,
-          ...localAppBody,
+          ...withResets("app", localAppBody, app),
           icon: iconForUpdate(localApp.icon),
           custom_path: changedCustomPath(customPath, app),
           ...preserveFields,
@@ -482,7 +483,7 @@ export async function pushApp(
       requestBody: {
         path: remotePath,
         deployment_message: message,
-        ...localAppBody,
+        ...withResets("app", localAppBody),
         ...(customPath ? { custom_path: customPath } : {}),
         ...preserveFields,
         // Preserve any user draft at this path (see backend skip_draft_deletion).

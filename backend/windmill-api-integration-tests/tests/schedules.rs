@@ -142,6 +142,24 @@ async fn test_schedule_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
     let body = resp.json::<serde_json::Value>().await?;
     assert_eq!(body["schedule"], "0 0 */12 * * *");
     assert_eq!(body["timezone"], "Europe/Paris");
+    // An update naming no target keeps it.
+    assert_eq!(body["script_path"], "u/test-user/scheduled_script");
+
+    let resp = authed(client().post(schedule_url(port, "update", "u/test-user/test_schedule")))
+        .json(&json!({
+            "schedule": "0 0 */12 * * *",
+            "timezone": "Europe/Paris",
+            "script_path": "u/test-user/other_flow",
+            "is_flow": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "retarget: {}", resp.text().await?);
+    let resp = authed_get(port, "get", "u/test-user/test_schedule").await;
+    let body = resp.json::<serde_json::Value>().await?;
+    assert_eq!(body["script_path"], "u/test-user/other_flow");
+    assert_eq!(body["is_flow"], true);
 
     // --- setenabled ---
     let resp = authed(client().post(schedule_url(

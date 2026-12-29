@@ -19,6 +19,12 @@ import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import * as log from "../../core/log.ts";
 import {
+  comparableItems,
+  misplacedFlowSettings,
+  type SyncedKind,
+  syncedKindOf,
+} from "../../core/synced_fields.ts";
+import {
   ciTestBatchDeployed,
   ciTestBatchSkip,
   closeCiTestBatch,
@@ -664,6 +670,17 @@ async function primeCodebaseDigests(
     );
   }
 }
+
+/** The kind of item whose settings the file states, or undefined for its content. */
+function pushedKind(k: string): SyncedKind | undefined {
+  const kind = syncedKindOf(k);
+  if (!kind || isFilesetResource(k)) return undefined;
+  const type = getTypeStrFromPath(k);
+  return (type === "raw_app" ? "app" : type) === kind ? kind : undefined;
+}
+
+const isPlainObject = (x: unknown): boolean =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
 
 /** Script metadata that differs only by the `.tar` a multi-output bundle adds to the
  * deployed codebase digest. */
@@ -3060,6 +3077,19 @@ export async function compareDynFSElement(
     if (typ === "schedule") dropEmptyHandlers(local);
   }
 
+  // A push lists what it would apply, so it compares the way the item's push does.
+  const misplacedFlowSettingsPaths: string[] = [];
+  function comparable(k: string, local: any, remote: any): [any, any] {
+    const kind = isEls1Remote === false ? pushedKind(k) : undefined;
+    if (!kind || !isPlainObject(local) || !isPlainObject(remote)) {
+      return [local, remote];
+    }
+    if (kind === "flow" && misplacedFlowSettings(local).length > 0) {
+      misplacedFlowSettingsPaths.push(k);
+    }
+    return comparableItems(kind, local, remote);
+  }
+
   for (let [k, v] of Object.entries(m1)) {
     const isScriptMetadata =
       k.endsWith(".script.yaml") || k.endsWith(".script.json");
@@ -3121,7 +3151,10 @@ export async function compareDynFSElement(
           stripUnappliedSettingsFields(parsedV, parsedM2);
         }
         dropUnappliedLocalFields(k, parsedV);
-        if (deepEqual(parsedV, parsedM2)) {
+        if (
+          !clearsEmptyHandler &&
+          deepEqual(...comparable(k, parsedV, parsedM2))
+        ) {
           continue;
         }
       } else if (k.endsWith(".yaml")) {
@@ -3139,9 +3172,11 @@ export async function compareDynFSElement(
           stripUnappliedSettingsFields(after, before);
         }
         dropUnappliedLocalFields(k, after);
+        const [local, remote] = comparable(k, after, before);
         if (
-          deepEqual(before, after) ||
-          (isScriptMetadata && sameScriptMetadataModuloTar(before, after))
+          !clearsEmptyHandler &&
+          (deepEqual(local, remote) ||
+            (isScriptMetadata && sameScriptMetadataModuloTar(local, remote)))
         ) {
           continue;
         }
@@ -3175,6 +3210,12 @@ export async function compareDynFSElement(
   }
 
   warnIgnoredPermissionedAs(ignoredOwnerPaths);
+  if (misplacedFlowSettingsPaths.length > 0) {
+    log.warn(
+      `Ignoring settings at the top level of ${misplacedFlowSettingsPaths.length} flow file(s), e.g. ${misplacedFlowSettingsPaths[0]}: ` +
+        `timeout, priority, cache_ttl and the concurrency settings of a flow belong under its 'value'.`,
+    );
+  }
 
   const remoteCodebase: Record<string, string> = {};
   for (const [k] of Object.entries(m2)) {

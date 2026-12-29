@@ -682,7 +682,14 @@ async fn edit_schedule(
         es.on_recovery.as_deref(),
         es.on_success.as_deref(),
     ]);
-    let hub = resolve_hub_naming(&new_handlers, &authed, &db, &w_id).await?;
+    let stated_target = es
+        .script_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| RunnableRef::from_path(p, es.is_flow.unwrap_or(false)))
+        .transpose()?;
+    let named: Vec<_> = new_handlers.iter().chain(&stated_target).cloned().collect();
+    let hub = resolve_hub_naming(&named, &authed, &db, &w_id).await?;
     let mut tx = user_db.begin(&authed).await?;
 
     validate_retry(&es.retry)?;
@@ -697,21 +704,27 @@ async fn edit_schedule(
         ["on_failure", "on_recovery", "on_success"]
             .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
     );
-    check_new_hub_paths(&hub, &new_handlers, &old_handlers)?;
-    authorize_new_handlers(&db, &mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
-    // The edit sets the stored target's args, so its run scope is checked as on create.
-    let target = before.as_ref().and_then(|b| {
+    let stored_target = before.as_ref().and_then(|b| {
         RunnableRef::from_path(
             b.get("script_path")?.as_str()?,
             b.get("is_flow")?.as_bool()?,
         )
         .ok()
     });
+    let old_named: Vec<_> = old_handlers.iter().chain(&stored_target).cloned().collect();
+    check_new_hub_paths(&hub, &named, &old_named)?;
+    authorize_new_handlers(&db, &mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
+    let new_target = stated_target.filter(|t| Some(t) != stored_target.as_ref());
+    if let Some(t) = &new_target {
+        check_flow_conflict(&mut tx, &w_id, path, t.is_flow(), t.path()).await?;
+    }
+    // The edit sets the target's args, so its run scope is checked as on create.
+    let target = new_target.as_ref().or(stored_target.as_ref());
     check_run_scopes(
         &authed,
         new_handlers
             .iter()
-            .chain(&target)
+            .chain(target)
             .chain(&dynamic_skip_runnable(es.dynamic_skip.as_deref())),
     )?;
 
@@ -747,6 +760,8 @@ async fn edit_schedule(
             edited_at               = now(),
             permissioned_as         = $26,
             labels                  = COALESCE($27, labels),
+            script_path             = COALESCE($28, script_path),
+            is_flow                 = COALESCE($29, is_flow),
             late_run_streak            = 0,
             missed_occurrences     = 0,
             last_missed_at              = NULL
@@ -817,7 +832,9 @@ async fn edit_schedule(
         resolved_email,
         resolved_edited_by,
         resolved_permissioned_as,
-        es.labels.as_deref() as Option<&[String]>
+        es.labels.as_deref() as Option<&[String]>,
+        new_target.as_ref().map(|t| t.path()),
+        new_target.as_ref().map(|t| t.is_flow())
     )
     .fetch_one(&mut *tx)
     .await
@@ -1851,6 +1868,9 @@ async fn check_flow_conflict<'c>(
 pub struct EditSchedule {
     pub schedule: String,
     pub timezone: String,
+    /// Absent keeps the stored target, for clients that only edit the settings.
+    pub script_path: Option<String>,
+    pub is_flow: Option<bool>,
     pub args: Option<serde_json::Value>,
     pub summary: Option<String>,
     pub description: Option<String>,

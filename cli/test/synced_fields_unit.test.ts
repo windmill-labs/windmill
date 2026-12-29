@@ -1,0 +1,91 @@
+import { describe, expect, test } from "bun:test";
+import {
+  comparableItems,
+  isUpToDate,
+  SYNCED_FIELDS,
+  type SyncedKind,
+  syncedKindOf,
+  withResets,
+} from "../src/core/synced_fields.ts";
+import { deepEqual } from "../src/utils/utils.ts";
+
+const listed = (kind: SyncedKind, local: any, remote: any) =>
+  !deepEqual(...comparableItems(kind, local, remote));
+
+const KINDS = Object.keys(SYNCED_FIELDS) as SyncedKind[];
+const PERMS = "extra_perms";
+
+function otherThan(fallback: unknown): unknown {
+  if (typeof fallback === "boolean") return !fallback;
+  if (Array.isArray(fallback)) return ["x"];
+  if (fallback && typeof fallback === "object") return { x: 1 };
+  return "other";
+}
+
+describe.each(KINDS)("%s", (kind) => {
+  const { defaults, keptIfOmitted } = SYNCED_FIELDS[kind];
+
+  test("stating the defaults, null or nothing is the same", () => {
+    const nulls = Object.fromEntries(Object.keys(defaults).map((k) => [k, null]));
+    for (const local of [{}, nulls, defaults]) {
+      expect(listed(kind, local, defaults)).toBe(false);
+      expect(listed(kind, local, {})).toBe(false);
+      expect(isUpToDate(kind, local, defaults)).toBe(true);
+    }
+  });
+
+  test("a field removed from the file is listed, reset, then settled", () => {
+    for (const [key, fallback] of Object.entries(defaults)) {
+      // Neither runs without the limit it belongs to, nor is a limit a word.
+      if (["timeout", "concurrent_limit", "concurrency_time_window_s"].includes(key)) continue;
+      const remote = { [key]: otherThan(fallback) };
+      expect([key, listed(kind, {}, remote)]).toEqual([key, true]);
+      if (key === PERMS) continue; // applied through its own endpoint
+      expect([key, isUpToDate(kind, {}, remote)]).toEqual([key, false]);
+      const body = withResets(kind, {}, remote);
+      expect(body).toHaveProperty(key);
+      expect(isUpToDate(kind, {}, { ...remote, ...body })).toBe(true);
+    }
+  });
+
+  test("a field a push leaves alone is neither listed nor sent", () => {
+    for (const key of keptIfOmitted) {
+      const remote = { [key]: "deployed" };
+      expect([key, listed(kind, {}, remote)]).toEqual([key, false]);
+      expect(withResets(kind, {}, remote)).not.toHaveProperty(key);
+      expect([key, listed(kind, { [key]: "stated" }, remote)]).toEqual([key, true]);
+    }
+  });
+});
+
+test("an old trigger's `enabled` and `is_async` are read as `mode` and `request_type`", () => {
+  const remote = { mode: "disabled", request_type: "async" };
+  expect(listed("http_trigger", { enabled: false, is_async: true }, remote)).toBe(false);
+  expect(listed("http_trigger", { enabled: true, is_async: true }, remote)).toBe(true);
+});
+
+test("a file cannot give an item a run-as identity with the bare marker, but omitting it drops one", () => {
+  expect(listed("flow", { has_on_behalf_of: true }, {})).toBe(false);
+  expect(listed("flow", {}, { has_on_behalf_of: true })).toBe(true);
+  expect(isUpToDate("flow", {}, { on_behalf_of_email: "a@b.c" })).toBe(false);
+  expect(
+    isUpToDate("flow", { has_on_behalf_of: true }, { on_behalf_of_email: "a@b.c" }),
+  ).toBe(true);
+});
+
+test("a resource can hold null", () => {
+  expect(listed("resource", { value: null }, { value: { a: 1 } })).toBe(true);
+  expect(isUpToDate("resource", { value: null }, { value: null })).toBe(true);
+});
+
+test("an unknown field stays listed", () => {
+  expect(listed("schedule", { sumary: "typo" }, {})).toBe(true);
+});
+
+test("only metadata files are read as items", () => {
+  expect(syncedKindOf("f/a/x.schedule.yaml")).toBe("schedule");
+  expect(syncedKindOf("f/a/x.flow/flow.yaml")).toBe("flow");
+  expect(syncedKindOf("f/a/x.raw_app/raw_app.yaml")).toBe("app");
+  expect(syncedKindOf("f/a/x.flow/play.yaml")).toBeUndefined();
+  expect(syncedKindOf("settings.yaml")).toBeUndefined();
+});

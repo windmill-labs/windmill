@@ -1,4 +1,5 @@
-import { GlobalOptions, isSuperset } from "../../types.ts";
+import { GlobalOptions } from "../../types.ts";
+import { isUpToDate, withoutIgnoredFields, withResets } from "../../core/synced_fields.ts";
 import { colors } from "@cliffy/ansi/colors";
 import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
@@ -335,7 +336,7 @@ export async function pushFlow(
     extra_perms: localPerms,
     job_token_scopes: localJobTokenScopes,
     ...localFlowBody
-  } = localFlow as FlowFile & {
+  } = withoutIgnoredFields("flow", localFlow) as FlowFile & {
     extra_perms?: Record<string, boolean>;
   };
   // Always sent, unlike the other settings: the server keeps a restriction the body omits,
@@ -344,8 +345,11 @@ export async function pushFlow(
 
   if (flow) {
     if (
-      isSuperset(localFlowBody, flow) &&
-      JSON.stringify(jobTokenScopes) === JSON.stringify(flow.job_token_scopes ?? null)
+      isUpToDate(
+        "flow",
+        { ...localFlowBody, job_token_scopes: jobTokenScopes, has_on_behalf_of: hasOnBehalfOf },
+        flow
+      )
     ) {
       log.info(colors.green(`Flow ${remotePath} is up to date`));
     } else {
@@ -357,7 +361,7 @@ export async function pushFlow(
         requestBody: {
           path: remotePath.replaceAll(SEP, "/"),
           deployment_message: message,
-          ...localFlowBody,
+          ...withResets("flow", localFlowBody, flow),
           job_token_scopes: jobTokenScopes,
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).
@@ -375,7 +379,7 @@ export async function pushFlow(
         requestBody: {
           path: remotePath.replaceAll(SEP, "/"),
           deployment_message: message,
-          ...localFlowBody,
+          ...withResets("flow", localFlowBody),
           job_token_scopes: jobTokenScopes,
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).

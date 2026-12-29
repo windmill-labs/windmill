@@ -11,14 +11,15 @@ import * as wmill from "../../../gen/services.gen.ts";
 
 import { requireLogin } from "../../core/auth.ts";
 import { resolveWorkspace } from "../../core/context.ts";
-import { GlobalOptions, isSuperset, parseFromFile } from "../../types.ts";
+import { GlobalOptions, parseFromFile } from "../../types.ts";
+import { dropEmptyFolderAccess, isUpToDate, withResets } from "../../core/synced_fields.ts";
 import { Folder } from "../../../gen/types.gen.ts";
 
 export interface FolderFile {
   summary: string | undefined;
   display_name: string | undefined;
-  owners: Array<string> | undefined;
-  extra_perms: { [record: string]: boolean } | undefined;
+  owners?: Array<string>;
+  extra_perms?: { [record: string]: boolean } | undefined;
   default_permissioned_as?: Array<{ path_glob: string; permissioned_as: string }>;
   labels?: Array<string>;
 }
@@ -62,8 +63,6 @@ async function newFolder(opts: GlobalOptions & { summary?: string }, name: strin
   const template: FolderFile = {
     summary: opts.summary ?? "",
     display_name: name,
-    owners: [],
-    extra_perms: {},
   };
   await mkdir(dirPath, { recursive: true });
   await writeFile(filePath, yamlStringify(template as Record<string, any>), {
@@ -114,8 +113,10 @@ export async function pushFolder(
     //ignore
   }
 
+  dropEmptyFolderAccess(localFolder);
+
   if (folder) {
-    if (isSuperset(localFolder, folder)) {
+    if (isUpToDate("folder", localFolder, folder)) {
       log.debug(`Folder ${name} is up to date`);
       return;
     }
@@ -124,9 +125,7 @@ export async function pushFolder(
       await wmill.updateFolder({
         workspace: workspace,
         name: name,
-        requestBody: {
-          ...localFolder,
-        },
+        requestBody: withResets("folder", localFolder, folder),
       });
     } catch (e) {
       //@ts-ignore
