@@ -278,6 +278,8 @@ function getSubModules(flowModule: any): any[][] {
       ...(flowModule.value.branches ?? []).map((b: any) => b.modules ?? []),
       flowModule.value.default ?? [],
     ];
+  } else if (type === "trycatch") {
+    return [flowModule.value.try ?? [], flowModule.value.catch ?? []];
   } else if (type === "aiagent") {
     if (flowModule.value.tools) {
       return [

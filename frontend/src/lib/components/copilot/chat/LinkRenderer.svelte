@@ -15,6 +15,9 @@
 		type WorkspaceItemTargetKind
 	} from './workspaceItems.svelte'
 	import { safeHref } from '$lib/utils/safeHref'
+	import { isOfflineReplay } from '$lib/components/recording/offlineReplay.svelte'
+	import { failedFaviconHosts, faviconHostname, faviconUrl, linkCardsAllowed } from './linkPreview'
+	import LinkPreviewCard from './LinkPreviewCard.svelte'
 
 	type Props = {
 		href?: string
@@ -52,6 +55,11 @@
 	const previewAction = $derived(available?.type === 'open_item_preview' ? available : undefined)
 
 	const allowedHref = $derived(safeHref(href, window.location.href))
+	const linkCardsSettled = linkCardsAllowed()
+	// The public replay page promises to issue no third-party request.
+	const faviconHost = $derived(
+		linkCardsSettled() && !isOfflineReplay() ? faviconHostname(allowedHref) : undefined
+	)
 
 	async function openAvailable() {
 		if (available) await runToolDisplayAction(available)
@@ -116,6 +124,24 @@
 		</Tooltip>
 	{:else if wmKind}
 		{@render pill()}
+	{:else if faviconHost}
+		{@const host = faviconHost}
+		<Tooltip placement="top-start" openDelay={400} closeDelay={100} customBgClass="bg-surface">
+			<a href={allowedHref} target="_blank" rel="noopener noreferrer" {title}>
+				{#if !failedFaviconHosts.has(host)}
+					<img
+						src={faviconUrl(host)}
+						alt=""
+						loading="lazy"
+						class="inline-block w-3.5 h-3.5 mr-1 rounded-sm align-[-0.2em] not-prose"
+						onerror={() => failedFaviconHosts.add(host)}
+					/>
+				{/if}{@render children?.()}
+			</a>
+			{#snippet text()}
+				<LinkPreviewCard href={allowedHref} {host} />
+			{/snippet}
+		</Tooltip>
 	{:else}
 		<a href={allowedHref} target="_blank" rel="noopener noreferrer" {title}>
 			{@render children?.()}

@@ -188,6 +188,15 @@ describe('buildNestedRestartPath', () => {
 		).toBeNull()
 	})
 
+	it('reaches a step inside a try, but not one inside a catch', () => {
+		const t = { id: 't', value: { type: 'trycatch', try: [script('a')], catch: [script('b')] } }
+		const rawFlowModules = [t as unknown as FlowModule]
+		expect(build({ selectedJobStep: 'a', rawFlowModules })).toMatchObject({
+			topStepId: 't',
+			path: [{ step_id: 'a' }]
+		})
+		expect(build({ selectedJobStep: 'b', rawFlowModules })).toBeNull()
+	})
 	it('returns null for a top-level step (handled by the top-level path)', () => {
 		expect(build({ selectedJobStep: 'top', rawFlowModules: [script('top')] })).toBeNull()
 	})

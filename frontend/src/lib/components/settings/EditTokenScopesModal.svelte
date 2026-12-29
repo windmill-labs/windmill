@@ -81,6 +81,12 @@
 	const isMcp = $derived(
 		(initialScopes ?? []).length > 0 && (initialScopes ?? []).every((s) => s.startsWith('mcp:'))
 	)
+	// The access picker cannot describe a token for MCP servers, and would rewrite it.
+	const mcpServers = $derived(
+		(initialScopes ?? [])
+			.filter((s) => /^mcp:toolsets?:/.test(s))
+			.map((s) => s.slice(s.indexOf(':', 4) + 1))
+	)
 	const mcpWorkspaceId = $derived(tokenWorkspaceId ?? $operatingWorkspace ?? '')
 	// The workspaces the token reaches: its own, its list, or every one its owner is in.
 	const mcpReached = $derived.by(() => {
@@ -213,7 +219,9 @@
 		}
 	}
 
-	const saveDisabled = $derived(saving || !tokenPrefix || (isMcp && mcpScopes.length === 0))
+	const saveDisabled = $derived(
+		saving || !tokenPrefix || (isMcp && mcpServers.length === 0 && mcpScopes.length === 0)
+	)
 </script>
 
 <Modal bind:open title="Edit token" class="!max-w-3xl">
@@ -266,7 +274,10 @@
 				<span class="text-xs font-semibold text-emphasis">Scopes</span>
 			{/if}
 			{#key tokenPrefix}
-				{#if isMcp}
+				{#if isMcp && mcpServers.length > 0}
+					<span class="text-xs font-semibold text-emphasis">MCP server</span>
+					<span class="text-2xs font-mono text-emphasis break-all">{mcpServers.join(', ')}</span>
+				{:else if isMcp}
 					<div
 						role="group"
 						onpointerdown={() => (mcpTouched = true)}
@@ -276,6 +287,7 @@
 							workspaceId={mcpWorkspaceId}
 							initialScopes={(initialScopes ?? []).filter((s) => !isWorkspaceList(s))}
 							bind:scopes={mcpScopes}
+							levelsOnly={mcpAccessOf(initialScopes ?? []) !== 'selected'}
 						>
 							{#snippet belowAccess()}
 								<div class="mt-1"><McpAccessLine workspaces={mcpServed} access={mcpAccess} /></div>

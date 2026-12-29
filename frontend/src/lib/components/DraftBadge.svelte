@@ -152,6 +152,9 @@
 	// The hover popover sits above the diff drawer / migrate modal (z-index), so
 	// close it before opening either or it would cover them.
 	let popoverOpen = $state(false)
+	$effect(() => {
+		if (popoverOpen && actionsEnabled) diffDrawerModule.warm()
+	})
 
 	// Legacy (no-owner) drafts can only be resolved by workspace admins / superadmins.
 	const canMigrateLegacy = $derived(!!$userStore?.is_admin || !!$userStore?.is_super_admin)

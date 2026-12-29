@@ -1800,8 +1800,7 @@ the compile that produced it, and a run that re-ingests describes its own run.
 **Phase 1: run it.** `ScriptLang::Dbt` across the 41 `ADD_NEW_LANG` sites (mostly
 one-liners in `EditorBar.svelte`, `scripts.ts`, `script_helpers.ts`,
 `LanguageIcon.svelte`, `script_common.ts`). Engine provisioning for all three
-options in `Dockerfile` and `docker/DockerfileFull*` (bundle 1x and 2x, fetch
-Fusion at runtime). New `backend/windmill-worker/src/dbt_executor.rs`: descriptor
+options at runtime, with no engine baked into the images (decision 1). New `backend/windmill-worker/src/dbt_executor.rs`: descriptor
 parse, bundle materialisation, `profiles.yml` render, `dbt build`, log
 passthrough, structured result, retry.
 

@@ -395,9 +395,91 @@ mod zoom {
     }
 }
 
+/// Standard Webhooks (https://www.standardwebhooks.com), the scheme Svix signs with.
+mod standard_webhooks {
+    use super::*;
+
+    pub struct StandardWebhooks;
+
+    /// Svix sends `svix-*` headers unless the sender white-labels them to the spec's `webhook-*`.
+    fn get_header<'header>(
+        headers: &'header HeaderMap,
+        name: &str,
+    ) -> Result<&'header str, AuthenticationError> {
+        let prefix = if headers.contains_key("svix-signature") {
+            "svix"
+        } else {
+            "webhook"
+        };
+        headers.try_get_webhook_header(&format!("{prefix}-{name}"))
+    }
+
+    fn decode_signing_key(secret: &str) -> Result<Vec<u8>, AuthenticationError> {
+        // Supabase hands out its secrets as `v1,whsec_<base64>`.
+        let secret = secret.strip_prefix("v1,").unwrap_or(secret);
+        let key = BASE64_STANDARD.decode(secret.strip_prefix("whsec_").unwrap_or(secret))?;
+        // Anyone can sign with an empty key.
+        if key.is_empty() {
+            return Err(base64::DecodeError::InvalidLength(0).into());
+        }
+        Ok(key)
+    }
+
+    impl WebhookHandler for StandardWebhooks {
+        fn handle_challenge_request<'header>(
+            &self,
+            _: &'header HeaderMap,
+            _: &SignatureConfigData,
+            _: &str,
+        ) -> Result<Option<Response>, AuthenticationError> {
+            Ok(None)
+        }
+
+        fn get_hmac_authentication_data<'payload, 'header, 'prefix>(
+            &self,
+            headers: &'header HeaderMap,
+            raw_payload: &'payload str,
+        ) -> Result<SignatureAuthenticationData<'payload, 'header, 'prefix>, AuthenticationError>
+        {
+            let signatures = get_header(headers, "signature")?;
+            let message_id = get_header(headers, "id")?;
+            let timestamp = get_header(headers, "timestamp")?;
+
+            Ok(SignatureAuthenticationData::new(
+                Cow::Owned(format!("{}.{}.{}", message_id, timestamp, raw_payload)),
+                signatures,
+                Some("v1,"),
+                SignatureAuthenticationDetails::new(HmacAlgorithm::Sha256, Encoding::Base64),
+            ))
+        }
+
+        /// The header lists one signature per active secret, separated by spaces, so that a
+        /// secret can be rotated. The HMAC is computed once: the sender controls the list's length.
+        fn verify_signature(
+            &self,
+            authentication_data: SignatureAuthenticationData,
+            secret_key: &str,
+        ) -> Result<(), AuthenticationError> {
+            let expected =
+                expected_signature(&authentication_data, decode_signing_key(secret_key)?);
+            authentication_data
+                .header_key_value
+                .split(' ')
+                .any(|candidate| constant_time_eq(expected.as_bytes(), candidate.as_bytes()))
+                .then_some(())
+                .ok_or(AuthenticationError::InvalidSignature)
+        }
+
+        fn validate_timestamp(&self, headers: &HeaderMap) -> Result<(), AuthenticationError> {
+            validate_unix_timestamp(get_header(headers, "timestamp")?)
+        }
+    }
+}
+
 use constant_time_eq::constant_time_eq;
 use github::Github;
 use slack::Slack;
+use standard_webhooks::StandardWebhooks;
 use stripe::Stripe;
 use tiktok::TikTok;
 use twitch::Twitch;
@@ -469,6 +551,14 @@ pub trait WebhookHandler {
         raw_payload: &'payload str,
     ) -> Result<SignatureAuthenticationData<'payload, 'header, 'prefix>, AuthenticationError>;
 
+    fn verify_signature(
+        &self,
+        authentication_data: SignatureAuthenticationData,
+        secret_key: &str,
+    ) -> Result<(), AuthenticationError> {
+        verify_hmac_signature(authentication_data, secret_key)
+    }
+
     fn validate_timestamp(&self, _headers: &HeaderMap) -> Result<(), AuthenticationError> {
         Ok(())
     }
@@ -529,6 +619,7 @@ pub enum WebhookType {
     TikTok,
     Twitch,
     Zoom,
+    StandardWebhooks,
     Custom,
 }
 
@@ -541,6 +632,7 @@ impl WebhookType {
             WebhookType::TikTok => &TikTok,
             WebhookType::Twitch => &Twitch,
             WebhookType::Zoom => &Zoom,
+            WebhookType::StandardWebhooks => &StandardWebhooks,
             WebhookType::Custom => return None,
         };
         Some(handler)
@@ -570,23 +662,27 @@ impl TryGetWebhookHeader for HeaderMap<HeaderValue> {
     }
 }
 
-pub fn calculate_hmac_signature(algorithm: HmacAlgorithm, secret: &str, payload: &str) -> Vec<u8> {
+pub fn calculate_hmac_signature(
+    algorithm: HmacAlgorithm,
+    secret: impl AsRef<[u8]>,
+    payload: &str,
+) -> Vec<u8> {
+    let secret = secret.as_ref();
     match algorithm {
         HmacAlgorithm::Sha1 => {
-            let mut mac =
-                HmacSha1::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
+            let mut mac = HmacSha1::new_from_slice(secret).expect("HMAC can take key of any size");
             mac.update(payload.as_bytes());
             mac.finalize().into_bytes().to_vec()
         }
         HmacAlgorithm::Sha256 => {
-            let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-                .expect("HMAC can take key of any size");
+            let mut mac =
+                HmacSha256::new_from_slice(secret).expect("HMAC can take key of any size");
             mac.update(payload.as_bytes());
             mac.finalize().into_bytes().to_vec()
         }
         HmacAlgorithm::Sha512 => {
-            let mut mac = HmacSha512::new_from_slice(secret.as_bytes())
-                .expect("HMAC can take key of any size");
+            let mut mac =
+                HmacSha512::new_from_slice(secret).expect("HMAC can take key of any size");
             mac.update(payload.as_bytes());
             mac.finalize().into_bytes().to_vec()
         }
@@ -601,13 +697,13 @@ pub fn encode_hmac_signature(encoding: Encoding, hmac_signature: &[u8]) -> Strin
     }
 }
 
-pub fn verify_hmac_signature(
-    authentication_data: SignatureAuthenticationData,
-    webhook_signing_secret: &str,
-) -> Result<(), AuthenticationError> {
+fn expected_signature(
+    authentication_data: &SignatureAuthenticationData,
+    signing_key: impl AsRef<[u8]>,
+) -> String {
     let hmac_signature = calculate_hmac_signature(
         authentication_data.config.algorithm_to_use,
-        &webhook_signing_secret,
+        signing_key,
         &authentication_data.signed_payload,
     );
 
@@ -616,15 +712,19 @@ pub fn verify_hmac_signature(
         &hmac_signature,
     );
 
-    let final_expected_signature =
-        if let Some(signature_prefix) = authentication_data.signature_prefix {
-            format!("{}{}", signature_prefix, encoded_signature)
-        } else {
-            encoded_signature
-        };
+    if let Some(signature_prefix) = authentication_data.signature_prefix {
+        format!("{}{}", signature_prefix, encoded_signature)
+    } else {
+        encoded_signature
+    }
+}
 
+pub fn verify_hmac_signature(
+    authentication_data: SignatureAuthenticationData,
+    webhook_signing_secret: &str,
+) -> Result<(), AuthenticationError> {
     if !constant_time_eq(
-        final_expected_signature.as_bytes(),
+        expected_signature(&authentication_data, webhook_signing_secret).as_bytes(),
         authentication_data.header_key_value.as_bytes(),
     ) {
         return Err(AuthenticationError::InvalidSignature);
@@ -691,7 +791,10 @@ impl AuthenticationMethod {
                     }
                 };
 
-                verify_hmac_signature(authentication_data, &secret_key)?;
+                match handler {
+                    Some(handler) => handler.verify_signature(authentication_data, secret_key)?,
+                    None => verify_hmac_signature(authentication_data, secret_key)?,
+                }
             }
             AuthenticationMethod::ApiKey(ApiKeyAuthentication {
                 api_key_header,
@@ -1131,12 +1234,18 @@ mod tests {
             WebhookType::TikTok,
             WebhookType::Twitch,
             WebhookType::Zoom,
+            WebhookType::StandardWebhooks,
             WebhookType::Custom,
         ] {
             let json = serde_json::to_value(wt).unwrap();
             let deserialized: WebhookType = serde_json::from_value(json).unwrap();
             assert_eq!(wt, deserialized);
         }
+        // The `signature_auth` hub resource type offers this exact string.
+        assert_eq!(
+            serde_json::to_value(WebhookType::StandardWebhooks).unwrap(),
+            "StandardWebhooks"
+        );
     }
 
     #[test]
@@ -1147,6 +1256,9 @@ mod tests {
         assert!(WebhookType::TikTok.get_webhook_handler().is_some());
         assert!(WebhookType::Twitch.get_webhook_handler().is_some());
         assert!(WebhookType::Zoom.get_webhook_handler().is_some());
+        assert!(WebhookType::StandardWebhooks
+            .get_webhook_handler()
+            .is_some());
     }
 
     #[test]
@@ -1384,6 +1496,102 @@ mod tests {
         assert!(method
             .authenticate_http_request(&headers, Some(&payload))
             .is_err());
+    }
+
+    // --- Standard Webhooks ---
+
+    const STANDARD_WEBHOOKS_SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
+    #[test]
+    fn test_standard_webhooks_spec_vector() {
+        let handler = standard_webhooks::StandardWebhooks;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "webhook-id",
+            "msg_p5jXN8AQM9LWM0D4loKWxJek".parse().unwrap(),
+        );
+        headers.insert("webhook-timestamp", "1614265330".parse().unwrap());
+        headers.insert(
+            "webhook-signature",
+            "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+                .parse()
+                .unwrap(),
+        );
+        let verify = |payload: &str| {
+            let data = handler
+                .get_hmac_authentication_data(&headers, payload)
+                .unwrap();
+            handler.verify_signature(data, STANDARD_WEBHOOKS_SECRET)
+        };
+        assert!(verify(r#"{"test": 2432232314}"#).is_ok());
+        assert!(verify(r#"{"test": 2432232315}"#).is_err());
+    }
+
+    #[test]
+    fn test_standard_webhooks_authenticate() {
+        let payload = r#"{"type":"user.created"}"#.to_string();
+        let now = current_timestamp();
+        let raw_key = STANDARD_WEBHOOKS_SECRET.strip_prefix("whsec_").unwrap();
+        let sign = |key: &[u8], timestamp: &str| {
+            let signed = format!("msg_1.{timestamp}.{payload}");
+            BASE64_STANDARD.encode(calculate_hmac_signature(
+                HmacAlgorithm::Sha256,
+                key,
+                &signed,
+            ))
+        };
+        let authenticate = |prefix: &str, secret: &str, timestamp: &str, signatures: &str| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                ("id", "msg_1"),
+                ("timestamp", timestamp),
+                ("signature", signatures),
+            ] {
+                let name: http::HeaderName = format!("{prefix}-{name}").parse().unwrap();
+                headers.insert(name, value.parse().unwrap());
+            }
+            AuthenticationMethod::Signature(SignatureAuthentication {
+                signature_provider: WebhookType::StandardWebhooks,
+                secret_key: secret.to_string(),
+                authentication_config: None,
+            })
+            .authenticate_http_request(&headers, Some(&payload))
+            .is_ok()
+        };
+
+        let key = BASE64_STANDARD.decode(raw_key).unwrap();
+        let sig = sign(&key, &now);
+        let valid = format!("v1,{sig}");
+
+        for prefix in ["webhook", "svix"] {
+            assert!(authenticate(prefix, STANDARD_WEBHOOKS_SECRET, &now, &valid));
+        }
+        for secret in [raw_key, &format!("v1,{STANDARD_WEBHOOKS_SECRET}")] {
+            assert!(authenticate("webhook", secret, &now, &valid));
+        }
+
+        let check =
+            |signatures: &str| authenticate("webhook", STANDARD_WEBHOOKS_SECRET, &now, signatures);
+        assert!(check(&format!("v1a,AAAA v1,AAAA {valid}")));
+        assert!(!check("v1a,AAAA v1,AAAA"));
+        assert!(!check(&format!("v2,{sig}")));
+        assert!(!check(&sig));
+        assert!(!check(""));
+
+        let stale = (chrono::Utc::now().timestamp() - 600).to_string();
+        let stale_sig = format!("v1,{}", sign(&key, &stale));
+        assert!(!authenticate(
+            "webhook",
+            STANDARD_WEBHOOKS_SECRET,
+            &stale,
+            &stale_sig
+        ));
+
+        let empty_key_sig = format!("v1,{}", sign(b"", &now));
+        for secret in ["", "whsec_"] {
+            assert!(!authenticate("webhook", secret, &now, &empty_key_sig));
+        }
+        assert!(!authenticate("webhook", "not base64!", &now, &valid));
     }
 
     // --- TikTok webhook end-to-end ---

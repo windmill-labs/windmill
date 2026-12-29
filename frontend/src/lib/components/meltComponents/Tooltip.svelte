@@ -117,21 +117,18 @@
 	})
 </script>
 
-<span bind:this={triggerEl} class={className} {style} use:melt={$trigger}>
-	{@render children?.()}
-</span>
-{#if !children}
-	<div
+<!-- No whitespace around the trigger outside the icon branch: a Tooltip wrapping a link in
+     running text would otherwise add a space before the next comma. -->
+<span bind:this={triggerEl} class={className} {style} use:melt={$trigger}
+	>{@render children?.()}</span
+>{#if !children}{' '}<div
 		class="inline-flex w-3 mx-0.5 h-3 {light
 			? 'text-primary-inverse'
 			: 'text-primary'} {className} "
 		use:melt={$trigger}
 	>
 		<InfoIcon size={small ? 12 : 14} />
-	</div>
-{/if}
-
-{#if $open && !disablePopup && shown()}
+	</div>{' '}{/if}{#if $open && !disablePopup && shown()}
 	<div use:melt={$content} transition:fade={{ duration: 100 }} style="z-index: {zIndexes.tooltip}">
 		<TooltipInner {documentationLink} {customBgClass}>
 			{#snippet children()}

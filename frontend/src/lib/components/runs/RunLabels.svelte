@@ -5,6 +5,7 @@
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import type { Job } from '$lib/gen'
 	import type { Item } from '$lib/utils'
+	import { textWidth, trackFontLoads } from '$lib/utils/textWidth'
 
 	interface Props {
 		job: Job
@@ -20,55 +21,45 @@
 	const MORE_LABEL_WIDTH = 30
 	// Min width for labels columns is 120px
 
+	// Mirrors the label button below: text-2xs text, gap, 12px icon and 2 * 8px padding.
+	// The padding is in px because rem grows with the root font size on wide screens.
+	function labelButtonWidth(label: string): number {
+		return Math.min(LABEL_MAX_WIDTH, Math.ceil(textWidth(label, 0.7)) + GAP + 12 + 16)
+	}
+
 	const labels = $derived(job && Array.isArray(job?.['labels']) ? (job['labels'] as string[]) : [])
 
-	const labelSplit = $derived.by(() => {
-		if (!labels || labels.length === 0 || labelWidth <= 0) {
-			return { visibleLabels: [], hiddenLabels: [] }
-		}
+	const visibleCount = $derived.by(() => {
+		if (labels.length === 0 || labelWidth <= 0) return 0
+		if (labels.length === 1) return 1
 
-		if (labels.length === 1) {
-			return { visibleLabels: labels, hiddenLabels: [] }
-		}
-
-		let currentWidth = 0
-		const visible: string[] = []
-		const hidden: string[] = []
+		trackFontLoads()
 		const margin = 20
-
-		for (let i = 0; i < labels.length; i++) {
-			const label = labels[i]
-
+		let currentWidth = 0
+		let count = 0
+		for (; count < labels.length; count++) {
 			// Check if we need to reserve space for overflow badge
-			const needsOverflowBadge = i < labels.length - 1
-			const remainingWidth = labelWidth - currentWidth
-			const requiredWidth =
-				LABEL_MAX_WIDTH + (needsOverflowBadge ? MORE_LABEL_WIDTH + GAP : 0) + margin
-
-			if (remainingWidth >= requiredWidth || visible.length === 0) {
-				visible.push(label)
-				currentWidth += LABEL_MAX_WIDTH + GAP
-			} else {
-				hidden.push(...labels.slice(i))
-				break
-			}
+			const needsOverflowBadge = count < labels.length - 1
+			const width = labelButtonWidth(labels[count])
+			const requiredWidth = width + (needsOverflowBadge ? MORE_LABEL_WIDTH + GAP : 0) + margin
+			if (count > 0 && labelWidth - currentWidth < requiredWidth) break
+			currentWidth += width + GAP
 		}
-
-		return { visibleLabels: visible, hiddenLabels: hidden }
+		return count
 	})
 
-	const visibleLabels = $derived(labelSplit.visibleLabels || [])
-	const hiddenLabels = $derived(labelSplit.hiddenLabels || [])
+	const visibleLabels = $derived(labels.slice(0, visibleCount))
+	const hiddenCount = $derived(visibleCount > 0 ? labels.length - visibleCount : 0)
 
-	const dropdownItems = $derived(
-		hiddenLabels.map(
-			(label): Item => ({
-				displayName: label,
-				action: () => onFilterByLabel(label),
-				icon: ListFilterPlus
-			})
-		)
-	)
+	// Passed as a function so the items are built when the menu opens: a run can have thousands of
+	// labels, and reading them all in every row makes the table slow to render.
+	function hiddenLabelItems(): Item[] {
+		return labels.slice(visibleCount).map((label) => ({
+			displayName: label,
+			action: () => onFilterByLabel(label),
+			icon: ListFilterPlus
+		}))
+	}
 </script>
 
 {#if labels && labels.length > 0}
@@ -78,9 +69,9 @@
 				<button
 					class={twMerge(
 						activeLabel == label ? 'bg-blue-50 dark:bg-blue-900/50' : '',
-						'flex flex-row items-center px-2 group py-1 rounded-md bg-surface-secondary hover:bg-surface'
+						'flex flex-row items-center px-[8px] group py-1 rounded-md bg-surface-secondary hover:bg-surface'
 					)}
-					style="gap: {GAP}px; width: {LABEL_MAX_WIDTH}px"
+					style="gap: {GAP}px; max-width: {LABEL_MAX_WIDTH}px"
 					onclick={() => {
 						onFilterByLabel(label)
 					}}
@@ -94,14 +85,14 @@
 			</Tooltip>
 		{/each}
 
-		{#if hiddenLabels.length > 0}
-			<DropdownV2 placement="bottom-start" items={dropdownItems} customWidth={224}>
+		{#if hiddenCount > 0}
+			<DropdownV2 placement="bottom-start" items={hiddenLabelItems} customWidth={224}>
 				{#snippet buttonReplacement()}
 					<button
 						class="flex flex-row items-center justify-center px-2 py-1 text-2xs font-semibold hover:bg-surface bg-surface-secondary text-secondary rounded-md"
 						style="gap: {GAP}px; width: {MORE_LABEL_WIDTH}px"
 					>
-						+{hiddenLabels.length}
+						+{hiddenCount}
 					</button>
 				{/snippet}
 			</DropdownV2>

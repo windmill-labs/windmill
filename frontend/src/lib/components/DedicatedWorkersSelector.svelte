@@ -187,10 +187,7 @@
 				tags.map(async (tag) => {
 					// Check if we already have this info cached
 					const existing = currentInfo.get(tag)
-					if (
-						existing &&
-						(existing.type !== 'flow' || existing.runners !== undefined)
-					) {
+					if (existing && (existing.type !== 'flow' || existing.runners !== undefined)) {
 						// Backfill workspaceDeps and language if missing
 						if (existing.type === 'script' && !existing.workspaceDeps) {
 							const depInfo = depsPerWorkspace.get(existing.workspace)?.get(existing.path)
@@ -387,6 +384,9 @@
 						runners.push(...extractRunnersFromModules(branch.modules))
 					}
 					runners.push(...extractRunnersFromModules(value.default))
+					break
+				case 'trycatch':
+					runners.push(...extractRunnersFromModules([...value.try, ...value.catch]))
 					break
 				case 'branchall':
 					for (const branch of value.branches) {
@@ -716,8 +716,8 @@
 					<span class="flex-1"></span>
 					{#if info.type === 'pattern'}
 						<Tooltip small>
-							Serves every script under this folder that has the dedicated worker setting enabled.
-							A script enabling it later is picked up once deployed.
+							Serves every script under this folder that has the dedicated worker setting enabled. A
+							script enabling it later is picked up once deployed.
 						</Tooltip>
 						{#if info.matches === 0}
 							<Badge color="yellow" small>No matching scripts yet</Badge>
@@ -977,7 +977,10 @@
 						<div class="flex flex-col gap-1">
 							<span class="text-xs text-secondary">Folder pattern</span>
 							<div class="flex gap-2 items-center">
-								<TextInput bind:value={patternInput} inputProps={{ placeholder: 'f/folder/*', disabled }} />
+								<TextInput
+									bind:value={patternInput}
+									inputProps={{ placeholder: 'f/folder/*', disabled }}
+								/>
 								<Button
 									unifiedSize="md"
 									variant="default"

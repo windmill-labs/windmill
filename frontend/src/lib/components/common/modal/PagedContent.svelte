@@ -1,5 +1,36 @@
 <script lang="ts" module>
 	import type { Snippet } from 'svelte'
+	import { prefersReducedMotion } from 'svelte/motion'
+
+	const TRAVEL_PERCENT = 24
+	const SLIDE_MS = 130
+	const FADE_MS = 90
+
+	/** Use the same entrance for a single changing list. Keeping hidden copies of the list
+	 * would leave stale rows in the host's keyboard navigation. */
+	export function slidePage(node: HTMLElement, depth: number) {
+		let slide: Animation | undefined
+		let fade: Animation | undefined
+		function cancel() {
+			slide?.cancel()
+			fade?.cancel()
+		}
+		return {
+			update(next: number) {
+				const direction = Math.sign(next - depth)
+				depth = next
+				if (!direction) return
+				cancel()
+				if (prefersReducedMotion.current) return
+				slide = node.animate(
+					{ transform: [`translateX(${direction * TRAVEL_PERCENT}%)`, 'translateX(0)'] },
+					{ duration: SLIDE_MS, easing: 'ease-out' }
+				)
+				fade = node.animate({ opacity: [0, 1] }, { duration: FADE_MS, easing: 'ease-out' })
+			},
+			destroy: cancel
+		}
+	}
 
 	/** One level of a paginated dialog. Order is the order given: the page on screen sits at rest
 	 *  and every other waits off the side it is listed on, so a deeper page arrives from the right
@@ -154,11 +185,6 @@
 		return () => cancelAnimationFrame(frame)
 	})
 
-	/** How far a page travels, as a share of the box. Deliberately a fraction and not the whole
-	 *  width: at 100% a page has left the box before its opacity has gone anywhere, so the fade is
-	 *  spent off-screen and all that is left to see is a slide. */
-	const TRAVEL_PERCENT = 24
-
 	let index = $derived(
 		Math.max(
 			pages.findIndex((p) => p.key === current),
@@ -171,7 +197,12 @@
      hides a page off the side can never be the page that travels. -->
 <svelte:window onkeydown={onKeydown} />
 
-<div bind:this={box} class="relative overflow-hidden {c}">
+<div
+	bind:this={box}
+	class="relative overflow-hidden {c}"
+	style:--page-slide="{SLIDE_MS}ms"
+	style:--page-fade="{FADE_MS}ms"
+>
 	{#each pages as page, i (page.key)}
 		{@const built = visited.includes(page.key) || warmed}
 		{#if built || page.placeholder}
@@ -205,7 +236,7 @@
 	   *to*, which is what lets the two directions differ here. */
 	.paged-content-page {
 		transition-property: transform, opacity;
-		transition-duration: 130ms, 90ms;
+		transition-duration: var(--page-slide), var(--page-fade);
 		transition-timing-function: ease-out;
 	}
 
@@ -214,7 +245,7 @@
 	   all is a ghost laid over the page you are trying to look at. It still travels, which costs
 	   nothing to watch because it is already invisible. */
 	.paged-content-page.is-hidden {
-		transition-duration: 130ms, 0s;
+		transition-duration: var(--page-slide), 0s;
 	}
 
 	@media (prefers-reduced-motion: reduce) {

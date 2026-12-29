@@ -23,5 +23,5 @@ export const ACCOUNT_SETTINGS_LINKS: AccountSettingsLink[] = [
 	link('profile', 'Profile', 'Email, password and theme', UserCog),
 	link('tokens', 'Tokens', 'Personal access tokens for the API and the CLI', KeyRound),
 	link('ai', 'AI settings', 'Completions, custom prompts and your AI usage', Sparkles),
-	link('mcp', 'Connect an AI client', 'Use Windmill from Claude, ChatGPT or Cursor over MCP', Plug)
+	link('mcp', 'Windmill MCP', 'Connect Claude, ChatGPT or Cursor to Windmill', Plug)
 ]

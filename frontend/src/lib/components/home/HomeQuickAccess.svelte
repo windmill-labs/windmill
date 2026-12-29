@@ -171,6 +171,7 @@
 	// The row menus' actions that need nothing but the kind and path. Moving, deleting and
 	// deploying need the full item and the row's own drawers, so they stay there.
 	async function menuItems(item: Entry, favorite: boolean): Promise<Item[]> {
+		if (editRights.roleCanAuthor(item.kind)) shareModalModule.warm()
 		const kind = await editorKind(item)
 		const base = kind === 'raw_app' ? 'apps_raw' : `${kind}s`
 		const contextElement = contextElementFor(item, kind)

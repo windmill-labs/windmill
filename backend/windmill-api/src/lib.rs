@@ -120,6 +120,7 @@ pub mod indexer_ee;
 mod indexer_oss;
 mod integration;
 mod internal_db;
+mod link_preview;
 mod live_migrations;
 mod run_approval;
 mod runnables;
@@ -178,6 +179,8 @@ mod service_logs;
 #[cfg_attr(not(all(feature = "oauth2", feature = "private")), allow(dead_code))]
 mod slack_agents;
 mod slack_approvals;
+#[cfg(all(feature = "oauth2", feature = "websocket"))]
+mod slack_socket_mode;
 #[cfg(all(feature = "smtp", feature = "private"))]
 pub mod smtp_server_ee;
 #[cfg(feature = "smtp")]
@@ -194,6 +197,8 @@ mod public_app_layer;
 mod public_app_rate_limit;
 mod s3_log_batching;
 mod static_assets;
+#[cfg(feature = "static_frontend")]
+pub use static_assets::set_frontend_assets;
 #[cfg(all(feature = "stripe", feature = "enterprise", feature = "private"))]
 pub mod stripe_ee;
 #[cfg(all(feature = "stripe", feature = "enterprise"))]
@@ -632,6 +637,8 @@ pub async fn run_server(
 
     if !*CLOUD_HOSTED && server_mode && !mcp_mode {
         start_all_listeners(db.clone(), &killpill_rx);
+        #[cfg(all(feature = "oauth2", feature = "websocket"))]
+        slack_socket_mode::start(db.clone(), killpill_rx.resubscribe());
     }
 
     if server_mode {
@@ -880,6 +887,7 @@ pub async fn run_server(
                             Router::new()
                         })
                         .nest("/ai", ai::workspaced_service())
+                        .nest("/link_preview", link_preview::workspaced_service())
                         .nest(
                             "/ai_session_tools",
                             ai_session_tools::chat::workspaced_service(_base_internal_url.clone()),

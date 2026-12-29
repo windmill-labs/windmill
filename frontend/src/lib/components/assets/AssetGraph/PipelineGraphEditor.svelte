@@ -428,7 +428,7 @@
 					label: kind === 'schedule' ? 'Edit schedule' : `Edit ${label} trigger`,
 					detail:
 						kind === 'schedule' && t.schedule
-							? (t.summary ?? describeSchedule(t.schedule, t.timezone) ?? path)
+							? (t.summary ?? describeSchedule(t.schedule, t.cron_version, t.timezone) ?? path)
 							: path,
 					onOpen: () => onEditTrigger(kind, path, script)
 				}

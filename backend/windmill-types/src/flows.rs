@@ -513,6 +513,9 @@ impl FlowValue {
                         Self::traverse_leafs(branch.modules.iter().collect(), cb)?;
                     }
                 }
+                TryCatch { try_modules, catch, .. } => {
+                    Self::traverse_leafs(try_modules.iter().chain(&catch).collect(), cb)?;
+                }
             }
         }
         Ok(())
@@ -857,6 +860,20 @@ impl FlowModule {
         self.get_type().is_ok_and(|x| x == "flow")
     }
 
+    pub fn is_trycatch(&self) -> bool {
+        self.get_type().is_ok_and(|x| x == "trycatch")
+    }
+
+    /// The `catch_if` of a `trycatch` step.
+    pub fn catch_if(&self) -> anyhow::Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct WithCatchIf {
+            catch_if: Option<String>,
+        }
+        let value = serde_json::from_str::<WithCatchIf>(self.value.get())?;
+        Ok(value.catch_if.filter(|e| !e.trim().is_empty()))
+    }
+
     pub fn get_value_with_parallel(&self) -> anyhow::Result<FlowModuleValueWithParallel> {
         serde_json::from_str::<FlowModuleValueWithParallel>(self.value.get())
             .map_err(|e| anyhow::anyhow!("{}", e))
@@ -928,6 +945,10 @@ impl FlowModule {
                 for branch in branches {
                     Self::traverse_modules(&branch.modules, cb)?;
                 }
+            }
+            FlowModuleValue::TryCatch { try_modules, catch, .. } => {
+                Self::traverse_modules(try_modules, cb)?;
+                Self::traverse_modules(catch, cb)?;
             }
             FlowModuleValue::AIAgent { tools, .. } => {
                 for tool in tools {
@@ -1302,6 +1323,20 @@ pub enum FlowModuleValue {
         #[serde(skip_serializing_if = "Option::is_none")]
         parallelism: Option<InputTransform>,
     },
+    /// Runs `try_modules`, and `catch` when they fail with an error `catch_if` accepts (any
+    /// error when unset). Neither side inherits the flow's failure module: an error that is not
+    /// caught, or raised by `catch`, reaches it once, as this step's own failure.
+    TryCatch {
+        #[serde(rename = "try")]
+        try_modules: Vec<FlowModule>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        try_node: Option<FlowNodeId>,
+        catch: Vec<FlowModule>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        catch_node: Option<FlowNodeId>,
+        #[serde(skip_serializing_if = "is_none_or_empty")]
+        catch_if: Option<String>,
+    },
     RawScript {
         #[serde(default)]
         #[serde(alias = "input_transform", serialize_with = "ordered_map")]
@@ -1394,6 +1429,12 @@ struct UntaggedFlowModuleValue {
     id: Option<FlowNodeId>,
     default_node: Option<FlowNodeId>,
     modules_node: Option<FlowNodeId>,
+    #[serde(rename = "try")]
+    try_modules: Option<Vec<FlowModule>>,
+    try_node: Option<FlowNodeId>,
+    catch: Option<Vec<FlowModule>>,
+    catch_node: Option<FlowNodeId>,
+    catch_if: Option<String>,
     assets: Option<Vec<AssetWithAltAccessType>>,
     tools: Option<Vec<AgentTool>>,
     omit_output_from_conversation: Option<bool>,
@@ -1478,6 +1519,17 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 parallel: untagged.parallel.unwrap_or(true),
                 parallelism: untagged.parallelism,
             }),
+            "trycatch" => Ok(FlowModuleValue::TryCatch {
+                try_modules: untagged
+                    .try_modules
+                    .ok_or_else(|| serde::de::Error::missing_field("try"))?,
+                try_node: untagged.try_node,
+                catch: untagged
+                    .catch
+                    .ok_or_else(|| serde::de::Error::missing_field("catch"))?,
+                catch_node: untagged.catch_node,
+                catch_if: untagged.catch_if.filter(|e| !e.trim().is_empty()),
+            }),
             "rawscript" => Ok(FlowModuleValue::RawScript {
                 input_transforms: untagged.input_transforms.unwrap_or_default(),
                 content: untagged
@@ -1532,6 +1584,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                     "whileloopflow",
                     "branchone",
                     "branchall",
+                    "trycatch",
                     "rawscript",
                     "identity",
                     "aiagent",

@@ -19,8 +19,11 @@
 
 	// branchIndex is -1 for the default branch and 0-based for explicit branches;
 	// branchChosen is 0 for default and 1-based, hence the +1.
+	let moduleState = $derived(flowRunStatus?.getModuleState(data.id))
 	let borderStatus = $derived(
-		computeBorderStatus(data.branchIndex + 1, 'branchone', flowRunStatus?.getModuleState(data.id))
+		data.isTry && moduleState?.caught_job
+			? 'Failure'
+			: computeBorderStatus(data.branchIndex + 1, 'branchone', moduleState)
 	)
 </script>
 

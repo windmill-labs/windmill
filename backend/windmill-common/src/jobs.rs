@@ -1140,6 +1140,7 @@ mod reserved_args_tests {
             ("_TEMP_SCRIPT_REFS\u{0}", r#"{"f/a/b": "deadbeef"}"#),
             ("_FLOW_PATH", r#""u/alice/prod_db?""#),
             ("_FLOW_PATH\u{0}", r#""u/alice/prod_db?""#),
+            ("_CAUGHT_ERROR", r#"{"message": "forged"}"#),
             // Neighbours that must not be caught by a prefix/contains match.
             ("_TEMP_SCRIPT_REFS_", r#"1"#),
             ("entrypoint", r#""main""#),

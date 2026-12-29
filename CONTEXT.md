@@ -18,6 +18,10 @@ _Avoid_: advanced setting, step config, flow option
 Said of a step setting whose config object is present on the step. Deliberately not the same as "would change the runtime's behaviour" — a setting can be configured and still be a no-op (`sleep` of `0`). Every surface that answers "is this setting on?" answers it this way.
 _Avoid_: enabled, active, effective
 
+**Try/catch step**:
+A step that runs the steps in its `try` and, when one of them fails, the steps in its `catch`. An error is **caught** when `catch` starts for it: the flow carries on and its error handler does not run. Worker crashes, out of memory kills, cancels and flow timeouts are never caught.
+_Avoid_: error branch, except, group error handler
+
 **Trigger step**:
 The first step of a polling flow. It runs on a schedule and returns the items found since its last run; an empty return means there is nothing to process and the flow stops early, marked skipped rather than failed.
 _Avoid_: poll script, trigger node, schedule step

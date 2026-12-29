@@ -340,6 +340,7 @@
 					license. -->
 				<RoleMcpAccessEditor
 					setting={draft.get(name)?.mcp}
+					savedSetting={data?.overrides[name]?.mcp}
 					instanceLimit={role && data && Object.hasOwn(data.instance_mcp, name)
 						? data.instance_mcp[name]
 						: undefined}

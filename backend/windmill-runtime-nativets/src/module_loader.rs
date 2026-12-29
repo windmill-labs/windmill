@@ -154,6 +154,7 @@ export async function main(url: string) {
 }
 "#;
         let js = crate::transpile_ts(ts.to_string()).unwrap();
+        crate::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT).expect("V8 init failed");
         let mut iso = crate::PrewarmedIsolate::spawn(
             String::new(),
             js,

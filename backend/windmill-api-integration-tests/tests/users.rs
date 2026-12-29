@@ -1789,6 +1789,79 @@ async fn test_token_edits_widen_only_as_far_as_the_caller_could_mint(
     .await?;
     assert!(evicted);
 
+    // A token extends no token, itself included, past its own expiry; a session does.
+    let short = mint(json!({"label": "short", "expiration": in_days(1)})).await?;
+    let other = prefix(&mint(json!({"label": "other", "expiration": in_days(5)})).await?);
+    let soon = prefix(
+        &mint(
+            json!({"label": "soon", "expiration": (sqlx::types::chrono::Utc::now()
+            + std::time::Duration::from_secs(3600)).to_rfc3339()}),
+        )
+        .await?,
+    );
+    let expiration_of = |p: String| {
+        sqlx::query_scalar::<_, Option<sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>>>(
+            "SELECT expiration FROM token WHERE token_prefix = $1",
+        )
+        .bind(p)
+        .fetch_one(&db)
+    };
+    for p in [prefix(&short), other.clone()] {
+        let before = expiration_of(p.clone()).await?;
+        for expiration in [json!(in_days(20)), json!(null)] {
+            let (s, body) = post(
+                short.clone(),
+                format!("update_limits/{p}"),
+                json!({"expiration": expiration}),
+            )
+            .await?;
+            assert_eq!(s, 400, "{body}");
+        }
+        assert_eq!(expiration_of(p).await?, before);
+    }
+    let half_day =
+        (sqlx::types::chrono::Utc::now() + std::time::Duration::from_secs(43200)).to_rfc3339();
+    // `soon` is extended within the caller's life, `other` is shortened.
+    for p in [&soon, &other] {
+        let (s, body) = post(
+            short.clone(),
+            format!("update_limits/{p}"),
+            json!({"expiration": half_day}),
+        )
+        .await?;
+        assert_eq!(s, 200, "{body}");
+    }
+    sqlx::query(
+        "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, expiration)
+         VALUES (encode(sha256('SESSION_TOKEN'::bytea), 'hex'), 'SESSION_TO', 'test@windmill.dev',
+                 'session', true, now() + interval '1 day')",
+    )
+    .execute(&db)
+    .await?;
+    for expiration in [json!(in_days(20)), json!(null)] {
+        let (s, body) = post(
+            "SESSION_TOKEN".into(),
+            format!("update_limits/{other}"),
+            json!({"expiration": expiration}),
+        )
+        .await?;
+        assert_eq!(s, 200, "{body}");
+    }
+    assert_eq!(expiration_of(other).await?, None);
+
+    // The auth cache still serves `short` once its row is gone; its limit must not go with it.
+    sqlx::query("DELETE FROM token WHERE token_prefix = $1")
+        .bind(prefix(&short))
+        .execute(&db)
+        .await?;
+    let (s, body) = post(
+        short,
+        format!("update_limits/{soon}"),
+        json!({"expiration": null}),
+    )
+    .await?;
+    assert_eq!(s, 401, "{body}");
+
     // Widening the scopes of a superadmin token needs a caller that could mint superadmin.
     let sa = prefix(
         &mint(
@@ -1863,7 +1936,6 @@ async fn test_password_reset_request_is_uniform_and_throttled(
     let request = |email: &'static str| {
         let url = url.clone();
         async move {
-            let started = std::time::Instant::now();
             let resp = client()
                 .post(url)
                 .header("X-Forwarded-For", "203.0.113.10")
@@ -1873,7 +1945,7 @@ async fn test_password_reset_request_is_uniform_and_throttled(
             let status = resp.status();
             let headers = resp.headers().clone();
             let body = resp.text().await?;
-            anyhow::Ok((status, headers, body, started.elapsed()))
+            anyhow::Ok((status, headers, body))
         }
     };
     let link_of = |email: &'static str| {
@@ -1894,21 +1966,28 @@ async fn test_password_reset_request_is_uniform_and_throttled(
         }
     };
 
-    let (known_status, _, known_body, known_took) = request("test2@windmill.dev").await?;
-    let (unknown_status, _, unknown_body, unknown_took) = request("nobody@example.com").await?;
+    // The account is looked at after the reply, whose timing would otherwise tell if it exists:
+    // with its row locked, a reply that waited on it would never come.
+    let mut lock = db.begin().await?;
+    sqlx::query("SELECT 1 FROM password WHERE email = 'test2@windmill.dev' FOR UPDATE")
+        .fetch_one(&mut *lock)
+        .await?;
+    let (known_status, _, known_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        request("test2@windmill.dev"),
+    )
+    .await
+    .expect("the reply does not wait on the account")?;
+    lock.rollback().await?;
+    let (unknown_status, _, unknown_body) = request("nobody@example.com").await?;
     assert_eq!(known_status, 200);
     assert_eq!((known_status, &known_body), (unknown_status, &unknown_body));
-    // The account is looked at after the reply, so neither waits on the database or mail.
-    assert!(
-        known_took.abs_diff(unknown_took) < std::time::Duration::from_millis(500),
-        "{known_took:?} vs {unknown_took:?}"
-    );
     let first = link_of("test2@windmill.dev")
         .await?
         .expect("a link is issued");
 
     // Within the cooldown: the same reply, and the link first sent stays the valid one.
-    let (status, _, body, _) = request("test2@windmill.dev").await?;
+    let (status, _, body) = request("test2@windmill.dev").await?;
     assert_eq!((status, body), (known_status, known_body));
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let tokens: Vec<String> =
@@ -1923,7 +2002,7 @@ async fn test_password_reset_request_is_uniform_and_throttled(
     for _ in 0..2 {
         assert_eq!(request("nobody@example.com").await?.0, 200);
     }
-    let (status, headers, _, _) = request("nobody@example.com").await?;
+    let (status, headers, _) = request("nobody@example.com").await?;
     assert_eq!(status, 429);
     let retry_after: u64 = headers
         .get("retry-after")

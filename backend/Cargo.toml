@@ -1,6 +1,6 @@
 [package]
 name = "windmill"
-version = "1.917.0"
+version = "1.922.0"
 authors.workspace = true
 edition.workspace = true
 
@@ -52,6 +52,8 @@ members = [
     "./windmill-common",
     "./windmill-jseval",
     "./windmill-runtime-nativets",
+    "./windmill-nativets-snapshot",
+    "./windmill-frontend-assets",
     "./windmill-mcp",
     "./windmill-audit",
     "./windmill-git-sync",
@@ -89,7 +91,7 @@ members = [
 exclude = ["./windmill-duckdb-ffi-internal", "./parsers/windmill-parser-wasm"]
 
 [workspace.package]
-version = "1.917.0"
+version = "1.922.0"
 authors = ["Ruben Fiszel <ruben@windmill.dev>"]
 edition = "2021"
 
@@ -147,7 +149,7 @@ jemalloc = ["windmill-common/jemalloc", "dep:tikv-jemallocator", "dep:tikv-jemal
 # other feature wanting one of its features has to use the optional `windmill-indexer?/` form.
 tantivy = ["dep:windmill-indexer", "windmill-api/tantivy", "windmill-indexer/enterprise", "windmill-indexer/parquet", "windmill-common/tantivy", "enterprise", "parquet"]
 sqlx = ["windmill-worker/sqlx"]
-deno_core = ["windmill-worker/deno_core", "dep:windmill-runtime-nativets", "windmill-test-utils/deno_core"]
+deno_core = ["windmill-worker/deno_core", "dep:windmill-runtime-nativets", "dep:windmill-nativets-snapshot", "windmill-test-utils/deno_core"]
 deno_core_mac = ["deno_core", "windmill-worker/libffi_mac"]
 kafka = ["windmill-api/kafka"]
 kafka-gssapi = ["windmill-api/kafka-gssapi"]
@@ -169,7 +171,7 @@ smtp = ["windmill-api/smtp", "windmill-common/smtp", "windmill-queue/smtp"]
 license = ["windmill-api/license", "windmill-api-settings/license"]
 oauth2 = ["windmill-api/oauth2"]
 zip = ["windmill-api/zip"]
-static_frontend = ["windmill-api/static_frontend"]
+static_frontend = ["windmill-api/static_frontend", "dep:windmill-frontend-assets"]
 scoped_cache = ["windmill-common/scoped_cache"]
 no_auth = ["windmill-api/no_auth"]
 operator = ["dep:windmill-operator"]
@@ -330,6 +332,8 @@ serde_derive.workspace = true
 serde_yml.workspace = true
 serde.workspace = true
 windmill-runtime-nativets = { workspace = true, optional = true }
+windmill-nativets-snapshot = { workspace = true, optional = true }
+windmill-frontend-assets = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 constant_time_eq = { workspace = true, optional = true }
 rustls.workspace = true
@@ -463,6 +467,8 @@ windmill-parser-php = { path = "./parsers/windmill-parser-php" }
 windmill-parser-wac = { path = "./parsers/windmill-parser-wac" }
 windmill-jseval = { path = "./windmill-jseval" }
 windmill-runtime-nativets = { path = "./windmill-runtime-nativets" }
+windmill-nativets-snapshot = { path = "./windmill-nativets-snapshot" }
+windmill-frontend-assets = { path = "./windmill-frontend-assets" }
 windmill-api-client = { path = "./windmill-api-client" }
 windmill-test-utils = { path = "./windmill-test-utils" }
 
@@ -499,7 +505,7 @@ tracing-appender = "^0"
 prometheus = { version = "^0", default-features = false }
 cookie = { version = "0.18.0" }
 phf = { version = "0.11", features = ["macros"] }
-rust-embed = { version = "^6", features = ["interpolate-folder-path"] }
+rust-embed = { version = "^6", features = ["interpolate-folder-path", "include-exclude"] }
 mime_guess = "^2"
 hex = "^0"
 sql-builder = "^3"
@@ -697,6 +703,7 @@ process-wrap = { version = "8.2.1", features = ["tokio1"] }
 systemstat = "0.2.4"
 
 datafusion = "47.0.0"
+arrow = { version = "55.2.0", default-features = false, features = ["csv", "json", "chrono-tz"] }
 # The row API only: a dbt engine's parquet index is six string columns, so this
 # needs no arrow and no writer. `parquet` is already in the tree with `arrow` for
 # every shipped edition (`oss_core`), and cargo unifies the features there; this

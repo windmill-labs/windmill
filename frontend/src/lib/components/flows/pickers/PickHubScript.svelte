@@ -18,6 +18,7 @@
 	} from '$lib/components/pickerPopularity'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { sentAllowed, useHubPicks } from '$lib/hubPicks'
+	import HubTextSearchNotice from './HubTextSearchNotice.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const hubPicks = useHubPicks()
@@ -198,6 +199,9 @@
 		</Alert>
 	{:else if (items.length > 0 && apps.length > 0) || !loading}
 		<ListFilters {syncQuery} filters={apps} bind:selectedFilter={appFilter} resourceType />
+		{#if filter.length > 0}
+			<HubTextSearchNotice class="pb-2" />
+		{/if}
 		{#if items.length == 0 && $hubPicks.allowed && allApps.length > 0}
 			<div class="text-xs text-primary font-normal text-center py-4">
 				No scripts found in the integrations your role is allowed to use.

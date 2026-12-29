@@ -1276,7 +1276,7 @@
 	}
 	const kindOptions: KindOption[] = [
 		{ value: 'all', label: 'All kinds' },
-		{ value: 'script', label: 'Scripts', icon: Code2, iconClass: 'text-blue-500' },
+		{ value: 'script', label: 'Scripts', icon: Code2, iconClass: 'text-blue-500 dark:text-blue-300' },
 		...(HOME_SEARCH_SHOW_FLOW
 			? [
 					{

@@ -315,7 +315,7 @@ fn walk(node: Option<&mut Value>, f: &mut impl FnMut(&mut Value) -> bool) {
     let Some(value) = node.get_mut("value") else {
         return;
     };
-    for key in ["modules", "default", "tools"] {
+    for key in ["modules", "default", "try", "catch", "tools"] {
         walk(value.get_mut(key), f);
     }
     for b in value
