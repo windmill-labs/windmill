@@ -837,9 +837,10 @@ async fn edit_schedule(
         new_target.as_ref().map(|t| t.path()),
         new_target.as_ref().map(|t| t.is_flow())
     )
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| Error::internal_err(format!("updating schedule in {w_id}: {e:#}")))?;
+    let schedule = not_found_if_none(schedule, "Schedule", path)?;
 
     // clear_schedule must come AFTER UPDATE schedule to maintain consistent lock ordering
     // (schedule row first, then v2_job_queue) and avoid deadlocks with concurrent operations

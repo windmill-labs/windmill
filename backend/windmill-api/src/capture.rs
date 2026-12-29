@@ -813,8 +813,9 @@ async fn get_capture(
         id,
         &w_id,
     )
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let capture = not_found_if_none(capture, "Capture", id.to_string())?;
 
     tx.commit().await?;
     Ok(Json(capture))

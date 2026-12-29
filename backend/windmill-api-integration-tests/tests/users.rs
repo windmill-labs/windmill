@@ -147,6 +147,11 @@ async fn test_user_endpoints(db: Pool<Postgres>) -> anyhow::Result<()> {
     assert_eq!(resp.status(), 200);
     let body = resp.json::<serde_json::Value>().await?;
     assert_eq!(body["username"], "test-user");
+    let resp = authed(client().get(format!("{global_base}/username_info/nobody@windmill.dev")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
 
     // --- global usage ---
     let resp = authed(client().get(format!("{global_base}/usage")))

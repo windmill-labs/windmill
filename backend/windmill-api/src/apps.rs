@@ -6005,8 +6005,9 @@ async fn update_app_internal<'a>(
             npath,
             w_id
         )
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let app_id = not_found_if_none(app_id, "App", &npath)?;
 
         // `.get()` keeps the raw text (and thus key order); strip any NUL so the
         // `json`→`jsonb` conversion downstream (fork, indexing) can't choke on it.
@@ -6055,8 +6056,9 @@ async fn update_app_internal<'a>(
             npath,
             w_id
         )
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let v_id = not_found_if_none(v_id, "App", &npath)?;
         if let Some(v_id) = v_id {
             v_id
         } else {
