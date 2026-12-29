@@ -47,6 +47,9 @@ on:
       DISCORD_BOT_TOKEN:
         description: "Discord Bot Token"
 
+permissions:
+  contents: read
+
 jobs:
   open_thread:
     runs-on: ubicloud-standard-2

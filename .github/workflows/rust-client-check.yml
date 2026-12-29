@@ -13,6 +13,9 @@ on:
       - "flake.nix"
       - ".github/workflows/rust-client-check.yml"
 
+permissions:
+  contents: read
+
 jobs:
   check_rust_client:
     runs-on: ubicloud-standard-8

@@ -4,6 +4,9 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - "version.txt"
+permissions:
+  contents: read
+
 jobs:
   change_version:
     runs-on: ubicloud

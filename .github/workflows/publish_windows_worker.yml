@@ -11,6 +11,9 @@ env:
   DISABLE_EMBEDDING: true
   RUST_LOG: info
 
+permissions:
+  contents: read
+
 jobs:
   cargo_build_windows:
     runs-on: blacksmith-16vcpu-windows-2025
@@ -66,14 +69,35 @@ jobs:
         run: |
           Rename-Item -Path ".\backend\target\release\windmill.exe" -NewName "windmill-ee.exe"
 
-      - name: Attach binary to release
-        uses: softprops/action-gh-release@v2.6.2
+      - uses: actions/upload-artifact@v4.6.2
         with:
-          files: |
+          name: windows-binaries
+          path: |
             ./backend/target/release/windmill-ee.exe
+            ./backend/windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner.exe
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Attach the DuckDB runner to release
+  attach_windows_binaries_to_release:
+    needs: [cargo_build_windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: windows-binaries
+          path: artifact
+
+      # The artifact keeps the directory layout of its two source paths.
+      - name: Collect binaries
+        run: |
+          mkdir release
+          find artifact -name '*.exe' -exec mv -t release {} +
+          test -f release/windmill-ee.exe
+          test -f release/windmill_duckdb_runner.exe
+
+      - name: Attach binaries to release
         uses: softprops/action-gh-release@v2.6.2
         with:
-          files: |
-            ./backend/windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner.exe
+          files: release/*.exe

@@ -9,6 +9,9 @@ env:
   DISABLE_EMBEDDING: true
   RUST_LOG: info
 
+permissions:
+  contents: read
+
 jobs:
   cargo_build_windows:
     runs-on: blacksmith-16vcpu-windows-2025

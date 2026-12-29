@@ -5,6 +5,9 @@ on:
     - cron: "0 0 */1 * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   benchmark_single:
     runs-on: ubicloud-standard-8
@@ -335,6 +338,8 @@ jobs:
 
   benchmark_graphs:
     runs-on: ubicloud
+    permissions:
+      contents: write
     needs:
       - benchmark_single
       - benchmark_dedicated

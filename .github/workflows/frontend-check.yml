@@ -15,6 +15,9 @@ on:
       - "cli/windmill-utils-internal/src/**"
       - ".github/workflows/frontend-check.yml"
 
+permissions:
+  contents: read
+
 jobs:
   npm_check:
     runs-on: ubicloud-standard-8

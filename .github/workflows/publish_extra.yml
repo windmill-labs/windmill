@@ -10,7 +10,8 @@ on:
       - "v*"
   workflow_dispatch:
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   # A release builds on its own ee-slim, pinned by digest (:latest is still the
@@ -143,6 +144,11 @@ jobs:
     # un-verifying the release; to republish a release, re-push its tag
     if: github.event_name == 'push' || !startsWith(github.ref, 'refs/tags/')
     runs-on: ubicloud-standard-8
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
     steps:
@@ -198,6 +204,11 @@ jobs:
   # steps these are: keep the two in sync. A one-entry matrix so the steps can stay identical.
   scan_release_image:
     runs-on: ubicloud
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      security-events: write
     needs: [publish_extra]
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     strategy:

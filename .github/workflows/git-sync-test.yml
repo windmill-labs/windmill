@@ -35,6 +35,9 @@ concurrency:
   group: git-sync-test-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   check-relevance:
     runs-on: ubuntu-latest

@@ -13,7 +13,8 @@ on:
         default: "dev"
         type: string
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   sleep:
@@ -25,6 +26,10 @@ jobs:
         shell: bash
   build_extra:
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4.4.0
         with:
