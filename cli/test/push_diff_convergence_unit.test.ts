@@ -600,8 +600,13 @@ test("push: an empty schedule handler counts as none", async () => {
   const empty = plain + "on_failure: ''\n";
   const skips = { includeSchedules: true };
   expect(await diff(local({ [path]: empty }), local({ [path]: plain }), skips)).toEqual([]);
+  expect(
+    await diff(local({ [path]: plain + "on_failure:\n" }), local({ [path]: plain }), skips),
+  ).toEqual([]);
   // Stored empty, it breaks the schedule's error handling: listed so the push clears it.
-  expect(await diff(local({ [path]: plain }), local({ [path]: empty }), skips)).toEqual([
-    `edited ${path}`,
-  ]);
+  for (const file of [plain, empty]) {
+    expect(await diff(local({ [path]: file }), local({ [path]: empty }), skips)).toEqual([
+      `edited ${path}`,
+    ]);
+  }
 });

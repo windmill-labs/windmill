@@ -19,6 +19,7 @@ import {
   buildPermissionedAsContext,
   dropIgnoredPermissionedAs,
   lookupUsernameByEmail,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
 
 import {
@@ -120,8 +121,15 @@ const HANDLER_FIELDS = ["on_failure", "on_recovery", "on_success"] as const;
  * a file stating one means no handler. */
 export function dropEmptyHandlers(schedule: any) {
   for (const field of HANDLER_FIELDS) {
-    if (schedule?.[field] === "") delete schedule[field];
+    if (schedule?.[field] === "" || schedule?.[field] === null) {
+      delete schedule[field];
+    }
   }
+}
+
+/** Whether a schedule file's text states an empty handler, without parsing it. */
+export function statesEmptyHandler(content: string): boolean {
+  return /\bon_(failure|recovery|success)["']?\s*:\s*(''|"")/.test(content);
 }
 
 export async function pushSchedule(
@@ -349,11 +357,13 @@ async function push(opts: GlobalOptions, filePath: string, remotePath: string) {
 
   console.log(colors.bold.yellow("Pushing schedule..."));
 
+  const localSchedule = parseFromFile(filePath);
+  if (dropIgnoredPermissionedAs(localSchedule)) warnIgnoredPermissionedAs([filePath]);
   await pushSchedule(
     workspace.workspaceId,
     remotePath,
     undefined,
-    parseFromFile(filePath),
+    localSchedule,
     await buildPermissionedAsContext(workspace.workspaceId, syncBehavior)
   );
   console.log(colors.bold.underline.green("Schedule pushed"));

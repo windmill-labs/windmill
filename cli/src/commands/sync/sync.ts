@@ -108,8 +108,9 @@ import {
   buildPermissionedAsContext,
   dropIgnoredPermissionedAs,
   preCheckPermissionedAs,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
-import { dropEmptyHandlers } from "../schedule/schedule.ts";
+import { dropEmptyHandlers, statesEmptyHandler } from "../schedule/schedule.ts";
 import {
   fromWorkspaceSpecificPath,
   toWorkspaceSpecificPath,
@@ -3075,9 +3076,20 @@ export async function compareDynFSElement(
         }
         log.info(`Adding workspace dependencies file: ${k}`);
       }
+      if (isEls1Remote === false && /\.(schedule|\w+_trigger)\.(yaml|json)$/.test(k)) {
+        dropUnappliedLocalFields(
+          k,
+          k.endsWith(".json") ? JSON.parse(v) : parseYaml(k, v),
+        );
+      }
       changes.push({ name: "added", path: k, content: v });
     } else {
-      if (m2[k] == v) {
+      // An empty handler stored on both sides still has to be cleared remotely.
+      const clearsEmptyHandler =
+        isEls1Remote === false &&
+        /\.schedule\.(yaml|json)$/.test(k) &&
+        statesEmptyHandler(m2[k]);
+      if (m2[k] == v && !clearsEmptyHandler) {
         continue;
       } else if (k.endsWith(".json") && !isWorkspaceDependencies(k)) {
         let parsedV, parsedM2;
@@ -3162,12 +3174,7 @@ export async function compareDynFSElement(
     }
   }
 
-  if (ignoredOwnerPaths.length > 0) {
-    log.warn(
-      `Ignoring permissioned_as in ${ignoredOwnerPaths.length} schedule/trigger file(s), e.g. ${ignoredOwnerPaths[0]}: ` +
-        `a push does not apply it. Remove it from the files, and change an owner with 'wmill schedule set-permissioned-as' or 'wmill trigger set-permissioned-as'.`,
-    );
-  }
+  warnIgnoredPermissionedAs(ignoredOwnerPaths);
 
   const remoteCodebase: Record<string, string> = {};
   for (const [k] of Object.entries(m2)) {

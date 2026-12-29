@@ -44,6 +44,7 @@ import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
   dropIgnoredPermissionedAs,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
 import { readEffectiveSyncBehavior } from "../../core/conf.ts";
 
@@ -654,12 +655,14 @@ async function push(opts: GlobalOptions, filePath: string, remotePath: string) {
   if (!checkIfValidTrigger(triggerKind)) {
     throw new Error("Invalid trigger kind: " + triggerKind);
   }
+  const localTrigger = parseFromFile(filePath);
+  if (dropIgnoredPermissionedAs(localTrigger)) warnIgnoredPermissionedAs([filePath]);
   await pushTrigger(
     triggerKind,
     workspace.workspaceId,
     remotePath,
     undefined,
-    parseFromFile(filePath),
+    localTrigger,
     await buildPermissionedAsContext(workspace.workspaceId, syncBehavior)
   );
   console.log(colors.bold.underline.green("Trigger pushed"));

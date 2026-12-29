@@ -63,6 +63,14 @@ export function dropIgnoredPermissionedAs(file: any): boolean {
   return true;
 }
 
+export function warnIgnoredPermissionedAs(paths: string[]) {
+  if (paths.length === 0) return;
+  log.warn(
+    `Ignoring permissioned_as in ${paths.length} schedule/trigger file(s), e.g. ${paths[0]}: ` +
+      `a push does not apply it. Remove it from the files, and change an owner with 'wmill schedule set-permissioned-as' or 'wmill trigger set-permissioned-as'.`
+  );
+}
+
 async function ensureUserCache(
   workspace: string,
   cache: Map<string, { username: string; email: string }>
