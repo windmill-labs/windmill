@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.922.2](https://github.com/windmill-labs/windmill/compare/v1.922.1...v1.922.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cli:** log the sync download's size and timing once it is read ([#13501](https://github.com/windmill-labs/windmill/issues/13501)) ([823bb3a](https://github.com/windmill-labs/windmill/commit/823bb3aaf6c4c89ebd63087580e3fa37b8121956))
+* return 404 instead of a SQL error when a row is missing ([#13504](https://github.com/windmill-labs/windmill/issues/13504)) ([84f68d1](https://github.com/windmill-labs/windmill/commit/84f68d1f97207449585b268c0d91db40b764c94f))
+
 ## [1.922.1](https://github.com/windmill-labs/windmill/compare/v1.922.0...v1.922.1) (2026-12-29)
 
 
