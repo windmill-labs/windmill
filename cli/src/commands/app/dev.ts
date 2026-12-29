@@ -2028,6 +2028,11 @@ async function executeRunnable(
     requestBody.path = prefix !== "hubscript"
       ? `${prefix}/${runnable.path}`
       : `script/${runnable.path}`;
+    // The preview runs the version in the request, not the policy's: send the lock so the dev
+    // server runs the version the deployed app runs.
+    if (runnable.runType === "script" && runnable.hash) {
+      requestBody.hash = runnable.hash;
+    }
   } else {
     // Neither inline script nor valid path-based runnable
     const debugInfo =

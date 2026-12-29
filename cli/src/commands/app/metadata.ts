@@ -16,5 +16,7 @@ export type Runnable =
     type: "path" | "runnableByPath";
     runType: "script" | "hubscript" | "flow" | "agent";
     path: string;
+    /** The script version a `script` runnable is locked to. */
+    hash?: string;
     fields?: Record<string, any>;
   };
