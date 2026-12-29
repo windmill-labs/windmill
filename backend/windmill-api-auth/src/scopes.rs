@@ -565,7 +565,7 @@ pub fn has_raw_app_sdk_sentinel(scopes: Option<&[String]>) -> bool {
 /// to anyone else. They belong to no scope domain, so without this exemption every scoped
 /// token falls back to the logged-out answer. The extractor on these routes is optional, so
 /// a refusal here is silent: the caller just gets the edition.
-fn is_version_route(route_path: &str) -> bool {
+pub(crate) fn is_version_route(route_path: &str) -> bool {
     matches!(
         route_path,
         "/api/version" | "/api/openapi.yaml" | "/api/openapi.json"

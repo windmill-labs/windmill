@@ -135,7 +135,9 @@ Symbols, not line numbers, are cited: they drift less.
   (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
   included, and holds a payload it cannot read as bound: a mismatch would let a token past the
   list. A workspace-bound
-  `token` row resolves on no global route at all. `route_classes_tests.rs`
+  `token` row resolves on no global route, except the version routes (`/api/version`,
+  `/api/openapi.{yaml,json}`), where `token_resolution_workspace` (`auth.rs`) resolves it in its own
+  workspace so that it reads the exact version. `route_classes_tests.rs`
   (`no_route_without_a_workspace_reads_the_admin_claim`) reads every router mounted outside
   `/w/{workspace}` and fails when a handler reads the claim.
 - **`max_token_expiration_days`** caps `POST /users/tokens/create` and `tokens/impersonate`, by

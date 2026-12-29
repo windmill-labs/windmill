@@ -8,7 +8,7 @@ use axum::{
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use windmill_api_auth::{
-    auth::{check_route_layer, maybe_get_workspace_id_from_path},
+    auth::{check_route_layer, maybe_get_workspace_id_from_path, token_resolution_workspace},
     check_scopes, AuthCache, OptJobAuthed, Tokened,
 };
 use windmill_common::{
@@ -561,8 +561,10 @@ async fn introspect_token(
         let method = q.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
         let path_vec: Vec<&str> = path.split('/').collect();
         let route_workspace = maybe_get_workspace_id_from_path(&path_vec);
+        let resolution_workspace =
+            token_resolution_workspace(&db, &token, &path, route_workspace.clone()).await;
         let resolved = cache
-            .get_opt_job_authed(route_workspace.clone(), &token, client_ip)
+            .get_opt_job_authed(resolution_workspace, &token, client_ip)
             .await;
         let verdict = match resolved {
             None => Err(match route_workspace.as_deref() {
