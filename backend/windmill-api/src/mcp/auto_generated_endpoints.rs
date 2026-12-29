@@ -2212,6 +2212,14 @@ You should get the schema of the script or flow before updating the schedule to 
                         "type": "string",
                         "description": "IANA timezone for the schedule (e.g., 'UTC', 'Europe/Paris', 'America/New_York')"
                 },
+                "script_path": {
+                        "type": "string",
+                        "description": "Path to the script or flow to trigger. Changes the current one only when is_flow is set too"
+                },
+                "is_flow": {
+                        "type": "boolean",
+                        "description": "True if script_path points to a flow, false if it points to a script. Read only when script_path is set too"
+                },
                 "args": {
                         "type": "object",
                         "description": "The arguments to pass to the script or flow",

@@ -6,10 +6,10 @@ import { requireLogin } from "../../core/auth.ts";
 import { resolveWorkspace, validatePath } from "../../core/context.ts";
 import {
   GlobalOptions,
-  isSuperset,
   parseFromFile,
   removeType,
 } from "../../types.ts";
+import { isUpToDate, withResets } from "../../core/synced_fields.ts";
 import { Command } from "@cliffy/command";
 import { Table } from "@cliffy/table";
 import { colors } from "@cliffy/ansi/colors";
@@ -166,14 +166,7 @@ export async function pushVariable(
   const { extra_perms: localPerms, ...localVariableBody } = localVariable;
 
   if (variable) {
-    // An expiry removed from the file is sent as `null` (absent keeps the stored date), and
-    // `isSuperset` cannot see a removed key, so the clear is detected here.
-    const clearsValueValidUntil =
-      localVariableBody.value_valid_until === undefined &&
-      variable.value_valid_until !== undefined &&
-      variable.value_valid_until !== null;
-
-    if (!clearsValueValidUntil && isSuperset(localVariableBody, variable)) {
+    if (isUpToDate("variable", localVariableBody, variable)) {
       log.debug(`Variable ${remotePath} is up-to-date`);
     } else {
       log.debug(`Variable ${remotePath} is not up-to-date, updating`);
@@ -196,10 +189,9 @@ export async function pushVariable(
         path: remotePath.replaceAll(SEP, "/"),
         alreadyEncrypted: !plainSecrets,
         requestBody: {
-          ...localVariableBody,
+          ...withResets("variable", localVariableBody, variable),
           is_secret: nextIsSecret,
           ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
-          ...(clearsValueValidUntil ? { value_valid_until: null } : {}),
         },
       });
     }
@@ -210,7 +202,7 @@ export async function pushVariable(
       alreadyEncrypted: !plainSecrets,
       requestBody: {
         path: remotePath.replaceAll(SEP, "/"),
-        ...localVariableBody,
+        ...withResets("variable", localVariableBody),
         ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
       },
     });

@@ -19,6 +19,13 @@ import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import * as log from "../../core/log.ts";
 import {
+  comparableItems,
+  misplacedFlowSettings,
+  pushEffects,
+  type SyncedKind,
+  syncedKindOf,
+} from "../../core/synced_fields.ts";
+import {
   ciTestBatchDeployed,
   ciTestBatchSkip,
   closeCiTestBatch,
@@ -664,6 +671,17 @@ async function primeCodebaseDigests(
     );
   }
 }
+
+/** The kind of item whose settings the file states, or undefined for its content. */
+function pushedKind(k: string): SyncedKind | undefined {
+  const kind = syncedKindOf(k);
+  if (!kind || isFilesetResource(k)) return undefined;
+  const type = getTypeStrFromPath(k);
+  return (type === "raw_app" ? "app" : type) === kind ? kind : undefined;
+}
+
+const isPlainObject = (x: unknown): boolean =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
 
 /** Script metadata that differs only by the `.tar` a multi-output bundle adds to the
  * deployed codebase digest. */
@@ -2448,6 +2466,7 @@ export interface Skips {
   includeUsers?: boolean | undefined;
   includeGroups?: boolean | undefined;
   includeSettings?: boolean | undefined;
+  includeDatatablePermissions?: boolean | undefined;
   includeKey?: boolean | undefined;
 }
 
@@ -2774,22 +2793,133 @@ export function preservePendingScriptLocks(
 // applies its color and auto_invite.instance_groups only when the local file
 // carries them (see pushWorkspaceSettings), so on a push the fields it would not
 // apply must compare equal, or the row is listed on every run.
+const SETTINGS_FALSE_WHEN_UNSET = [
+  "mute_critical_alerts",
+  "add_admins_and_developers_to_forks",
+  "error_handler_fallback_to_instance_alerts",
+];
+/** The stored value of one of these stands when `operator_settings` leaves it out. */
+const OPERATOR_WRITE_RIGHTS = [
+  "builder_flows",
+  "builder_apps",
+  "manage_schedules",
+  "manage_triggers",
+];
 const isWorkspaceSettingsFile = (p: string) =>
   /^settings(\.[^./\\]+)?\.(yaml|json)$/.test(p);
-function stripUnappliedSettingsFields(local: any, remote: any) {
-  delete local?.name;
-  delete remote?.name;
-  for (const key of RETIRED_SETTINGS) {
+/** As the server compares a setting: `extra_args` keeps its nulls, which reach the handler. */
+function withoutNullMembers(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutNullMembers);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as object)
+      .filter(([, member]) => member !== null)
+      .map(([key, member]) => [
+        key,
+        key === "extra_args" ? member : withoutNullMembers(member),
+      ]),
+  );
+}
+/**
+ * As the server stores it: `admin` is always a role, and is the default one unless the file
+ * says otherwise, with `default_role: null` for none. A role without tenants is granted to nobody.
+ */
+function normalizedDatatablePermissions(value: any): any {
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as object)
+      .filter(([, entry]) => entry !== null)
+      .map(([name, entry]) => [
+        name,
+        isPlainObject(entry)
+          ? {
+            ...withoutNullMembers(entry),
+            default_role: entry.default_role === undefined ? "admin" : entry.default_role,
+            roles: {
+              admin: [],
+              ...Object.fromEntries(
+                Object.entries(entry.roles ?? {}).map(([role, tenants]) => [role, tenants ?? []]),
+              ),
+            },
+          }
+          : entry,
+      ]),
+  );
+}
+function stripUnappliedSettingsFields(
+  local: any,
+  remote: any,
+  includeDatatablePermissions: boolean | undefined,
+) {
+  if (!includeDatatablePermissions) {
+    delete local?.datatable_permissions;
+    delete remote?.datatable_permissions;
+  }
+  // Connecting Slack sets its two keys; no push writes them.
+  for (const key of ["name", "slack_team_id", "slack_name", ...RETIRED_SETTINGS]) {
     delete local?.[key];
     delete remote?.[key];
   }
-  for (const key of ["operator_settings", ...SETTINGS_MANAGED_ONLY_WHEN_PRESENT]) {
-    if (local?.[key] === undefined) delete remote?.[key];
+  if (!isPlainObject(local) || !isPlainObject(remote)) return;
+  // The server clears an omitted setting only along with a change to a stated one, so on its
+  // own an omission is nothing to push.
+  const onlyWhenStated: readonly string[] = [
+    "operator_settings",
+    "color",
+    ...SETTINGS_MANAGED_ONLY_WHEN_PRESENT,
+  ];
+  const omitted = Object.keys(remote).filter((key) => local[key] === undefined);
+  // An omitted auto_invite leaves the instance groups alone, not the domain invite.
+  const isSet = (key: string) =>
+    key === "auto_invite"
+      ? remote.auto_invite?.enabled === true
+      : remote[key] != null && remote[key] !== false;
+  const keptSet = omitted.filter((key) => isSet(key) && !onlyWhenStated.includes(key));
+  if (keptSet.length > 0) {
+    log.warn(
+      `settings.yaml does not mention ${keptSet.join(", ")}, set in the workspace. A push clears them only along with a change to another setting; set them to null in the file to clear them.`,
+    );
   }
-  // push clears an omitted mute_critical_alerts to false
-  if (local?.mute_critical_alerts == null && remote?.mute_critical_alerts === false) {
-    delete local?.mute_critical_alerts;
-    delete remote.mute_critical_alerts;
+  for (const key of omitted) delete remote[key];
+  // The operator role's rights are applied through role_overrides when the file has them.
+  if (local.role_overrides !== undefined && remote.role_overrides !== undefined) {
+    delete local.operator_settings;
+    delete remote.operator_settings;
+    local.role_overrides ??= {};
+  }
+  if (local.operator_settings == null) {
+    delete local.operator_settings;
+    delete remote.operator_settings;
+  } else if (remote.operator_settings) {
+    for (const right of OPERATOR_WRITE_RIGHTS) {
+      if (local.operator_settings[right] === undefined) {
+        delete remote.operator_settings[right];
+      }
+    }
+  }
+  for (const settings of [local, remote]) {
+    for (const key of SETTINGS_FALSE_WHEN_UNSET) settings[key] ??= false;
+    const handler = settings.error_handler;
+    if (isPlainObject(handler)) {
+      handler.muted_on_cancel ??= false;
+      handler.muted_on_user_path ??= false;
+      if (!handler.muted_on_ui_runs) delete handler.muted_on_ui_runs;
+    }
+    if (isPlainObject(settings.variable_expiration_handler)) {
+      settings.variable_expiration_handler.muted_on_user_path ??= false;
+    }
+    // The export leaves some unset settings out and writes others as null, and the server
+    // reads a null member of one as absent.
+    if (settings.datatable_permissions === null) settings.datatable_permissions = {};
+    for (const [key, value] of Object.entries(settings)) {
+      if (value === null) {
+        delete settings[key];
+      } else if (key === "datatable_permissions") {
+        settings[key] = normalizedDatatablePermissions(value);
+      } else if (key !== "auto_invite") {
+        settings[key] = withoutNullMembers(value);
+      }
+    }
   }
   if (local?.color == null) {
     delete local?.color;
@@ -2873,7 +3003,8 @@ export async function compareDynFSElement(
   isEls1Remote?: boolean,
   caseInsensitiveFs?: boolean,
   // Which schedule files carry an `enabled` that is not the target's to set
-  // (see push's `parentOwnedScheduleEnabled`): those compare without it.
+  // (see push's `parentOwnedScheduleEnabled`): those compare without it. Set only
+  // when the target is a fork.
   parentOwnsScheduleEnabled?: (scheduleFilePath: string) => boolean,
 ): Promise<{ changes: Change[]; localMap: Record<string, string> }> {
   let [m1, m2] = els2
@@ -3060,6 +3191,29 @@ export async function compareDynFSElement(
     if (typ === "schedule") dropEmptyHandlers(local);
   }
 
+  // A push lists what it would apply, so it compares the way the item's push does.
+  const misplacedFlowSettingsPaths: string[] = [];
+  const forkModePaths: string[] = [];
+  const deleteAfterUsePaths: string[] = [];
+  function comparable(k: string, local: any, remote: any): [any, any] {
+    const kind = isEls1Remote === false ? pushedKind(k) : undefined;
+    if (!kind || !isPlainObject(local) || !isPlainObject(remote)) {
+      return [local, remote];
+    }
+    if (kind === "script" && local.delete_after_use) deleteAfterUsePaths.push(k);
+    if (kind === "flow" && misplacedFlowSettings(local).length > 0) {
+      misplacedFlowSettingsPaths.push(k);
+    }
+    const [a, b] = comparableItems(kind, local, remote);
+    // The server never sets a fork trigger's mode from a push.
+    if (parentOwnsScheduleEnabled && kind.endsWith("_trigger")) {
+      if (a.mode !== b.mode) forkModePaths.push(k);
+      delete a.mode;
+      delete b.mode;
+    }
+    return [a, b];
+  }
+
   for (let [k, v] of Object.entries(m1)) {
     const isScriptMetadata =
       k.endsWith(".script.yaml") || k.endsWith(".script.json");
@@ -3118,10 +3272,13 @@ export async function compareDynFSElement(
           delete parsedM2?.enabled;
         }
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
-          stripUnappliedSettingsFields(parsedV, parsedM2);
+          stripUnappliedSettingsFields(parsedV, parsedM2, skips.includeDatatablePermissions);
         }
         dropUnappliedLocalFields(k, parsedV);
-        if (deepEqual(parsedV, parsedM2)) {
+        if (
+          !clearsEmptyHandler &&
+          deepEqual(...comparable(k, parsedV, parsedM2))
+        ) {
           continue;
         }
       } else if (k.endsWith(".yaml")) {
@@ -3136,12 +3293,14 @@ export async function compareDynFSElement(
           delete after?.enabled;
         }
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
-          stripUnappliedSettingsFields(after, before);
+          stripUnappliedSettingsFields(after, before, skips.includeDatatablePermissions);
         }
         dropUnappliedLocalFields(k, after);
+        const [local, remote] = comparable(k, after, before);
         if (
-          deepEqual(before, after) ||
-          (isScriptMetadata && sameScriptMetadataModuloTar(before, after))
+          !clearsEmptyHandler &&
+          (deepEqual(local, remote) ||
+            (isScriptMetadata && sameScriptMetadataModuloTar(local, remote)))
         ) {
           continue;
         }
@@ -3175,6 +3334,22 @@ export async function compareDynFSElement(
   }
 
   warnIgnoredPermissionedAs(ignoredOwnerPaths);
+  if (forkModePaths.length > 0) {
+    log.warn(
+      `Ignoring mode in ${forkModePaths.length} trigger file(s), e.g. ${forkModePaths[0]}: a push into a fork leaves its triggers' mode as it is.`,
+    );
+  }
+  if (deleteAfterUsePaths.length > 0) {
+    log.warn(
+      `Ignoring delete_after_use in ${deleteAfterUsePaths.length} script file(s), e.g. ${deleteAfterUsePaths[0]}: use delete_after_secs instead (0 deletes right after the run).`,
+    );
+  }
+  if (misplacedFlowSettingsPaths.length > 0) {
+    log.warn(
+      `Ignoring settings at the top level of ${misplacedFlowSettingsPaths.length} flow file(s), e.g. ${misplacedFlowSettingsPaths[0]}: ` +
+        `timeout, priority, cache_ttl and the concurrency settings of a flow belong under its 'value'.`,
+    );
+  }
 
   const remoteCodebase: Record<string, string> = {};
   for (const [k] of Object.entries(m2)) {
@@ -4862,11 +5037,36 @@ function changeTypeLabel(p: string): string {
   return t === "datatable_migration" ? "" : `${t} `;
 }
 
+/** The effects of pushing `change` to call out beside its diff. */
+function changeEffects(
+  change: Change,
+  parentOwnsScheduleEnabled?: (scheduleFilePath: string) => boolean,
+): string[] {
+  if (change.name !== "edited") return [];
+  const kind = pushedKind(change.path);
+  if (!kind) return [];
+  const parse = (content: string) =>
+    change.path.endsWith(".json")
+      ? JSON.parse(content)
+      : yamlParseContent(change.path, content);
+  try {
+    const [local, remote] = [parse(change.after), parse(change.before)];
+    if (!isPlainObject(local) || !isPlainObject(remote)) return [];
+    const stateOwnedByParent = kind === "schedule"
+      ? parentOwnsScheduleEnabled?.(change.path)
+      : parentOwnsScheduleEnabled !== undefined;
+    return pushEffects(kind, local, remote, stateOwnedByParent);
+  } catch {
+    return [];
+  }
+}
+
 function prettyChanges(
   changes: Change[],
   specificItems?: SpecificItemsConfig,
   branchOverride?: string,
   folderDefaultAnnotations?: Map<string, string>,
+  effectsOf?: (change: Change) => string[],
 ) {
   for (const change of changes) {
     let displayPath = change.path;
@@ -4917,6 +5117,9 @@ function prettyChanges(
             (change.codebase ? ` (codebase changed)` : ""),
         ),
       );
+      for (const effect of effectsOf?.(change) ?? []) {
+        log.warn(colors.yellow(`  ! ${effect}`));
+      }
       if (change.before != change.after) {
         // Shared UI files (ui/…) aren't wmill items; getTypeStrFromPath throws
         // on them, so fall back to a plain diff.
@@ -5274,7 +5477,7 @@ export async function push(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
-  const parentOwnsScheduleEnabled = opts.includeSchedules
+  const parentOwnsScheduleEnabled = opts.includeSchedules || opts.includeTriggers
     ? await parentOwnedScheduleEnabled(workspace.workspaceId)
     : undefined;
 
@@ -6014,6 +6217,9 @@ export async function push(
     }
   }
 
+  const effectsOf = (change: Change) =>
+    changeEffects(change, parentOwnsScheduleEnabled);
+
   // Handle JSON output for dry-run
   if (opts.dryRun && opts.jsonOutput) {
     const result = {
@@ -6021,6 +6227,9 @@ export async function push(
       changes: changes.map((change) => ({
         type: change.name,
         path: change.path,
+        ...(effectsOf(change).length > 0
+          ? { effects: effectsOf(change) }
+          : {}),
         ...(change.name === "edited" && change.codebase
           ? { codebase_changed: true }
           : {}),
@@ -6097,6 +6306,7 @@ export async function push(
         specificItems,
         wsNameForFiles,
         folderDefaultAnnotations,
+        effectsOf,
       );
     }
 

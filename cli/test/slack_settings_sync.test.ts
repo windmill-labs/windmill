@@ -213,16 +213,16 @@ includeSettings: true`,
   },
 );
 
-// Deleting the two slack_oauth keys from settings.yaml (leaving them absent)
-// must clear the remote — same rule as every other workspace setting.
+// Deleting the two slack_oauth keys from settings.yaml (leaving them absent) is not
+// by itself a change to push — same rule as every other workspace setting.
 test.skipIf(shouldSkipOnCI())(
-  "Slack sync: omitting slack_oauth_config from YAML clears remote",
+  "Slack sync: omitting slack_oauth_config from YAML alone leaves it set",
   async () => {
     await withTestBackend(async (backend, tempDir) => {
       const testWorkspace = {
         remote: backend.baseUrl,
         workspaceId: backend.workspace,
-        name: "slack_omit_clear_test",
+        name: "slack_omit_keep_test",
         token: backend.token,
       };
       await addWorkspace(testWorkspace, {
@@ -261,7 +261,6 @@ includeSettings: true`,
 
       const settingsYaml = await readFile(`${tempDir}/settings.yaml`, "utf-8");
       const localSettings = parse(settingsYaml) as Record<string, unknown>;
-      // Remove both keys entirely — "omit = clear" under the universal rule.
       delete localSettings.slack_oauth_client_id;
       delete localSettings.slack_oauth_client_secret;
       await writeFile(
@@ -281,14 +280,13 @@ includeSettings: true`,
       );
       expect(settingsResp.ok).toBe(true);
       const settings = await settingsResp.json();
-      expect(settings.slack_oauth_client_id ?? null).toBeNull();
-      expect(settings.slack_oauth_client_secret ?? null).toBeNull();
+      expect(settings.slack_oauth_client_id).toEqual("1111111111.2222222222");
+      expect(settings.slack_oauth_client_secret).toEqual("feedfacefeedfacefeedface");
     });
   },
 );
 
-// Explicit null in YAML must also clear — same outcome as omission; the two
-// representations converge on the "clear remote" semantic.
+// Explicit null in YAML is what clears a setting.
 test.skipIf(shouldSkipOnCI())(
   "Slack sync: explicit null error_handler clears remote",
   async () => {

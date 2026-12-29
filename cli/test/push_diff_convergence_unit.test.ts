@@ -610,3 +610,70 @@ test("push: an empty schedule handler counts as none", async () => {
     ]);
   }
 });
+
+test("a push lists what it would apply, a pull every difference", async () => {
+  const file = "f/a/x.flow/flow.yaml";
+  const mine = local({ [file]: "summary: s\ntimeout: 30\nvalue: {}\n" });
+  const theirs = local({ [file]: "summary: s\ndescription: ''\nvalue: {}\n" });
+  expect(await diff(mine, theirs, {})).toEqual([]);
+  expect(await diff(mine, theirs, {}, undefined, true)).toEqual([`edited ${file}`]);
+});
+
+test("push into a fork: a trigger's mode is never listed", async () => {
+  const file = "f/a/x.kafka_trigger.yaml";
+  const mine = local({ [file]: "mode: enabled\n" });
+  const theirs = local({ [file]: "mode: disabled\n" });
+  const skips = { includeTriggers: true };
+  expect(await diff(mine, theirs, skips)).toEqual([`edited ${file}`]);
+  expect(await diff(mine, theirs, skips, () => false)).toEqual([]);
+});
+
+test("push: settings.yaml compares the way the server applies it", async () => {
+  const skips = { includeSettings: true };
+  const settings = (yaml: string) => local({ "settings.yaml": "name: prod\n" + yaml });
+  const remote = settings(
+    "webhook: https://a\nerror_handler: null\nmute_critical_alerts: false\n" +
+      "operator_settings:\n  runs: true\n  builder_apps: false\nrole_overrides: {}\n",
+  );
+  // An omitted setting stands until a stated one changes; a null one is cleared.
+  expect(await diff(settings("error_handler: null\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("webhook: null\n"), remote, skips)).toEqual(["edited settings.yaml"]);
+  const connected = settings(
+    "slack_team_id: T1\nslack_name: acme\n" +
+      "variable_expiration_handler:\n  path: script/f/x\n  muted_on_user_path: false\n",
+  );
+  const handler = (more: string) =>
+    settings("slack_team_id: null\nvariable_expiration_handler:\n  path: script/f/x\n" + more);
+  expect(await diff(handler("  extra_args: null\n"), connected, skips)).toEqual([]);
+  expect(await diff(handler("  muted_on_user_path: true\n"), connected, skips)).toEqual([
+    "edited settings.yaml",
+  ]);
+  const roles = (more: string) =>
+    settings("datatable_permissions:\n  main:\n    roles:\n      reader: [u/a]\n" + more);
+  const withRoles = { ...skips, includeDatatablePermissions: true };
+  expect(await diff(roles(""), roles("      admin: []\n    default_role: admin\n"), withRoles)).toEqual([]);
+  expect(await diff(roles(""), roles("    default_role: null\n"), withRoles)).toEqual([
+    "edited settings.yaml",
+  ]);
+  expect(await diff(roles("      nobody:\n"), roles(""), withRoles)).toEqual(["edited settings.yaml"]);
+  expect(await diff(roles("      nobody:\n"), roles("      nobody: []\n"), withRoles)).toEqual([]);
+  expect(
+    await diff(
+      settings("datatable_permissions: null\n"),
+      settings("datatable_permissions: {}\n"),
+      withRoles,
+    ),
+  ).toEqual([]);
+  // Neither exported nor pushed without the flag.
+  expect(await diff(roles(""), settings(""), skips)).toEqual([]);
+  expect(await diff(settings("default_scripts: null\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("mute_critical_alerts: null\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("operator_settings:\n  runs: true\n"), remote, skips)).toEqual([]);
+  expect(await diff(settings("operator_settings:\n  runs: false\n"), remote, skips)).toEqual([
+    "edited settings.yaml",
+  ]);
+  // Stated roles hold the operator's rights, and the older key beside them is not read.
+  expect(
+    await diff(settings("operator_settings:\n  runs: false\nrole_overrides: null\n"), remote, skips),
+  ).toEqual([]);
+});

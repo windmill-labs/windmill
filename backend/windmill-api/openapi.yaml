@@ -37783,6 +37783,12 @@ components:
         timezone:
           type: string
           description: IANA timezone for the schedule (e.g., 'UTC', 'Europe/Paris', 'America/New_York')
+        script_path:
+          type: string
+          description: Path to the script or flow to trigger. Changes the current one only when is_flow is set too
+        is_flow:
+          type: boolean
+          description: True if script_path points to a flow, false if it points to a script. Read only when script_path is set too
         args:
           nullable: true
           $ref: "#/components/schemas/ScriptArgs"
@@ -38678,6 +38684,11 @@ components:
         is_flow:
           type: boolean
           description: True if script_path points to a flow, false if it points to a script
+        mode:
+          $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         filters:
           type: array
           description: "Filters to match incoming messages (only matching messages trigger the script). Each entry is either a leaf `{key, value}` (top-level field) or `{path, value}` (dotted path into nested objects), or a group `{any_of: [...]}` / `{all_of: [...]}` / `{none_of: [...]}` nesting more entries. Entries at the top level are combined with `filter_logic`."
@@ -38963,6 +38974,9 @@ components:
           description: True if script_path points to a flow, false if it points to a script
         mode:
           $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         error_handler_path:
           type: string
           description: Path to a script to run when the triggered job fails. A bare
@@ -39147,6 +39161,9 @@ components:
           description: True if script_path points to a flow, false if it points to a script
         mode:
           $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         error_handler_path:
           type: string
           description: Path to a script to run when the triggered job fails. A bare
@@ -40091,6 +40108,9 @@ components:
           description: True if script_path points to a flow, false if it points to a script
         mode:
           $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         error_handler_path:
           type: string
           description: Path to a script to run when the triggered job fails. A bare
@@ -40311,6 +40331,9 @@ components:
           description: True if script_path points to a flow, false if it points to a script
         mode:
           $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         postgres_resource_path:
           type: string
           description: Path to the PostgreSQL resource containing connection configuration
@@ -40551,6 +40574,11 @@ components:
         is_flow:
           type: boolean
           description: True if script_path points to a flow, false if it points to a script
+        mode:
+          $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         error_handler_path:
           type: string
           description: Path to a script to run when the triggered job fails. A bare
@@ -40727,6 +40755,11 @@ components:
         is_flow:
           type: boolean
           description: True if script_path points to a flow, false if it points to a script
+        mode:
+          $ref: "#/components/schemas/TriggerMode"
+        apply_mode:
+          type: boolean
+          description: Also apply `mode`, which an update of this kind of trigger otherwise ignores. A fork keeps its own mode either way
         error_handler_path:
           type: string
           description: Path to a script to run when the triggered job fails. A bare

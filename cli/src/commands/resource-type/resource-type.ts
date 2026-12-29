@@ -6,13 +6,13 @@ import { stringify as yamlStringify } from "yaml";
 
 import {
   GlobalOptions,
-  isSuperset,
   parseFromFile,
   removeType,
 } from "../../types.ts";
 import { requireLogin } from "../../core/auth.ts";
 import { resolveWorkspace } from "../../core/context.ts";
 import { colors } from "@cliffy/ansi/colors";
+import { isUpToDate, withResets } from "../../core/synced_fields.ts";
 import { Command } from "@cliffy/command";
 import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
@@ -48,16 +48,14 @@ export async function pushResourceType(
   }
 
   if (resource) {
-    if (isSuperset(localResource, resource)) {
+    if (isUpToDate("resource-type", localResource, resource)) {
       return;
     }
 
     await wmill.updateResourceType({
       workspace: workspace,
       path: remotePath,
-      requestBody: {
-        ...localResource,
-      },
+      requestBody: withResets("resource-type", localResource, resource),
     });
   } else {
     log.info(colors.yellow.bold("Creating new resource type..."));

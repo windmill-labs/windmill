@@ -116,6 +116,10 @@ export async function pull(opts: GlobalOptions) {
       log.info("failed to parse schema for " + x.name);
       continue;
     }
+    // An update clears what it does not state, and a hub that predates a field says nothing of it.
+    const deployed = resourceTypes.find((y) => y.name === x.name);
+    if (x.format_extension === undefined) x.format_extension = deployed?.format_extension;
+    if (x.is_fileset === undefined) x.is_fileset = deployed?.is_fileset;
     if (
       resourceTypes.find(
         (y) =>

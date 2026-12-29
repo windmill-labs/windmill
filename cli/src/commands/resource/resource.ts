@@ -4,12 +4,12 @@ import nodePath from "node:path";
 
 import {
   GlobalOptions,
-  isSuperset,
   parseFromFile,
   removeType,
 } from "../../types.ts";
 import { requireLogin } from "../../core/auth.ts";
 import { resolveWorkspace, validatePath } from "../../core/context.ts";
+import { isUpToDate, withResets } from "../../core/synced_fields.ts";
 import { Command } from "@cliffy/command";
 import { Table } from "@cliffy/table";
 import { colors } from "@cliffy/ansi/colors";
@@ -151,7 +151,10 @@ export async function pushResource(
         validateFilesetPointer(dirPath, remotePath);
       }
       localResource.value = await readFilesetDirectory(inlinePathWithin(dirPath));
-    } else if (localResource.value["content"]?.startsWith("!inline ")) {
+    } else if (
+      typeof localResource.value?.["content"] === "string" &&
+      localResource.value["content"].startsWith("!inline ")
+    ) {
       const basePath = localResource.value["content"].split(" ")[1];
       if (enforceCanonicalPointers) {
         validateInlineResourcePointer(basePath, remotePath, originalLocalPath);
@@ -179,7 +182,7 @@ export async function pushResource(
   };
 
   if (resource) {
-    if (isSuperset(localResource, resource)) {
+    if (isUpToDate("resource", localResource, resource)) {
       return;
     }
 
@@ -194,7 +197,7 @@ export async function pushResource(
       path: remotePath.replaceAll(SEP, "/"),
       ...ciTestBatchSkip(),
       requestBody: {
-        ...localResource,
+        ...withResets("resource", localResource, resource),
         ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
         ...(claimed
           ? {

@@ -177,7 +177,7 @@ describe("wmill schedule push ownership", () => {
     await push({ on_failure: "" });
     expect(updateScheduleCalls).toHaveLength(2);
     for (const call of updateScheduleCalls) {
-      expect(call.requestBody.on_failure).toBeUndefined();
+      expect(call.requestBody.on_failure ?? null).toBeNull();
     }
 
     remoteOnFailure = undefined;

@@ -17,6 +17,7 @@ import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
+import { isEmptySchema } from "../../core/synced_fields.ts";
 import { sep as SEP } from "node:path";
 import * as path from "node:path";
 import { stringify as yamlStringify } from "yaml";
@@ -670,9 +671,9 @@ export async function handleFile(
       if (content === remote.content) {
         if (
           typed == undefined ||
-          (typed.description === remote.description &&
-            typed.summary === remote.summary &&
-            typed.kind == remote.kind &&
+          ((typed.description ?? "") === (remote.description ?? "") &&
+            (typed.summary ?? "") === (remote.summary ?? "") &&
+            (typed.kind ?? "script") == remote.kind &&
             // A `.ts` file changes language when defaultTs flips, content untouched.
             // bun and bunnative share that extension, so the inferred language is always
             // bun; the server derives bunnative back from the `//native` annotation in
@@ -684,11 +685,14 @@ export async function handleFile(
               ? remote?.lock?.join("\n")
               : remote?.lock ?? ""
             ).trim() == (typed?.lock ?? "").trim() &&
-            deepEqual(typed.schema, remote.schema) &&
+            // Without one the server infers it from the content, which is unchanged.
+            (isEmptySchema(typed.schema) ||
+              deepEqual(typed.schema, remote.schema)) &&
             typed.tag == remote.tag &&
             (typed.ws_error_handler_muted ?? false) ==
               remote.ws_error_handler_muted &&
-            typed.dedicated_worker == remote.dedicated_worker &&
+            Boolean(typed.dedicated_worker) ==
+              Boolean(remote.dedicated_worker) &&
             typed.cache_ttl == remote.cache_ttl &&
             Boolean(typed.cache_ignore_s3_path) ==
               Boolean(remote.cache_ignore_s3_path) &&
@@ -703,8 +707,9 @@ export async function handleFile(
               Boolean(remote.restart_unless_cancelled) &&
             Boolean(typed.visible_to_runner_only) ==
               Boolean(remote.visible_to_runner_only) &&
-            Boolean(typed.has_preprocessor) ==
-              Boolean(remote.has_preprocessor) &&
+            (typed.has_preprocessor == null ||
+              Boolean(typed.has_preprocessor) ==
+                Boolean(remote.has_preprocessor)) &&
             typed.priority == remote.priority &&
             nonePositiveInt(typed.timeout) == nonePositiveInt(remote.timeout) &&
             typed.delete_after_secs == remote.delete_after_secs &&
@@ -715,15 +720,15 @@ export async function handleFile(
             typed.debounce_key == remote["debounce_key"] &&
             typed.debounce_delay_s == remote["debounce_delay_s"] &&
             deepEqual(
-              typed.debounce_args_to_accumulate ?? null,
-              remote.debounce_args_to_accumulate ?? null
+              typed.debounce_args_to_accumulate ?? [],
+              remote.debounce_args_to_accumulate ?? []
             ) &&
             typed.max_total_debouncing_time == remote.max_total_debouncing_time &&
             typed.max_total_debounces_amount == remote.max_total_debounces_amount &&
             typed.codebase == remote.codebase &&
             (hasOnBehalfOf ? true : typed.on_behalf_of_email == remote.on_behalf_of_email) &&
-            deepEqual(typed.envs, remote.envs) &&
-            deepEqual(typed.labels ?? null, remote.labels ?? null) &&
+            deepEqual(typed.envs ?? [], remote.envs ?? []) &&
+            deepEqual(typed.labels ?? [], remote.labels ?? []) &&
             deepEqual(typed.job_token_scopes ?? null, remote.job_token_scopes ?? null) &&
             deepEqual(modules ?? null, remote.modules ?? null))
         ) {

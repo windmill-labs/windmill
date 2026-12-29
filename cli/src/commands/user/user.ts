@@ -5,7 +5,6 @@ import { resolveWorkspace } from "../../core/context.ts";
 import { mergeConfigWithConfigFile } from "../../core/conf.ts";
 import {
   GlobalOptions,
-  isSuperset,
   removeType,
   removePathPrefix,
 } from "../../types.ts";
@@ -16,6 +15,7 @@ import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
 import { stringify as yamlStringify } from "yaml";
 import { yamlParseFile } from "../../utils/yaml.ts";
+import { isUpToDate } from "../../core/synced_fields.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import {
   ExportedInstanceGroup,
@@ -216,7 +216,7 @@ export async function pushWorkspaceUser(
   }
 
   if (user) {
-    if (isSuperset(localUser, user)) {
+    if (isUpToDate("user", localUser, user)) {
       log.debug(`User ${email} is up to date`);
       return;
     }
@@ -251,6 +251,17 @@ export async function pushWorkspaceUser(
           username: !automatedUsernameCreation ? localUser.username : undefined,
         },
       });
+      // Users are always added enabled.
+      if (localUser.disabled) {
+        const added = (await wmill.listUsers({ workspace })).find(
+          (u) => u.email === email
+        );
+        await wmill.updateUser({
+          workspace: workspace,
+          username: added?.username ?? localUser.username,
+          requestBody: { disabled: true },
+        });
+      }
     } catch (e) {
       //@ts-ignore
       console.error(e.body);
@@ -274,6 +285,15 @@ export async function pushGroup(
   const name = removePathPrefix(removeType(path, "group"), "groups");
 
   log.debug(`Processing local group ${name}`);
+
+  const admins = [...new Set(localGroup.admins ?? [])];
+  localGroup = {
+    summary: localGroup.summary ?? "",
+    admins,
+    members: [...new Set(localGroup.members ?? [])].filter(
+      (m) => !admins.includes(m)
+    ),
+  };
 
   try {
     const remoteGroup = await wmill.getGroup({
@@ -301,7 +321,7 @@ export async function pushGroup(
   }
 
   if (group) {
-    if (isSuperset(localGroup, group)) {
+    if (isUpToDate("group", localGroup, group)) {
       log.debug(`Group ${name} is up to date`);
       return;
     }

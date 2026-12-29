@@ -15,7 +15,8 @@ import { AppIcon, Policy } from "../../../gen/types.gen.ts";
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 
-import { GlobalOptions, isSuperset } from "../../types.ts";
+import { GlobalOptions } from "../../types.ts";
+import { isUpToDate, withoutIgnoredFields, withResets } from "../../core/synced_fields.ts";
 import { deepEqual, readTextFile } from "../../utils/utils.ts";
 
 import {
@@ -377,6 +378,12 @@ async function collectAppFiles(
   return files;
 }
 
+/** What a push states of the app besides its content, policy and icon. */
+function rawAppMetadata(localApp: AppFile & { labels?: string[] }, app?: unknown) {
+  const { summary, labels } = withResets("app", localApp, app);
+  return { summary, labels };
+}
+
 export async function pushRawApp(
   workspace: string,
   remotePath: string,
@@ -520,24 +527,25 @@ export async function pushRawApp(
     frontend_api: _frontendApi,
     custom_path: localCustomPath,
     ...localAppNoPerms
-  } = localApp as AppFile & {
+  } = withoutIgnoredFields("app", localApp) as AppFile & {
     extra_perms?: Record<string, boolean>;
   };
   const customPath = customPathFromFile ? localCustomPath : undefined;
 
   if (app) {
     // Check both metadata/runnables AND files for changes
-    // Files need separate comparison because isSuperset only checks if local keys exist in remote
+    // Files need separate comparison because the metadata comparison leaves `value` out
     // The deployed app keeps runnables and data under `value`, and its policy
     // is compared regenerated, so none of the three is matched at the top level.
     const {
       runnables: _legacyRunnables,
       data: _data,
       policy: _statedPolicy,
+      icon: _icon,
       ...localMetadata
     } = localAppNoPerms as typeof localAppNoPerms & { runnables?: unknown; data?: unknown };
     const metadataUpToDate =
-      isSuperset(localMetadata, app) &&
+      isUpToDate("app", localMetadata, app) &&
       iconUpToDate(localApp.icon, app) &&
       deepEqual(runnables, app.value?.runnables) &&
       deepEqual(value.data, app.value?.data) &&
@@ -559,7 +567,7 @@ export async function pushRawApp(
           app: {
             value,
             path: remotePath,
-            summary: localApp.summary,
+            ...rawAppMetadata(localApp, app),
             policy: appForPolicy.policy,
             icon: iconForUpdate(localApp.icon),
             ...preserveFields,
@@ -581,7 +589,7 @@ export async function pushRawApp(
         app: {
           value,
           path: remotePath,
-          summary: localApp.summary,
+          ...rawAppMetadata(localApp),
           policy: appForPolicy.policy,
           ...(localApp.icon ? { icon: localApp.icon } : {}),
           deployment_message: message,

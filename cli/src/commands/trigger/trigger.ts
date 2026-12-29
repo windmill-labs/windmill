@@ -40,6 +40,12 @@ import {
 import { getCurrentGitBranch } from "../../utils/git.ts";
 import { requireLogin } from "../../core/auth.ts";
 import { validatePath, resolveWorkspace } from "../../core/context.ts";
+import {
+  isUpToDate,
+  modernizeTrigger,
+  type SyncedKind,
+  withResets,
+} from "../../core/synced_fields.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
@@ -184,6 +190,8 @@ export async function pushTrigger<K extends TriggerType>(
   // Strip CLI-only boolean marker before sending to API
   delete (localTrigger as any).has_permissioned_as;
   dropIgnoredPermissionedAs(localTrigger);
+  modernizeTrigger(localTrigger);
+  const kind = `${triggerType}_trigger` as SyncedKind;
 
   const preserveFields: { permissioned_as?: string; preserve_permissioned_as?: boolean } = {};
   if (permissionedAsContext?.userIsAdminOrDeployer) {
@@ -197,17 +205,18 @@ export async function pushTrigger<K extends TriggerType>(
   }
 
   if (trigger) {
-    if (isSuperset(localTrigger, trigger)) {
+    if (isUpToDate(kind, localTrigger, trigger)) {
       log.debug(`${triggerType} trigger ${path} is up to date`);
       return;
     }
     log.debug(`${triggerType} trigger ${path} is not up-to-date, updating...`);
     try {
       await updateTrigger(triggerType, workspace, path, {
-        ...localTrigger,
+        ...withResets(kind, localTrigger, trigger),
         ...preserveFields,
         path,
-      } as Trigger[K]);
+        apply_mode: true,
+      } as unknown as Trigger[K]);
     } catch (e) {
       console.error((e as any).body);
       throw e;
@@ -218,7 +227,7 @@ export async function pushTrigger<K extends TriggerType>(
     );
     try {
       await createTrigger(triggerType, workspace, path, {
-        ...localTrigger,
+        ...withResets(kind, localTrigger),
         ...preserveFields,
         path,
       } as Trigger[K]);
@@ -296,13 +305,13 @@ export async function pushNativeTrigger(
       script_path: localTrigger.script_path,
       is_flow: localTrigger.is_flow,
       service_config: localTrigger.service_config,
-      summary: localTrigger.summary,
+      summary: localTrigger.summary ?? "",
     };
     const remoteCompare = {
       script_path: remoteTrigger.script_path,
       is_flow: remoteTrigger.is_flow,
       service_config: remoteTrigger.service_config,
-      summary: remoteTrigger.summary,
+      summary: remoteTrigger.summary ?? "",
     };
 
     if (isSuperset(localCompare, remoteCompare)) {

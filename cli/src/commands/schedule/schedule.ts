@@ -14,6 +14,7 @@ import {
   readEffectiveSyncBehavior,
 } from "../../core/conf.ts";
 import * as wmill from "../../../gen/services.gen.ts";
+import { isUpToDate, withResets } from "../../core/synced_fields.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
@@ -24,7 +25,6 @@ import {
 
 import {
   GlobalOptions,
-  isSuperset,
   parseFromFile,
   removeType,
 } from "../../types.ts";
@@ -188,11 +188,9 @@ export async function pushSchedule(
 
   if (schedule) {
     const remote = { ...schedule, script_path: canonicalTarget(schedule.script_path) };
-    // An update clears the handlers the file omits, which `isSuperset` cannot see.
-    const clearsHandler = HANDLER_FIELDS.some(
-      (field) => localSchedule[field] == null && remote[field] != null
-    );
-    if (!clearsHandler && isSuperset(localSchedule, remote)) {
+    // The comparison reads an empty handler as none, but one stored still runs and fails.
+    const clearsEmptyHandler = HANDLER_FIELDS.some((field) => remote[field] === "");
+    if (!clearsEmptyHandler && isUpToDate("schedule", localSchedule, remote)) {
       log.debug(`Schedule ${path} is up to date`);
       return;
     }
@@ -205,7 +203,7 @@ export async function pushSchedule(
         workspace: workspace,
         path,
         requestBody: {
-          ...localSchedule,
+          ...withResets("schedule", localSchedule, schedule),
           ...preserveFields,
         },
       });
