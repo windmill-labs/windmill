@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   comparableItems,
-  isUpToDate,
+  isUpToDate, pushEffects,
   SYNCED_FIELDS,
   type SyncedKind,
   syncedKindOf,
@@ -112,4 +112,16 @@ test("only metadata files are read as items", () => {
   expect(syncedKindOf("f/a/x.raw_app/raw_app.yaml")).toBe("app");
   expect(syncedKindOf("f/a/x.flow/play.yaml")).toBeUndefined();
   expect(syncedKindOf("settings.yaml")).toBeUndefined();
+});
+
+test("a push says when it starts, retargets or clears something", () => {
+  const remote = { mode: "disabled", script_path: "f/a/x", is_flow: false, labels: ["l"], url: "u" };
+  const local = { mode: "enabled", script_path: "f/a/y", is_flow: true, url: "v" };
+  expect(pushEffects("websocket_trigger", local, remote)).toEqual([
+    "disabled in the workspace, the file says enabled",
+    "runs script f/a/x, the file says flow f/a/y",
+    "clears labels, not in the file",
+  ]);
+  expect(pushEffects("websocket_trigger", { mode: "enabled", labels: ["l"] }, remote, true)).toEqual([]);
+  expect(pushEffects("websocket_trigger", { url: "v", labels: ["m"] }, remote)).toEqual([]);
 });

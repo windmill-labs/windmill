@@ -505,6 +505,47 @@ export function isUpToDate(kind: SyncedKind, local: any, remote: any): boolean {
   );
 }
 
+/**
+ * What a push would do to a deployed item that is easy to miss in a diff: starting or stopping
+ * it, pointing it elsewhere, or clearing what the file does not mention.
+ */
+export function pushEffects(
+  kind: SyncedKind,
+  local: any,
+  remote: any,
+  stateOwnedByParent = false,
+): string[] {
+  const [a, b] = comparableItems(kind, local, remote);
+  const effects: string[] = [];
+  const runs = kind === "schedule" || kind.endsWith("_trigger");
+  if (runs && !stateOwnedByParent) {
+    const state = (x: any) =>
+      kind === "schedule" && typeof x.enabled === "boolean"
+        ? x.enabled ? "enabled" : "disabled"
+        : x.mode;
+    if (state(a) !== undefined && state(a) !== state(b)) {
+      effects.push(`${state(b)} in the workspace, the file says ${state(a)}`);
+    }
+  }
+  if (
+    runs && a.script_path !== undefined &&
+    (a.script_path !== b.script_path ||
+      (a.is_flow !== undefined && a.is_flow !== b.is_flow))
+  ) {
+    const target = (x: any) =>
+      `${(x.is_flow ?? b.is_flow) ? "flow" : "script"} ${x.script_path}`;
+    effects.push(`runs ${target(b)}, the file says ${target(a)}`);
+  }
+  const cleared = Object.keys(SYNCED_FIELDS[kind].defaults).filter((key) =>
+    key !== "extra_perms" && local[key] == null && a[key] === undefined &&
+    b[key] !== undefined
+  );
+  if (cleared.length > 0) {
+    effects.push(`clears ${cleared.join(", ")}, not in the file`);
+  }
+  return effects;
+}
+
 /** Omitted fields the server refuses or fails to default. */
 function isRequired(kind: SyncedKind, key: string, fallback: unknown): boolean {
   if (kind.endsWith("_trigger")) {

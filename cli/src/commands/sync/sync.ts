@@ -21,6 +21,7 @@ import * as log from "../../core/log.ts";
 import {
   comparableItems,
   misplacedFlowSettings,
+  pushEffects,
   type SyncedKind,
   syncedKindOf,
 } from "../../core/synced_fields.ts";
@@ -4917,11 +4918,36 @@ function changeTypeLabel(p: string): string {
   return t === "datatable_migration" ? "" : `${t} `;
 }
 
+/** The effects of pushing `change` to call out beside its diff. */
+function changeEffects(
+  change: Change,
+  parentOwnsScheduleEnabled?: (scheduleFilePath: string) => boolean,
+): string[] {
+  if (change.name !== "edited") return [];
+  const kind = pushedKind(change.path);
+  if (!kind) return [];
+  const parse = (content: string) =>
+    change.path.endsWith(".json")
+      ? JSON.parse(content)
+      : yamlParseContent(change.path, content);
+  try {
+    const [local, remote] = [parse(change.after), parse(change.before)];
+    if (!isPlainObject(local) || !isPlainObject(remote)) return [];
+    const stateOwnedByParent = kind === "schedule"
+      ? parentOwnsScheduleEnabled?.(change.path)
+      : parentOwnsScheduleEnabled !== undefined;
+    return pushEffects(kind, local, remote, stateOwnedByParent);
+  } catch {
+    return [];
+  }
+}
+
 function prettyChanges(
   changes: Change[],
   specificItems?: SpecificItemsConfig,
   branchOverride?: string,
   folderDefaultAnnotations?: Map<string, string>,
+  effectsOf?: (change: Change) => string[],
 ) {
   for (const change of changes) {
     let displayPath = change.path;
@@ -4972,6 +4998,9 @@ function prettyChanges(
             (change.codebase ? ` (codebase changed)` : ""),
         ),
       );
+      for (const effect of effectsOf?.(change) ?? []) {
+        log.warn(colors.yellow(`  ! ${effect}`));
+      }
       if (change.before != change.after) {
         // Shared UI files (ui/…) aren't wmill items; getTypeStrFromPath throws
         // on them, so fall back to a plain diff.
@@ -6069,6 +6098,9 @@ export async function push(
     }
   }
 
+  const effectsOf = (change: Change) =>
+    changeEffects(change, parentOwnsScheduleEnabled);
+
   // Handle JSON output for dry-run
   if (opts.dryRun && opts.jsonOutput) {
     const result = {
@@ -6076,6 +6108,9 @@ export async function push(
       changes: changes.map((change) => ({
         type: change.name,
         path: change.path,
+        ...(effectsOf(change).length > 0
+          ? { effects: effectsOf(change) }
+          : {}),
         ...(change.name === "edited" && change.codebase
           ? { codebase_changed: true }
           : {}),
@@ -6152,6 +6187,7 @@ export async function push(
         specificItems,
         wsNameForFiles,
         folderDefaultAnnotations,
+        effectsOf,
       );
     }
 

@@ -941,19 +941,24 @@ async fn update_trigger<T: TriggerCrud>(
     //     the parent on a fork→parent merge.
     // Read half of the rule: parent-value substitution on fork export in
     // workspaces_export.rs.
-    let existing_mode: TriggerMode = sqlx::query_scalar(&format!(
+    let existing_mode: Option<TriggerMode> = sqlx::query_scalar(&format!(
         "SELECT mode FROM {} WHERE workspace_id = $1 AND path = $2",
         T::TABLE_NAME
     ))
     .bind(&workspace_id)
     .bind(path)
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| Error::NotFound(format!("Trigger not found at path: {path}")))?;
+    .await?;
     if workspace_is_fork(&db, &workspace_id).await? || edit_trigger.base.is_mode_unspecified() {
-        edit_trigger.base.set_mode(existing_mode.clone());
+        if let Some(m) = existing_mode.clone() {
+            edit_trigger.base.set_mode(m);
+        }
     }
-    let new_mode = Some(edit_trigger.base.mode().clone()).filter(|m| *m != existing_mode);
+    let new_mode = existing_mode
+        .filter(|_| edit_trigger.base.apply_mode.unwrap_or(false))
+        .map(|existing| (existing, edit_trigger.base.mode().clone()))
+        .filter(|(existing, stated)| existing != stated)
+        .map(|(_, stated)| stated);
 
     let new_path = edit_trigger.base.path.to_string();
     let labels = edit_trigger.base.labels.clone();
@@ -991,8 +996,7 @@ async fn update_trigger<T: TriggerCrud>(
         .update_trigger(&db, &mut *tx, &authed, &workspace_id, path, edit_trigger)
         .await?;
 
-    // Most kinds' `update_trigger` leaves `mode` out of its UPDATE. The transition is authorized
-    // against the config just written, as `setmode` would.
+    // Authorized against the config just written, as `setmode` would.
     if let Some(mode) = new_mode {
         handler
             .authorize_set_trigger_mode(&authed, &mut *tx, &workspace_id, &new_path, &mode)

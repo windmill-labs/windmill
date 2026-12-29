@@ -174,6 +174,10 @@ pub struct BaseTriggerData {
     #[deprecated(note = "Use mode instead")]
     enabled: Option<bool>, // Kept for backwards compatibility, use mode instead
     mode: Option<TriggerMode>,
+    /// On update, also applies `mode` for the kinds whose update leaves it alone. Opt-in, so that
+    /// saving a configuration read before someone paused the trigger cannot resume it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_mode: Option<bool>,
     /// Optional permissioned_as for deployment - when set, the trigger will run jobs as this user
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissioned_as: Option<String>,

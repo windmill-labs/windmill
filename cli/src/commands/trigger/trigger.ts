@@ -215,7 +215,8 @@ export async function pushTrigger<K extends TriggerType>(
         ...withResets(kind, localTrigger, trigger),
         ...preserveFields,
         path,
-      } as Trigger[K]);
+        apply_mode: true,
+      } as unknown as Trigger[K]);
     } catch (e) {
       console.error((e as any).body);
       throw e;
