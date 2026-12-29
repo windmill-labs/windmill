@@ -26,6 +26,8 @@ windmill-audit.workspace = true
 windmill-git-sync.workspace = true
 
 argon2.workspace = true
+base64.workspace = true
+uuid.workspace = true
 base32.workspace = true
 hmac.workspace = true
 rand.workspace = true

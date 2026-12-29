@@ -62,6 +62,10 @@ Open-source platform for internal tools, workflows, API integrations, background
   scope, which token labels email their owner at expiry, how OAuth login matches `login_type`, and
   that every superadmin route refuses `$WM_TOKEN`. Read before designing anything that creates
   users, tokens or sessions.
+- **Sealed secrets**: `docs/sealed-secrets.md` — secret variables encrypted in a member's browser
+  and readable only through a holder's passkey: what the server holds and never holds, a member's
+  keys, the HPKE suite the browser and the worker must keep in step, and testing with a virtual
+  passkey.
 - **Dynamic select approval**: `docs/dynamic-select-approval.md` — why a viewer approves each
   deployed version before its dropdown code runs as them, who is exempt, and what holds anyway.
 - **Viewer-mode app approval**: `docs/viewer-mode-app-approval.md` — what a viewer approves before
