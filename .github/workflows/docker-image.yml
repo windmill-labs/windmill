@@ -589,8 +589,9 @@ jobs:
           bucket-region: us-east-1
 
   build_ee_cuda:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build_ee]
+    # After build_ee_full, the more urgent image. See build_full for why the two must not overlap.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
+    needs: [build_ee, build_ee_full]
     runs-on: ubicloud
     steps:
       - uses: actions/checkout@v4.4.0
@@ -819,7 +820,7 @@ jobs:
   build_ee_full:
     # See build_full.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
-    needs: [build_ee, build_ee_slim, build_ee_cuda]
+    needs: [build_ee, build_ee_slim]
     runs-on: ubicloud
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
