@@ -13,7 +13,9 @@ def _client(monkeypatch, status, text):
         return httpx.Response(status, text=text)
 
     client = Windmill(base_url="http://wm.test", token="t", workspace="ws")
-    client.client = httpx.Client(base_url=client.base_url, transport=httpx.MockTransport(handler))
+    client.client = httpx.Client(
+        base_url=client.base_url, headers=client.headers, transport=httpx.MockTransport(handler)
+    )
     # write_s3_file sends its request outside the client
     monkeypatch.setattr(
         httpx,
@@ -41,3 +43,12 @@ def test_refused_request_raises_the_server_message(call, monkeypatch):
 @pytest.mark.parametrize("name", ["get_flow_user_state", "set_flow_user_state"])
 def test_flow_user_state_outside_a_flow_is_none(name, monkeypatch):
     assert CALLS[name](_client(monkeypatch, 404, "Flow job not found")) is None
+
+
+def test_set_flow_user_state_sends_none_as_null(monkeypatch):
+    client = _client(monkeypatch, 200, "ok")
+    sent = []
+    client.client.event_hooks["request"].append(sent.append)
+    client.set_flow_user_state("key", None)
+    assert sent[-1].content == b"null"
+    assert sent[-1].headers["content-type"] == "application/json"

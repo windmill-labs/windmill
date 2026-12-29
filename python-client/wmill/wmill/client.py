@@ -1176,7 +1176,8 @@ class Windmill:
         flow_id = self.get_root_job_id()
         r = self.post(
             f"/w/{self.workspace}/jobs/flow/user_states/{flow_id}/{key}",
-            json=value,
+            # httpx sends no body for json=None, which the server refuses
+            content=json.dumps(value),
             raise_for_status=False,
         )
         if r.status_code == 404:
