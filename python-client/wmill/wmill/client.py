@@ -204,6 +204,16 @@ def _resource_connection(kind: str, model: str, resource: dict) -> dict:
     raise ValueError(f"Scripts can't use {kind} through an AI provider input")
 
 
+def _raise_for_status(resp: httpx.Response) -> None:
+    """Raise on an HTTP error, with the server's message, which httpx leaves out of its own."""
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as err:
+        error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
+        logger.error(error)
+        raise Exception(error) from err
+
+
 class Windmill:
     """Windmill client for interacting with the Windmill API."""
 
@@ -326,12 +336,7 @@ class Windmill:
             budget -= delay
             attempt += 1
         if raise_for_status:
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-                logger.error(error)
-                raise Exception(error) from err
+            _raise_for_status(resp)
         return resp
 
     def post(self, endpoint, raise_for_status=True, **kwargs) -> httpx.Response:
@@ -348,12 +353,7 @@ class Windmill:
         endpoint = endpoint.lstrip("/")
         resp = self.client.post(f"/{endpoint}", **kwargs)
         if raise_for_status:
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-                logger.error(error)
-                raise Exception(error)
+            _raise_for_status(resp)
         return resp
 
     def create_token(self, duration=dt.timedelta(days=1)) -> str:
@@ -1176,11 +1176,14 @@ class Windmill:
         flow_id = self.get_root_job_id()
         r = self.post(
             f"/w/{self.workspace}/jobs/flow/user_states/{flow_id}/{key}",
-            json=value,
+            # httpx sends no body for json=None, which the server refuses
+            content=json.dumps(value),
             raise_for_status=False,
         )
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
+            return
+        _raise_for_status(r)
 
     def get_flow_user_state(self, key: str) -> Any:
         """Get the user state of a flow at a given key"""
@@ -1192,8 +1195,8 @@ class Windmill:
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
             return None
-        else:
-            return r.json()
+        _raise_for_status(r)
+        return r.json()
 
     @property
     def version(self):
@@ -1480,7 +1483,7 @@ class Windmill:
 
         try:
             # need a vanilla client b/c content-type is not application/json here
-            response = httpx.post(
+            resp = httpx.post(
                 f"{self.base_url}/w/{self.workspace}/job_helpers/upload_s3_file",
                 headers={
                     "Authorization": f"Bearer {self.token}",
@@ -1490,10 +1493,12 @@ class Windmill:
                 content=content_payload,
                 verify=self.verify,
                 timeout=None,
-            ).json()
+            )
+            file_key = resp.json()["file_key"] if resp.is_success else None
         except Exception as e:
             raise Exception("Could not write file to S3") from e
-        return S3Object(s3=response["file_key"], storage=s3object.get("storage") if s3object else None)
+        _raise_for_status(resp)
+        return S3Object(s3=file_key, storage=s3object.get("storage") if s3object else None)
 
     def delete_s3_object(
         self,
@@ -1521,13 +1526,9 @@ class Windmill:
                 f"/w/{self.workspace}/job_helpers/delete_s3_file",
                 params=query_params,
             )
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-            logger.error(error)
-            raise Exception(error)
         except Exception as e:
             raise Exception("Could not delete file from S3") from e
+        _raise_for_status(resp)
 
     def sign_s3_objects(
         self, s3_objects: list[S3Object | str], expiry_secs: int | None = None
