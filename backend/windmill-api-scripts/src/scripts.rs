@@ -4514,7 +4514,7 @@ async fn archive_script_by_path(
 
     require_owner_of_path(&authed, path)?;
 
-    let hash: i64 = sqlx::query_scalar!(
+    let hash = sqlx::query_scalar!(
         "UPDATE script SET archived = true WHERE path = $1 AND workspace_id = $2 RETURNING hash",
         path,
         &w_id
@@ -4523,9 +4523,10 @@ async fn archive_script_by_path(
     // committed on its own, a cleanup that then fails leaves dbt state at a path
     // no live version occupies, for whatever is created there next to defer
     // through.
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| Error::internal_err(format!("archiving script in {w_id}: {e:#}")))?;
+    let hash = not_found_if_none(hash, "Script", path)?;
 
     clear_static_asset_usage(&mut *tx, &w_id, path, AssetUsageKind::Script).await?;
     // The graph stays: the pinned read resolves versions through a CTE that
@@ -4608,9 +4609,10 @@ async fn archive_script_by_hash(
     )
     .bind(&hash.0)
     .bind(&w_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| Error::internal_err(format!("archiving script in {w_id}: {e:#}")))?;
+    let script = not_found_if_none(script, "Script", hash.to_string())?;
 
     check_scopes(&authed, || format!("scripts:write:{}", &script.path))?;
     clear_static_asset_usage_by_script_hash(&mut *tx, &w_id, hash).await?;
@@ -4684,9 +4686,10 @@ async fn delete_script_by_hash(
     // no live version and a concurrent deploy can take it — and the retirement
     // guard below then finds that new script live, keeps the old project's dbt
     // state, and leaves the replacement able to defer through its manifest.
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| Error::internal_err(format!("deleting script by hash {w_id}: {e:#}")))?;
+    let script = not_found_if_none(script, "Script", hash.to_string())?;
 
     check_scopes(&authed, || format!("scripts:write:{}", &script.path))?;
 

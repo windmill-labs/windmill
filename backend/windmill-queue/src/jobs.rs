@@ -9553,12 +9553,12 @@ async fn restarted_flows_resolution(
         completed_flow_id,
         workspace_id,
     )
-    .fetch_one(db) // TODO: should we try to use the passed-in `tx` here?
+    .fetch_optional(db) // TODO: should we try to use the passed-in `tx` here?
     .await
-    .map_err(|err| {
-        Error::internal_err(format!(
-            "completed job not found for UUID {} in workspace {}: {}",
-            completed_flow_id, workspace_id, err
+    .map_err(|e| Error::internal_err(format!("fetching completed job {completed_flow_id}: {e:#}")))?
+    .ok_or_else(|| {
+        Error::NotFound(format!(
+            "completed job not found for UUID {completed_flow_id} in workspace {workspace_id}"
         ))
     })?;
 

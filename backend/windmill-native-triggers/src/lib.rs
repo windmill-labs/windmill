@@ -47,7 +47,7 @@ use windmill_common::{
     db::UserDB,
     error::{to_anyhow, Error, Result},
     triggers::TriggerKind,
-    utils::{paginate, Pagination, HTTP_CLIENT},
+    utils::{not_found_if_none, paginate, Pagination, HTTP_CLIENT},
     variables::{build_crypt, decrypt},
     DB,
 };
@@ -1893,10 +1893,10 @@ pub async fn get_workspace_integration<'c, E: sqlx::Executor<'c, Database = Post
         workspace_id,
         service_name as ServiceName,
     )
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?;
 
-    Ok(integration)
+    not_found_if_none(integration, "Workspace integration", service_name.as_str())
 }
 
 pub async fn delete_workspace_integration(

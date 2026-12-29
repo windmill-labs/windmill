@@ -1499,8 +1499,9 @@ async fn update_workspace_user(
         &username_to_update,
         &w_id
     )
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let user_email = not_found_if_none(user_email, "User", &username_to_update)?;
 
     tx.commit().await?;
 
@@ -5357,13 +5358,13 @@ async fn get_instance_username_info(
 ) -> JsonResult<InstanceUsernameInfo> {
     require_super_admin(&db, &authed).await?;
     let mut tx = db.begin().await?;
-    let instance_username = match sqlx::query_scalar!(
+    let username = sqlx::query_scalar!(
         "SELECT username FROM password WHERE email = $1",
         &user_email
     )
-    .fetch_one(&mut *tx)
-    .await?
-    {
+    .fetch_optional(&mut *tx)
+    .await?;
+    let instance_username = match not_found_if_none(username, "User", &user_email)? {
         Some(username) => username,
         None => generate_instance_wide_unique_username(&mut tx, &user_email).await?,
     };
