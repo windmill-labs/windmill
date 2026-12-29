@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT last_scan_at, last_settings, privileged, watched_settings FROM security_monitor_state\n         WHERE id = 1 FOR UPDATE SKIP LOCKED",
+  "query": "SELECT last_scan_at, last_settings, privileged, watched_settings, last_digest_at\n         FROM security_monitor_state\n         WHERE id = 1 FOR UPDATE SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -22,6 +22,11 @@
         "ordinal": 3,
         "name": "watched_settings",
         "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_digest_at",
+        "type_info": "Timestamptz"
       }
     ],
     "parameters": {
@@ -31,8 +36,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "ee06cc7326ba801afa25b60a00fc7162d1955da10cc2f429c858a48c7f7da81d"
+  "hash": "1f1046f0ddb11b92490189b47f9f57f2f8ce69b45e56a023f4fc7f57c7be61bb"
 }

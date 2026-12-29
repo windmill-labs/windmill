@@ -52,6 +52,10 @@ pub struct SecurityMonitorSettings {
     /// Also email every superadmin (through the instance SMTP settings).
     #[serde(default = "default_true")]
     pub notify_superadmins: bool,
+    /// Send medium-severity alerts as one digest at most once an hour. High severity is always
+    /// sent at once.
+    #[serde(default = "default_true")]
+    pub digest_medium: bool,
     /// Per-rule overrides, keyed by [`Rule::id`]. A rule missing here keeps its defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rules: BTreeMap<String, RuleSettings>,
@@ -83,6 +87,9 @@ pub struct RuleSettings {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<u32>,
+    /// Users whose own actions do not raise this rule, by email (case-insensitive).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exempt_users: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,6 +145,11 @@ pub const MONITOR_TAMPER: Rule = rule("monitor_tamper", true, None, Severity::Hi
 /// Sent once a month when the triage budget runs out. Not configurable, like [`MONITOR_TAMPER`].
 pub const AI_BUDGET: Rule = rule("ai_budget", true, None, Severity::Medium);
 
+/// Rules whose findings name no user who can be trusted to have acted: a brute force's subject is
+/// the targeted email, chosen by whoever sends the logins, and a risky token's is its owner,
+/// whom anyone impersonating them can create one for.
+const NOT_EXEMPTIBLE: &[&str] = &[BRUTE_FORCE.id, RISKY_TOKEN.id];
+
 /// The rules settings may name. `frontend/src/lib/components/instanceSettings/SecurityMonitor.svelte`
 /// lists the same ids and defaults to draw them.
 pub const RULES: &[Rule] = &[
@@ -165,13 +177,18 @@ impl SecurityMonitorSettings {
                 Some(0) => return Err(format!("rule `{id}`: threshold must be at least 1")),
                 _ => {}
             }
+            if !overrides.exempt_users.is_empty() && NOT_EXEMPTIBLE.contains(&known.id) {
+                return Err(format!("rule `{id}` takes no exempt users"));
+            }
         }
         if let Some(ai) = &settings.ai {
             if ai.provider.trim().is_empty() || ai.model.trim().is_empty() {
                 return Err("security monitor AI triage needs a provider and a model".into());
             }
             if ai.monthly_token_budget == Some(0) {
-                return Err("security monitor AI triage: the token budget must be at least 1".into());
+                return Err(
+                    "security monitor AI triage: the token budget must be at least 1".into(),
+                );
             }
         }
         Ok(settings)
@@ -182,6 +199,21 @@ impl SecurityMonitorSettings {
             .get(rule.id)
             .and_then(|r| r.enabled)
             .unwrap_or(rule.default_enabled)
+    }
+
+    /// Whether a finding of `rule` is exempt: every user who may have acted (`actors`) is
+    /// exempt, and there is at least one.
+    pub fn exempt(&self, rule: &Rule, actors: &[String]) -> bool {
+        let Some(overrides) = self.rules.get(rule.id) else {
+            return false;
+        };
+        !actors.is_empty()
+            && actors.iter().all(|actor| {
+                overrides
+                    .exempt_users
+                    .iter()
+                    .any(|u| u.trim().eq_ignore_ascii_case(actor.trim()))
+            })
     }
 
     pub fn threshold(&self, rule: &Rule) -> u32 {
@@ -201,5 +233,19 @@ mod tests {
     fn monitor_tamper_cannot_be_configured() {
         let value = serde_json::json!({ "enabled": true, "rules": { "monitor_tamper": { "enabled": false } } });
         assert!(SecurityMonitorSettings::parse(&value).is_err());
+    }
+
+    #[test]
+    fn exemptions_skip_only_when_every_actor_is_exempt() {
+        let rules = |id: &str| serde_json::json!({ "enabled": true, "rules": { id: { "exempt_users": ["a@b.c"] } } });
+        assert!(SecurityMonitorSettings::parse(&rules("brute_force")).is_err());
+        assert!(SecurityMonitorSettings::parse(&rules("risky_token")).is_err());
+        let s = SecurityMonitorSettings::parse(&rules("impersonation")).unwrap();
+        let users = |u: &[&str]| u.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        assert!(s.exempt(&IMPERSONATION, &users(&["A@B.c"])));
+        // No known actor, or one candidate who is not exempt, is never skipped.
+        assert!(!s.exempt(&IMPERSONATION, &[]));
+        assert!(!s.exempt(&IMPERSONATION, &users(&["a@b.c", "x@y.z"])));
+        assert!(!s.exempt(&PRIVILEGE_GRANT, &users(&["a@b.c"])));
     }
 }
