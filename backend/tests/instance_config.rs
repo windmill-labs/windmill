@@ -1491,6 +1491,28 @@ async fn declarative_sync_rejects_an_unusable_webhook_base_url(db: Pool<Postgres
     );
 }
 
+/// The monitor reads a value it cannot parse as disabled, so an invalid sync would stop it
+/// while reporting success.
+#[sqlx::test(fixtures("base"))]
+async fn declarative_sync_rejects_an_invalid_security_monitor(db: Pool<Postgres>) {
+    clear_settings_and_configs(&db).await;
+    let mut desired = BTreeMap::new();
+    desired.insert(
+        "security_monitor".to_string(),
+        serde_json::json!({ "enabled": true, "rules": { "brute_force": { "threshold": 0 } } }),
+    );
+    let err = windmill_common::instance_config::sync_global_settings_declarative(
+        &db,
+        &BTreeMap::new(),
+        &desired,
+        &(),
+    )
+    .await
+    .expect_err("an invalid security monitor setting must fail the sync");
+    assert!(err.to_string().contains("security_monitor"), "got: {err}");
+    assert!(get_global_setting(&db, "security_monitor").await.is_none());
+}
+
 /// Same contract for the announcement banner: this path owns its validation, and a value
 /// that lands here unchecked reaches every user's browser. A rejected banner must not be
 /// half-applied either.

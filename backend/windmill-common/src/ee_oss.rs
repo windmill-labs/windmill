@@ -147,6 +147,8 @@ pub enum CriticalAlertKind {
     CriticalError,
     #[cfg(feature = "enterprise")]
     RecoveredCriticalError,
+    #[cfg(feature = "enterprise")]
+    SecurityAlert,
 }
 
 #[cfg(all(feature = "enterprise", not(feature = "private")))]

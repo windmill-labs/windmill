@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO alerts (alert_type, message, acknowledged, acknowledged_workspace,\n                                     workspace_id, resource)\n                 VALUES ('security_alert', $1, false, true, NULL, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c693c8ed4d968712b334fc1f9e26b84107dbfb0f42466bead1777455b2a9a63"
+}

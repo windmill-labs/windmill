@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.workspace_id AS \"workspace_id!\", a.email AS \"email!\"\n           FROM UNNEST($1::text[], $2::text[]) AS a(workspace_id, email)\n           JOIN workspace w ON w.id = a.workspace_id\n           WHERE NOT (w.id = ANY($3) AND (\n                 w.owner = a.email\n                 OR EXISTS (\n                     SELECT 1 FROM usr p\n                     WHERE p.workspace_id = w.parent_workspace_id AND p.email = a.email\n                       AND p.is_admin\n                 )\n             ))",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "email!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "711f5643d0c485ef7949e24a9b4a56b5f2f14e7948c1d67a226aed17124ac3fc"
+}

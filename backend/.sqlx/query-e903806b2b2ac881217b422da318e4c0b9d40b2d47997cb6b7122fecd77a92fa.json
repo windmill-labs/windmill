@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id AS \"id!\", email, operation AS \"operation!\", resource\n           FROM audit_partitioned\n           WHERE timestamp > $1 AND workspace_id = 'global'\n             AND (operation IN ('worker_config.update', 'worker_config.delete')\n                  OR operation LIKE 'settings.migrate_secrets_%')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "operation!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 3,
+        "name": "resource",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "e903806b2b2ac881217b422da318e4c0b9d40b2d47997cb6b7122fecd77a92fa"
+}
