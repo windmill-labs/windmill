@@ -106,8 +106,11 @@ import {
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
   preCheckPermissionedAs,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
+import { dropEmptyHandlers, statesEmptyHandler } from "../schedule/schedule.ts";
 import {
   fromWorkspaceSpecificPath,
   toWorkspaceSpecificPath,
@@ -3047,6 +3050,16 @@ export async function compareDynFSElement(
 
   const codebaseChanges: Record<string, string> = {};
 
+  // Sets aside what a push would not apply from a local schedule or trigger file.
+  const ignoredOwnerPaths: string[] = [];
+  function dropUnappliedLocalFields(k: string, local: any) {
+    if (isEls1Remote !== false) return;
+    const typ = getTypeStrFromPath(k);
+    if (typ !== "schedule" && !typ.endsWith("_trigger")) return;
+    if (dropIgnoredPermissionedAs(local)) ignoredOwnerPaths.push(k);
+    if (typ === "schedule") dropEmptyHandlers(local);
+  }
+
   for (let [k, v] of Object.entries(m1)) {
     const isScriptMetadata =
       k.endsWith(".script.yaml") || k.endsWith(".script.json");
@@ -3063,9 +3076,20 @@ export async function compareDynFSElement(
         }
         log.info(`Adding workspace dependencies file: ${k}`);
       }
+      if (isEls1Remote === false && /\.(schedule|\w+_trigger)\.(yaml|json)$/.test(k)) {
+        dropUnappliedLocalFields(
+          k,
+          k.endsWith(".json") ? JSON.parse(v) : parseYaml(k, v),
+        );
+      }
       changes.push({ name: "added", path: k, content: v });
     } else {
-      if (m2[k] == v) {
+      // An empty handler stored on both sides still has to be cleared remotely.
+      const clearsEmptyHandler =
+        isEls1Remote === false &&
+        /\.schedule\.(yaml|json)$/.test(k) &&
+        statesEmptyHandler(m2[k]);
+      if (m2[k] == v && !clearsEmptyHandler) {
         continue;
       } else if (k.endsWith(".json") && !isWorkspaceDependencies(k)) {
         let parsedV, parsedM2;
@@ -3096,6 +3120,7 @@ export async function compareDynFSElement(
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
           stripUnappliedSettingsFields(parsedV, parsedM2);
         }
+        dropUnappliedLocalFields(k, parsedV);
         if (deepEqual(parsedV, parsedM2)) {
           continue;
         }
@@ -3113,6 +3138,7 @@ export async function compareDynFSElement(
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
           stripUnappliedSettingsFields(after, before);
         }
+        dropUnappliedLocalFields(k, after);
         if (
           deepEqual(before, after) ||
           (isScriptMetadata && sameScriptMetadataModuloTar(before, after))
@@ -3147,6 +3173,8 @@ export async function compareDynFSElement(
       });
     }
   }
+
+  warnIgnoredPermissionedAs(ignoredOwnerPaths);
 
   const remoteCodebase: Record<string, string> = {};
   for (const [k] of Object.entries(m2)) {

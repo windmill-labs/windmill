@@ -17,7 +17,9 @@ import * as wmill from "../../../gen/services.gen.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
   lookupUsernameByEmail,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
 
 import {
@@ -30,7 +32,7 @@ import { Schedule } from "../../../gen/types.gen.ts";
 
 export interface ScheduleFile {
   schedule: string;
-  on_failure: string;
+  on_failure?: string;
   script_path: string;
   args: any;
   timezone: string;
@@ -72,7 +74,6 @@ async function newSchedule(opts: GlobalOptions, path: string) {
   }
   const template: ScheduleFile = {
     schedule: "0 0 */6 * * *",
-    on_failure: "",
     script_path: "",
     args: {},
     timezone: "Etc/UTC",
@@ -114,6 +115,23 @@ function canonicalTarget(path: string): string {
   return path?.startsWith("/") && !path.startsWith("//") ? path.slice(1) : path;
 }
 
+const HANDLER_FIELDS = ["on_failure", "on_recovery", "on_success"] as const;
+
+/** An empty handler path is stored as typed and then fails to run as a handler, so
+ * a file stating one means no handler. */
+export function dropEmptyHandlers(schedule: any) {
+  for (const field of HANDLER_FIELDS) {
+    if (schedule?.[field] === "" || schedule?.[field] === null) {
+      delete schedule[field];
+    }
+  }
+}
+
+/** Whether a schedule file's text states an empty handler, without parsing it. */
+export function statesEmptyHandler(content: string): boolean {
+  return /\bon_(failure|recovery|success)["']?\s*:\s*(''|"")/.test(content);
+}
+
 export async function pushSchedule(
   workspace: string,
   path: string,
@@ -136,6 +154,8 @@ export async function pushSchedule(
 
   // Strip CLI-only boolean marker before sending to API
   delete (localSchedule as any).has_permissioned_as;
+  dropIgnoredPermissionedAs(localSchedule);
+  dropEmptyHandlers(localSchedule);
 
   localSchedule.script_path = canonicalTarget(localSchedule.script_path);
 
@@ -168,7 +188,11 @@ export async function pushSchedule(
 
   if (schedule) {
     const remote = { ...schedule, script_path: canonicalTarget(schedule.script_path) };
-    if (isSuperset(localSchedule, remote)) {
+    // An update clears the handlers the file omits, which `isSuperset` cannot see.
+    const clearsHandler = HANDLER_FIELDS.some(
+      (field) => localSchedule[field] == null && remote[field] != null
+    );
+    if (!clearsHandler && isSuperset(localSchedule, remote)) {
       log.debug(`Schedule ${path} is up to date`);
       return;
     }
@@ -333,11 +357,13 @@ async function push(opts: GlobalOptions, filePath: string, remotePath: string) {
 
   console.log(colors.bold.yellow("Pushing schedule..."));
 
+  const localSchedule = parseFromFile(filePath);
+  if (dropIgnoredPermissionedAs(localSchedule)) warnIgnoredPermissionedAs([filePath]);
   await pushSchedule(
     workspace.workspaceId,
     remotePath,
     undefined,
-    parseFromFile(filePath),
+    localSchedule,
     await buildPermissionedAsContext(workspace.workspaceId, syncBehavior)
   );
   console.log(colors.bold.underline.green("Schedule pushed"));

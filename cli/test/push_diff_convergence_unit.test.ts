@@ -569,3 +569,44 @@ test("push: a multi-output bundle's `.tar` digest matches the local codebase dig
     ),
   ).toEqual(["edited f/c/multi.script.yaml"]);
 });
+
+test("push: a schedule or trigger's `permissioned_as` is not a change unless it is preserved", async () => {
+  const path = "f/mail/nightly.schedule.yaml";
+  const remote = local({ [path]: SCHEDULE("true") });
+  const owned = SCHEDULE("true") + "permissioned_as: u/alice\n";
+  expect(await diff(local({ [path]: owned }), remote, { includeSchedules: true })).toEqual([]);
+  expect(
+    await diff(
+      local({ [path]: owned + "preserve_permissioned_as: true\n" }),
+      remote,
+      { includeSchedules: true },
+    ),
+  ).toEqual([`edited ${path}`]);
+
+  const trigger = "f/mail/hook.http_trigger.yaml";
+  const route = "script_path: f/mail/flow\nis_flow: true\nroute_path: hook\n";
+  expect(
+    await diff(
+      local({ [trigger]: route + "permissioned_as: u/alice\n" }),
+      local({ [trigger]: route }),
+      { includeTriggers: true },
+    ),
+  ).toEqual([]);
+});
+
+test("push: an empty schedule handler counts as none", async () => {
+  const path = "f/mail/nightly.schedule.yaml";
+  const plain = SCHEDULE("true");
+  const empty = plain + "on_failure: ''\n";
+  const skips = { includeSchedules: true };
+  expect(await diff(local({ [path]: empty }), local({ [path]: plain }), skips)).toEqual([]);
+  expect(
+    await diff(local({ [path]: plain + "on_failure:\n" }), local({ [path]: plain }), skips),
+  ).toEqual([]);
+  // Stored empty, it breaks the schedule's error handling: listed so the push clears it.
+  for (const file of [plain, empty]) {
+    expect(await diff(local({ [path]: file }), local({ [path]: empty }), skips)).toEqual([
+      `edited ${path}`,
+    ]);
+  }
+});
