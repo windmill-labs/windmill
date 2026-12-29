@@ -8,7 +8,7 @@ use axum::{
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
 use windmill_api_auth::{
-    auth::{check_route_layer, maybe_get_workspace_id_from_path},
+    auth::{check_route_layer, maybe_get_workspace_id_from_path, token_resolution_workspace},
     check_scopes, AuthCache, OptJobAuthed, Tokened,
 };
 use windmill_common::{
@@ -403,7 +403,7 @@ fn run_by_path_scope(path: &str) -> Option<String> {
 /// Describes only the credential presenting the request (`Tokened`), never one named in the
 /// request, so it cannot be used to look up another person's token. It resolves the token
 /// itself rather than through `ApiAuthed`: the route layer would refuse a scoped token here,
-/// and a workspace-bound token resolves on no route outside its workspace.
+/// and a workspace-bound token does not resolve here.
 async fn introspect_token(
     Extension(db): Extension<DB>,
     Extension(cache): Extension<Arc<AuthCache>>,
@@ -561,11 +561,13 @@ async fn introspect_token(
         let method = q.method.as_deref().unwrap_or("GET").to_ascii_uppercase();
         let path_vec: Vec<&str> = path.split('/').collect();
         let route_workspace = maybe_get_workspace_id_from_path(&path_vec);
+        let resolution_workspace =
+            token_resolution_workspace(&db, &token, &path, route_workspace.clone()).await;
         let resolved = cache
-            .get_opt_job_authed(route_workspace.clone(), &token, client_ip)
+            .get_opt_job_authed(resolution_workspace.clone(), &token, client_ip)
             .await;
         let verdict = match resolved {
-            None => Err(match route_workspace.as_deref() {
+            None => Err(match resolution_workspace.as_deref() {
                 Some(w_id) => format!("The token cannot be used in workspace {w_id}."),
                 None => "The token cannot be used outside a workspace.".to_string(),
             }),

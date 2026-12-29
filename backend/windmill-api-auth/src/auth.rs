@@ -1587,6 +1587,33 @@ pub fn maybe_get_workspace_id_from_path(path_vec: &[&str]) -> Option<String> {
     workspace_id
 }
 
+/// The workspace to resolve `token` in for a request to `path`: the one the path names, or on a
+/// version route the one the token row is bound to. Those routes only ask whether the caller is
+/// authenticated, and a bound row resolves nowhere else; every other route without a workspace
+/// must keep refusing it.
+pub async fn token_resolution_workspace(
+    db: &DB,
+    token: &str,
+    path: &str,
+    path_workspace: Option<String>,
+) -> Option<String> {
+    if path_workspace.is_some()
+        || !crate::scopes::is_version_route(path)
+        || token.starts_with("jwt_")
+    {
+        return path_workspace;
+    }
+    sqlx::query_scalar!(
+        "SELECT workspace_id FROM token WHERE token_hash = $1 AND workspace_id IS NOT NULL AND (expiration > NOW() OR expiration IS NULL)",
+        hash_token(token)
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+}
+
 /// `--no-auth` mode: compiled-in `oss` builds, or the `NO_AUTH` runtime flag on
 /// any build (the runtime flag is force-disabled on CLOUD_HOSTED). When on,
 /// every request resolves as the admin superadmin so a fronting gateway can
@@ -1668,10 +1695,17 @@ pub async fn resolve_opt_job_authed(
                     .map(|g| g.0.clone())
             });
 
+            let resolution_workspace = token_resolution_workspace(
+                &cache.db,
+                &token,
+                original_uri.path(),
+                workspace_id.clone(),
+            )
+            .await;
             let mut ip_refused = None;
             let resolved = cache
                 .get_opt_job_authed_lazy_ip(
-                    workspace_id.clone(),
+                    resolution_workspace,
                     &token,
                     || windmill_common::client_ip::client_ip_of_parts(&parts),
                     |prefix, ip| ip_refused = Some((prefix.to_string(), ip)),
