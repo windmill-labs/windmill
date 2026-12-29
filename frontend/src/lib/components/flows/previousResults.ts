@@ -14,6 +14,8 @@ export type PickableProperties = {
 	previousId: string | undefined
 	hasResume: boolean
 	flow_env?: Record<string, any>
+	/** The step runs in a `catch`, whose steps read the caught error as `error`. */
+	hasCaughtError?: boolean
 }
 
 type StepPropPicker = {
@@ -141,6 +143,29 @@ export function getPreviousIds(id: string, flow: OpenFlow, include_node: boolean
 		.flat()
 }
 
+export const ERROR_LIB = `
+/**
+* Error object
+*/
+declare const error: {
+	message: string
+	name: string
+	stack: string
+	step_id: string
+}
+`
+
+/** Whether the step is inside the `catch` of a try/catch step, at any depth. */
+export function isInCatch(id: string, flow: OpenFlow): boolean {
+	return dfs(id, flow).some(
+		({ value }) =>
+			value.type === 'trycatch' &&
+			value.catch.some(
+				(m) => m.id === id || collectDescendantFlowModules(m).some((child) => child.id === id)
+			)
+	)
+}
+
 export function getFailureStepPropPicker(flowState: FlowState, flow: OpenFlow, args: any) {
 	const allIds = flow.value.modules.map((x) => x.id)
 	let priorIds = Object.fromEntries(
@@ -162,17 +187,7 @@ export function getFailureStepPropPicker(flowState: FlowState, flow: OpenFlow, a
 			hasResume: false,
 			flow_env: flow.value.flow_env
 		},
-		extraLib: `
-/**
-* Error object
-*/
-declare const error: {
-	message: string
-	name: string
-	stack: string
-	step_id: string
-}
-
+		extraLib: `${ERROR_LIB}
 /**
 * result by id
 */
@@ -229,7 +244,10 @@ export function getStepPropPicker(
 			.reverse()
 	)
 
+	const hasCaughtError = isInCatch(id, flow)
+
 	const pickableProperties = {
+		hasCaughtError,
 		flow_input: flowInput,
 		priorIds: priorIds,
 		previousId: previousIds[0],
@@ -242,13 +260,14 @@ export function getStepPropPicker(
 	}
 
 	return {
-		extraLib: buildExtraLib(
-			flowInput,
-			priorIds,
-			previousModule?.suspend != undefined,
-			previousModule?.id,
-			flow.value.flow_env
-		),
+		extraLib:
+			buildExtraLib(
+				flowInput,
+				priorIds,
+				previousModule?.suspend != undefined,
+				previousModule?.id,
+				flow.value.flow_env
+			) + (hasCaughtError ? ERROR_LIB : ''),
 		pickableProperties
 	}
 }

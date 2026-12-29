@@ -115,6 +115,11 @@ fn for_each_ai_module<'a>(modules: &'a Value, f: &mut impl FnMut(&'a Value, &'a 
                 }
             }
             Some("aidecision") => f(module, value),
+            Some("trycatch") => {
+                for inner in ["try", "catch"].iter().filter_map(|key| value.get(*key)) {
+                    for_each_ai_module(inner, f);
+                }
+            }
             Some(kind @ ("branchone" | "branchall")) => {
                 if kind == "branchone" {
                     if let Some(default) = value.get("default") {

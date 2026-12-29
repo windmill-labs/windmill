@@ -35,6 +35,9 @@ _TRANSIENT_GET_STATUSES = (429, 502, 503, 504)
 _GET_RETRIES = 3
 # Total sleep one GET may spend retrying; a Retry-After beyond it ends the retries.
 _GET_RETRY_BUDGET_SECONDS = 15.0
+_REQUEST_TIMEOUT_SECONDS = 900.0
+# A wait may time out because the server hangs: cancelling its job, then or at exit, must not hang too.
+_CANCEL_TIMEOUT_SECONDS = 10.0
 
 
 def _retry_after_seconds(retry_after: str, default: float) -> float:
@@ -150,6 +153,11 @@ def _resource_connection(kind: str, model: str, resource: dict) -> dict:
             f"This {kind} resource has no API key: scripts can't use federated, OAuth or Bedrock resources, "
             "nor an endpoint without a key; use the workspace models or a resource with a key"
         )
+    if kind.startswith("azure_") and str(r["api_key"]).strip() == "ms_entraid":
+        raise ValueError(
+            f"This {kind} resource authenticates with an Azure workload identity, which scripts can't use: "
+            "use the workspace models or a resource with a key"
+        )
     if r.get("platform") not in (None, "standard"):
         raise ValueError(f"Scripts can't use a {kind} resource on {r['platform']}: use a resource on the provider's own API")
     if r.get("request_overrides"):
@@ -194,6 +202,16 @@ def _resource_connection(kind: str, model: str, resource: dict) -> dict:
     if kind in ("mistral", "deepseek", "groq", "openrouter", "togetherai"):
         return openai(base_url)
     raise ValueError(f"Scripts can't use {kind} through an AI provider input")
+
+
+def _raise_for_status(resp: httpx.Response) -> None:
+    """Raise on an HTTP error, with the server's message, which httpx leaves out of its own."""
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as err:
+        error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
+        logger.error(error)
+        raise Exception(error) from err
 
 
 class Windmill:
@@ -264,7 +282,7 @@ class Windmill:
             base_url=self.base_url,
             headers=self.headers,
             verify=self.verify,
-            timeout=httpx.Timeout(900.0),
+            timeout=httpx.Timeout(_REQUEST_TIMEOUT_SECONDS),
         )
 
     def get(
@@ -274,6 +292,7 @@ class Windmill:
         *,
         retry_transient: bool = True,
         retry_budget: float | None = None,
+        deadline: float | None = None,
         **kwargs,
     ) -> httpx.Response:
         """Make an HTTP GET request to the Windmill API.
@@ -284,6 +303,9 @@ class Windmill:
             retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
                 Retry-After. Pass False for an endpoint with a side effect.
             retry_budget: Most seconds to spend sleeping between retries (at most 15)
+            deadline: time.monotonic() value no attempt or retry sleep starts past. Each attempt
+                gets the time left as its httpx timeout, which applies to each network
+                operation: a response already arriving in chunks may finish later
             **kwargs: Additional arguments passed to httpx.get
 
         Returns:
@@ -297,6 +319,9 @@ class Windmill:
             budget = min(budget, max(retry_budget, 0.0))
         attempt = 0
         while True:
+            if deadline is not None:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                kwargs["timeout"] = min(remaining, _REQUEST_TIMEOUT_SECONDS)
             resp = self.client.get(f"/{endpoint}", **kwargs)
             if (
                 not retry_transient
@@ -305,18 +330,13 @@ class Windmill:
             ):
                 break
             delay = _retry_after_seconds(resp.headers.get("Retry-After", ""), 2**attempt)
-            if delay > budget:
+            if delay > budget or (deadline is not None and delay > deadline - time.monotonic()):
                 break
             time.sleep(delay)
             budget -= delay
             attempt += 1
         if raise_for_status:
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-                logger.error(error)
-                raise Exception(error)
+            _raise_for_status(resp)
         return resp
 
     def post(self, endpoint, raise_for_status=True, **kwargs) -> httpx.Response:
@@ -333,12 +353,7 @@ class Windmill:
         endpoint = endpoint.lstrip("/")
         resp = self.client.post(f"/{endpoint}", **kwargs)
         if raise_for_status:
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-                logger.error(error)
-                raise Exception(error)
+            _raise_for_status(resp)
         return resp
 
     def create_token(self, duration=dt.timedelta(days=1)) -> str:
@@ -655,25 +670,44 @@ class Windmill:
             self.post(
                 f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
                 json={"reason": "parent script cancelled"},
+                timeout=_CANCEL_TIMEOUT_SECONDS,
             ).raise_for_status()
 
         if cleanup:
             atexit.register(cancel_job)
 
-        start_time = time.time()
-
         if isinstance(timeout, dt.timedelta):
             timeout = timeout.total_seconds()
+        deadline = time.monotonic() + timeout if timeout else None
 
         while True:
-            result_res = self.get(
-                f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
-                True,
-                # this job is blocked on `job_id`: a child that can never start (every worker of
-                # its tag held by such a waiting job) fails the wait instead of hanging
-                params={"wait_for_child": "true"},
-                retry_budget=(timeout - (time.time() - start_time)) if timeout else None,
-            ).json()
+            if deadline is not None and time.monotonic() >= deadline:
+                msg = "reached timeout"
+                logger.warning(msg)
+                try:
+                    self.post(
+                        f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
+                        json={"reason": msg},
+                        timeout=_CANCEL_TIMEOUT_SECONDS,
+                    )
+                    atexit.unregister(cancel_job)
+                except Exception as e:
+                    logger.warning(f"could not cancel job {job_id}: {e!r}")
+                raise TimeoutError(msg)
+
+            try:
+                result_res = self.get(
+                    f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
+                    True,
+                    # this job is blocked on `job_id`: a child that can never start (every worker of
+                    # its tag held by such a waiting job) fails the wait instead of hanging
+                    params={"wait_for_child": "true"},
+                    deadline=deadline,
+                ).json()
+            except httpx.TimeoutException:
+                if deadline is None:
+                    raise
+                continue
 
             started = result_res["started"]
             completed = result_res["completed"]
@@ -695,18 +729,13 @@ class Windmill:
                     error = result["error"]
                     raise Exception(f"Job {job_id} was not successful: {str(error)}")
 
-            if timeout and ((time.time() - start_time) > timeout):
-                msg = "reached timeout"
-                logger.warning(msg)
-                self.post(
-                    f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
-                    json={"reason": msg},
-                )
-                raise TimeoutError(msg)
             if verbose:
                 logger.info(f"sleeping 0.5 seconds for {job_id = }")
 
-            time.sleep(0.5)
+            if deadline is None:
+                time.sleep(0.5)
+            else:
+                time.sleep(min(0.5, max(deadline - time.monotonic(), 0.0)))
 
     def cancel_job(self, job_id: str, reason: str = None) -> str:
         """Cancel a specific job by ID.
@@ -990,7 +1019,8 @@ class Windmill:
                     f"/w/{self.workspace}/resources/get_value/{path}"
                 ).json()
         except Exception as e:
-            if none_if_undefined:
+            cause = e.__cause__
+            if none_if_undefined and isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404:
                 return None
             logger.error(e)
             raise e
@@ -1146,11 +1176,14 @@ class Windmill:
         flow_id = self.get_root_job_id()
         r = self.post(
             f"/w/{self.workspace}/jobs/flow/user_states/{flow_id}/{key}",
-            json=value,
+            # httpx sends no body for json=None, which the server refuses
+            content=json.dumps(value),
             raise_for_status=False,
         )
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
+            return
+        _raise_for_status(r)
 
     def get_flow_user_state(self, key: str) -> Any:
         """Get the user state of a flow at a given key"""
@@ -1162,8 +1195,8 @@ class Windmill:
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
             return None
-        else:
-            return r.json()
+        _raise_for_status(r)
+        return r.json()
 
     @property
     def version(self):
@@ -1450,7 +1483,7 @@ class Windmill:
 
         try:
             # need a vanilla client b/c content-type is not application/json here
-            response = httpx.post(
+            resp = httpx.post(
                 f"{self.base_url}/w/{self.workspace}/job_helpers/upload_s3_file",
                 headers={
                     "Authorization": f"Bearer {self.token}",
@@ -1460,10 +1493,12 @@ class Windmill:
                 content=content_payload,
                 verify=self.verify,
                 timeout=None,
-            ).json()
+            )
+            file_key = resp.json()["file_key"] if resp.is_success else None
         except Exception as e:
             raise Exception("Could not write file to S3") from e
-        return S3Object(s3=response["file_key"], storage=s3object.get("storage") if s3object else None)
+        _raise_for_status(resp)
+        return S3Object(s3=file_key, storage=s3object.get("storage") if s3object else None)
 
     def delete_s3_object(
         self,
@@ -1491,13 +1526,9 @@ class Windmill:
                 f"/w/{self.workspace}/job_helpers/delete_s3_file",
                 params=query_params,
             )
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-            logger.error(error)
-            raise Exception(error)
         except Exception as e:
             raise Exception("Could not delete file from S3") from e
+        _raise_for_status(resp)
 
     def sign_s3_objects(
         self, s3_objects: list[S3Object | str], expiry_secs: int | None = None
@@ -1528,10 +1559,7 @@ class Windmill:
         Returns:
             Signed S3 object
         """
-        return self.post(
-            f"/w/{self.workspace}/apps/sign_s3_objects",
-            json=_sign_s3_objects_body([s3_object], expiry_secs),
-        ).json()[0]
+        return self.sign_s3_objects([s3_object], expiry_secs)[0]
 
     def get_presigned_s3_public_urls(
         self,

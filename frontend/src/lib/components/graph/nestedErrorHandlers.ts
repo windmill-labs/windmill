@@ -62,7 +62,8 @@ async function countIn(workspace: string, job: Job): Promise<number> {
 		} else if (mod.job) {
 			// A script step has no flow below it; only these run a flow job of their own.
 			const type = mod.id ? types.get(mod.id) : undefined
-			if (type === 'flow' || type === 'branchone') children.push(mod.job)
+			if (type === 'flow' || type === 'branchone' || type === 'trycatch') children.push(mod.job)
+			if (mod.caught_job) children.push(mod.caught_job)
 		}
 	}
 	const counts = await Promise.all(children.map((id) => countErrorHandlersUnder(workspace, id)))

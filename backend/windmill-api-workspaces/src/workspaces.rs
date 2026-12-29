@@ -121,6 +121,7 @@ pub fn workspaced_service() -> Router {
         .route("/slack_oauth_config", post(set_slack_oauth_config))
         .route("/slack_oauth_config", delete(delete_slack_oauth_config))
         .route("/slack_signing_secret", post(set_slack_signing_secret))
+        .route("/slack_app_token", post(set_slack_app_token))
         .route("/edit_webhook", post(edit_webhook))
         .route("/edit_auto_invite", post(edit_auto_invite))
         .route("/edit_instance_groups", post(edit_instance_groups))
@@ -1816,6 +1817,7 @@ struct GetSlackOAuthConfigResponse {
     slack_oauth_client_id: Option<String>,
     slack_oauth_client_secret: Option<String>,
     slack_signing_secret: Option<String>,
+    slack_app_token: Option<String>,
 }
 
 async fn get_slack_oauth_config(
@@ -1826,7 +1828,8 @@ async fn get_slack_oauth_config(
     require_admin(authed.is_admin, &authed.username)?;
 
     let settings = sqlx::query!(
-        "SELECT slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret
+        "SELECT slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret,
+                slack_app_token
          FROM workspace_settings WHERE workspace_id = $1",
         &w_id
     )
@@ -1842,6 +1845,7 @@ async fn get_slack_oauth_config(
         slack_oauth_client_id: settings.slack_oauth_client_id,
         slack_oauth_client_secret: masked_secret,
         slack_signing_secret: settings.slack_signing_secret.map(|_| "***".to_string()),
+        slack_app_token: settings.slack_app_token.map(|_| "***".to_string()),
     }))
 }
 
@@ -1921,11 +1925,14 @@ async fn set_slack_oauth_config(
     };
 
     sqlx::query!(
-        // Another app's signing secret would reject every request the new app sends.
+        // Another app's signing secret would reject every request the new app sends, and its
+        // app-level token would keep the old app's Socket Mode connection open.
         "UPDATE workspace_settings
          SET slack_oauth_client_id = $1, slack_oauth_client_secret = $2,
              slack_signing_secret = CASE WHEN slack_oauth_client_id = $1::varchar
-                 THEN slack_signing_secret END
+                 THEN slack_signing_secret END,
+             slack_app_token = CASE WHEN slack_oauth_client_id = $1::varchar
+                 THEN slack_app_token END
          WHERE workspace_id = $3",
         &req.slack_oauth_client_id,
         &req.slack_oauth_client_secret,
@@ -2073,6 +2080,79 @@ async fn set_slack_signing_secret(
     Ok(format!("Slack signing secret updated for workspace {w_id}"))
 }
 
+#[derive(Deserialize)]
+struct SetSlackAppTokenRequest {
+    slack_app_token: Option<String>,
+}
+
+/// The app-level token of the workspace's own Slack app. With it, the servers receive what Slack
+/// sends the app over Socket Mode, so Slack does not need to reach the instance.
+async fn set_slack_app_token(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Path(w_id): Path<String>,
+    Json(req): Json<SetSlackAppTokenRequest>,
+) -> Result<String> {
+    require_admin(authed.is_admin, &authed.username)?;
+    let token = req
+        .slack_app_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if token.is_some() {
+        if *CLOUD_HOSTED {
+            return Err(Error::BadRequest(
+                "Slack Socket Mode is not available on Windmill Cloud".to_string(),
+            ));
+        }
+        if !cfg!(feature = "enterprise") {
+            return Err(Error::BadRequest(
+                "Slack Socket Mode is an Enterprise Edition feature".to_string(),
+            ));
+        }
+        if !token.as_deref().is_some_and(|t| t.starts_with("xapp-")) {
+            return Err(Error::BadRequest(
+                "An app-level token starts with xapp-: generate one with the connections:write \
+                 scope under Basic Information in the app's settings"
+                    .to_string(),
+            ));
+        }
+    }
+
+    let mut tx = db.begin().await?;
+    let updated = sqlx::query_scalar!(
+        "UPDATE workspace_settings SET slack_app_token = $1
+         WHERE workspace_id = $2 AND (slack_oauth_client_id IS NOT NULL OR $1::text IS NULL)
+         RETURNING workspace_id",
+        token,
+        &w_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    if updated.is_none() {
+        return Err(Error::BadRequest(
+            "Set the workspace's own Slack app first: an app-level token belongs to it".to_string(),
+        ));
+    }
+    audit_log(
+        &mut *tx,
+        &authed,
+        "workspaces.set_slack_app_token",
+        if token.is_some() {
+            ActionKind::Update
+        } else {
+            ActionKind::Delete
+        },
+        &w_id,
+        Some(&authed.email),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(format!(
+        "Slack app-level token updated for workspace {w_id}"
+    ))
+}
+
 async fn delete_slack_oauth_config(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -2087,7 +2167,7 @@ async fn delete_slack_oauth_config(
     sqlx::query!(
         "UPDATE workspace_settings
          SET slack_oauth_client_id = NULL, slack_oauth_client_secret = NULL,
-             slack_signing_secret = NULL
+             slack_signing_secret = NULL, slack_app_token = NULL
          WHERE workspace_id = $1",
         &w_id
     )
@@ -9192,8 +9272,8 @@ async fn clone_ci_test_references(
     target_workspace_id: &str,
 ) -> Result<()> {
     sqlx::query!(
-        "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind)
-         SELECT $2, test_script_path, test_script_hash, tested_item_path, tested_item_kind
+        "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind, run_once)
+         SELECT $2, test_script_path, test_script_hash, tested_item_path, tested_item_kind, run_once
          FROM ci_test_reference WHERE workspace_id = $1",
         source_workspace_id,
         target_workspace_id,
@@ -16502,6 +16582,11 @@ async fn get_cloud_quotas(
             SELECT DISTINCT ON (path) hash FROM script
             WHERE workspace_id = $1 AND deleted = false
             ORDER BY path, created_at DESC
+        ) AND s.hash NOT IN (
+            SELECT DISTINCT ON (path) hash FROM script
+            WHERE workspace_id = $1 AND deleted = false
+                AND lock IS NOT NULL AND lock_error_logs IS NULL
+            ORDER BY path, created_at DESC
         )",
         &w_id
     )
@@ -16624,11 +16709,19 @@ async fn prune_versions(
             let mut tx = db.begin().await?;
             let deleted = windmill_common::DeletedScriptVersions::new(
                 &w_id,
+                // A path runs its newest locked version (`get_latest_deployed_script_hash`), which
+                // is not the newest row while that row awaits its lock or failed to get one, so
+                // both are kept.
                 sqlx::query_as::<_, (String, i64)>(
                     "DELETE FROM script
                     WHERE workspace_id = $1 AND hash NOT IN (
                         SELECT DISTINCT ON (path) hash FROM script
                         WHERE workspace_id = $1 AND deleted = false
+                        ORDER BY path, created_at DESC
+                    ) AND hash NOT IN (
+                        SELECT DISTINCT ON (path) hash FROM script
+                        WHERE workspace_id = $1 AND deleted = false
+                            AND lock IS NOT NULL AND lock_error_logs IS NULL
                         ORDER BY path, created_at DESC
                     )
                     RETURNING path, hash",

@@ -1,6 +1,7 @@
+import { type AiSandbox } from '$lib/components/aiSandboxes'
 import type { Script } from '$lib/gen'
 
-export type LabelledLanguage = Script['language'] | 'bunnative' | 'claudesandbox' | 'pisandbox'
+export type LabelledLanguage = Script['language'] | 'bunnative' | AiSandbox
 
 /** A language's name, as a tooltip or anywhere the full word fits. */
 export const languageLabel: Record<LabelledLanguage, string> = {
@@ -30,6 +31,8 @@ export const languageLabel: Record<LabelledLanguage, string> = {
 	rlang: 'R',
 	dbt: 'dbt',
 	claudesandbox: 'Claude Sandbox',
+	codexsandbox: 'Codex Sandbox',
+	opencodesandbox: 'OpenCode Sandbox',
 	pisandbox: 'Pi Sandbox'
 	// for related places search: ADD_NEW_LANG
 }
@@ -63,6 +66,8 @@ export const languageShortLabel: Record<LabelledLanguage, string> = {
 	rlang: 'R',
 	dbt: 'dbt',
 	claudesandbox: 'AI',
+	codexsandbox: 'AI',
+	opencodesandbox: 'AI',
 	pisandbox: 'AI'
 	// for related places search: ADD_NEW_LANG
 }

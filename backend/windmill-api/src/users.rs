@@ -988,6 +988,14 @@ async fn update_username_in_workpsace<'c>(
     ).execute(&mut **tx)
     .await?;
 
+    windmill_common::materialization::move_materializations_by_prefix(
+        tx,
+        w_id,
+        &format!("u/{old_username}/"),
+        &format!("u/{new_username}/"),
+    )
+    .await?;
+
     sqlx::query!(
         r#"UPDATE asset SET usage_path = REGEXP_REPLACE(usage_path,'u/' || $2 || '/(.*)','u/' || $1 || '/\1') WHERE starts_with(usage_path, 'u/' || $2 || '/') AND workspace_id = $3"#,
         new_username,

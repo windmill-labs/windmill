@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { searchForWorkspaceRoot } from 'vite'
 import mkcert from 'vite-plugin-mkcert'
+import { chunkLayers } from './chunkLayers.js'
 
 const file = fileURLToPath(new URL('package.json', import.meta.url))
 const json = readFileSync(file, 'utf8')
@@ -136,30 +137,32 @@ function assertAcyclicChunks() {
 	}
 }
 
+const idsOf = (chunk) => chunk.moduleIds ?? Object.keys(chunk.modules ?? {})
+
+/** The files that loading the module whose id includes `entry` loads statically, itself included. */
+function staticClosure(ctx, bundle, entry, hint) {
+	const seen = new Set(
+		Object.entries(bundle)
+			.filter(([, c]) => c.type === 'chunk' && idsOf(c).some((id) => id.includes(entry)))
+			.map(([file]) => file)
+	)
+	if (!seen.size) ctx.error(`No chunk contains ${entry}; update ${hint}`)
+	// A Set visits what is added while it is iterated.
+	for (const file of seen) {
+		for (const dep of bundle[file].imports ?? []) if (bundle[dep]) seen.add(dep)
+	}
+	return [...seen]
+}
+
 /**
  * Fail the build if a chunk statically reachable from one containing `entry` contains a module
  * whose id includes one of `forbidden`. Only static imports count: a dynamic import is the
  * fix, not the problem.
  */
 function assertStaticClosureExcludes(ctx, bundle, entry, forbidden, hint) {
-	const chunks = Object.entries(bundle).filter(([, c]) => c.type === 'chunk')
-	const idsOf = (c) => c.moduleIds ?? Object.keys(c.modules ?? {})
-	const starts = chunks
-		.filter(([, c]) => idsOf(c).some((id) => id.includes(entry)))
-		.map(([file]) => file)
-	if (!starts.length) ctx.error(`No chunk contains ${entry}; update ${hint}`)
-	const seen = new Set(starts)
-	const queue = [...starts]
-	while (queue.length) {
-		const chunk = bundle[queue.shift()]
-		if (!chunk) continue
-		const hit = idsOf(chunk).find((id) => forbidden.some((f) => id.includes(f)))
+	for (const file of staticClosure(ctx, bundle, entry, hint)) {
+		const hit = idsOf(bundle[file]).find((id) => forbidden.some((f) => id.includes(f)))
 		if (hit) ctx.error(`${entry} statically loads ${hit}; import it lazily (see ${hint})`)
-		for (const dep of chunk.imports ?? []) {
-			if (seen.has(dep)) continue
-			seen.add(dep)
-			queue.push(dep)
-		}
 	}
 }
 
@@ -262,6 +265,109 @@ function assertAiEngineFreeAppShell() {
 					entry,
 					forbidden,
 					'sessionRuntimeRegistry.svelte.ts'
+				)
+			}
+		}
+	}
+}
+
+const SHELL_ENTRIES = ['/src/routes/+layout.svelte', '/src/routes/(root)/+layout.svelte']
+const HOME_ENTRIES = [
+	...SHELL_ENTRIES,
+	'/src/routes/(root)/(logged)/+layout.svelte',
+	'/src/routes/(root)/(logged)/+page.svelte'
+]
+
+const staticClosures = (ctx, bundle, entries, hint) => [
+	...new Set(entries.flatMap((entry) => staticClosure(ctx, bundle, entry, hint)))
+]
+
+/** Lists the files Home loads, largest first, for `preloadHome.ts` to fetch ahead of it. */
+function emitHomeFiles() {
+	let ssr = false
+	return {
+		name: 'wm-home-files',
+		configResolved(config) {
+			ssr = !!config.build.ssr
+		},
+		generateBundle(_options, bundle) {
+			if (ssr || !isClientBuild(bundle)) return
+			const js = staticClosures(this, bundle, HOME_ENTRIES, 'HOME_ENTRIES')
+			const css = new Set(js.flatMap((f) => [...(bundle[f].viteMetadata?.importedCss ?? [])]))
+			const size = (f) => (bundle[f]?.code ?? bundle[f]?.source ?? '').length
+			this.emitFile({
+				type: 'asset',
+				fileName: '_app/home-files.json',
+				source: JSON.stringify([...css, ...js].sort((a, b) => size(b) - size(a)))
+			})
+		}
+	}
+}
+
+/**
+ * Fail the build if Home or a page on the way to it statically loads more than its budget.
+ *
+ * Every session starts on them, and all of it downloads before the page is usable. Growth
+ * comes one import at a time, so no single change looks like the cause. When this fails, load what
+ * was added on first use (`lazyModule`); raise a budget only for code the first render needs.
+ */
+function assertPageWeight() {
+	const budgets = [
+		{
+			page: 'Home',
+			entries: HOME_ENTRIES,
+			maxFiles: 260,
+			maxKB: 2900
+		},
+		{
+			page: 'Login',
+			entries: [
+				...SHELL_ENTRIES,
+				'/src/routes/(root)/(logged)/user/(user)/+layout@(root).svelte',
+				'/src/routes/(root)/(logged)/user/(user)/login/+page.svelte'
+			],
+			maxFiles: 35,
+			maxKB: 900
+		},
+		{
+			page: 'The workspace picker',
+			entries: [
+				...SHELL_ENTRIES,
+				'/src/routes/(root)/(logged)/user/(user)/+layout@(root).svelte',
+				'/src/routes/(root)/(logged)/user/(user)/workspaces/+page.svelte'
+			],
+			maxFiles: 170,
+			maxKB: 2500
+		}
+	]
+	let ssr = false
+	return {
+		name: 'wm-assert-page-weight',
+		configResolved(config) {
+			ssr = !!config.build.ssr
+		},
+		generateBundle(_options, bundle) {
+			// The server build emits browser assets too, so isClientBuild does not tell it apart.
+			if (ssr || !isClientBuild(bundle)) return
+			for (const { page, entries, maxFiles, maxKB } of budgets) {
+				const files = staticClosures(this, bundle, entries, 'assertPageWeight')
+				const bytes = (file) => Buffer.byteLength(bundle[file].code)
+				const kB = Math.round(files.reduce((sum, file) => sum + bytes(file), 0) / 1000)
+				const measured = `${page} statically loads ${files.length} files, ${kB} kB before compression`
+				if (files.length <= maxFiles && kB <= maxKB) {
+					this.info(`${measured} (budget: ${maxFiles} files, ${maxKB} kB)`)
+					continue
+				}
+				const largest = files
+					.sort((a, b) => bytes(b) - bytes(a))
+					.slice(0, 15)
+					.map((file) => {
+						const own = idsOf(bundle[file]).map((id) => id.split(/\/(?:src|node_modules)\//).pop())
+						const more = own.length > 3 ? `, +${own.length - 3} more` : ''
+						return `  ${Math.round(bytes(file) / 1000)} kB  ${own.slice(0, 3).join(', ')}${more}`
+					})
+				this.error(
+					`${measured}, over its budget of ${maxFiles} files and ${maxKB} kB. Load what was added on first use, see assertPageWeight in vite.config.js. Largest files:\n${largest.join('\n')}`
 				)
 			}
 		}
@@ -543,6 +649,8 @@ const config = {
 		assertLeanPublicAppRoutes(),
 		assertMonacoFreeAppShell(),
 		assertAiEngineFreeAppShell(),
+		assertPageWeight(),
+		emitHomeFiles(),
 		keepZodLocale(),
 		assertZodMessagesKept()
 	],
@@ -582,16 +690,17 @@ const config = {
 						{
 							name: 'gen-config',
 							test: /[\\/]src[\\/]lib[\\/]gen[\\/]core[\\/]OpenAPI\.ts$/,
-							priority: 1
+							priority: 11
 						},
 						// Imported by the generated client and by the public app routes alike, and
 						// importing nothing: left alone they land in a chunk those routes may not load.
 						{
 							name: 'url-helpers',
 							test: /[\\/]src[\\/]lib[\\/](apiPathParams|navigationTarget)\.ts$/,
-							priority: 1
+							priority: 11
 						},
-						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/ }
+						{ name: 'gen', test: /[\\/]src[\\/]lib[\\/]gen[\\/]/, priority: 10 },
+						...chunkLayers()
 					]
 				}
 			}

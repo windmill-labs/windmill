@@ -67,7 +67,7 @@ const ALLOWED_FILES: &[(&str, &str)] = &[
         "a test comparing the native runtime's argument order with the parser's",
     ),
     (
-        "windmill-runtime-nativets/build.rs",
+        "windmill-nativets-snapshot/build.rs",
         "transpiles the runtime's own bundled sources at build time",
     ),
     (

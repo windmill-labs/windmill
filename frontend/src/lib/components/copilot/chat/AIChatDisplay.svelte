@@ -701,6 +701,12 @@
 		await imageWork
 	}
 
+	/** Files dropped or pasted before this chat was there to take them. */
+	export async function attachFiles(files: File[]) {
+		if (attachmentsOffReason) sendUserToast(attachmentsOffReason, true)
+		else if (canAttachFiles) await attachPickedFiles(files)
+	}
+
 	function mentionWorkspaceItem(element: ContextElement) {
 		aiChatInput?.addContextToSelection(element)
 		return aiChatInput?.insertMention(element.title)
@@ -743,7 +749,7 @@
 	// than any focus inside: the one-line row's model button would otherwise unmount under the
 	// menu it is opening.
 	let composerEl: HTMLDivElement | undefined = $state()
-	let composerOpened = $state(false)
+	let composerOpened = $state(untrack(() => starter?.opened ?? false))
 	// Anything the user has started (text, an attachment) or is in the middle of (they opened it
 	// and have not left) keeps it open, and so does a host that has it rest open.
 	// Until the input is bound, the draft it starts with is the one it is seeded with: reading

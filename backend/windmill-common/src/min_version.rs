@@ -95,16 +95,13 @@ pub const AGENT_MIN_KEEP_ALIVE_VERSION: (u64, u64, u64) = (1, 0, 0);
 // AGENT_MIN_KEEP_ALIVE_VERSION must lag at least 100 minor versions behind current.
 // NOTE: These version lags are constants and should NEVER be changed. If this check
 // fails, wait until enough versions have passed rather than reducing the lag requirement.
-// Skip check if GIT_VERSION is "unknown-version" (no git tags available during build)
-const _: () = assert!(
-    !const_str::contains!(crate::utils::GIT_VERSION, ".")
-        || (const_str::parse!(const_str::split!(crate::utils::GIT_VERSION, ".")[1], u64)
-            - MIN_KEEP_ALIVE_VERSION.1
-            >= 50
-            && const_str::parse!(const_str::split!(crate::utils::GIT_VERSION, ".")[1], u64)
-                - AGENT_MIN_KEEP_ALIVE_VERSION.1
-                >= 100)
-);
+const _: () = {
+    let current_minor = const_str::parse!(env!("CARGO_PKG_VERSION_MINOR"), u64);
+    assert!(
+        current_minor - MIN_KEEP_ALIVE_VERSION.1 >= 50
+            && current_minor - AGENT_MIN_KEEP_ALIVE_VERSION.1 >= 100
+    );
+};
 
 // ============ Implementation ============
 lazy_static::lazy_static! {
@@ -187,7 +184,7 @@ pub async fn get_min_version(conn: &Connection) -> error::Result<Version> {
         Connection::Sql(pool) => {
             let pings = sqlx::query_scalar!(
                 "SELECT wm_version FROM worker_ping WHERE wm_version != $1 AND ping_at > now() - interval '5 minutes'",
-                GIT_VERSION
+                &*GIT_VERSION
             ).fetch_all(pool).await?;
 
             pings

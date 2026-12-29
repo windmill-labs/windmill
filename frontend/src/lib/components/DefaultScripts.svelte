@@ -26,7 +26,14 @@
 			<DefaultScriptsInner />
 		</DrawerContent>
 	</Drawer>
-	<Button on:click={drawer?.openDrawer} startIcon={{ icon: SettingsIcon }} variant="subtle" {size}>
+	<Button
+		on:click={drawer?.openDrawer}
+		startIcon={{ icon: SettingsIcon }}
+		variant="subtle"
+		{size}
+		title="Default scripts for this workspace"
+		aria-label={noText ? 'Default scripts for this workspace' : undefined}
+	>
 		{noText ? '' : 'defaults'}
 	</Button>
 {/if}

@@ -1,6 +1,12 @@
 import { get } from 'svelte/store'
 import type { Schema, SupportedLanguage } from './common'
-import { FlowService, type Script, ScriptService, ScheduleService } from './gen'
+import {
+	FlowService,
+	type Script,
+	ScriptService,
+	ScheduleService,
+	type WorkspaceDefaultScripts
+} from './gen'
 import { hubBaseUrlStore, workspaceStore } from './stores'
 import { getHubFlowIdFromPath } from './utils'
 
@@ -231,6 +237,14 @@ export function processLangs(selected: string | undefined, langs: string[]): str
 }
 
 export const defaultScriptLanguages = Object.fromEntries(scriptLanguagesArray)
+
+export function inlineScriptChoices(
+	settings?: WorkspaceDefaultScripts
+): [string, SupportedLanguage | 'docker'][] {
+	return processInlineLangs(undefined, settings?.order ?? Object.keys(defaultScriptLanguages))
+		.filter((lang) => defaultScriptLanguages[lang] && !settings?.hidden?.includes(lang))
+		.map((lang) => [defaultScriptLanguages[lang], lang as SupportedLanguage | 'docker'])
+}
 
 export async function getScriptByPath(
 	path: string,

@@ -47,7 +47,7 @@ pub struct FlowStatus {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_inherited_flow_env: bool,
     /// On a root flow: the steps, at any depth, that failed and that the flow went past
-    /// because of `continue_on_error`. Capped at `MAX_CONTINUED_ON_ERROR` entries.
+    /// because of `continue_on_error` or a `trycatch` step. Capped at `MAX_CONTINUED_ON_ERROR` entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub continued_on_error: Vec<ContinuedOnError>,
     /// In a flow test run: deployed subflow path -> the flow value with the test's overrides
@@ -64,6 +64,10 @@ pub const MAX_CONTINUED_ON_ERROR: i32 = 100;
 pub struct ContinuedOnError {
     pub id: String,
     pub job: Uuid,
+    /// The error was handled by the `catch` of the `trycatch` step `id`, whose failed `try` is
+    /// `job`, rather than passed over by `continue_on_error`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caught: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -229,6 +233,8 @@ struct UntaggedFlowStatusModule {
     flow_jobs_duration: Option<FlowJobsDuration>,
     flow_jobs_labels: Option<Vec<Option<String>>>,
     branch_chosen: Option<BranchChosen>,
+    caught_job: Option<Uuid>,
+    uncatchable: Option<bool>,
     branchall: Option<BranchAllStatus>,
     parallel: Option<bool>,
     while_loop: Option<bool>,
@@ -325,6 +331,14 @@ pub enum FlowStatusModule {
         flow_jobs_labels: Option<Vec<Option<String>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_chosen: Option<BranchChosen>,
+        /// On a `trycatch` step whose `catch` was started: the job of the `try` that failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caught_job: Option<Uuid>,
+        /// An iteration or branch of this step failed on a worker crash, an out of memory kill or
+        /// a cancel, which no enclosing `trycatch` may handle. The iteration that completes the
+        /// step is often another one, so it is kept here.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        uncatchable: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         branchall: Option<BranchAllStatus>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -349,6 +363,8 @@ pub enum FlowStatusModule {
         flow_jobs_labels: Option<Vec<Option<String>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_chosen: Option<BranchChosen>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caught_job: Option<Uuid>,
         #[serde(default)]
         #[serde(skip_serializing_if = "Vec::is_empty")]
         approvers: Vec<Approval>,
@@ -373,6 +389,12 @@ pub enum FlowStatusModule {
         flow_jobs_labels: Option<Vec<Option<String>>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         branch_chosen: Option<BranchChosen>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caught_job: Option<Uuid>,
+        /// The step failed on a worker crash, an out of memory kill or a cancel, which no
+        /// enclosing `trycatch` may handle. Kept for the flow's failure module, which runs before the parent hears of it.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        uncatchable: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         failed_retries: Vec<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -429,6 +451,8 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 flow_jobs_duration: untagged.flow_jobs_duration,
                 flow_jobs_labels: untagged.flow_jobs_labels,
                 branch_chosen: untagged.branch_chosen,
+                caught_job: untagged.caught_job,
+                uncatchable: untagged.uncatchable.unwrap_or(false),
                 branchall: untagged.branchall,
                 parallel: untagged.parallel.unwrap_or(false),
                 while_loop: untagged.while_loop.unwrap_or(false),
@@ -448,6 +472,7 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 flow_jobs_duration: untagged.flow_jobs_duration,
                 flow_jobs_labels: untagged.flow_jobs_labels,
                 branch_chosen: untagged.branch_chosen,
+                caught_job: untagged.caught_job,
                 approvers: untagged.approvers.unwrap_or_default(),
                 failed_retries: untagged.failed_retries.unwrap_or_default(),
                 skipped: untagged.skipped.unwrap_or(false),
@@ -466,6 +491,8 @@ impl<'de> Deserialize<'de> for FlowStatusModule {
                 flow_jobs_duration: untagged.flow_jobs_duration,
                 flow_jobs_labels: untagged.flow_jobs_labels,
                 branch_chosen: untagged.branch_chosen,
+                caught_job: untagged.caught_job,
+                uncatchable: untagged.uncatchable.unwrap_or(false),
                 failed_retries: untagged.failed_retries.unwrap_or_default(),
                 agent_actions: untagged.agent_actions,
                 agent_actions_success: untagged.agent_actions_success,
@@ -532,6 +559,23 @@ impl FlowStatusModule {
             FlowStatusModule::InProgress { branch_chosen, .. } => branch_chosen.clone(),
             FlowStatusModule::Success { branch_chosen, .. } => branch_chosen.clone(),
             FlowStatusModule::Failure { branch_chosen, .. } => branch_chosen.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn is_uncatchable(&self) -> bool {
+        matches!(
+            self,
+            FlowStatusModule::InProgress { uncatchable: true, .. }
+                | FlowStatusModule::Failure { uncatchable: true, .. }
+        )
+    }
+
+    pub fn caught_job(&self) -> Option<Uuid> {
+        match self {
+            FlowStatusModule::InProgress { caught_job, .. }
+            | FlowStatusModule::Success { caught_job, .. }
+            | FlowStatusModule::Failure { caught_job, .. } => *caught_job,
             _ => None,
         }
     }

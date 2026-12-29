@@ -698,6 +698,46 @@ mod parity_tests {
         .pop()
     }
 
+    /// Azure reads Entra ID tokens only from `authorization`, whichever header its keys use,
+    /// and the agent step's query builders know only the key's header.
+    #[test]
+    fn an_entra_token_replaces_the_key_header_on_both_paths() {
+        for kase in [
+            case(
+                AIProvider::AzureOpenAI,
+                "https://r.openai.azure.com",
+                "gpt-5",
+                "responses",
+            ),
+            case(
+                AIProvider::AzureFoundry,
+                "https://r.services.ai.azure.com",
+                "claude-sonnet-5",
+                "v1/messages",
+            ),
+        ] {
+            let credentials = ProviderCredentials {
+                api_key: Some("ms_entraid".to_string()),
+                access_token: Some("token".to_string()),
+                ..credentials(&kase)
+            };
+            let body = format!(r#"{{"model":"{}","messages":[]}}"#, kase.model);
+            let proxied = create_query_builder(&credentials, kase.model)
+                .build_proxy_request(&ProxyBuildArgs {
+                    method: &Method::POST,
+                    path: kase.proxy_path,
+                    headers: &HeaderMap::new(),
+                    body: body.as_bytes(),
+                    credentials: &credentials,
+                })
+                .unwrap();
+            let bearer = ("authorization".to_string(), "Bearer token".to_string());
+            assert_eq!(only_credentials(proxied.headers), [bearer.clone()]);
+            let (name, value) = agent_step_credential(&credentials, &kase).unwrap();
+            assert_eq!((name.to_ascii_lowercase(), value), bearer);
+        }
+    }
+
     #[test]
     fn both_paths_agree_on_endpoint_and_credential() {
         for kase in cases() {

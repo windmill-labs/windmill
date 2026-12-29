@@ -77,6 +77,7 @@
 			// The cron, for a schedule: the node names its cadence instead of "Schedule".
 			schedule?: string
 			timezone?: string
+			cron_version?: string
 			// Shown as the title over the trigger's path, when the trigger has one.
 			summary?: string
 			runnable_path?: string
@@ -211,7 +212,8 @@
 	// when it has no plain reading); every other kind names its kind.
 	let kindName = $derived(
 		data.kind === 'schedule' && data.schedule
-			? (describeSchedule(data.schedule, data.timezone) ?? `Schedule (${data.schedule})`)
+			? (describeSchedule(data.schedule, data.cron_version, data.timezone) ??
+					`Schedule (${data.schedule})`)
 			: style.label
 	)
 

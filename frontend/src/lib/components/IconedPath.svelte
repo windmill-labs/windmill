@@ -1,31 +1,33 @@
 <script lang="ts">
 	import { truncateHash } from '$lib/utils'
-	import { Building } from 'lucide-svelte'
+	import { Lock } from 'lucide-svelte'
 	import { Badge } from './common'
-	import IconedResourceType from './IconedResourceType.svelte'
+	import RunnableIcon from './RunnableIcon.svelte'
 
 	interface Props {
 		path: string
+		kind?: 'script' | 'flow' | 'agent'
 		hash?: string | undefined
 		class?: string | undefined
 	}
 
-	let { path, hash = undefined, class: clazz = undefined }: Props = $props()
+	let { path, kind = 'script', hash = undefined, class: clazz = undefined }: Props = $props()
 </script>
 
 <div class="flex space-x-2 items-center w-full shrink min-w-0 {clazz ?? ''}">
-	{#if path.startsWith('hub/')}
-		<div>
-			<IconedResourceType width="20px" height="20px" name={path.split('/')[2]} silent={true} />
-		</div>
-		<span class="truncate text-xs text-primary">{path}</span>
-	{:else}
-		<div class="center-center">
-			<Building size={16} />
-		</div>
-		<span class="truncate text-xs text-primary">{path}</span>
-		{#if hash}
-			<Badge>{truncateHash(hash)}</Badge>
-		{/if}
+	<div class="center-center shrink-0">
+		<RunnableIcon {kind} {path} width={20} height={20} />
+	</div>
+	<span class="truncate text-xs text-primary">{path}</span>
+	{#if hash && !path.startsWith('hub/')}
+		<Badge
+			color="blue"
+			small
+			icon={{ icon: Lock, position: 'left' }}
+			wrapperClass="shrink-0"
+			title="Always uses version {hash}, even after the script is redeployed"
+		>
+			Locked to {truncateHash(hash)}
+		</Badge>
 	{/if}
 </div>

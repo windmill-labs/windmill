@@ -46,6 +46,8 @@
 				return 'Run all branches' + (v.parallel ? ' (parallel)' : '')
 			case 'branchone':
 				return 'Run one branch'
+			case 'trycatch':
+				return 'Try/catch'
 			case 'flow':
 				return 'Inner flow'
 			case 'rawscript':

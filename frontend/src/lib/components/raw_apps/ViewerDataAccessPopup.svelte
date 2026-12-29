@@ -36,7 +36,8 @@
 	{#snippet trigger()}
 		<Button
 			nonCaptureEvent={true}
-			variant={viewer_data_access ? 'accent-secondary' : 'default'}
+			variant={viewer_data_access ? 'default' : 'subtle'}
+			selected={viewer_data_access}
 			unifiedSize="sm"
 			startIcon={{ icon: viewer_data_access ? UserRound : AppWindow }}
 			iconOnly
@@ -67,9 +68,9 @@
 				<p class="text-primary">{unavailable}</p>
 			{/if}
 			<p>
-				By default this runnable reads as the identity the app runs as, the publisher in publisher
-				mode, for every viewer: a data table connection that names no role holds that identity's
-				roles, and object storage permission rules are checked against it.
+				By default this backend function reads as the identity the app runs as, the publisher in
+				publisher mode, for every viewer: a data table connection that names no role holds that
+				identity's roles, and object storage permission rules are checked against it.
 			</p>
 			<p>
 				Turn this on to read as the person viewing the app instead, so row-level security and
