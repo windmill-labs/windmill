@@ -136,8 +136,9 @@ function loadStylesheet(href) {
 	return { style, loaded }
 }
 
-/** Starts the app again, its modules and stylesheets taken from the embedder. */
-function boot() {
+/** Makes `start`, SvelteKit's start script about to be inserted, and all it loads take their
+ * modules and stylesheets from the embedder. */
+function boot(start) {
 	window.__wmImport = async (base, specifier) => {
 		let url = specifier
 		try {
@@ -167,11 +168,7 @@ function boot() {
 		link.replaceWith(style)
 		loaded.catch((e) => console.error(e))
 	})
-	// SvelteKit's start script, which imports the entry modules and reads its own parent element.
-	const start = [...document.scripts].find((s) => /\bkit\.start\(/.test(s.text))
-	const script = document.createElement('script')
-	script.text = start.text.replace(/\bimport\(/g, '__wmImport(location.href,')
-	start.after(script)
+	start.text = start.text.replace(/\bimport\(/g, '__wmImport(location.href,')
 }
 
 return { fetch: relayFetch, EventSource: RelayEventSource, boot }

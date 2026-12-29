@@ -9,8 +9,8 @@ items, chat context elements, etc. all map to the same component.
     by walking the tree along the scope chain.
 
 Clicking a row drills *down*; the chevron-left in the header walks one
-level *up*. Filter (internal or `externalFilter`) is global across all
-leaves and ignores the current scope.
+level *up*. Search covers all leaves by default. With `searchWithinScope`,
+it covers the current branch and its descendants.
 -->
 <script lang="ts" generics="L">
 	import { CheckCircle2, ChevronLeft, ChevronRight, Loader2 } from 'lucide-svelte'
@@ -22,7 +22,7 @@ leaves and ignores the current scope.
 	import { createFloatingActions } from 'svelte-floating-ui'
 	import { flip, offset, shift } from 'svelte-floating-ui/dom'
 	import { generateRandomString } from '$lib/utils'
-	import { onMount, untrack, type Snippet } from 'svelte'
+	import { onMount, tick, untrack, type Snippet } from 'svelte'
 	import {
 		collectLeavesGrouped,
 		leafHaystack,
@@ -45,6 +45,8 @@ leaves and ignores the current scope.
 		 * does nothing and Enter runs the highlighted row's selected `leafActions` button, for a
 		 * picker whose rows act only through their buttons. */
 		onPick?: (leaf: DrillLeaf<L>) => void
+		/** A preview can follow both folders and items. An empty result clears it. */
+		onHighlight?: (node: DrillNode<L> | undefined, row: HTMLElement | undefined) => void
 		/** Drill path to land on initially. Empty = root. */
 		initialScope?: string[]
 		/** Composite key of the row to highlight initially. */
@@ -53,9 +55,15 @@ leaves and ignores the current scope.
 		 * The internal search field is hidden and the host is expected to
 		 * forward keydown events via `handleKeydown`. */
 		externalFilter?: string
+		/** Limit search to the open branch and keep its breadcrumb available while filtering. */
+		searchWithinScope?: boolean
+		/** The host renders the breadcrumb using getBreadcrumb(). */
+		externalBreadcrumb?: boolean
 		autoFocus?: boolean
 		/** Drop the outer fixed width / max height wrapper. */
 		flush?: boolean
+		/** Give folders and one- or two-line items the same 36px hit area in browse and search. */
+		uniformRows?: boolean
 		/** Custom renderer for the icon column of a leaf. */
 		leafIcon?: Snippet<[DrillLeaf<L>]>
 		/** Custom renderer for the icon column of a branch (used inside
@@ -113,11 +121,15 @@ leaves and ignores the current scope.
 	let {
 		tree,
 		onPick,
+		onHighlight,
 		initialScope,
 		initialHighlight,
 		externalFilter,
+		searchWithinScope = false,
+		externalBreadcrumb = false,
 		autoFocus = true,
 		flush = false,
+		uniformRows = false,
 		leafIcon,
 		branchIcon,
 		leafSecondary,
@@ -131,6 +143,10 @@ leaves and ignores the current scope.
 		leafActions,
 		leafDone
 	}: Props = $props()
+
+	const uniformList = 'flex flex-col gap-1 py-1 px-0.5'
+	const uniformRow = 'h-9 shrink-0 px-3 gap-2 rounded-md'
+	const uniformHeading = 'h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary'
 
 	let searchInput: TextInput | undefined = $state()
 	let pickerRoot: HTMLElement | undefined = $state()
@@ -184,14 +200,20 @@ leaves and ignores the current scope.
 		scope.length === 0 ? tree : (currentBranch?.children ?? [])
 	)
 
-	// Flat leaf pool for global search. Skips branches flagged
-	// `omitFromSearch` (e.g. workspace cross-kind 'all' branch).
-	const searchPool = $derived(collectLeavesGrouped(tree))
+	const searchPool = $derived(collectLeavesGrouped(searchWithinScope ? entries : tree))
 	type SearchEntry = { leaf: DrillLeaf<L>; group: DrillBranch<L> | null; _key: string }
 	const searchItems = $derived<SearchEntry[]>(
 		searchPool.map(({ leaf, group }) => ({ leaf, group, _key: leaf.key }))
 	)
 	let searchedItems: (SearchEntry & { marked: string })[] | undefined = $state(undefined)
+
+	// SearchItems defers filtering. Enter must not pick a result from the previous folder or query.
+	$effect.pre(() => {
+		if (!searchWithinScope || !isSearching) return
+		void filter
+		void searchItems
+		searchedItems = undefined
+	})
 
 	// Group filtered results for display: nearest `searchGroup` branch ancestor
 	// first, the leaf's own `section` otherwise.
@@ -280,12 +302,16 @@ leaves and ignores the current scope.
 		}
 	})
 
-	function scrollHighlightIntoView() {
+	function highlightedRow() {
 		if (!pickerRoot || !highlightedKey) return
-		const el = pickerRoot.querySelector<HTMLElement>(
-			`[data-nav-key="${CSS.escape(highlightedKey)}"]`
+		return (
+			pickerRoot.querySelector<HTMLElement>(`[data-nav-key="${CSS.escape(highlightedKey)}"]`) ??
+			undefined
 		)
-		el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+	}
+
+	function scrollHighlightIntoView() {
+		highlightedRow()?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 	}
 
 	function leafForKey(key: string): DrillLeaf<L> | undefined {
@@ -306,21 +332,18 @@ leaves and ignores the current scope.
 			// landed on — otherwise the full descriptions are pointer-only.
 			if (!rowTooltip || !highlightedKey) return
 			const leaf = leafForKey(highlightedKey)
-			const el = pickerRoot?.querySelector<HTMLElement>(
-				`[data-nav-key="${CSS.escape(highlightedKey)}"]`
-			)
+			const el = highlightedRow()
 			if (leaf && el) tooltipEnter(el, leaf)
 			else tooltipLeave()
 		})
 	}
 
-	function setHoverHighlight(key: string) {
-		// Ignored until the user actually moves the mouse. Prevents the
-		// cursor (parked over a row) from clobbering keyboard-driven
-		// selection when the layout shifts beneath it.
+	function setHoverHighlight(key: string, moved = false) {
+		// The first mousemove reaches the row before it sets mouseActive on the picker.
+		// A preview needs that move, but not a mouseenter from scrolling beneath a still pointer.
 		// A row's open menu sits over the rows below it, and the pointer crosses them to reach it:
 		// moving the highlight would take the menu's button away.
-		if (mouseActive && !actionMenuOpen) highlightedKey = key
+		if ((mouseActive || (onHighlight && moved)) && !actionMenuOpen) highlightedKey = key
 	}
 
 	/** `alt` picks the row's second action (see `leafAction`) rather than the row
@@ -425,6 +448,19 @@ leaves and ignores the current scope.
 		highlightedKey = leaving
 	}
 
+	function focusedOption(event: Event) {
+		if (externalFilter === undefined || !externalBreadcrumb) return
+		return event.target instanceof HTMLElement ? event.target.dataset.navKey : undefined
+	}
+
+	function handleOptionFocus(event: FocusEvent) {
+		const key = focusedOption(event)
+		if (key) {
+			mouseActive = false
+			highlightedKey = key
+		}
+	}
+
 	function handleSearchKeydown(e: KeyboardEvent) {
 		// A row's button has focus only after a click: it keeps its own keys, and Enter must not
 		// also reach the row. ↑/↓ and Escape return to the search field.
@@ -436,6 +472,13 @@ leaves and ignores the current scope.
 				if (e.key !== 'Escape') moveHighlight(e.key === 'ArrowDown' ? 1 : -1)
 			}
 			return
+		}
+		// Tab completes a mention from the chat input. Inside a host's list it must
+		// move focus, and keyboard navigation starts from the focused option even after a hover.
+		const option = focusedOption(e)
+		if (option) {
+			if (e.key === 'Tab') return
+			highlightedKey = option
 		}
 		if (e.key === 'ArrowDown') {
 			e.preventDefault()
@@ -480,6 +523,11 @@ leaves and ignores the current scope.
 				drill(entry)
 			}
 		}
+		if (option && e.defaultPrevented) {
+			tick().then(() =>
+				pickerRoot?.querySelector<HTMLElement>('[data-nav-key][aria-selected="true"]')?.focus()
+			)
+		}
 	}
 
 	export function handleKeydown(e: KeyboardEvent) {
@@ -494,6 +542,11 @@ leaves and ignores the current scope.
 	const headerChain = $derived(scopeChain(tree, scope))
 	const headerSegments = $derived(headerChain.map((b) => b.label))
 	const headerLabel = $derived(headerSegments.join(' › '))
+	const hasBreadcrumb = $derived(scope.length > 0 && (searchWithinScope || !isSearching))
+
+	export function getBreadcrumb() {
+		return hasBreadcrumb ? { label: headerLabel, goUp } : undefined
+	}
 
 	/** Number of intermediate segments to hide behind a `…`. Always keep
 	 * the first segment (kind / category) and the deepest. Bumped up by
@@ -545,6 +598,10 @@ leaves and ignores the current scope.
 		return entryList.find((e) => e.key === highlightedKey)?.node
 	})
 
+	$effect(() => {
+		onHighlight?.(highlightedNode, highlightedRow())
+	})
+
 	const highlightedActions = $derived(
 		highlightedNode?.type === 'leaf' && !highlightedNode.disabled
 			? (leafActions?.(highlightedNode) ?? [])
@@ -582,7 +639,7 @@ leaves and ignores the current scope.
 		{@render leafIcon(leaf)}
 	{:else if leaf.icon}
 		{@const Icon = leaf.icon}
-		<Icon size={12} class="shrink-0" />
+		<Icon size={uniformRows ? 16 : 12} class="shrink-0" />
 	{/if}
 {/snippet}
 
@@ -591,16 +648,11 @@ leaves and ignores the current scope.
 		{@render branchIcon(branch)}
 	{:else if branch.icon}
 		{@const Icon = branch.icon}
-		<Icon size={12} class="shrink-0 text-tertiary" />
+		<Icon size={uniformRows ? 16 : 12} class="shrink-0 text-tertiary" />
 	{/if}
 {/snippet}
 
-{#snippet leafRow(
-	leaf: DrillLeaf<L>,
-	secondary: string | undefined,
-	baseClass: string,
-	twoLineHeight: boolean
-)}
+{#snippet leafRow(leaf: DrillLeaf<L>, secondary: string | undefined, twoLineHeight: boolean)}
 	{@const key = leaf.key}
 	{@const isHl = key === highlightedKey}
 	{@const isCur = !!leaf.current}
@@ -623,14 +675,17 @@ leaves and ignores the current scope.
 	<!-- `leafActions` show only on the highlighted row, so a pointer that comes back after the
 	     arrow keys moved the highlight takes it on its first move, not on the next row it enters. -->
 	<div
-		class="group relative flex items-center transition-colors pr-3 {baseClass} {isHl
-			? 'bg-surface-hover'
-			: ''} {leaf.disabled ? 'cursor-not-allowed' : ''}"
+		role="presentation"
+		class="group relative flex items-center transition-colors {uniformRows
+			? 'rounded-md'
+			: 'pr-3 py-1.5'} {isHl ? 'bg-surface-hover' : ''} {leaf.disabled ? 'cursor-not-allowed' : ''}"
 		onmouseenter={(e) => {
 			setHoverHighlight(key)
 			tooltipEnter(e.currentTarget as HTMLElement, leaf)
 		}}
-		onmousemove={leafActions && !isHl ? () => setHoverHighlight(key) : undefined}
+		onmousemove={(onHighlight || leafActions) && !isHl
+			? () => setHoverHighlight(key, true)
+			: undefined}
 		onmouseleave={tooltipLeave}
 	>
 		<!-- With `leafActions`, what fades out under the row's buttons; `contents` otherwise. -->
@@ -649,7 +704,9 @@ leaves and ignores the current scope.
 				data-nav-key={key}
 				aria-current={isCur ? 'true' : undefined}
 				aria-label={tip ? `${leaf.label} — ${tip}` : undefined}
-				class="min-w-0 flex-1 text-left flex items-center gap-2 pl-3 {isCur
+				class="min-w-0 flex-1 text-left flex items-center {uniformRows
+					? uniformRow
+					: 'gap-2 pl-3'} {isCur
 					? 'cursor-default text-emphasis font-medium'
 					: 'text-[color:inherit]'} {inert
 					? leaf.disabled
@@ -679,19 +736,12 @@ leaves and ignores the current scope.
 						? 'min-h-[2.25rem]'
 						: ''}"
 				>
+					<div class="text-xs text-primary font-normal truncate">
+						{leaf.secondary ? leaf.label : (secondary ?? leaf.label)}
+					</div>
 					{#if leaf.secondary}
-						<div class="text-xs text-primary font-normal truncate">{leaf.label}</div>
-						<div class="text-2xs text-hint font-normal font-mono truncate">
+						<div class="text-2xs text-hint font-normal truncate">
 							{secondary ?? leaf.secondary}
-						</div>
-					{:else}
-						<div
-							class="text-xs text-primary font-normal truncate {secondary === undefined &&
-							leaf.plainLabel
-								? ''
-								: 'font-mono'}"
-						>
-							{secondary ?? leaf.label}
 						</div>
 					{/if}
 				</div>
@@ -793,10 +843,11 @@ leaves and ignores the current scope.
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
 	bind:this={pickerRoot}
-	class={flush
-		? 'flex flex-col w-full h-full'
-		: 'flex flex-col w-[min(420px,calc(100vw-20px))] max-h-[60vh] min-h-0'}
+	class="flex flex-col font-main {flush
+		? 'w-full h-full'
+		: 'w-[min(420px,calc(100vw-20px))] max-h-[60vh] min-h-0'}"
 	onkeydown={handleSearchKeydown}
+	onfocusin={handleOptionFocus}
 	onmousemove={() => (mouseActive = true)}
 >
 	{#if externalFilter === undefined}
@@ -818,19 +869,17 @@ leaves and ignores the current scope.
 		</div>
 	{/if}
 
-	{#if scope.length > 0 && !isSearching}
+	{#if hasBreadcrumb && !externalBreadcrumb}
 		<button
 			type="button"
-			class="flex items-center gap-1.5 w-full text-left px-3 py-1 text-xs font-medium {headerChain.every(
-				(b) => b.plainLabel
-			)
-				? ''
-				: 'font-mono'} text-secondary bg-surface-secondary/20 hover:bg-surface-hover transition-colors"
+			class="flex items-center text-left text-xs font-normal {uniformRows
+				? `${uniformRow} mx-0.5`
+				: 'gap-1.5 w-full px-3 py-1'} text-secondary bg-surface-secondary/20 hover:bg-surface-hover transition-colors"
 			onmousedown={(e) => e.preventDefault()}
 			onclick={goUp}
 			title={headerLabel}
 		>
-			<ChevronLeft size={12} class="shrink-0 text-secondary" />
+			<ChevronLeft size={uniformRows ? 14 : 12} class="shrink-0 text-secondary" />
 			{#if headerChain[0]}
 				{@render defaultBranchIcon(headerChain[0])}
 			{/if}
@@ -854,15 +903,17 @@ leaves and ignores the current scope.
 					{@const twoLineHeight = items.some((r) => !!r.leaf.secondary)}
 					{#if label}
 						<div
-							class="px-3 pt-3 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium"
+							class={uniformRows
+								? uniformHeading
+								: 'px-3 pt-3 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium'}
 						>
 							{label}
 						</div>
 					{/if}
-					<ul class="pb-1">
+					<ul class={uniformRows ? uniformList : 'pb-1'}>
 						{#each items as r (r.leaf.key)}
 							<li>
-								{@render leafRow(r.leaf, r.leaf.secondary ?? r.leaf.label, 'py-1.5', twoLineHeight)}
+								{@render leafRow(r.leaf, r.leaf.secondary ?? r.leaf.label, twoLineHeight)}
 							</li>
 						{/each}
 					</ul>
@@ -875,12 +926,14 @@ leaves and ignores the current scope.
 		{:else if entryList.length === 0}
 			<div role="status" class="px-3 py-2 text-xs text-tertiary">Empty</div>
 		{:else}
-			<div class="flex flex-col py-1">
+			<div class={uniformRows ? uniformList : 'flex flex-col py-1'}>
 				{#each entryRows as { entry, header } (entry.key)}
 					{@const isHl = entry.key === highlightedKey}
 					{#if header}
 						<div
-							class="px-3 pt-2 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium"
+							class={uniformRows
+								? uniformHeading
+								: 'px-3 pt-2 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium'}
 						>
 							{header}
 						</div>
@@ -889,7 +942,6 @@ leaves and ignores the current scope.
 						{@render leafRow(
 							entry.node,
 							leafSecondary?.(entry.node, scope) ?? entry.node.secondary,
-							'py-1.5',
 							entriesTwoLine
 						)}
 					{:else}
@@ -899,25 +951,29 @@ leaves and ignores the current scope.
 							role="option"
 							aria-selected={isHl}
 							data-nav-key={entry.key}
-							class="flex items-center gap-1.5 w-full text-left px-3 py-1.5 text-xs font-medium {entry
-								.node.plainLabel
-								? ''
-								: 'font-mono'} text-emphasis transition-colors {isHl ? 'bg-surface-hover' : ''}"
+							class="flex items-center w-full text-left text-xs font-normal {uniformRows
+								? uniformRow
+								: 'gap-1.5 px-3 py-1.5'} text-primary transition-colors {isHl
+								? 'bg-surface-hover'
+								: ''}"
 							onmousedown={(e) => e.preventDefault()}
 							onclick={() => drill(entry)}
 							onmouseenter={() => setHoverHighlight(entry.key)}
+							onmousemove={onHighlight && !isHl
+								? () => setHoverHighlight(entry.key, true)
+								: undefined}
 						>
 							{@render defaultBranchIcon(entry.node)}
 							<span class="flex-1 truncate">{entry.node.label}</span>
 							{#if entry.node.badge}
-								<span class="shrink-0 pl-2 text-xs font-sans font-normal text-secondary"
+								<span class="shrink-0 pl-2 text-xs font-normal text-secondary"
 									>{entry.node.badge}</span
 								>
 							{/if}
 							{#if entry.node.loading}
 								<Loader2 size={12} class="animate-spin text-tertiary" />
 							{/if}
-							<ChevronRight size={10} class="shrink-0 text-secondary" />
+							<ChevronRight size={uniformRows ? 14 : 10} class="shrink-0 text-secondary" />
 						</button>
 					{/if}
 				{/each}

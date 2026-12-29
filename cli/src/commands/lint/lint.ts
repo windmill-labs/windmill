@@ -37,6 +37,7 @@ import {
 } from "../../utils/resource_folders.ts";
 import { isFilesetResource } from "../../utils/utils.ts";
 import { checkFlowSemantics } from "./flow_semantics.ts";
+import { yamlCommentWarnings } from "./yaml_comments.ts";
 import {
   exts,
   findContentFile,
@@ -250,6 +251,9 @@ function findRawScriptsInModules(
       if (m.value.default) {
         results.push(...findRawScriptsInModules(m.value.default));
       }
+    } else if (m.value.type === "trycatch") {
+      results.push(...findRawScriptsInModules(m.value.try));
+      results.push(...findRawScriptsInModules(m.value.catch));
     } else if (m.value.type === "aiagent") {
       for (const tool of m.value.tools ?? []) {
         const toolValue = tool.value;
@@ -824,6 +828,12 @@ export async function runLint(
       ...formatYamlDiagnostics(result.parsed),
       ...result.errors.map((error) => formatValidationError(error)),
     ];
+    warnings.push(
+      ...yamlCommentWarnings(content).map((message) => ({
+        path: normalizedPath,
+        message,
+      })),
+    );
     if (target.type === "flow") {
       const semantics = checkFlowSemantics(result.parsed?.data);
       fileErrors.push(...semantics.errors);

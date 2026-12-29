@@ -3723,6 +3723,7 @@ fn flow_tree_entry_label(
     let kind_label = match parent_module_type {
         "branchall" => " branchall",
         "branchone" => " branchone",
+        "trycatch" => " trycatch",
         "forloopflow" => " forloop",
         "whileloopflow" => " whileloop",
         "aiagent" => " ai-agent",
@@ -3748,6 +3749,12 @@ fn flow_tree_entry_label(
             // branch (branchone only enqueues the branch it selected) — don't
             // pretend to know which branch ran.
             format!("Step {}{} (selected branch)", path, kind_label)
+        } else if parent_module_type == "trycatch" {
+            // One run for `try`, one for `catch` if it ran, for each attempt of the step.
+            format!(
+                "Step {}{} (run {}/{})",
+                path, kind_label, sibling_index, sibling_count
+            )
         } else if parent_module_type == "branchall" {
             format!("Step {}{} (branch {})", path, kind_label, sibling_index)
         } else if parent_module_type == "forloopflow" || parent_module_type == "whileloopflow" {
@@ -4122,7 +4129,7 @@ struct ResolvedStepJob {
 fn is_fan_out_module(parent_module_type: &str) -> bool {
     matches!(
         parent_module_type,
-        "forloopflow" | "whileloopflow" | "branchall" | "branchone" | "aiagent"
+        "forloopflow" | "whileloopflow" | "branchall" | "branchone" | "trycatch" | "aiagent"
     )
 }
 
@@ -6270,6 +6277,7 @@ fn may_hold_approval(step: &serde_json::Value) -> bool {
         Some("forloopflow" | "whileloopflow") => holds(&v["modules"]),
         Some("branchone") => holds(&v["default"]) || branches(v),
         Some("branchall") => branches(v),
+        Some("trycatch") => holds(&v["try"]) || holds(&v["catch"]),
         _ => false,
     }
 }
@@ -6286,8 +6294,9 @@ fn approval_holders(modules: &[serde_json::Value], out: &mut HashSet<String>) {
             }
         }
         let v = &m["value"];
-        let nested = std::iter::once(&v["modules"])
-            .chain(std::iter::once(&v["default"]))
+        let nested = ["modules", "default", "try", "catch"]
+            .into_iter()
+            .map(|key| &v[key])
             .chain(
                 v["branches"]
                     .as_array()
@@ -8783,6 +8792,19 @@ async fn resolve_nested_restart(
                 })?;
                 (job, parent_status_module.branch_chosen())
             }
+            // Only `try` can be resumed from one of its steps: `catch` needs the error it handled.
+            FlowModuleValue::TryCatch { .. } => {
+                let job = parent_status_module
+                    .caught_job()
+                    .or_else(|| parent_status_module.job())
+                    .ok_or_else(|| {
+                        Error::BadRequest(format!(
+                            "Try/catch step '{}' has no child job in original run",
+                            parent_step_id
+                        ))
+                    })?;
+                (job, None)
+            }
             FlowModuleValue::Flow { .. } => {
                 let job = parent_status_module.job().ok_or_else(|| {
                     Error::BadRequest(format!(
@@ -8832,7 +8854,7 @@ async fn resolve_nested_restart(
             }
             _ => {
                 return Err(Error::BadRequest(format!(
-                    "step '{}' is not a container (BranchOne / sequential ForLoop / Subflow); cannot have a nested restart",
+                    "step '{}' is not a container (BranchOne / try / sequential ForLoop / Subflow); cannot have a nested restart",
                     parent_step_id
                 )));
             }
@@ -14190,25 +14212,52 @@ struct CompletedJobResult {
 struct GetCompletedJobQuery {
     get_started: Option<bool>,
     /// The caller is blocked until this job completes (the SDK wait helpers). Only such polls
-    /// may be failed for a same-tag deadlock; a plain status read never is.
+    /// may be failed for a tag deadlock; a plain status read never is.
     wait_for_child: Option<bool>,
 }
 
-/// Why a job blocked on its own child's result should stop waiting: the child is stuck behind a
-/// same-tag deadlock. A failed check answers `None`, so the poll carries on.
+/// Why a job blocked on another's result should stop waiting: what it waits on is stuck behind a
+/// tag deadlock. A failed check, or a job the caller may not read, answers `None`, so the poll
+/// carries on.
 async fn waiting_parent_deadlock(
     db: &DB,
+    user_db: &UserDB,
+    w_id: &str,
     child: Uuid,
     authed: Option<&ApiAuthed>,
+    view_token: Option<&str>,
     wait_for_child: Option<bool>,
 ) -> Option<Error> {
     if wait_for_child != Some(true) {
         return None;
     }
-    let caller = authed?.job_id?;
-    windmill_common::tag_deadlock::fail_fast_waiting_parent(db, child, Some(caller))
+    let authed = authed?;
+    let caller = authed.job_id?;
+    let check = async {
+        if !windmill_common::tag_deadlock::is_held_up(db, child).await? {
+            return Ok(None);
+        }
+        let created_by = sqlx::query_scalar!(
+            "SELECT created_by FROM v2_job WHERE id = $1 AND workspace_id = $2",
+            child,
+            w_id
+        )
+        .fetch_optional(db)
+        .await?;
+        let Some(created_by) = created_by else {
+            return Ok(None);
+        };
+        if require_job_read_access(db, user_db, authed, w_id, &child, &created_by, view_token)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        windmill_common::tag_deadlock::fail_fast_waiting_parent(db, child, Some(caller)).await
+    };
+    check
         .await
-        .inspect_err(|e| tracing::warn!("same-tag deadlock check for job {child} failed: {e}"))
+        .inspect_err(|e: &Error| tracing::warn!("tag deadlock check for job {child} failed: {e}"))
         .ok()
         .flatten()
 }
@@ -14274,7 +14323,16 @@ async fn get_completed_job_result_maybe(
         })
         .into_response())
     } else if let Some(e) =
-        waiting_parent_deadlock(&db, id, opt_authed.as_ref(), wait_for_child).await
+        waiting_parent_deadlock(
+            &db,
+            &user_db,
+            &w_id,
+            id,
+            opt_authed.as_ref(),
+            view_token.as_deref(),
+            wait_for_child,
+        )
+        .await
     {
         Err(e)
     } else if get_started.is_some_and(|x| x) {

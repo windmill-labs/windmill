@@ -1,5 +1,5 @@
 <script lang="ts" module>
-	import { lazyModule, prefetchLazyModulesWhenIdle } from '$lib/lazyModule.svelte'
+	import { lazyModule } from '$lib/lazyModule.svelte'
 
 	const s3FilePickerModule = lazyModule(() => import('$lib/components/S3FilePicker.svelte'))
 	const createWorkspaceModule = lazyModule(
@@ -102,9 +102,10 @@
 		House
 	} from 'lucide-svelte'
 	import { homeRowLearned, sidebarPrefs } from '$lib/components/sidebar/sidebarPrefs.svelte'
-	import { Button } from '$lib/components/common'
+	import { Button, Skeleton } from '$lib/components/common'
 	import { isInstanceRoute } from '$lib/instanceRoutes'
-	import { getUserExt } from '$lib/user'
+	import { getUserExt, recheckUserExt } from '$lib/user'
+	import { logoutWithRedirect } from '$lib/logoutKit'
 	import {
 		forgetLastSession,
 		optimisticUser,
@@ -132,7 +133,7 @@
 	import AppLinksModal from '$lib/components/itemSettings/AppLinksModal.svelte'
 	import InstanceBanner from '$lib/components/InstanceBanner.svelte'
 	import InstanceUiSync from '$lib/components/InstanceUiSync.svelte'
-	import { onDestroy, onMount, setContext, tick, untrack } from 'svelte'
+	import { onDestroy, setContext, tick, untrack } from 'svelte'
 	import { cubicOut } from 'svelte/easing'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import { loadCopilot } from '$lib/components/copilot/loadCopilot'
@@ -320,7 +321,6 @@
 	}
 
 	onDestroy(() => stopSidebarResize?.())
-	onMount(prefetchLazyModulesWhenIdle)
 
 	// Let AI chat's 'navigate' link chips route through the app router without the
 	// tool layer importing $app/navigation.
@@ -1039,13 +1039,21 @@
 			const handle = setTimeout(async () => {
 				const ws = $workspaceStore
 				let user: UserExt | undefined
+				let signedOut = false
 				if (!$userStore && ws) {
-					user = await getUserExt(ws)
+					const recheck = await recheckUserExt(ws)
+					if (recheck.kind === 'user') user = recheck.user
+					signedOut = recheck.kind === 'signed_out'
 				}
 				// Superseded while awaiting: a user arrived (and may have left again, arming
 				// a newer retry) or the layout unmounted. Going on would fork a second chain
 				// or write the global store from a dead layout.
 				if (timeout !== handle) return
+				if (signedOut) {
+					timeout = undefined
+					await logoutWithRedirect(page.url.href.replace(page.url.origin, ''))
+					return
+				}
 				// Recovers the workspace that was left without a role. A switch
 				// mid-flight has already started the fetch for the new one, so this
 				// answer describes the workspace we left.
@@ -1887,7 +1895,9 @@ links its own, which installs that app alone. -->
 	bind:isOpen={() => !!globalForkModal.val?.opened, (v) => !v && (globalForkModal.val = undefined)}
 >
 	{#if globalForkModal.val}
-		{#await createWorkspaceModule.load() then { default: CreateWorkspaceInner }}
+		{#await createWorkspaceModule.load()}
+			<Skeleton layout={[[6], 1, [6], 1, [6]]} />
+		{:then { default: CreateWorkspaceInner }}
 			<CreateWorkspaceInner isFork inModal onFinish={() => (globalForkModal.val = undefined)} />
 		{/await}
 	{/if}

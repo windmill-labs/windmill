@@ -1,20 +1,7 @@
 import { NODE } from '$lib/components/graph/util'
+import { textWidth } from '$lib/utils/textWidth'
 
 const MIN_WIDTH = 160
-
-let ctx: CanvasRenderingContext2D | null | undefined
-
-/** Rendered width of `text` at `rem` in the page font, or a rough guess without a DOM. */
-function textWidth(text: string, rem: number): number {
-	if (typeof document === 'undefined') return text.length * rem * 16 * 0.6
-	ctx ??= document.createElement('canvas').getContext('2d')
-	const root = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
-	if (!ctx) return text.length * rem * root * 0.6
-	const body = getComputedStyle(document.body)
-	ctx.font = `${rem * root}px ${body.fontFamily}`
-	const spacing = parseFloat(body.letterSpacing) || 0
-	return ctx.measureText(text).width + spacing * text.length
-}
 
 /**
  * Width of an assets-only asset card, from the pieces `PipelineNodeCard` and

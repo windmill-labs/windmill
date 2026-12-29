@@ -30,6 +30,8 @@
 	let drawer: Drawer | undefined = $state()
 	let openName = $state('')
 	let anyLinked = $derived.by(() => (groups ?? []).some((g) => !!g.external_id))
+	// The server leaves roles out for callers who may not read them.
+	let anyRole = $derived.by(() => (groups ?? []).some((g) => !!g.instance_role))
 	let hidden = $derived.by(() => hideIfEmpty && groups?.length === 0)
 
 	const confirmationModal = createAsyncConfirmationModal()
@@ -119,7 +121,7 @@
 				<tr>
 					<Cell head first>Name</Cell>
 					<Cell head>Members</Cell>
-					<Cell head>Instance role</Cell>
+					{#if $superadmin || anyRole}<Cell head>Instance role</Cell>{/if}
 					{#if anyLinked}<Cell head>IdP group</Cell>{/if}
 					<Cell head last={!$superadmin}>Workspaces</Cell>
 					{#if $superadmin}<Cell head last actions>Actions</Cell>{/if}
@@ -150,7 +152,7 @@
 							</div>
 						</Cell>
 						<Cell>{count} {count === 1 ? 'member' : 'members'}</Cell>
-						<Cell>{group.instance_role ?? '-'}</Cell>
+						{#if $superadmin || anyRole}<Cell>{group.instance_role ?? '-'}</Cell>{/if}
 						{#if anyLinked}
 							<Cell>
 								<IdpGroupCell external_id={group.external_id} scim_managed={group.scim_managed} />

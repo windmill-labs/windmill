@@ -10,22 +10,11 @@
 		/** Also show the raw bearer token alongside `mcpUrl` for clients that send an
 		 *  `Authorization: Bearer` header instead of a query param. */
 		showBearer?: boolean
-		/** The same token on one workspace's own URL. */
-		workspaceMcpUrl?: string
-		workspace?: string
 		title?: string
 		onClose?: () => void
 	}
 
-	let {
-		token,
-		mcpUrl,
-		showBearer = false,
-		workspaceMcpUrl,
-		workspace,
-		title,
-		onClose
-	}: Props = $props()
+	let { token, mcpUrl, showBearer = false, title, onClose }: Props = $props()
 
 	const displayTitle = $derived(title || (mcpUrl ? 'MCP URL generated' : 'Token created'))
 </script>
@@ -64,20 +53,11 @@
 		{/if}
 	{:else}
 		<div class="flex flex-col gap-1">
-			{#if workspaceMcpUrl}
-				<span class="text-xs font-semibold text-emphasis">Global MCP URL</span>
-			{/if}
 			<ClipboardPanel content={mcpUrl ?? token} size="sm" />
 			{#if mcpUrl}
 				<p class="text-2xs text-secondary">Add it to your AI client as a remote MCP server.</p>
 			{/if}
 		</div>
-		{#if workspaceMcpUrl}
-			<div class="flex flex-col gap-1">
-				<span class="text-xs font-semibold text-emphasis">{workspace} MCP URL</span>
-				<ClipboardPanel content={workspaceMcpUrl} size="sm" />
-			</div>
-		{/if}
 	{/if}
 	<Alert type="warning" size="xs" title="Copy it now">
 		{mcpUrl && !showBearer ? 'The URL holds' : 'This holds'} the token, and it is not shown again.

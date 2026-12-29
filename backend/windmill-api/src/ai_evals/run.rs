@@ -653,7 +653,7 @@ pub async fn run_experiment(
     }
 
     let case_count = cases.len();
-    // Resolved through the caller's own db, so a run executes only runnables the caller may read,
+    // Resolved through the caller's own db, so a run uses only scorers the caller may read,
     // and what resolving pinned is baked into the flow. Recorded per cell at launch rather than
     // when the score comes back, so a scorer edited mid-run reads as the change of scorer it is.
     let mut definitions = Vec::with_capacity(dataset.scorers.len());

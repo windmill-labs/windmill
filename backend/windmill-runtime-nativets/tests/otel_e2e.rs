@@ -138,6 +138,8 @@ export async function main(): Promise<number> {{
     let js = transpile_ts(ts).expect("transpile failed");
     let ann = NativeAnnotation::default();
 
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
     let mut iso = PrewarmedIsolate::spawn(String::new(), js, ann, vec![], None);
     iso.wait_ready().await.expect("isolate failed to pre-warm");
     let res = iso

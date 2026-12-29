@@ -746,6 +746,13 @@ pub async fn process_result(
                                     job.flow_step_id.clone(),
                                 )
                             }
+                            // The server reads an out-of-memory kill from the exit code.
+                            Connection::Http(_) if i == 137 => extract_error_value(
+                                &program,
+                                "See logs for more details",
+                                i,
+                                job.flow_step_id.clone(),
+                            ),
                             Connection::Http(_) => {
                                 to_raw_value(&"See logs for more details".to_string())
                             }

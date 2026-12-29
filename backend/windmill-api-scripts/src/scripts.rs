@@ -2669,15 +2669,18 @@ async fn create_script_internal<'c>(
     .await?;
 
     if let Some(ref refs) = ci_test_refs {
+        let run_once =
+            windmill_common::schema::ci_test_runs_once(&ns.content, &lang.as_comment_lit());
         for item in refs {
             sqlx::query!(
-                "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO ci_test_reference (workspace_id, test_script_path, test_script_hash, tested_item_path, tested_item_kind, run_once) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
                 &w_id,
                 &ns.path,
                 &hash.0,
                 &item.path,
-                &item.kind
+                &item.kind,
+                run_once
             )
             .execute(&mut *tx)
             .await?;
@@ -3168,6 +3171,10 @@ async fn create_script_internal<'c>(
         if old != &ns.path {
             clear_script_triggers(&mut *tx, &w_id, old, AssetUsageKind::Script).await?;
             clear_static_asset_usage(&mut *tx, &w_id, old, AssetUsageKind::Script).await?;
+            windmill_common::materialization::move_script_materializations(
+                &mut tx, &w_id, old, &ns.path,
+            )
+            .await?;
             // The saved state travels rather than being cleared: nothing
             // regenerates it, so dropping it would throw away a resumable
             // failure and every deferral until the next full run, for what is
@@ -3905,6 +3912,7 @@ async fn toggle_workspace_error_handler(
     Path((w_id, path)): Path<(String, StripPath)>,
     Json(req): Json<ToggleWorkspaceErrorHandler>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("scripts:write:{}", path.to_path()))?;
     let mut tx = user_db.begin(&authed).await?;
 
     let error_handler_maybe: Option<String> = sqlx::query_scalar!(
@@ -3938,8 +3946,8 @@ async fn toggle_workspace_error_handler(
             // `ws_error_handler_muted` is part of the synced script metadata, so
             // the toggle is a deploy like any other edit of it. The hash is a
             // placeholder: git sync keys off the path and kind alone. The update
-            // runs under RLS against an unchecked path, so it can match nothing —
-            // deploy only what it actually wrote.
+            // runs under RLS, so it can match nothing — deploy only what it
+            // actually wrote.
             if updated.rows_affected() > 0 {
                 handle_deployment_metadata(
                     &authed.email,
@@ -5437,7 +5445,8 @@ async fn get_ci_test_results(
     let expected_trigger = format!("{}/{}", kind, path);
 
     // Exact matches — uses the primary ci_test_reference index.
-    // Job lookup is scoped by trigger so multi-target tests report the right job per target.
+    // Job lookup is scoped by trigger so multi-target tests report the right job per target,
+    // except a `test once:` test, whose one run (with no trigger) covers all its targets.
     let exact = sqlx::query_as!(
         CiTestResultRow,
         r#"SELECT
@@ -5451,7 +5460,7 @@ async fn get_ci_test_results(
             WHERE workspace_id = $1
               AND runnable_path = ctr.test_script_path
               AND trigger_kind = 'ci_test'
-              AND trigger = $4
+              AND (trigger = $4 OR (ctr.run_once AND trigger IS NULL))
             ORDER BY created_at DESC
             LIMIT 1
         ) j ON true
@@ -5483,7 +5492,7 @@ async fn get_ci_test_results(
             WHERE workspace_id = $1
               AND runnable_path = ctr.test_script_path
               AND trigger_kind = 'ci_test'
-              AND trigger = $3
+              AND (trigger = $3 OR (ctr.run_once AND trigger IS NULL))
             ORDER BY created_at DESC
             LIMIT 1
         ) j ON true
@@ -5622,7 +5631,8 @@ async fn get_ci_test_results_batch(
                 WHERE workspace_id = $1
                   AND runnable_path = ctr.test_script_path
                   AND trigger_kind = 'ci_test'
-                  AND trigger = $3 || '/' || ctr.tested_item_path
+                  AND (trigger = $3 || '/' || ctr.tested_item_path
+                       OR (ctr.run_once AND trigger IS NULL))
                 ORDER BY created_at DESC
                 LIMIT 1
             ) j ON true
@@ -5662,7 +5672,7 @@ async fn get_ci_test_results_batch(
                 WHERE workspace_id = $1
                   AND runnable_path = ctr.test_script_path
                   AND trigger_kind = 'ci_test'
-                  AND trigger = $2 || '/' || req.path
+                  AND (trigger = $2 || '/' || req.path OR (ctr.run_once AND trigger IS NULL))
                 ORDER BY created_at DESC
                 LIMIT 1
             ) j ON true

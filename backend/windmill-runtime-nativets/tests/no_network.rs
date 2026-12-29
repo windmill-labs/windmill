@@ -15,6 +15,8 @@ use windmill_runtime_nativets::{get_annotation, transpile_ts, PrewarmedIsolate};
 
 async fn run(ts: &str) -> String {
     let js = transpile_ts(ts.to_string()).expect("transpile_ts failed");
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
     let mut iso = PrewarmedIsolate::spawn(String::new(), js, get_annotation(ts), vec![], None);
     iso.wait_ready().await.expect("isolate failed to pre-warm");
     let res = iso

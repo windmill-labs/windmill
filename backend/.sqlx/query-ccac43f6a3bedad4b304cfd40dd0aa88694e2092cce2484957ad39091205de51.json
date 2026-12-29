@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT usr.workspace_id, usr.is_admin FROM usr\n             INNER JOIN workspace w ON w.id = usr.workspace_id AND w.deleted = false\n             WHERE usr.email = $1 AND usr.disabled = false",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "is_admin",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "ccac43f6a3bedad4b304cfd40dd0aa88694e2092cce2484957ad39091205de51"
+}
