@@ -11,6 +11,9 @@ on:
       - created
       - edited
 
+permissions:
+  contents: read
+
 jobs:
   notify_discord_when_pr_opened:
     # No thread is opened for Dependabot PRs, so nothing downstream may assume one.

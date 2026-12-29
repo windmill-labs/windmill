@@ -21,6 +21,9 @@ concurrency:
   group: publish-cli-docs
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     runs-on: ubuntu-latest

@@ -10,11 +10,16 @@ concurrency:
   group: windmill-without-jemalloc
   cancel-in-progress: true
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4.4.0
         with:

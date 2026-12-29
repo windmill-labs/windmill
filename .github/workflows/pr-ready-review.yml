@@ -29,6 +29,9 @@ concurrency:
   group: claude-review-${{ inputs.pr_number || github.event.pull_request.number }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   auto-review:
     runs-on: ubuntu-latest

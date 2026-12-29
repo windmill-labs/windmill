@@ -5,18 +5,53 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  publish_pypi:
-    # openapi-python-client peaks near 32 GB on the dereferenced spec
-    runs-on: ubicloud-standard-16
-    if: startsWith(github.ref, 'refs/tags/v')
-    container:
-      image: ghcr.io/windmill-labs/python-client-builder
+  # A dispatch on a branch only checks the build.
+  build:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      # openapi-python-client peaks near 32 GB on the dereferenced spec, twice the runner's memory
+      - name: Add swap
+        run: |
+          df -h / /mnt
+          sudo fallocate -l 32G /mnt/swap-build || sudo fallocate -l 32G /swap-build
+          f=$(ls /mnt/swap-build /swap-build 2>/dev/null | head -1)
+          sudo chmod 600 "$f" && sudo mkswap "$f" && sudo swapon "$f"
+          free -g
+      - name: Build
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src/python-client \
+            ghcr.io/windmill-labs/python-client-builder ./build.sh
+          mkdir dist
+          sudo cp python-client/windmill-api/dist/* python-client/wmill/dist/* dist/
+          ls -l dist
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: python-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish_pypi:
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: python-dist
+          path: dist
+      # windmill-api first: wmill depends on it.
       - name: Upload python client
         env:
-          PYPI_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
         run: |
-          cd python-client
-          ./publish.sh
+          pipx run twine==7.0.0 upload --skip-existing dist/windmill_api-*
+          pipx run twine==7.0.0 upload --skip-existing dist/wmill-*

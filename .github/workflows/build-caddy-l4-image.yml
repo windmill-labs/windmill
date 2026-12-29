@@ -20,11 +20,16 @@ on:
       - docker-compose.yml
       - .github/workflows/build-caddy-l4-image.yml
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   build_ee:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4.4.0
       - uses: depot/setup-action@v1.7.2

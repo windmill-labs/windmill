@@ -4,9 +4,12 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - "version.txt"
+permissions:
+  contents: read
+
 jobs:
   change_version:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     container: node:18
     steps:
       - uses: actions/create-github-app-token@v2.2.2

@@ -3,10 +3,13 @@ on:
     branches: [main]
 
 name: release-please
+permissions:
+  contents: read
+
 jobs:
   release-please:
     name: "Release please"
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     steps:
       # Config lives in release-please-config.json / .release-please-manifest.json:
       # a `release-type` input instead re-derives the last released version by

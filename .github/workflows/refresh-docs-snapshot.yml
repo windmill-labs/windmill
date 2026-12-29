@@ -10,9 +10,12 @@ on:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   refresh:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write

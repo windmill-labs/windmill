@@ -5,12 +5,15 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build_rust_and_publish_to_crates_io:
-    runs-on: ubicloud-standard-8
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
       - uses: cachix/install-nix-action@v31.11.5
-      - run: cd rust-client && nix develop ../ --command ./dev.nu --check --publish 
+      - run: cd rust-client && nix develop ../ --command ./dev.nu --check ${{ startsWith(github.ref, 'refs/tags/v') && '--publish' || '' }}
         env:
           CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}

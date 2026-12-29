@@ -31,6 +31,9 @@ concurrency:
   group: codex-review-${{ inputs.pr_number || github.event.pull_request.number }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   codex-review:
     runs-on: ubicloud-standard-2
