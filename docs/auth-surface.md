@@ -119,7 +119,7 @@ Symbols, not line numbers, are cited: they drift less.
   (`users_ee.rs`); `frontend/src/lib/components/settings/tokenRisks.ts` only words the flags.
 - **`GET /api/tokens/introspect`** describes the credential presenting it, never one named in
   the request, and resolves it in the handler rather than through `ApiAuthed`: the route layer
-  would refuse a scoped token there, and a workspace-bound one resolves on no global route. Its
+  would refuse a scoped token there, and a workspace-bound one does not resolve there. Its
   route verdict is `check_route_layer` (`windmill-api-auth/src/auth.rs`), the function the auth
   extractor runs, plus the runnable scope of the run-by-path endpoints (`run_by_path_scope`); a
   handler that checks a scope of its own and is missing there gets an over-reported "allowed".

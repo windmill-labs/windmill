@@ -403,7 +403,7 @@ fn run_by_path_scope(path: &str) -> Option<String> {
 /// Describes only the credential presenting the request (`Tokened`), never one named in the
 /// request, so it cannot be used to look up another person's token. It resolves the token
 /// itself rather than through `ApiAuthed`: the route layer would refuse a scoped token here,
-/// and a workspace-bound token resolves on no route outside its workspace.
+/// and a workspace-bound token does not resolve here.
 async fn introspect_token(
     Extension(db): Extension<DB>,
     Extension(cache): Extension<Arc<AuthCache>>,
@@ -564,10 +564,10 @@ async fn introspect_token(
         let resolution_workspace =
             token_resolution_workspace(&db, &token, &path, route_workspace.clone()).await;
         let resolved = cache
-            .get_opt_job_authed(resolution_workspace, &token, client_ip)
+            .get_opt_job_authed(resolution_workspace.clone(), &token, client_ip)
             .await;
         let verdict = match resolved {
-            None => Err(match route_workspace.as_deref() {
+            None => Err(match resolution_workspace.as_deref() {
                 Some(w_id) => format!("The token cannot be used in workspace {w_id}."),
                 None => "The token cannot be used outside a workspace.".to_string(),
             }),

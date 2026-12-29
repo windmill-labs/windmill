@@ -30,7 +30,7 @@ async fn test_version_for_workspace_bound_token(db: Pool<Postgres>) -> anyhow::R
         sqlx::query(
             "INSERT INTO token (token_hash, token_prefix, email, label, super_admin, workspace_id,
                                 scopes, expiration)
-             VALUES (encode(sha256($1::bytea), 'hex'), $1, $2, 'ci', false, 'test-workspace', $3,
+             VALUES (encode(sha256($1::bytea), 'hex'), left($1, 10), $2, 'ci', false, 'test-workspace', $3,
                      CASE WHEN $4 THEN now() - interval '1 hour' END)",
         )
         .bind(token)
@@ -55,6 +55,13 @@ async fn test_version_for_workspace_bound_token(db: Pool<Postgres>) -> anyhow::R
         let r = get("version", token).await?;
         assert_eq!(r.status(), 200, "{token}");
         assert_eq!(r.text().await?.contains(' '), exact, "{token}");
+    }
+    // Introspection reports the verdict the route itself gives.
+    for (token, allowed) in [("VERSION_BOUND", true), ("VERSION_APP_VIEWER", false)] {
+        let r = get("tokens/introspect?path=/api/version", token).await?;
+        assert_eq!(r.status(), 200, "{token}");
+        let body: serde_json::Value = r.json().await?;
+        assert_eq!(body["route"]["allowed"], allowed, "{token}: {body}");
     }
     // Uses the identity cached by the calls above.
     for path in ["users/whoami", "uptodate", "workspaces/list"] {
