@@ -45,8 +45,28 @@ class TarAsZip {
   }
 }
 
-async function parseTarResponse(response: Response): Promise<TarAsZip> {
-  const buffer = Buffer.from(await response.arrayBuffer());
+/**
+ * The server builds the whole archive before it responds, so the wait for the
+ * response is the export and the rest is the transfer: logged apart, they tell
+ * a slow export from a slow network.
+ */
+async function readArchive(
+  response: Response,
+  format: "zip" | "tar",
+  requestedAt: number,
+  respondedAt: number,
+): Promise<ArrayBuffer> {
+  const body = await response.arrayBuffer();
+  log.debug(
+    `Downloaded ${format} archive: ${(body.byteLength / 1024).toFixed(1)} KiB, ` +
+      `response started after ${Math.round(respondedAt - requestedAt)}ms, ` +
+      `body took ${Math.round(performance.now() - respondedAt)}ms`,
+  );
+  return body;
+}
+
+async function parseTar(archive: ArrayBuffer): Promise<TarAsZip> {
+  const buffer = Buffer.from(archive);
   const entries = new Map<string, { content: string; isDir: boolean }>();
   const ex = extract();
 
@@ -120,14 +140,16 @@ export async function downloadZip(
 
   // Try zip first (standard format), fall back to tar if zip is not supported
   const zipUrl = baseUrl + "archive_type=zip" + baseParams;
+  const zipRequestedAt = performance.now();
   const zipResponse = await fetch(zipUrl, { headers: requestHeaders, method: "GET" });
+  const zipRespondedAt = performance.now();
 
   await detectAuthGatewayChallenge(zipResponse, zipUrl);
 
   if (zipResponse.ok) {
-    log.debug("Downloaded zip archive successfully");
-    const blob = await zipResponse.blob();
-    return await JSZip.loadAsync((await blob.arrayBuffer()) as any);
+    return await JSZip.loadAsync(
+      await readArchive(zipResponse, "zip", zipRequestedAt, zipRespondedAt),
+    );
   }
 
   const body = await zipResponse.text();
@@ -136,13 +158,16 @@ export async function downloadZip(
   if (zipResponse.status === 400 && body.includes("Invalid Archive Type")) {
     log.debug("Zip archive not supported by backend, falling back to tar");
     const tarUrl = baseUrl + "archive_type=tar" + baseParams;
+    const tarRequestedAt = performance.now();
     const tarResponse = await fetch(tarUrl, { headers: requestHeaders, method: "GET" });
+    const tarRespondedAt = performance.now();
 
     await detectAuthGatewayChallenge(tarResponse, tarUrl);
 
     if (tarResponse.ok) {
-      log.debug("Downloaded tar archive successfully");
-      return await parseTarResponse(tarResponse);
+      return await parseTar(
+        await readArchive(tarResponse, "tar", tarRequestedAt, tarRespondedAt),
+      );
     }
 
     const tarBody = await tarResponse.text();
