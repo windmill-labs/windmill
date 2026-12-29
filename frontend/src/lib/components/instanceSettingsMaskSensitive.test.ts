@@ -10,7 +10,10 @@ const initialValues = {
 	object_store_cache_config: { serviceAccountKey: { k: 'old' } },
 	workspace_registries: { pip: { url: 'https://user:pw@old' } }
 }
-const initialOauths = { github: { id: 'gid', secret: 'old-oauth' } }
+const initialOauths = {
+	github: { id: 'gid', secret: 'old-oauth' },
+	slack: { id: 'sid', secret: 'old-oauth', signing_secret: 'old-signing', app_token: 'old-app' }
+}
 
 function clone<T>(v: T): T {
 	return JSON.parse(JSON.stringify(v))
@@ -26,7 +29,10 @@ describe('maskSensitive with markChanged', () => {
 		smtp_settings: { smtp_host: 'h', smtp_password: 'new-smtp' },
 		external_secrets: { vault: { token: 'new-vault' } },
 		object_store_cache_config: { serviceAccountKey: { k: 'new' } },
-		oauths: { github: { id: 'gid', secret: 'new-oauth' } }
+		oauths: {
+			github: { id: 'gid', secret: 'new-oauth' },
+			slack: { id: 'sid', secret: 'old-oauth', signing_secret: 'new-signing', app_token: 'new-app' }
+		}
 	}
 
 	it('hides every secret on the original side as unchanged', () => {
@@ -37,7 +43,16 @@ describe('maskSensitive with markChanged', () => {
 			{ markChanged: true }
 		)
 		const text = JSON.stringify(out)
-		for (const s of ['old-jwt', 'old-license', 'old-smtp', 'old-vault', 'old-oauth', 'pw@old']) {
+		for (const s of [
+			'old-jwt',
+			'old-license',
+			'old-smtp',
+			'old-vault',
+			'old-oauth',
+			'old-signing',
+			'old-app',
+			'pw@old'
+		]) {
 			expect(text).not.toContain(s)
 		}
 		expect(out.jwt_secret).toBe(SENSITIVE_UNCHANGED)
@@ -48,7 +63,7 @@ describe('maskSensitive with markChanged', () => {
 	it('marks changed secrets without printing old or new values', () => {
 		const out = maskSensitive(modifiedValues, initialValues, initialOauths, { markChanged: true })
 		const text = JSON.stringify(out)
-		for (const s of ['jwt', 'license', 'smtp', 'vault', 'oauth']) {
+		for (const s of ['jwt', 'license', 'smtp', 'vault', 'oauth', 'signing', 'app']) {
 			expect(text).not.toContain(`old-${s}`)
 			expect(text).not.toContain(`new-${s}`)
 		}
@@ -60,6 +75,12 @@ describe('maskSensitive with markChanged', () => {
 		expect(out.external_secrets.vault.token).toBe(SENSITIVE_CHANGED)
 		expect(out.object_store_cache_config.serviceAccountKey).toBe(SENSITIVE_CHANGED)
 		expect(out.oauths.github).toEqual({ id: 'gid', secret: SENSITIVE_CHANGED })
+		expect(out.oauths.slack).toEqual({
+			id: 'sid',
+			secret: SENSITIVE_UNCHANGED,
+			signing_secret: SENSITIVE_CHANGED,
+			app_token: SENSITIVE_CHANGED
+		})
 		expect(out.base_url).toBe('http://b')
 	})
 

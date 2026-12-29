@@ -297,6 +297,12 @@ pub fn validate_oauths_setting(
             previous.and_then(|p| p.get(name)),
         ) {
             errors.push(format!("{name}: {e}"));
+        } else if let Some(e) = windmill_common::oauth2::slack_app_token_problem(
+            name,
+            raw,
+            previous.and_then(|p| p.get(name)),
+        ) {
+            errors.push(format!("{name}: {e}"));
         }
     }
     if errors.is_empty() {

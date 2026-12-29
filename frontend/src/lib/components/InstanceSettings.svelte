@@ -10,6 +10,7 @@
 		getField,
 		setField,
 		maskSensitive,
+		oauthSensitiveFields,
 		type Setting
 	} from './instanceSettings'
 	import { Alert, Button, Tab, TabContent, Tabs } from '$lib/components/common'
@@ -804,12 +805,11 @@
 			// Restore sensitive values that were not changed (placeholder → original value)
 			if ('oauths' in parsed && typeof parsed['oauths'] === 'object') {
 				for (const [provider, config] of Object.entries(parsed['oauths'] as Record<string, any>)) {
-					if (
-						typeof config === 'object' &&
-						config !== null &&
-						config.secret === SENSITIVE_UNCHANGED
-					) {
-						config.secret = initialOauths?.[provider]?.secret
+					if (typeof config !== 'object' || config === null) continue
+					for (const field of oauthSensitiveFields) {
+						if (config[field] === SENSITIVE_UNCHANGED) {
+							config[field] = initialOauths?.[provider]?.[field]
+						}
 					}
 				}
 				oauths = parsed['oauths'] ?? {}
