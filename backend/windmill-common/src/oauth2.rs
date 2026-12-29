@@ -187,6 +187,26 @@ fn entry_entra_tenancy(name: &str, entry: &serde_json::Value) -> Option<EntraTen
     entra_login_tenancy(&auth_url, allowed.as_deref())
 }
 
+/// Why the app-level token of an `oauths` entry may not be saved, `None` when it may. One already
+/// stored in `previous` is left alone, so it does not block saving the rest of the entry.
+pub fn slack_app_token_problem(
+    name: &str,
+    entry: &serde_json::Value,
+    previous: Option<&serde_json::Value>,
+) -> Option<&'static str> {
+    let token = entry.get("app_token").filter(|_| name == "slack")?;
+    if token.is_null() || previous.and_then(|p| p.get("app_token")) == Some(token) {
+        return None;
+    }
+    let valid = token
+        .as_str()
+        .is_some_and(|t| t.is_empty() || t.starts_with("xapp-"));
+    (!valid).then_some(
+        "an app-level token starts with xapp-: generate one with the connections:write scope \
+         under Basic Information in the app's settings",
+    )
+}
+
 /// Why an `oauths` entry may not be saved as a Microsoft login, `None` when it may (or is not
 /// one). An entry that already named no tenant in `previous` keeps that shape until it is
 /// given one; a new entry, or one that named a tenant, must name one.
@@ -287,6 +307,18 @@ mod tests {
             "auth_url": format!("https://login.microsoftonline.com/{authority}/oauth2/v2.0/authorize"),
             "token_url": format!("https://login.microsoftonline.com/{authority}/oauth2/v2.0/token"),
         }})
+    }
+
+    #[test]
+    fn slack_app_token_must_be_app_level() {
+        let entry = |t: &str| json!({ "id": "x", "secret": "y", "app_token": t });
+        assert!(slack_app_token_problem("slack", &entry("xoxb-1"), None).is_some());
+        assert!(slack_app_token_problem("slack", &entry("xapp-1"), None).is_none());
+        assert!(slack_app_token_problem("slack", &json!({ "id": "x" }), None).is_none());
+        // A token stored before this check does not block an unrelated edit.
+        let stored = entry("xoxb-1");
+        assert!(slack_app_token_problem("slack", &entry("xoxb-1"), Some(&stored)).is_none());
+        assert!(slack_app_token_problem("slack", &entry("xoxb-2"), Some(&stored)).is_some());
     }
 
     #[test]

@@ -1774,6 +1774,9 @@ pub async fn sync_global_settings_declarative(
             if let Some(e) = crate::oauth2::entra_login_entry_problem(name, entry, previous) {
                 return Err(anyhow::anyhow!("{oauth_key}.{name}: {e}"));
             }
+            if let Some(e) = crate::oauth2::slack_app_token_problem(name, entry, previous) {
+                return Err(anyhow::anyhow!("{oauth_key}.{name}: {e}"));
+            }
         }
     }
 
