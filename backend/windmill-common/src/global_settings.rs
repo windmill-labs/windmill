@@ -228,7 +228,8 @@ pub const GITHUB_APP_WEBHOOK_BASE_URL_SETTING: &str = "github_app_webhook_base_u
 /// Base URL the UI shows for the endpoints external clients call (webhooks, HTTP
 /// routes, push trigger endpoints, the CLI, the MCP server), instead of the origin the UI is
 /// browsed on. For deployments that serve the API on a separate domain or behind a gateway.
-/// The server reads it too, through [`mcp_base_url`], for the MCP gateway's OAuth metadata.
+/// The server reads it too, for the MCP gateway's OAuth metadata ([`mcp_base_url`]) and for the
+/// push subscriptions it registers ([`push_triggers_base_url`]).
 /// EE only. Readable by any authenticated user, like [`INSTANCE_BANNER_SETTING`]:
 /// every user is shown URLs built from it.
 pub const API_BASE_URL_SETTING: &str = "api_base_url";
@@ -610,8 +611,9 @@ lazy_static::lazy_static! {
     /// Empty means unset. See [`API_BASE_URL_SETTING`].
     pub static ref API_BASE_URL: arc_swap::ArcSwap<String> =
         arc_swap::ArcSwap::from_pointee(String::new());
-    /// Whether [`API_BASE_URL_APPLIES_TO_SETTING`] includes `mcp`.
-    pub static ref API_BASE_URL_APPLIES_TO_MCP: AtomicBool = AtomicBool::new(true);
+    /// `None` means every surface. See [`API_BASE_URL_APPLIES_TO_SETTING`].
+    pub static ref API_BASE_URL_APPLIES_TO: arc_swap::ArcSwapOption<Vec<String>> =
+        arc_swap::ArcSwapOption::empty();
     /// Origins HTTP routes allow cross-origin when they configure none of their
     /// own. Empty means unset, which keeps the historical `*`.
     pub static ref HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS: arc_swap::ArcSwap<Vec<String>> =
@@ -752,12 +754,28 @@ pub fn client_access(scopes: &[String]) -> Result<bool, String> {
 /// Enterprise only, like the UI that shows the MCP URL: an MCP client rejects metadata
 /// naming a host other than the URL it was given, so the two must agree.
 pub fn mcp_base_url() -> String {
+    surface_base_url("mcp")
+}
+
+/// Where a new GCP or Azure push subscription delivers when the request names no
+/// `base_endpoint`, as a synced trigger file does not.
+pub fn push_triggers_base_url() -> String {
+    surface_base_url("push_triggers")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// [`API_BASE_URL_SETTING`] when it applies to `surface`, one of [`API_BASE_URL_SURFACES`],
+/// else `base_url`.
+fn surface_base_url(_surface: &str) -> String {
     #[cfg(feature = "enterprise")]
     {
         let configured = API_BASE_URL.load();
-        if !configured.is_empty()
-            && API_BASE_URL_APPLIES_TO_MCP.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let applies = API_BASE_URL_APPLIES_TO
+            .load()
+            .as_ref()
+            .is_none_or(|surfaces| surfaces.iter().any(|s| s == _surface));
+        if !configured.is_empty() && applies {
             return configured.to_string();
         }
     }
