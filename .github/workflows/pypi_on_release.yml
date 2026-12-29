@@ -34,6 +34,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build
         run: |
+          # npm 8 in the image runs npx as the owner of the working directory
+          sudo chown -R root:root python-client
           docker run --rm -v "$PWD:/src" -w /src/python-client \
             ghcr.io/windmill-labs/python-client-builder ./build.sh
           mkdir dist
