@@ -2466,6 +2466,7 @@ export interface Skips {
   includeUsers?: boolean | undefined;
   includeGroups?: boolean | undefined;
   includeSettings?: boolean | undefined;
+  includeDatatablePermissions?: boolean | undefined;
   includeKey?: boolean | undefined;
 }
 
@@ -2845,7 +2846,15 @@ function normalizedDatatablePermissions(value: any): any {
       ]),
   );
 }
-function stripUnappliedSettingsFields(local: any, remote: any) {
+function stripUnappliedSettingsFields(
+  local: any,
+  remote: any,
+  includeDatatablePermissions: boolean | undefined,
+) {
+  if (!includeDatatablePermissions) {
+    delete local?.datatable_permissions;
+    delete remote?.datatable_permissions;
+  }
   // Connecting Slack sets its two keys; no push writes them.
   for (const key of ["name", "slack_team_id", "slack_name", ...RETIRED_SETTINGS]) {
     delete local?.[key];
@@ -3263,7 +3272,7 @@ export async function compareDynFSElement(
           delete parsedM2?.enabled;
         }
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
-          stripUnappliedSettingsFields(parsedV, parsedM2);
+          stripUnappliedSettingsFields(parsedV, parsedM2, skips.includeDatatablePermissions);
         }
         dropUnappliedLocalFields(k, parsedV);
         if (
@@ -3284,7 +3293,7 @@ export async function compareDynFSElement(
           delete after?.enabled;
         }
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
-          stripUnappliedSettingsFields(after, before);
+          stripUnappliedSettingsFields(after, before, skips.includeDatatablePermissions);
         }
         dropUnappliedLocalFields(k, after);
         const [local, remote] = comparable(k, after, before);

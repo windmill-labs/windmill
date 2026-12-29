@@ -650,19 +650,22 @@ test("push: settings.yaml compares the way the server applies it", async () => {
   ]);
   const roles = (more: string) =>
     settings("datatable_permissions:\n  main:\n    roles:\n      reader: [u/a]\n" + more);
-  expect(await diff(roles(""), roles("      admin: []\n    default_role: admin\n"), skips)).toEqual([]);
-  expect(await diff(roles(""), roles("    default_role: null\n"), skips)).toEqual([
+  const withRoles = { ...skips, includeDatatablePermissions: true };
+  expect(await diff(roles(""), roles("      admin: []\n    default_role: admin\n"), withRoles)).toEqual([]);
+  expect(await diff(roles(""), roles("    default_role: null\n"), withRoles)).toEqual([
     "edited settings.yaml",
   ]);
-  expect(await diff(roles("      nobody:\n"), roles(""), skips)).toEqual(["edited settings.yaml"]);
-  expect(await diff(roles("      nobody:\n"), roles("      nobody: []\n"), skips)).toEqual([]);
+  expect(await diff(roles("      nobody:\n"), roles(""), withRoles)).toEqual(["edited settings.yaml"]);
+  expect(await diff(roles("      nobody:\n"), roles("      nobody: []\n"), withRoles)).toEqual([]);
   expect(
     await diff(
       settings("datatable_permissions: null\n"),
       settings("datatable_permissions: {}\n"),
-      skips,
+      withRoles,
     ),
   ).toEqual([]);
+  // Neither exported nor pushed without the flag.
+  expect(await diff(roles(""), settings(""), skips)).toEqual([]);
   expect(await diff(settings("default_scripts: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("mute_critical_alerts: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("operator_settings:\n  runs: true\n"), remote, skips)).toEqual([]);
