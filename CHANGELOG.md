@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.922.0](https://github.com/windmill-labs/windmill/compare/v1.921.2...v1.922.0) (2026-12-29)
+
+
+### Features
+
+* add standard webhooks signature preset to http routes ([#13490](https://github.com/windmill-labs/windmill/issues/13490)) ([205e67c](https://github.com/windmill-labs/windmill/commit/205e67c4362a464ac8cea07cd467e6b9054f7464))
+* let a CI test run once for all its items ([#13472](https://github.com/windmill-labs/windmill/issues/13472)) ([a3d977b](https://github.com/windmill-labs/windmill/commit/a3d977b9990330e7a37e1e3f71eb0be6741df36a))
+
+
+### Bug Fixes
+
+* **powershell-client:** accept null arguments when starting jobs ([#13492](https://github.com/windmill-labs/windmill/issues/13492)) ([f0b8f41](https://github.com/windmill-labs/windmill/commit/f0b8f41b70e1e4a8b972f57771e3eb05dfb86908))
+* **powershell-client:** keep nested data when sending requests ([#13489](https://github.com/windmill-labs/windmill/issues/13489)) ([e8158c0](https://github.com/windmill-labs/windmill/commit/e8158c0831a3ff1023eecd975eb2880adff2119b))
+* **python-client:** raise server errors in flow state and S3 uploads ([#13493](https://github.com/windmill-labs/windmill/issues/13493)) ([fbd72a5](https://github.com/windmill-labs/windmill/commit/fbd72a555f94ee39ad7116d628be639161c7c26d))
+* retry when some of a page's files are refused instead of a 500 ([#13488](https://github.com/windmill-labs/windmill/issues/13488)) ([421a193](https://github.com/windmill-labs/windmill/commit/421a1932602da3d0589a2c9a0069f3537511c0dc))
+* size run labels to their text and build the +N menu lazily ([#13491](https://github.com/windmill-labs/windmill/issues/13491)) ([693bcfd](https://github.com/windmill-labs/windmill/commit/693bcfd11fd4ec959d38261336329dcdfa5d1a76))
+
+
+### Performance Improvements
+
+* keep the embedded frontend out of windmill-api ([#13470](https://github.com/windmill-labs/windmill/issues/13470)) ([789b84c](https://github.com/windmill-labs/windmill/commit/789b84ceeeb2cfbef85a365c7af0abadc92fee9c))
+* load a page's code when its link is hovered, not when it is on screen ([#13487](https://github.com/windmill-labs/windmill/issues/13487)) ([9439b77](https://github.com/windmill-labs/windmill/commit/9439b77a7abad711bd9fcbd0ad2558063fca4485))
+* load Home in the background during sign-in, lighter workspace picker ([#13486](https://github.com/windmill-labs/windmill/issues/13486)) ([c4ca9f0](https://github.com/windmill-labs/windmill/commit/c4ca9f0659357b88a3724468e9d17be840a3ea85))
+* load Home's AI chat and drawers only when used ([#13482](https://github.com/windmill-labs/windmill/issues/13482)) ([91e9c75](https://github.com/windmill-labs/windmill/commit/91e9c75decad3f541fe19cf494b1ccea6baf2369))
+* resolve the git version in the binary, not in windmill-common ([#13468](https://github.com/windmill-labs/windmill/issues/13468)) ([5953522](https://github.com/windmill-labs/windmill/commit/595352251853c116395353c8ed6a55990c42ebca))
+* reuse the compiler cache in docker release builds ([#13469](https://github.com/windmill-labs/windmill/issues/13469)) ([035967c](https://github.com/windmill-labs/windmill/commit/035967c470b0ad25bbfa4b6a5f8d79fe72e3494a))
+* split the Inter font by script ([#13481](https://github.com/windmill-labs/windmill/issues/13481)) ([c8d85e2](https://github.com/windmill-labs/windmill/commit/c8d85e27712a3f5ae27a821a970debde21679196))
+* start logged-out visitors of the bare domain on the login page ([#13484](https://github.com/windmill-labs/windmill/issues/13484)) ([78faa5c](https://github.com/windmill-labs/windmill/commit/78faa5c7ae04b951d27b3ab330ba0ef65961cf16))
+* stop home from downloading the code editor ([#13480](https://github.com/windmill-labs/windmill/issues/13480)) ([94ef101](https://github.com/windmill-labs/windmill/commit/94ef101f03f1fc4fe601e8bb8f610dc7b7e98ce3))
+
 ## [1.921.2](https://github.com/windmill-labs/windmill/compare/v1.921.1...v1.921.2) (2026-12-26)
 
 
