@@ -3195,6 +3195,7 @@ export async function compareDynFSElement(
   const misplacedFlowSettingsPaths: string[] = [];
   const forkModePaths: string[] = [];
   const deleteAfterUsePaths: string[] = [];
+  const baseEndpointPaths: string[] = [];
   function comparable(k: string, local: any, remote: any): [any, any] {
     const kind = isEls1Remote === false ? pushedKind(k) : undefined;
     if (!kind || !isPlainObject(local) || !isPlainObject(remote)) {
@@ -3210,6 +3211,14 @@ export async function compareDynFSElement(
       if (a.mode !== b.mode) forkModePaths.push(k);
       delete a.mode;
       delete b.mode;
+    }
+    if (
+      ((kind === "gcp_trigger" && local.delivery_type === "push") ||
+        (kind === "azure_trigger" && local.azure_mode !== "namespace_pull")) &&
+      local.base_endpoint &&
+      deepEqual(a, b)
+    ) {
+      baseEndpointPaths.push(k);
     }
     return [a, b];
   }
@@ -3339,6 +3348,12 @@ export async function compareDynFSElement(
   if (forkModePaths.length > 0) {
     log.warn(
       `Ignoring mode in ${forkModePaths.length} trigger file(s), e.g. ${forkModePaths[0]}: a push into a fork leaves its triggers' mode as it is.`,
+    );
+  }
+  if (baseEndpointPaths.length > 0) {
+    log.warn(
+      `Not applying base_endpoint in ${baseEndpointPaths.length} trigger file(s), e.g. ${baseEndpointPaths[0]}: ` +
+        `the server does not return the deployed one to compare with, so it is only applied along with another change to the trigger.`,
     );
   }
   if (deleteAfterUsePaths.length > 0) {
