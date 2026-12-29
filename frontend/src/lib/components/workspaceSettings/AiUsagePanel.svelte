@@ -16,7 +16,7 @@
 	import Head from '../table/Head.svelte'
 	import Cell from '../table/Cell.svelte'
 	import RowIcon from '../common/table/RowIcon.svelte'
-	import { ChevronDown, ChevronRight, MessageSquare } from 'lucide-svelte'
+	import { ChevronDown, ChevronRight, MessageSquare, ShieldAlert } from 'lucide-svelte'
 	import {
 		NO_PATH,
 		describeAgent,
@@ -88,6 +88,8 @@
 		key: string
 		agent: string
 		chat: boolean
+		/** The instance security monitor's triage, filed in `admins` with no step. */
+		monitor: boolean
 		script: boolean
 		requests: number
 	}
@@ -98,6 +100,7 @@
 			key: shownGroupBy === 'model' ? `${bucket.provider}/${bucket.model}` : bucket.key || '—',
 			agent: bucket.agent,
 			chat: bucket.source === 'chat',
+			monitor: bucket.source === 'security_monitor',
 			script: bucket.source === 'script',
 			requests: bucket.requests,
 			provider: bucket.provider,
@@ -119,7 +122,7 @@
 	type PricedBucket = (typeof priced.rows)[number]
 
 	type Line = Omit<Partial<LineInfo>, 'kind'> & {
-		kind?: LineKind | 'session'
+		kind?: LineKind | 'session' | 'monitor'
 		key: string
 		name: string
 		cost: number | undefined
@@ -166,7 +169,16 @@
 
 	let lines = $derived.by((): Line[] => {
 		if (shownGroupBy !== 'agent') return fold(priced.rows, (row) => row.key)
-		const steps = priced.rows.filter((row) => !row.chat)
+		const steps = priced.rows.filter((row) => !row.chat && !row.monitor)
+		const monitor = fold(
+			priced.rows.filter((row) => row.monitor),
+			() => 'Security monitor'
+		).map((line) => ({
+			...line,
+			kind: 'monitor' as const,
+			title: 'Security monitor',
+			subtitle: 'AI triage of security findings'
+		}))
 		// A saved agent, script or app is one line, whatever ran as it, and so are inline AI steps
 		// and inline script steps. A script row's `agent` is already prefixed (`script:<path>` or
 		// `app:<path>`).
@@ -202,7 +214,7 @@
 			}))
 			return { ...line, ...(agent ? describeAgent(agent) : describeRunnable(line.key)), uses }
 		})
-		return [...sessions, ...agents].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
+		return [...sessions, ...monitor, ...agents].sort((a, b) => (b.cost ?? 0) - (a.cost ?? 0))
 	})
 
 	// `agent` is the API's name for this grouping, whose lines are sessions, agents, scripts and apps.
@@ -308,6 +320,8 @@
 					{#snippet icon()}
 						{#if line.kind === 'session'}
 							<MessageSquare size={14} class="text-secondary" />
+						{:else if line.kind === 'monitor'}
+							<ShieldAlert size={14} class="text-secondary" />
 						{:else if line.kind}
 							<RowIcon kind={line.kind} size={14} />
 						{/if}
