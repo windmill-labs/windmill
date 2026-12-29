@@ -1296,7 +1296,11 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
     };
     let (s, b) = set_bypass("lock", lock(json!({"script": {"users": ["test-user-2"]}}))).await;
     assert_eq!(s, 400, "unknown kind: {b}");
-    let (s, b) = set_bypass("lock", lock(json!({"schedule": {"groups": ["schedulers"]}}))).await;
+    let (s, b) = set_bypass(
+        "lock",
+        lock(json!({"schedule": {"groups": ["schedulers"]}})),
+    )
+    .await;
     assert_eq!(s, 200, "{b}");
 
     let (s, b) = set_enabled(true).await;
@@ -1322,6 +1326,20 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
         let body = route("u/test-user-2/new_route", "locked_route");
         let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
         assert_eq!(s, 403, "http trigger under a schedule bypass: {b}");
+
+        let (s, b) = set_bypass("lock", lock(json!({"http": {"users": ["test-user-2"]}}))).await;
+        assert_eq!(s, 200, "{b}");
+        let body = route("u/test-user-2/new_route", "locked_route");
+        let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
+        assert_eq!(s, 201, "bypassed http trigger: {b}");
+        let (s, b) = set_enabled(true).await;
+        assert_eq!(s, 403, "schedule under an http bypass: {b}");
+        let (s, b) = set_bypass(
+            "lock",
+            lock(json!({"schedule": {"groups": ["schedulers"]}})),
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
     }
 
     let resp = authed(
