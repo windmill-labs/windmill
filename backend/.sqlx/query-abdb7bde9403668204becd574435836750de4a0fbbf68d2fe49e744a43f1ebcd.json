@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT path FROM variable\n             WHERE workspace_id = $1 AND is_secret = true AND value != ''\n               AND value NOT LIKE '$sealed:%'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "abdb7bde9403668204becd574435836750de4a0fbbf68d2fe49e744a43f1ebcd"
+}

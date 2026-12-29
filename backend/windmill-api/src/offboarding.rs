@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::db::{ApiAuthed, OptJobAuthed};
 use crate::secret_backend_ext::{
-    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix,
+    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix, ExternalSecretMoves,
 };
 use axum::{
     extract::{Extension, Path},
@@ -477,10 +477,12 @@ pub(crate) async fn offboard_workspace_user(
     })?;
 
     let mut tx = db.begin().await?;
+    let mut moves = ExternalSecretMoves::new(&db);
 
     let summary = offboard_user_from_workspace(
         &mut tx,
         &db,
+        &mut moves,
         &w_id,
         &username,
         &req.reassign_to,
@@ -503,7 +505,7 @@ pub(crate) async fn offboard_workspace_user(
         .await?;
     }
 
-    tx.commit().await?;
+    moves.commit(tx).await?;
 
     if req.delete_user {
         handle_deployment_metadata(
@@ -606,6 +608,7 @@ pub(crate) async fn offboard_global_user(
     }
 
     let mut tx = db.begin().await?;
+    let mut moves = ExternalSecretMoves::new(&db);
 
     let mut total_summary = OffboardSummary {
         scripts_reassigned: 0,
@@ -629,6 +632,7 @@ pub(crate) async fn offboard_global_user(
             let ws_summary = offboard_user_from_workspace(
                 &mut tx,
                 &db,
+                &mut moves,
                 &ws.workspace_id,
                 &ws.username,
                 &reassignment.reassign_to,
@@ -688,7 +692,7 @@ pub(crate) async fn offboard_global_user(
     )
     .await?;
 
-    tx.commit().await?;
+    moves.commit(tx).await?;
 
     Ok(Json(OffboardResponse::done(total_summary)))
 }
@@ -797,6 +801,63 @@ async fn resolve_new_permissioned_as(
     Ok(format!("u/{}", username))
 }
 
+/// Locks the variables under each scope in path order, then the scopes' vaults: a write to a
+/// sealed value and a rotation take them in that order, and the opposite deadlocks with them.
+/// The vault lock also waits out a value being sealed, which no variable lock can see yet: the
+/// caller's later statements, checking whether a vault is empty, then see it.
+pub(crate) async fn lock_scopes(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    scopes: &[String],
+) -> Result<()> {
+    sqlx::query!(
+        "SELECT path FROM variable WHERE workspace_id = $1
+         AND EXISTS (SELECT 1 FROM unnest($2::text[]) s WHERE starts_with(path, s || '/'))
+         ORDER BY path FOR UPDATE",
+        w_id,
+        scopes
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query!(
+        "SELECT scope FROM sealed_vault WHERE workspace_id = $1 AND scope = ANY($2)
+         ORDER BY scope FOR UPDATE",
+        w_id,
+        scopes
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Offboarding onto a target with its own vault would take `u/<username>`'s sealed values out of
+/// theirs, where no one could open them.
+async fn refuse_sealed_vault_conflict(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    username: &str,
+    reassign_to: &str,
+) -> Result<()> {
+    let conflict = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = $3)
+            AND EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
+                       AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+        w_id,
+        username,
+        reassign_to
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    .unwrap_or(false);
+    if conflict {
+        return Err(Error::BadRequest(format!(
+            "u/{username} has sealed secrets in {w_id} and {reassign_to} has its own vault: move \
+             or delete them before reassigning"
+        )));
+    }
+    Ok(())
+}
+
 async fn check_path_conflicts(
     db: &DB,
     w_id: &str,
@@ -873,6 +934,7 @@ async fn check_path_conflicts(
 async fn offboard_user_from_workspace<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
     db: &DB,
+    moves: &mut ExternalSecretMoves,
     w_id: &str,
     username: &str,
     reassign_to: &str,
@@ -1102,6 +1164,33 @@ async fn offboard_user_from_workspace<'c>(
     let new_var_prefix = format!("{}/", reassign_to);
     reject_http_store_refs_under_prefix(&mut **tx, w_id, &old_var_prefix).await?;
 
+    lock_scopes(&mut **tx, w_id, &[format!("u/{username}"), reassign_to.to_string()])
+        .await?;
+    // A sealed value is bound to its vault, not its path: the vault moves with the variables,
+    // which a target that has its own vault could not open.
+    let vault_moved = sqlx::query!(
+        "UPDATE sealed_vault SET scope = $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
+         AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE scope = $1 AND workspace_id = $3)",
+        reassign_to,
+        username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if vault_moved == 0 {
+        refuse_sealed_vault_conflict(&mut **tx, w_id, username, reassign_to).await?;
+        // Nothing is sealed to it: it would only be inherited by a later user of the name.
+        sqlx::query!(
+            "DELETE FROM sealed_vault WHERE scope = 'u/' || $1 AND workspace_id = $2",
+            username,
+            w_id
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+
+
     let vault_secrets: Vec<(String, String)> = sqlx::query!(
         r#"SELECT path, value::text AS "value!" FROM variable
            WHERE starts_with(path, 'u/' || $1 || '/')
@@ -1118,8 +1207,15 @@ async fn offboard_user_from_workspace<'c>(
     .collect();
 
     let vault_updates =
-        rename_vault_secrets_with_prefix(db, w_id, &old_var_prefix, &new_var_prefix, vault_secrets)
-            .await?;
+        rename_vault_secrets_with_prefix(
+            db,
+            w_id,
+            &old_var_prefix,
+            &new_var_prefix,
+            vault_secrets,
+            moves,
+        )
+        .await?;
 
     for (old_path, new_value) in vault_updates {
         sqlx::query!(

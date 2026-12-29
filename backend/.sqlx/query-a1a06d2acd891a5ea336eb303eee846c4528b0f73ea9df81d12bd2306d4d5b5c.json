@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO sealed_vault (workspace_id, scope, vault_id, key_version, public_key, created_by)\n         VALUES ($1, $2, $3, 1, $4, $5) ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Uuid",
+        "Bytea",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a1a06d2acd891a5ea336eb303eee846c4528b0f73ea9df81d12bd2306d4d5b5c"
+}

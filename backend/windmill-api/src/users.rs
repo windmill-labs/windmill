@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::db::{ApiAuthed, OptJobAuthed};
 use crate::secret_backend_ext::{
-    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix,
+    reject_http_store_refs_under_prefix, rename_vault_secrets_with_prefix, ExternalSecretMoves,
 };
 use argon2::Argon2;
 use axum::{
@@ -382,6 +382,7 @@ async fn rename_user(
     .fetch_all(&mut *tx)
     .await?;
 
+    let mut moves = ExternalSecretMoves::new(&db);
     for w_u in workspace_usernames {
         if ru.new_username == w_u.username {
             continue;
@@ -389,6 +390,7 @@ async fn rename_user(
         update_username_in_workpsace(
             &mut tx,
             &db,
+            &mut moves,
             &user_email,
             &w_u.username,
             &ru.new_username,
@@ -407,7 +409,7 @@ async fn rename_user(
         None,
     )
     .await?;
-    tx.commit().await?;
+    moves.commit(tx).await?;
     Ok(format!(
         "updated username of user {} to {}",
         &user_email, &ru.new_username
@@ -610,14 +612,76 @@ pub(crate) async fn move_handler_paths(
     Ok(())
 }
 
+/// A user's vault cannot move onto a name whose vault still holds an earlier user's sealed
+/// secrets.
+async fn refuse_sealed_rename_conflict(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    old_username: &str,
+    new_username: &str,
+) -> error::Result<()> {
+    let conflict = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2)
+            AND EXISTS(SELECT 1 FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $3)
+            AND EXISTS(SELECT 1 FROM variable WHERE workspace_id = $1
+                       AND starts_with(path, 'u/' || $3 || '/') AND starts_with(value, '$sealed:'))",
+        w_id,
+        old_username,
+        new_username
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    .unwrap_or(false);
+    if conflict {
+        return Err(Error::BadRequest(format!(
+            "u/{new_username} still has sealed secrets of an earlier user in {w_id}: delete them \
+             before renaming onto that name"
+        )));
+    }
+    Ok(())
+}
+
 async fn update_username_in_workpsace<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
     db: &DB,
+    moves: &mut ExternalSecretMoves,
     email: &str,
     old_username: &str,
     new_username: &str,
     w_id: &str,
 ) -> error::Result<()> {
+    // ---- sealed secret vault ----
+    crate::offboarding::lock_scopes(
+        &mut **tx,
+        w_id,
+        &[format!("u/{old_username}"), format!("u/{new_username}")],
+    )
+    .await?;
+    // A sealed value is bound to its vault, not its path: the vault moves with the variables.
+    // A vault left under the new name by an earlier user goes if nothing is sealed to it.
+    sqlx::query!(
+        "DELETE FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2
+         AND NOT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1
+                         AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+        w_id,
+        new_username
+    )
+    .execute(&mut **tx)
+    .await?;
+    let moved = sqlx::query!(
+        "UPDATE sealed_vault SET scope = 'u/' || $1 WHERE scope = 'u/' || $2 AND workspace_id = $3
+         AND NOT EXISTS (SELECT 1 FROM sealed_vault WHERE workspace_id = $3 AND scope = 'u/' || $1)",
+        new_username,
+        old_username,
+        w_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    if moved == 0 {
+        refuse_sealed_rename_conflict(&mut **tx, w_id, old_username, new_username).await?;
+    }
+
     // ---- data table tenants ----
     // Tenants name the user, so the rename has to follow here too; a list left naming the old
     // username silently drops the access instead of moving it.
@@ -854,7 +918,8 @@ async fn update_username_in_workpsace<'c>(
 
     // Rename secrets in Vault and get the new values
     let vault_updates =
-        rename_vault_secrets_with_prefix(db, w_id, &old_prefix, &new_prefix, vault_secrets).await?;
+        rename_vault_secrets_with_prefix(db, w_id, &old_prefix, &new_prefix, vault_secrets, moves)
+            .await?;
 
     // Update the values in the DB for renamed Vault secrets (using OLD path, before path update)
     for (old_path, new_value) in vault_updates {

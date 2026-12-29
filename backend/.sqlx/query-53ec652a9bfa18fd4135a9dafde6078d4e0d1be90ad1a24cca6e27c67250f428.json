@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.email, u.username, k.public_key,\n              (u.is_admin\n               OR ($2 = 'u' AND u.username = $3)\n               OR EXISTS (SELECT 1 FROM folder f WHERE $2 = 'f' AND f.workspace_id = $1 AND f.name = $3\n                  AND (('u/' || u.username) = ANY(f.owners)\n                       OR COALESCE((f.extra_perms ->> ('u/' || u.username))::boolean, false)\n                       OR EXISTS (SELECT 1 FROM user_groups($1, u.username, u.email) g\n                                  WHERE ('g/' || g) = ANY(f.owners)\n                                     OR COALESCE((f.extra_perms ->> ('g/' || g))::boolean, false)))))\n              AS \"can_write!\"\n           FROM usr u JOIN user_encryption_key k ON k.email = u.email\n           WHERE u.workspace_id = $1 AND NOT u.disabled\n             AND (u.is_admin\n                  OR ($2 = 'u' AND u.username = $3)\n                  OR EXISTS (SELECT 1 FROM folder f WHERE $2 = 'f' AND f.workspace_id = $1 AND f.name = $3\n                     AND (('u/' || u.username) = ANY(f.owners) OR f.extra_perms ? ('u/' || u.username)\n                          OR EXISTS (SELECT 1 FROM user_groups($1, u.username, u.email) g\n                                     WHERE ('g/' || g) = ANY(f.owners) OR f.extra_perms ? ('g/' || g)))))\n           ORDER BY u.email",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "username",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "public_key",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "can_write!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "53ec652a9bfa18fd4135a9dafde6078d4e0d1be90ad1a24cca6e27c67250f428"
+}

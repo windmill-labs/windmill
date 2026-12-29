@@ -12,6 +12,10 @@ mod oauth_refresh_ee;
 pub mod oauth_refresh_oss;
 mod deploy_rules;
 pub mod resources;
+pub mod sealed_secrets;
+#[cfg(feature = "private")]
+mod sealed_secrets_ee;
+mod sealed_secrets_oss;
 pub mod secret_backend_ext;
 pub mod var_resource_cache;
 pub mod variables;

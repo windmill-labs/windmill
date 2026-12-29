@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE sealed_vault SET key_version = $3, public_key = $4\n         WHERE workspace_id = $1 AND scope = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "229c92be38573b686a793815a664fb988d80279fe7bbbcf14625ba37a83837f4"
+}

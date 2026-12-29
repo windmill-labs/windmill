@@ -1131,7 +1131,10 @@ pub(crate) async fn tarball_workspace(
                 && !var
                     .value
                     .as_deref()
-                    .is_some_and(windmill_common::secret_backend::is_external_ref_value)
+                    .is_some_and(|v| {
+                        windmill_common::secret_backend::is_external_ref_value(v)
+                            || windmill_common::sealed_secrets::is_sealed_value(v)
+                    })
             {
                 var.value = Some(decrypt(&mc, var.value.unwrap()).map_err(|e| {
                     Error::internal_err(format!("Error decrypting variable {}: {}", var.path, e))

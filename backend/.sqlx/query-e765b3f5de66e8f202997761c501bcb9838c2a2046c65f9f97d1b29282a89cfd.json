@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM sealed_vault WHERE workspace_id = $1 AND scope = 'u/' || $2\n         AND NOT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1\n                         AND starts_with(path, 'u/' || $2 || '/') AND starts_with(value, '$sealed:'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e765b3f5de66e8f202997761c501bcb9838c2a2046c65f9f97d1b29282a89cfd"
+}

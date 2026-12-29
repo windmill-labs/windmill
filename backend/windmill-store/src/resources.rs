@@ -2558,6 +2558,19 @@ async fn update_resource(
                 if var.is_secret && is_http_store_stored_value(&var.value) {
                     return Err(http_store_rename_error(&var.path));
                 }
+                // A sealed value opens only with the vault of its scope.
+                if windmill_common::sealed_secrets::is_sealed_value(&var.value)
+                    && windmill_common::sealed_secrets::vault_scope(&var.path)
+                        != windmill_common::sealed_secrets::vault_scope(&new_var_path)
+                {
+                    return Err(Error::BadRequest(format!(
+                        "{} is a sealed secret of {}: moving the resource to another folder or \
+                         user would take it out of its vault. Delete it or move the resource \
+                         within its folder.",
+                        var.path,
+                        windmill_common::sealed_secrets::vault_scope(&var.path).unwrap_or("?")
+                    )));
+                }
             }
             renamed_stored_value = resource.value;
             for var in owned_vars {
