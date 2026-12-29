@@ -250,7 +250,7 @@ pub struct AnthropicVertexRequest {
 fn convert_messages_to_anthropic(messages: &[OpenAIMessage]) -> Vec<AnthropicMessage> {
     let mut result: Vec<AnthropicMessage> = Vec::new();
 
-    for msg in messages {
+    for msg in &crate::ai_types::rejoin_split_replies(messages) {
         match msg.role.as_str() {
             "system" => {
                 // Lifted into the request's top-level `system` field by build_text_request
@@ -1276,6 +1276,46 @@ mod tests {
             &content[1],
             AnthropicRequestContent::ToolUse { .. }
         ));
+    }
+
+    #[test]
+    fn convert_messages_sends_a_split_reply_in_the_order_claude_produced_it() {
+        let assistant = |content: Option<&str>, tool_calls| OpenAIMessage {
+            role: "assistant".to_string(),
+            content: content.map(|c| OpenAIContent::Text(c.to_string())),
+            tool_calls,
+            ..Default::default()
+        };
+        let tool_call = crate::ai_types::OpenAIToolCall {
+            id: "toolu_1".to_string(),
+            function: crate::ai_types::OpenAIFunction {
+                name: "lookup".to_string(),
+                arguments: "{}".to_string(),
+            },
+            r#type: "function".to_string(),
+            extra_content: Some(crate::ai_types::ExtraContent {
+                anthropic: Some(crate::ai_types::AnthropicExtraContent {
+                    thinking: Some("let me think".to_string()),
+                    signature: Some("sig".to_string()),
+                    redacted_thinking: None,
+                }),
+                ..Default::default()
+            }),
+        };
+        let messages = [
+            assistant(Some("Looking it up"), None),
+            assistant(None, Some(vec![tool_call])),
+        ];
+
+        let sent = serde_json::to_value(convert_messages_to_anthropic(&messages)).unwrap();
+        assert_eq!(sent.as_array().unwrap().len(), 1);
+        let types: Vec<_> = sent[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["thinking", "text", "tool_use"]);
     }
 
     #[test]

@@ -600,7 +600,7 @@ pub fn openai_messages_to_bedrock(
     let mut system_prompts = Vec::new();
     let mut pending_tool_results: Vec<ContentBlock> = Vec::new();
 
-    for msg in messages {
+    for msg in &crate::ai_types::rejoin_split_replies(messages) {
         match msg.role.as_str() {
             "system" => {
                 // Extract system messages separately

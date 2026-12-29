@@ -109,6 +109,26 @@ impl AgentHistory {
         }
     }
 
+    /// Removes the Claude thinking replayed with tool calls, from what is sent and from what is
+    /// persisted. All of it, not only the block the API named: a block is also tied to the
+    /// thinking before it. Returns whether the next request would differ.
+    pub(crate) fn drop_replayed_thinking(&mut self) -> bool {
+        fn drop_from(messages: &mut [OpenAIMessage]) -> bool {
+            let mut dropped = false;
+            for extra in messages
+                .iter_mut()
+                .filter_map(|m| m.tool_calls.as_mut())
+                .flatten()
+                .filter_map(|call| call.extra_content.as_mut())
+            {
+                dropped |= extra.anthropic.take().is_some() | extra.bedrock.take().is_some();
+            }
+            dropped
+        }
+        drop_from(&mut self.result);
+        drop_from(&mut self.context)
+    }
+
     pub(crate) fn record_usage(&mut self, input_tokens: Option<i32>, message_count: usize) {
         self.last_request = input_tokens
             .filter(|tokens| *tokens > 0)
