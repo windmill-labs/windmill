@@ -34,6 +34,9 @@ env:
   # Routes on the cloud instance are prefixed with their workspace.
   INGEST_URL: https://app.windmill.dev/api/r/windmill-prod/f/ai/ingest_ai_eval_run
 
+permissions:
+  contents: read
+
 jobs:
   setup:
     runs-on: ubuntu-latest

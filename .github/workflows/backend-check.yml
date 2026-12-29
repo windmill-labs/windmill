@@ -9,6 +9,9 @@ on:
       - "backend/**"
       - ".github/workflows/backend-check.yml"
 
+permissions:
+  contents: read
+
 jobs:
   check_oss:
     runs-on: ubicloud-standard-8

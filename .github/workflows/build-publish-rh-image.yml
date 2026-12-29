@@ -5,11 +5,16 @@ env:
 name: Build and publish windmill for RHEL9
 on: workflow_dispatch
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   build_ee:
     runs-on: ubicloud-standard-4
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4.4.0
         with:

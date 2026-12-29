@@ -5,6 +5,9 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build_rust_and_publish_to_crates_io:
     runs-on: ubicloud-standard-8

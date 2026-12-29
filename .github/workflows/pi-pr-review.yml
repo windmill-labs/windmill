@@ -29,6 +29,9 @@ concurrency:
   group: pi-review-${{ inputs.pr_number || github.event.pull_request.number }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   pi-review:
     runs-on: ubicloud-standard-2

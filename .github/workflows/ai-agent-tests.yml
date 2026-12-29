@@ -34,6 +34,9 @@ concurrency:
   group: ai-agent-tests-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ai_agent_e2e:
     # Skip draft PRs; the `opened`/`reopened` types would otherwise fire while

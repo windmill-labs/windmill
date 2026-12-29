@@ -13,6 +13,9 @@ env:
   SQLX_OFFLINE: true
   DISABLE_EMBEDDING: true
 
+permissions:
+  contents: read
+
 jobs:
   cargo_test_windows:
     runs-on: blacksmith-16vcpu-windows-2025

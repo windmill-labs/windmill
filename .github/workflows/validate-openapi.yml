@@ -9,6 +9,9 @@ on:
     paths:
       - 'backend/windmill-api/openapi*'
       - '.github/workflows/validate-openapi.yml'
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: ubuntu-latest

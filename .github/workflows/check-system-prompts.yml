@@ -22,6 +22,9 @@ on:
       - "cli/src/commands/**"
       - "frontend/src/lib/components/copilot/chat/workspaceToolsZod.gen.ts"
 
+permissions:
+  contents: read
+
 jobs:
   check-freshness:
     runs-on: ubuntu-latest

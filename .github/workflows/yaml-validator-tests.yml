@@ -18,6 +18,9 @@ on:
       - "backend/windmill-api/openapi.yaml"
       - ".github/workflows/yaml-validator-tests.yml"
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

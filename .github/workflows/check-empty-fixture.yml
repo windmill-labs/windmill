@@ -9,6 +9,9 @@ on:
     paths:
       - "fixtures/**"
 
+permissions:
+  contents: read
+
 jobs:
   check-empty-fixture:
     runs-on: ubuntu-latest

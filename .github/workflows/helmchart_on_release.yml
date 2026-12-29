@@ -4,6 +4,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: read
+
 jobs:
   bump-helm-version:
     runs-on: ubicloud-standard-2
@@ -16,6 +19,10 @@ jobs:
           app-id: ${{ vars.INTERNAL_APP_ID }}
           private-key: ${{ secrets.INTERNAL_APP_KEY }}
           owner: windmill-labs
+          repositories: windmill-helm-charts
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
 
       - name: Checkout on helm repository
         uses: actions/checkout@v3.7.0

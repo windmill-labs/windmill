@@ -46,6 +46,9 @@ concurrency:
   group: ai-evals-test-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ai_evals_global:
     # Provider secrets are unavailable to forked and Dependabot PRs.

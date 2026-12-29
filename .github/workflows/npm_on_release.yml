@@ -8,6 +8,9 @@ on:
 # Every job publishes by npm trusted publishing (OIDC). npm accepts it only from GitHub-hosted
 # runners with npm >= 11.5.1, and matches this file name and the `npm` environment: changing
 # any of these breaks releases, there is no token to fall back on.
+permissions:
+  contents: read
+
 jobs:
   publish_typescript_client:
     runs-on: ubuntu-latest

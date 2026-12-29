@@ -37,11 +37,17 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: false
 
-permissions: write-all
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     if: (github.event_name != 'workflow_dispatch') || (github.event.inputs &&
       !github.event.inputs.ee)
     # Jobs that build from, extract or retag this image must reference it by
@@ -123,6 +129,11 @@ jobs:
 
   build_ee:
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     if: (github.event_name != 'workflow_dispatch') || github.event.inputs.ee
     outputs:
       digest: ${{ steps.digest.outputs.digest }}
@@ -242,6 +253,9 @@ jobs:
   attach_amd64_binary_to_release:
     needs: [build, build_ee]
     runs-on: ubicloud
+    permissions:
+      contents: write
+      packages: read
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     env:
       ARCH: amd64
@@ -354,6 +368,9 @@ jobs:
 
   tag_latest:
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
     needs: [run_integration_test, build]
     if:
       github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' ||
@@ -388,6 +405,9 @@ jobs:
 
   tag_latest_ee:
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
     needs: [run_integration_test, build_ee]
     if:
       github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch') && (github.ref == 'refs/heads/main' ||
@@ -426,6 +446,11 @@ jobs:
   # published still get scanned; the entry of an image that was not built fails on its digest.
   scan_release_images:
     runs-on: ubicloud
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      security-events: write
     needs: [build, build_ee, build_slim, build_ee_slim, build_ee_full]
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
     strategy:
@@ -593,6 +618,11 @@ jobs:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
     needs: [build_ee, build_ee_full]
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -648,6 +678,11 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     needs: [build]
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
     steps:
@@ -704,6 +739,11 @@ jobs:
   build_ee_slim:
     needs: [build_ee]
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     if: (github.event_name != 'pull_request') && ((github.event_name != 'workflow_dispatch') || (github.event.inputs.ee || github.event.inputs.slim))
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
@@ -766,6 +806,11 @@ jobs:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
     needs: [build, build_slim]
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4.4.0
 
@@ -822,6 +867,11 @@ jobs:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
     needs: [build_ee, build_ee_slim]
     runs-on: ubicloud
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
     steps:

@@ -8,6 +8,9 @@ on:
 env:
   repo: windmill-go-client
 
+permissions:
+  contents: read
+
 jobs:
   build_go_and_push_to_repo:
     runs-on: ubicloud-standard-8
