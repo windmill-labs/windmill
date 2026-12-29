@@ -147,13 +147,11 @@ export const SYNCED_FIELDS = {
     { stream_name: null, consumer_name: null, use_jetstream: false },
     ["nats_resource_path", "subjects"],
   ),
-  postgres_trigger: trigger({}, [
-    "postgres_resource_path",
-    "publication_name",
-    "replication_slot_name",
-    "publication",
-    "basic_mode",
-  ]),
+  postgres_trigger: trigger(
+    {},
+    ["postgres_resource_path", "publication_name", "replication_slot_name"],
+    ["publication", "basic_mode"],
+  ),
   mqtt_trigger: trigger(
     { client_id: null, client_version: "v5", v3_config: null, v5_config: null },
     ["mqtt_resource_path", "subscribe_topics"],
@@ -185,14 +183,13 @@ export const SYNCED_FIELDS = {
     ["base_endpoint"],
   ),
   azure_trigger: trigger(
-    {},
+    { event_type_filters: [] },
     [
       "azure_resource_path",
       "azure_mode",
       "scope_resource_id",
       "topic_name",
       "subscription_name",
-      "event_type_filters",
     ],
     ["base_endpoint"],
   ),
@@ -476,6 +473,13 @@ export function comparableItems(
   for (const key of SYNCED_FIELDS[kind].keptIfOmitted) {
     if (a[key] === undefined) delete b[key];
     else if (a[key] === null) b[key] ??= null;
+  }
+  // The server stores a subscription named without its project under its full name.
+  if (
+    kind === "gcp_trigger" && a.subscription_id && !a.subscription_id.includes("/") &&
+    b.subscription_id?.endsWith(`/subscriptions/${a.subscription_id}`)
+  ) {
+    a.subscription_id = b.subscription_id;
   }
   if (kind === "folder" && a.default_permissioned_as?.length === 0) {
     b.default_permissioned_as ??= [];

@@ -638,6 +638,16 @@ test("push: settings.yaml compares the way the server applies it", async () => {
   // An omitted setting stands until a stated one changes; a null one is cleared.
   expect(await diff(settings("error_handler: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("webhook: null\n"), remote, skips)).toEqual(["edited settings.yaml"]);
+  const connected = settings(
+    "slack_team_id: T1\nslack_name: acme\n" +
+      "variable_expiration_handler:\n  path: script/f/x\n  muted_on_user_path: false\n",
+  );
+  const handler = (more: string) =>
+    settings("slack_team_id: null\nvariable_expiration_handler:\n  path: script/f/x\n" + more);
+  expect(await diff(handler("  extra_args: null\n"), connected, skips)).toEqual([]);
+  expect(await diff(handler("  muted_on_user_path: true\n"), connected, skips)).toEqual([
+    "edited settings.yaml",
+  ]);
   expect(await diff(settings("default_scripts: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("mute_critical_alerts: null\n"), remote, skips)).toEqual([]);
   expect(await diff(settings("operator_settings:\n  runs: true\n"), remote, skips)).toEqual([]);

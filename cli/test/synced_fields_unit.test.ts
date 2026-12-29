@@ -131,3 +131,15 @@ test("a timestamp compares by the time it names", () => {
   expect(listed("schedule", { paused_until: "2030-01-01" }, remote)).toBe(false);
   expect(listed("schedule", { paused_until: "2030-01-02" }, remote)).toBe(true);
 });
+
+test("a GCP subscription may be named without its project", () => {
+  const remote = { subscription_id: "projects/p/subscriptions/s" };
+  expect(listed("gcp_trigger", { subscription_id: "s" }, remote)).toBe(false);
+  expect(listed("gcp_trigger", { subscription_id: "other" }, remote)).toBe(true);
+  expect(listed("gcp_trigger", { subscription_id: "projects/q/subscriptions/s" }, remote)).toBe(true);
+});
+
+test("a setting the server never exports does not keep a trigger listed", () => {
+  expect(listed("postgres_trigger", { publication: { transaction_to_track: ["insert"] } }, {})).toBe(false);
+  expect(withResets("postgres_trigger", { publication: { a: 1 } }, {})).toHaveProperty("publication");
+});

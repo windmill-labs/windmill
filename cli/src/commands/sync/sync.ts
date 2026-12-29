@@ -2806,10 +2806,22 @@ const OPERATOR_WRITE_RIGHTS = [
 ];
 const isWorkspaceSettingsFile = (p: string) =>
   /^settings(\.[^./\\]+)?\.(yaml|json)$/.test(p);
+/** As the server compares a setting: `extra_args` keeps its nulls, which reach the handler. */
+function withoutNullMembers(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutNullMembers);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as object)
+      .filter(([, member]) => member !== null)
+      .map(([key, member]) => [
+        key,
+        key === "extra_args" ? member : withoutNullMembers(member),
+      ]),
+  );
+}
 function stripUnappliedSettingsFields(local: any, remote: any) {
-  delete local?.name;
-  delete remote?.name;
-  for (const key of RETIRED_SETTINGS) {
+  // Connecting Slack sets its two keys; no push writes them.
+  for (const key of ["name", "slack_team_id", "slack_name", ...RETIRED_SETTINGS]) {
     delete local?.[key];
     delete remote?.[key];
   }
@@ -2819,13 +2831,15 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
   const onlyWhenStated: readonly string[] = [
     "operator_settings",
     "color",
-    "auto_invite",
     ...SETTINGS_MANAGED_ONLY_WHEN_PRESENT,
   ];
   const omitted = Object.keys(remote).filter((key) => local[key] === undefined);
-  const keptSet = omitted.filter((key) =>
-    remote[key] != null && remote[key] !== false && !onlyWhenStated.includes(key)
-  );
+  // An omitted auto_invite leaves the instance groups alone, not the domain invite.
+  const isSet = (key: string) =>
+    key === "auto_invite"
+      ? remote.auto_invite?.enabled === true
+      : remote[key] != null && remote[key] !== false;
+  const keptSet = omitted.filter((key) => isSet(key) && !onlyWhenStated.includes(key));
   if (keptSet.length > 0) {
     log.warn(
       `settings.yaml does not mention ${keptSet.join(", ")}, set in the workspace. A push clears them only along with a change to another setting; set them to null in the file to clear them.`,
@@ -2856,9 +2870,17 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
       handler.muted_on_user_path ??= false;
       if (!handler.muted_on_ui_runs) delete handler.muted_on_ui_runs;
     }
-    // The export leaves some unset settings out and writes others as null.
-    for (const key of Object.keys(settings)) {
-      if (settings[key] === null) delete settings[key];
+    if (isPlainObject(settings.variable_expiration_handler)) {
+      settings.variable_expiration_handler.muted_on_user_path ??= false;
+    }
+    // The export leaves some unset settings out and writes others as null, and the server
+    // reads a null member of one as absent.
+    for (const [key, value] of Object.entries(settings)) {
+      if (value === null) {
+        delete settings[key];
+      } else if (key !== "auto_invite") {
+        settings[key] = withoutNullMembers(value);
+      }
     }
   }
   if (local?.color == null) {
