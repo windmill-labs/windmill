@@ -686,7 +686,8 @@ async fn edit_schedule(
         .script_path
         .as_deref()
         .filter(|p| !p.is_empty())
-        .map(|p| RunnableRef::from_path(p, es.is_flow.unwrap_or(false)))
+        .zip(es.is_flow)
+        .map(|(p, is_flow)| RunnableRef::from_path(p, is_flow))
         .transpose()?;
     let named: Vec<_> = new_handlers.iter().chain(&stated_target).cloned().collect();
     let hub = resolve_hub_naming(&named, &authed, &db, &w_id).await?;
@@ -1868,7 +1869,7 @@ async fn check_flow_conflict<'c>(
 pub struct EditSchedule {
     pub schedule: String,
     pub timezone: String,
-    /// Absent keeps the stored target, for clients that only edit the settings.
+    /// The target changes only when both are stated: one alone could name a flow as a script.
     pub script_path: Option<String>,
     pub is_flow: Option<bool>,
     pub args: Option<serde_json::Value>,

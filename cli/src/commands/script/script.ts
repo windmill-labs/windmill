@@ -707,8 +707,9 @@ export async function handleFile(
               Boolean(remote.restart_unless_cancelled) &&
             Boolean(typed.visible_to_runner_only) ==
               Boolean(remote.visible_to_runner_only) &&
-            Boolean(typed.has_preprocessor) ==
-              Boolean(remote.has_preprocessor) &&
+            (typed.has_preprocessor == null ||
+              Boolean(typed.has_preprocessor) ==
+                Boolean(remote.has_preprocessor)) &&
             typed.priority == remote.priority &&
             nonePositiveInt(typed.timeout) == nonePositiveInt(remote.timeout) &&
             typed.delete_after_secs == remote.delete_after_secs &&

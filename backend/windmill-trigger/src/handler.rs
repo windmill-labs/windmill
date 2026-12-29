@@ -941,21 +941,19 @@ async fn update_trigger<T: TriggerCrud>(
     //     the parent on a fork→parent merge.
     // Read half of the rule: parent-value substitution on fork export in
     // workspaces_export.rs.
-    let existing_mode: Option<TriggerMode> = sqlx::query_scalar(&format!(
+    let existing_mode: TriggerMode = sqlx::query_scalar(&format!(
         "SELECT mode FROM {} WHERE workspace_id = $1 AND path = $2",
         T::TABLE_NAME
     ))
     .bind(&workspace_id)
     .bind(path)
     .fetch_optional(&mut *tx)
-    .await?;
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("Trigger not found at path: {path}")))?;
     if workspace_is_fork(&db, &workspace_id).await? || edit_trigger.base.is_mode_unspecified() {
-        if let Some(m) = existing_mode.clone() {
-            edit_trigger.base.set_mode(m);
-        }
+        edit_trigger.base.set_mode(existing_mode.clone());
     }
-    let new_mode =
-        Some(edit_trigger.base.mode().clone()).filter(|m| Some(m) != existing_mode.as_ref());
+    let new_mode = Some(edit_trigger.base.mode().clone()).filter(|m| *m != existing_mode);
 
     let new_path = edit_trigger.base.path.to_string();
     let labels = edit_trigger.base.labels.clone();

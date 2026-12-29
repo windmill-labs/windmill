@@ -2890,7 +2890,8 @@ export async function compareDynFSElement(
   isEls1Remote?: boolean,
   caseInsensitiveFs?: boolean,
   // Which schedule files carry an `enabled` that is not the target's to set
-  // (see push's `parentOwnedScheduleEnabled`): those compare without it.
+  // (see push's `parentOwnedScheduleEnabled`): those compare without it. Set only
+  // when the target is a fork.
   parentOwnsScheduleEnabled?: (scheduleFilePath: string) => boolean,
 ): Promise<{ changes: Change[]; localMap: Record<string, string> }> {
   let [m1, m2] = els2
@@ -3079,6 +3080,7 @@ export async function compareDynFSElement(
 
   // A push lists what it would apply, so it compares the way the item's push does.
   const misplacedFlowSettingsPaths: string[] = [];
+  const forkModePaths: string[] = [];
   function comparable(k: string, local: any, remote: any): [any, any] {
     const kind = isEls1Remote === false ? pushedKind(k) : undefined;
     if (!kind || !isPlainObject(local) || !isPlainObject(remote)) {
@@ -3087,7 +3089,14 @@ export async function compareDynFSElement(
     if (kind === "flow" && misplacedFlowSettings(local).length > 0) {
       misplacedFlowSettingsPaths.push(k);
     }
-    return comparableItems(kind, local, remote);
+    const [a, b] = comparableItems(kind, local, remote);
+    // The server never sets a fork trigger's mode from a push.
+    if (parentOwnsScheduleEnabled && kind.endsWith("_trigger")) {
+      if (a.mode !== b.mode) forkModePaths.push(k);
+      delete a.mode;
+      delete b.mode;
+    }
+    return [a, b];
   }
 
   for (let [k, v] of Object.entries(m1)) {
@@ -3210,6 +3219,11 @@ export async function compareDynFSElement(
   }
 
   warnIgnoredPermissionedAs(ignoredOwnerPaths);
+  if (forkModePaths.length > 0) {
+    log.warn(
+      `Ignoring mode in ${forkModePaths.length} trigger file(s), e.g. ${forkModePaths[0]}: a push into a fork leaves its triggers' mode as it is.`,
+    );
+  }
   if (misplacedFlowSettingsPaths.length > 0) {
     log.warn(
       `Ignoring settings at the top level of ${misplacedFlowSettingsPaths.length} flow file(s), e.g. ${misplacedFlowSettingsPaths[0]}: ` +
@@ -5315,7 +5329,7 @@ export async function push(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
-  const parentOwnsScheduleEnabled = opts.includeSchedules
+  const parentOwnsScheduleEnabled = opts.includeSchedules || opts.includeTriggers
     ? await parentOwnedScheduleEnabled(workspace.workspaceId)
     : undefined;
 

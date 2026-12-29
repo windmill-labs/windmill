@@ -618,3 +618,12 @@ test("a push lists what it would apply, a pull every difference", async () => {
   expect(await diff(mine, theirs, {})).toEqual([]);
   expect(await diff(mine, theirs, {}, undefined, true)).toEqual([`edited ${file}`]);
 });
+
+test("push into a fork: a trigger's mode is never listed", async () => {
+  const file = "f/a/x.kafka_trigger.yaml";
+  const mine = local({ [file]: "mode: enabled\n" });
+  const theirs = local({ [file]: "mode: disabled\n" });
+  const skips = { includeTriggers: true };
+  expect(await diff(mine, theirs, skips)).toEqual([`edited ${file}`]);
+  expect(await diff(mine, theirs, skips, () => false)).toEqual([]);
+});

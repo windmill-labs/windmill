@@ -228,7 +228,7 @@ export async function pushWorkspaceUser(
         requestBody: {
           is_admin: isAdmin,
           role,
-          disabled: localUser.disabled ?? false,
+          disabled: localUser.disabled,
         },
       });
     } catch (e) {

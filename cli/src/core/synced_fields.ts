@@ -10,7 +10,7 @@ interface SyncedFields {
   defaults: Record<string, unknown>;
   /** Omitting one leaves the deployed value alone: identity, access, or operational state. */
   keptIfOmitted: string[];
-  /** Written by older exports or by the server itself, and never applied by a push. */
+  /** Written by older exports or by the server itself, or never exported: not compared. */
   neverApplied: string[];
 }
 
@@ -162,25 +162,35 @@ export const SYNCED_FIELDS = {
     "aws_resource_path",
     "aws_auth_resource_type",
   ]),
-  gcp_trigger: trigger({ auto_acknowledge_msg: true, ack_deadline: null }, [
-    "gcp_resource_path",
-    "project_id",
-    "topic_id",
-    "subscription_id",
-    "subscription_mode",
-    "delivery_type",
-    "delivery_config",
-    "base_endpoint",
-  ]),
-  azure_trigger: trigger({}, [
-    "azure_resource_path",
-    "azure_mode",
-    "scope_resource_id",
-    "topic_name",
-    "subscription_name",
-    "event_type_filters",
-    "base_endpoint",
-  ]),
+  gcp_trigger: trigger(
+    {
+      // Without one the trigger authenticates as the instance, so omitting it is an edit.
+      gcp_resource_path: null,
+      auto_acknowledge_msg: true,
+      ack_deadline: null,
+    },
+    [
+      "project_id",
+      "topic_id",
+      "subscription_id",
+      "subscription_mode",
+      "delivery_type",
+      "delivery_config",
+    ],
+    ["base_endpoint"],
+  ),
+  azure_trigger: trigger(
+    {},
+    [
+      "azure_resource_path",
+      "azure_mode",
+      "scope_resource_id",
+      "topic_name",
+      "subscription_name",
+      "event_type_filters",
+    ],
+    ["base_endpoint"],
+  ),
   email_trigger: trigger({ workspaced_local_part: false }, ["local_part"]),
   resource: {
     defaults: { description: "", labels: [] },
@@ -232,8 +242,8 @@ export const SYNCED_FIELDS = {
     neverApplied: [...SERVER_FIELDS, "name", "is_owner"],
   },
   user: {
-    defaults: { disabled: false },
-    keptIfOmitted: ["username", "role"],
+    defaults: {},
+    keptIfOmitted: ["username", "role", "disabled"],
     neverApplied: [],
   },
   group: {
@@ -345,7 +355,9 @@ export function isEmptySchema(schema: any): boolean {
 }
 
 /** An empty string in a field with no default is that field left unset. */
-function isUnset(value: unknown, fallback: unknown): boolean {
+function isUnset(key: string, value: unknown, fallback: unknown): boolean {
+  // The server refuses a blank one rather than reading it as the instance's own credentials.
+  if (key === "gcp_resource_path") return value == null;
   return value == null || (value === "" && fallback === null);
 }
 
@@ -380,6 +392,13 @@ export function withoutIgnoredFields<T extends object>(
   return out;
 }
 
+/** The field, of those kept when omitted, that a `null` sets: it holds one or is cleared by it. */
+const NULL_IS_STATED: Partial<Record<SyncedKind, string>> = {
+  resource: "value",
+  "resource-type": "display_name",
+  app: "icon",
+};
+
 function normalize(kind: SyncedKind, item: any): any {
   const fields: SyncedFields = SYNCED_FIELDS[kind];
   const out = { ...item };
@@ -411,13 +430,12 @@ function normalize(kind: SyncedKind, item: any): any {
   if (kind === "folder") dropEmptyFolderAccess(out);
   for (const key of fields.neverApplied) delete out[key];
   for (const key of Object.keys(out)) {
-    // `null` is a value a resource can hold.
-    if (out[key] == null && !(kind === "resource" && key === "value")) {
+    if (out[key] == null && NULL_IS_STATED[kind] !== key) {
       delete out[key];
     }
   }
   for (const [key, fallback] of Object.entries(fields.defaults)) {
-    if (isUnset(out[key], fallback) || deepEqual(out[key], fallback)) {
+    if (isUnset(key, out[key], fallback) || deepEqual(out[key], fallback)) {
       delete out[key];
     }
   }
@@ -434,9 +452,14 @@ export function comparableItems(
   const b = normalize(kind, remote);
   for (const key of SYNCED_FIELDS[kind].keptIfOmitted) {
     if (a[key] === undefined) delete b[key];
+    else if (a[key] === null) b[key] ??= null;
   }
   if (kind === "folder" && a.default_permissioned_as?.length === 0) {
     b.default_permissioned_as ??= [];
+  }
+  // The server infers it from the code when the file does not say.
+  if (kind === "script" && local?.has_preprocessor == null) {
+    delete b.has_preprocessor;
   }
   if (kind === "app" && a.sandbox === undefined) delete b.frontend_api;
   if (kind === "script" || kind === "flow") reconcileRunAs(a, b);
@@ -494,7 +517,8 @@ function isRequired(kind: SyncedKind, key: string, fallback: unknown): boolean {
 
 /**
  * The file with its omitted fields spelled out where the server would not reset them by
- * itself: the ones deployed with another value, and the ones it requires.
+ * itself: the ones deployed with another value, and the ones it requires. An update of a
+ * trigger or schedule replaces the whole row, so the omitted fields it keeps are restated.
  */
 export function withResets<T extends object>(
   kind: SyncedKind,
@@ -504,12 +528,19 @@ export function withResets<T extends object>(
   const deployed = remote ? normalize(kind, remote) : {};
   const out: any = { ...local };
   for (const [key, fallback] of Object.entries(SYNCED_FIELDS[kind].defaults)) {
-    if (!isUnset(out[key], fallback)) continue;
+    if (!isUnset(key, out[key], fallback)) continue;
     if (key === "extra_perms") continue;
     if (isRequired(kind, key, fallback) || deployed[key] !== undefined) {
       out[key] = fallback;
     } else {
       delete out[key];
+    }
+  }
+  if (remote && (kind === "schedule" || kind.endsWith("_trigger"))) {
+    for (const key of SYNCED_FIELDS[kind].keptIfOmitted) {
+      // The server keeps these itself, and a fork's are its own.
+      if (key === "mode" || key === "enabled") continue;
+      if (out[key] == null && remote[key] != null) out[key] = remote[key];
     }
   }
   return out;

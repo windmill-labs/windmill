@@ -2215,11 +2215,11 @@ export const mcpEndpointTools: EndpointTool[] = [
                 },
                 "script_path": {
                         "type": "string",
-                        "description": "Path to the script or flow to trigger. Omit to keep the current one"
+                        "description": "Path to the script or flow to trigger. Changes the current one only when is_flow is set too"
                 },
                 "is_flow": {
                         "type": "boolean",
-                        "description": "True if script_path points to a flow, false if it points to a script. Read only when script_path is set"
+                        "description": "True if script_path points to a flow, false if it points to a script. Read only when script_path is set too"
                 },
                 "args": {
                         "type": "object",

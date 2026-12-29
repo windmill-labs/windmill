@@ -37,7 +37,7 @@ describe.each(KINDS)("%s", (kind) => {
   test("a field removed from the file is listed, reset, then settled", () => {
     for (const [key, fallback] of Object.entries(defaults)) {
       // Neither runs without the limit it belongs to, nor is a limit a word.
-      if (["timeout", "concurrent_limit", "concurrency_time_window_s"].includes(key)) continue;
+      if (["timeout", "concurrent_limit", "concurrency_time_window_s", "has_preprocessor"].includes(key)) continue;
       const remote = { [key]: otherThan(fallback) };
       expect([key, listed(kind, {}, remote)]).toEqual([key, true]);
       if (key === PERMS) continue; // applied through its own endpoint
@@ -48,11 +48,16 @@ describe.each(KINDS)("%s", (kind) => {
     }
   });
 
-  test("a field a push leaves alone is neither listed nor sent", () => {
+  test("a field a push leaves alone is not listed, and an update cannot erase it", () => {
     for (const key of keptIfOmitted) {
       const remote = { [key]: "deployed" };
       expect([key, listed(kind, {}, remote)]).toEqual([key, false]);
-      expect(withResets(kind, {}, remote)).not.toHaveProperty(key);
+      // Updating one of these replaces its whole row.
+      const replaced = kind === "schedule" || kind.endsWith("_trigger");
+      const serverKeeps = key === "mode" || key === "enabled";
+      expect(withResets(kind, {}, remote)[key as never]).toBe(
+        (replaced && !serverKeeps ? "deployed" : undefined) as never,
+      );
       expect([key, listed(kind, { [key]: "stated" }, remote)]).toEqual([key, true]);
     }
   });
@@ -71,6 +76,25 @@ test("a file cannot give an item a run-as identity with the bare marker, but omi
   expect(
     isUpToDate("flow", { has_on_behalf_of: true }, { on_behalf_of_email: "a@b.c" }),
   ).toBe(true);
+});
+
+test("leaving out the GCP resource is an edit, and a blank one is not the same", () => {
+  const remote = { gcp_resource_path: "f/a/r" };
+  expect(listed("gcp_trigger", {}, remote)).toBe(true);
+  expect(withResets("gcp_trigger", { gcp_resource_path: "" }, remote).gcp_resource_path).toBe("");
+});
+
+test("a script inherits the inferred preprocessor flag unless it states one", () => {
+  const remote = { has_preprocessor: true };
+  expect(listed("script", {}, remote)).toBe(false);
+  expect(listed("script", { has_preprocessor: false }, remote)).toBe(true);
+});
+
+test("null clears a display name or an icon, once", () => {
+  for (const [kind, key] of [["resource-type", "display_name"], ["app", "icon"]] as const) {
+    expect(listed(kind, { [key]: null }, { [key]: "deployed" })).toBe(true);
+    expect(listed(kind, { [key]: null }, {})).toBe(false);
+  }
 });
 
 test("a resource can hold null", () => {
