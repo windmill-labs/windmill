@@ -151,7 +151,10 @@ export async function pushResource(
         validateFilesetPointer(dirPath, remotePath);
       }
       localResource.value = await readFilesetDirectory(inlinePathWithin(dirPath));
-    } else if (localResource.value["content"]?.startsWith("!inline ")) {
+    } else if (
+      typeof localResource.value?.["content"] === "string" &&
+      localResource.value["content"].startsWith("!inline ")
+    ) {
       const basePath = localResource.value["content"].split(" ")[1];
       if (enforceCanonicalPointers) {
         validateInlineResourcePointer(basePath, remotePath, originalLocalPath);
