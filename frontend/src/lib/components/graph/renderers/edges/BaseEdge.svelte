@@ -6,8 +6,6 @@
 	import { getStraightLinePath } from '../utils'
 	import { twMerge } from 'tailwind-merge'
 	import { NODE_WITH_WRITE_ASSET_Y_OFFSET } from '../nodes/AssetNode.svelte'
-	import FlowStatusWaitingForEvents from '$lib/components/FlowStatusWaitingForEvents.svelte'
-	import type { Job } from '$lib/gen'
 	import InsertModuleButton from '$lib/components/flows/map/InsertModuleButton.svelte'
 	import { getGraphContext } from '../../graphContext'
 	import { getFlowRunStatusContext } from '../../flowRunStatus.svelte'
@@ -40,7 +38,6 @@
 			index: number
 			disableAi: boolean
 			disableMoveIds: string[]
-			isOwner: boolean
 			shouldOffsetInsertBtnDueToAssetNode?: boolean
 			steps?: string[]
 			bypassed?: true | 'replaced'
@@ -80,11 +77,7 @@
 			flowRunStatus?.getModuleState(`${data.sourceId}-v`)?.type === 'WaitingForEvents'
 	)
 
-	let flowJob: Job | undefined = $derived(flowRunStatus?.flowJob)
 	let runClass = $derived(edgeRunClass(flowRunStatus, data))
-	let suspendStatus: Record<string, { job: Job; nb: number }> | undefined = $derived(
-		flowRunStatus?.suspendStatus
-	)
 
 	let centerY = $derived(
 		groupBoundary === 'bottom'
@@ -135,7 +128,7 @@
 </script>
 
 <EdgeLabel x={sourceX} y={centerY} class="base-edge" style="">
-	{#if waitingForEvents && flowJob && flowJob.type === 'QueuedJob'}
+	{#if waitingForEvents && flowRunStatus?.flowJob?.type === 'QueuedJob'}
 		<div
 			class="px-2 py-0.5 rounded-md bg-surface shadow-md text-violet-700 dark:text-violet-400 text-xs flex items-center gap-1"
 		>
@@ -145,29 +138,6 @@
 				<span class="dot">.</span>
 				<span class="dot">.</span>
 			</div>
-		</div>
-		<div
-			class={'fixed top-1/2 -translate-y-1/2 left-[170px] h-fit w-fit rounded-md bg-surface flex items-center justify-center p-2 ml-2 shadow-md'}
-		>
-			{#if flowJob && flowJob.flow_status?.modules?.[flowJob.flow_status?.step]?.type === 'WaitingForEvents'}
-				<FlowStatusWaitingForEvents
-					job={flowJob}
-					workspaceId={flowJob.workspace_id}
-					isOwner={data.isOwner}
-					light
-				/>
-			{:else if suspendStatus && Object.keys(suspendStatus).length > 0}
-				<div class="flex gap-2 flex-col">
-					{#each Object.values(suspendStatus) as suspendCount (suspendCount.job.id)}
-						<FlowStatusWaitingForEvents
-							job={suspendCount.job}
-							workspaceId={suspendCount.job.workspace_id}
-							isOwner={data.isOwner}
-							light
-						/>
-					{/each}
-				</div>
-			{/if}
 		</div>
 	{:else if isDragging && isValidDropTarget}
 		<div class="edgeButtonContainer nodrag nopan" style:transform="translate(-50%, -50%)">

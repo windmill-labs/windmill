@@ -12,7 +12,7 @@
 		approveTooltip?: string
 		rejectTitle: string
 		hideReject?: boolean
-		/** Stacks the buttons, for the graph's popover. */
+		/** Stacks the buttons, for a narrow host. */
 		light?: boolean
 		/** Holds the approve button back, e.g. until an answer is typed. */
 		approveDisabled?: boolean

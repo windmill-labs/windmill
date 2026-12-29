@@ -389,7 +389,6 @@ export type CollapsedGroupN = {
 		autocollapse: boolean | undefined
 		stepCount: number
 		modules: FlowModule[]
-		isOwner: boolean
 		showNotes: boolean
 		editMode: boolean
 		eventHandlers: GraphEventHandlers
@@ -662,7 +661,6 @@ export function graphBuilder(
 					// so a value that changes each poll invalidates the whole edge set and makes
 					// Svelte re-create each one.
 					disableAi: extra.disableAi,
-					isOwner: extra.isOwner,
 					insertable: extra.insertable && !options?.disableInsert && prefix == undefined,
 					shouldOffsetInsertBtnDueToAssetNode: nodeIdsWithOutputAssets.has(sourceId),
 					handler: options?.handler
@@ -800,7 +798,6 @@ export function graphBuilder(
 									modules: leafIds
 										.map((id) => moduleMap.get(prefix != undefined ? 'subflow:' + prefix + id : id))
 										.filter((m): m is FlowModule => !!m),
-									isOwner: extra.isOwner,
 									showNotes,
 									editMode: prefix == undefined && extra.editMode,
 									eventHandlers

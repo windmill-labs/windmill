@@ -6,6 +6,7 @@
 	import { displayDate, type StateStore } from '$lib/utils'
 	import FlowExecutionStatus from './FlowExecutionStatus.svelte'
 	import FlowApprovalWaitingRow from './FlowApprovalWaitingRow.svelte'
+	import { approvalWaits } from './approvalWaits'
 	import { pendingAgentApproval } from '../agentRequest'
 	import StepIdBadge from '../flows/content/StepIdBadge.svelte'
 
@@ -32,7 +33,6 @@
 		/** `rejected` and `timedOut`: the flow continued past it (`continue_on_disapprove_timeout`). */
 		outcome: Outcome
 	}
-	type Wait = Located & { job: Job; module: FlowModule }
 
 	type Outcome = 'approved' | 'rejected' | 'timedOut'
 	// Entries written before `approved` was recorded are approvals.
@@ -67,23 +67,7 @@
 		})
 	})
 
-	// Every approval the run waits on: its own step, or one in a run nested under it (a subflow,
-	// branch or loop run), which the run's graph shows inside the step holding it.
-	let waits = $derived.by((): Wait[] => {
-		const step = job.flow_status?.step ?? 0
-		const own =
-			job.flow_status?.modules?.[step]?.type === 'WaitingForEvents'
-				? job.raw_flow?.modules?.[step - 1]
-				: undefined
-		if (own?.suspend) return [{ job, module: own, chainedId: own.id, graphStep: own.id }]
-		return Object.values(suspendStatus.val ?? {}).flatMap(({ job: waiting, prefix }): Wait[] => {
-			const module = waiting.raw_flow?.modules?.[(waiting.flow_status?.step ?? 0) - 1]
-			if (waiting.id === job.id || !module?.suspend) return []
-			// The prefix chains the subflow steps leading to the run, not loops or branches.
-			const chain = [...(prefix?.split(':').filter(Boolean) ?? []), module.id]
-			return [{ job: waiting, module, chainedId: chain.join(':'), graphStep: chain[0] }]
-		})
-	})
+	let waits = $derived(approvalWaits(job, suspendStatus.val))
 
 	// Mirrors `may_hold_approval` on the server: a subflow, or a loop or branch holding one.
 	function mayHoldApproval(m: FlowModule): boolean {
