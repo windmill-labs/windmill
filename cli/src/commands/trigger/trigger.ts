@@ -41,7 +41,11 @@ import { getCurrentGitBranch } from "../../utils/git.ts";
 import { requireLogin } from "../../core/auth.ts";
 import { validatePath, resolveWorkspace } from "../../core/context.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
-import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
+import {
+  buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
+  warnIgnoredPermissionedAs,
+} from "../../core/permissioned_as.ts";
 import { readEffectiveSyncBehavior } from "../../core/conf.ts";
 
 type Trigger = {
@@ -179,6 +183,7 @@ export async function pushTrigger<K extends TriggerType>(
 
   // Strip CLI-only boolean marker before sending to API
   delete (localTrigger as any).has_permissioned_as;
+  dropIgnoredPermissionedAs(localTrigger);
 
   const preserveFields: { permissioned_as?: string; preserve_permissioned_as?: boolean } = {};
   if (permissionedAsContext?.userIsAdminOrDeployer) {
@@ -650,12 +655,14 @@ async function push(opts: GlobalOptions, filePath: string, remotePath: string) {
   if (!checkIfValidTrigger(triggerKind)) {
     throw new Error("Invalid trigger kind: " + triggerKind);
   }
+  const localTrigger = parseFromFile(filePath);
+  if (dropIgnoredPermissionedAs(localTrigger)) warnIgnoredPermissionedAs([filePath]);
   await pushTrigger(
     triggerKind,
     workspace.workspaceId,
     remotePath,
     undefined,
-    parseFromFile(filePath),
+    localTrigger,
     await buildPermissionedAsContext(workspace.workspaceId, syncBehavior)
   );
   console.log(colors.bold.underline.green("Trigger pushed"));

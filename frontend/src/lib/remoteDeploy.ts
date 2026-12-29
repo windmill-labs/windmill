@@ -3,7 +3,7 @@ import { randomSecret } from '$lib/utils/uuid'
 
 /**
  * The workspace argument that aims a generated-client call at `workspace`'s deploy target on
- * another instance. The client fills `{workspace}` with `encodeURI`, which keeps the slashes, so
+ * another instance. `encodePathParam` keeps the slashes of exactly this shape, so
  * `/w/{workspace}/flows/create` reaches `/w/<workspace>/remote_deploy/proxy/<key>/flows/create`,
  * which the backend forwards to the remote workspace with the caller's token for it.
  */

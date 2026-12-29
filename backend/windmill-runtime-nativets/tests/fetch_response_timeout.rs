@@ -29,6 +29,8 @@ async fn run_with_timeout_secs(ts: &str, secs: u64) -> Result<String, String> {
     let js = transpile_ts(ts.to_string()).expect("transpile_ts failed");
     let ann =
         NativeAnnotation { fetch_response_timeout_secs: Some(secs), ..NativeAnnotation::default() };
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
     let mut iso = PrewarmedIsolate::spawn(String::new(), js, ann, vec![], None);
     iso.wait_ready().await.expect("isolate failed to pre-warm");
     let res = iso

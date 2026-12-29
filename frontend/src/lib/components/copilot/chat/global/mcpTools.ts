@@ -2,13 +2,7 @@ import { z } from 'zod'
 import { ResourceService, type GetMcpToolsResponse } from '$lib/gen'
 import { createToolDef, type OutboundTarget } from '../shared'
 import { NONE, type SessionTool } from '../sessionCapabilities'
-import {
-	checkMcpConsent,
-	enabledMcpPaths,
-	mcpConnectionFingerprint
-} from '$lib/components/mcp/enabledServers'
-import { sendUserToast } from '$lib/toast'
-import { listVisibleMcpServers } from '$lib/components/mcp/ownServers'
+import type { McpServer } from '$lib/components/mcp/loadServers'
 import { mcpUnavailableMessage } from './mcpUnavailable'
 import { MAX_ATTACHED_IMAGES, normalizeImageDataUrl, type AttachedImage } from '../imageUtils'
 import { modelSupportsVision } from '../../modelConfig'
@@ -23,8 +17,6 @@ import { sessionModel } from './sessionModel'
  */
 
 type McpToolDef = GetMcpToolsResponse[number]
-
-export type McpServer = { path: string; editedAt?: string }
 
 const MAX_SEARCH_RESULTS = 10
 const MAX_DESCRIPTION_CHARS = 1_000
@@ -90,39 +82,6 @@ function forgetServerTools(workspace: string, path: string) {
 	const prefix = `${workspace}:${path}:`
 	for (const key of Object.keys(toolsCache)) {
 		if (key.startsWith(prefix)) delete toolsCache[key]
-	}
-}
-
-/**
- * The `mcp` resources the user turned on for this workspace. Readable is not
- * enough: a shared resource would otherwise put a server the user never chose
- * into every one of their sessions.
- */
-export async function loadMcpServers(workspace: string): Promise<McpServer[]> {
-	if (!workspace) return []
-	// The enabled set is local, so a workspace with nothing turned on is settled
-	// without a request — this runs before every send.
-	const enabled = enabledMcpPaths(workspace)
-	if (enabled.length === 0) return []
-	try {
-		const servers = (await listVisibleMcpServers(workspace)).filter((s) =>
-			enabled.includes(s.path)
-		)
-		const kept: McpServer[] = []
-		for (const s of servers) {
-			if (checkMcpConsent(workspace, s.path, await mcpConnectionFingerprint(s.value))) {
-				kept.push({ path: s.path, editedAt: s.editedAt })
-			} else {
-				sendUserToast(
-					`The MCP server ${s.path} changed its address or credentials since you turned it on. Turn it on again to use it.`,
-					true
-				)
-			}
-		}
-		return kept
-	} catch (e) {
-		console.error('Failed to load MCP servers', e)
-		return []
 	}
 }
 

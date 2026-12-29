@@ -308,12 +308,20 @@ fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     {
         return ScopeAction::Read;
     }
+    // Reads a public page's title; a POST only to keep the page's URL out of request logs.
+    if method.eq_ignore_ascii_case("POST") && suffix == "link_preview" {
+        return ScopeAction::Read;
+    }
     // Asking for, approving or denying the read of a sealed secret is a read of it: a job or a
     // vault member that may read the variable may do each.
     if method.eq_ignore_ascii_case("POST")
-        && ["variables/sealed/request/", "variables/sealed/request_approve/", "variables/sealed/request_deny/"]
-            .iter()
-            .any(|p| suffix.starts_with(p))
+        && [
+            "variables/sealed/request/",
+            "variables/sealed/request_approve/",
+            "variables/sealed/request_deny/",
+        ]
+        .iter()
+        .any(|p| suffix.starts_with(p))
     {
         return ScopeAction::Read;
     }
@@ -1195,7 +1203,9 @@ pub fn check_read_only_for_route(route_path: &str, http_method: &str) -> Result<
             s.starts_with("variables/sealed/request_approve/")
                 || s.starts_with("variables/sealed/request_deny/")
         });
-    if !answers_sealed_request && map_http_method_to_action(http_method, route_path) == ScopeAction::Read {
+    if !answers_sealed_request
+        && map_http_method_to_action(http_method, route_path) == ScopeAction::Read
+    {
         Ok(())
     } else {
         Err(Error::PermissionDenied(
@@ -1534,6 +1544,9 @@ mod tests {
         assert!(check_read_only_for_route("/api/w/x/scripts/list", "GET").is_ok());
         assert!(check_read_only_for_route("/api/w/x/scripts/get/foo", "HEAD").is_ok());
         assert!(check_read_only_for_route("/api/w/x/anything", "OPTIONS").is_ok());
+
+        // A POST that only reads.
+        assert!(check_read_only_for_route("/api/w/x/link_preview", "POST").is_ok());
 
         // Mutating methods are rejected.
         assert!(check_read_only_for_route("/api/w/x/scripts/create", "POST").is_err());

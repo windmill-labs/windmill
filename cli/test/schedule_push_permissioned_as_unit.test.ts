@@ -14,6 +14,7 @@ import { mockServices } from "./mock_services.ts";
 let updateScheduleCalls: any[] = [];
 let remotePermissionedAs: string | undefined = "u/svc";
 let remoteScriptPath = "u/admin/script";
+let remoteOnFailure: string | undefined;
 
 const REMOTE_SCHEDULE = () => ({
   path: "u/admin/sched",
@@ -25,6 +26,7 @@ const REMOTE_SCHEDULE = () => ({
   enabled: false,
   summary: "before",
   permissioned_as: remotePermissionedAs,
+  on_failure: remoteOnFailure,
 });
 
 // A module mock is process-global and outlives the file that installs it, and
@@ -109,6 +111,7 @@ describe("wmill schedule push ownership", () => {
     updateScheduleCalls = [];
     remotePermissionedAs = "u/svc";
     remoteScriptPath = "u/admin/script";
+    remoteOnFailure = undefined;
   });
 
   test("keeps the remote's permissioned_as under syncBehavior v1", async () => {
@@ -159,4 +162,26 @@ describe("wmill schedule push ownership", () => {
       expect(updateScheduleCalls).toHaveLength(0);
     });
   }
+
+  test("a handler the file omits or states empty is cleared, once", async () => {
+    const { permissioned_as: _, path: __, on_failure: ___, ...file } = REMOTE_SCHEDULE();
+    const push = (extra: object) =>
+      scheduleModule.pushSchedule("w", "u/admin/sched.schedule.yaml", undefined, {
+        ...file,
+        ...extra,
+      } as any);
+
+    remoteOnFailure = "";
+    await push({});
+    remoteOnFailure = "script/f/ops/alert";
+    await push({ on_failure: "" });
+    expect(updateScheduleCalls).toHaveLength(2);
+    for (const call of updateScheduleCalls) {
+      expect(call.requestBody.on_failure).toBeUndefined();
+    }
+
+    remoteOnFailure = undefined;
+    await push({ on_failure: "", permissioned_as: "u/someone_else" });
+    expect(updateScheduleCalls).toHaveLength(2);
+  });
 });

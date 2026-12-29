@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT coalesce((flow_status->'modules'->$1::int->'uncatchable')::boolean, false) AS \"uncatchable!\"\n                                  FROM v2_job_status WHERE id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "uncatchable!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8f02ff7675e7a30fe6c0cfdf6d528698eca19461f128b4204c91565d63427c93"
+}

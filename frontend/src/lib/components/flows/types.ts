@@ -62,6 +62,8 @@ export type FlowEditorContext = {
 	flowEditorDrawer: Writable<FlowEditorDrawer | undefined>
 	history: History<OpenFlow>
 	pathStore: Writable<string>
+	// The draft's storage path survives edits to its display path. Undefined after unmount.
+	getStoragePath?: () => string | undefined
 	flowStore: StateStore<ExtendedOpenFlow>
 	flowInputEditorState: Writable<FlowInputEditorState>
 	flowStateStore: StateStore<FlowState>
@@ -88,6 +90,7 @@ export type FlowEditorContext = {
 	// Where the deployed flow is, which a path change in its settings moves it from on deploy.
 	// Undefined before the first deploy. Getter for reactivity.
 	deployedPath?: () => string | undefined
+	canWriteFlow?: () => boolean
 	// The agent whose editor hosts this flow, when one does. An agent editor hosts its flow under
 	// that agent's own path, so `pathStore` alone cannot say whether a step belongs to a flow or to
 	// an agent being edited — a flow and a resource may share a path string.

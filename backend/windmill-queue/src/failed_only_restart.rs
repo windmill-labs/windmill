@@ -154,6 +154,8 @@ pub(crate) async fn create_failed_only_module(
         flow_jobs_duration: Some(flow_jobs_duration),
         flow_jobs_labels: module.flow_jobs_labels(),
         branch_chosen: None,
+        caught_job: None,
+        uncatchable: false,
         branchall: (!is_loop).then(|| BranchAllStatus { branch: kept, len: n }),
         parallel: true,
         while_loop: false,

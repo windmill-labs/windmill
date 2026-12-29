@@ -22,6 +22,7 @@ mod ruby_executor;
 #[cfg(feature = "rlang")]
 mod r_executor;
 
+mod binaries;
 mod ai;
 mod ai_executor;
 

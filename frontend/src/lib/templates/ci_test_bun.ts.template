@@ -10,9 +10,12 @@
 // // script/u/user/script_b
 // // flow/u/user/my_flow
 //
-// The triggering item is exposed as process.env.WM_TESTED_RUNNABLE
-// (e.g. "script/u/user/script_to_test"), useful for branching inside a
-// single test script that covers multiple targets.
+// The test runs once per changed item, and that item is exposed as
+// process.env.WM_TESTED_RUNNABLE (e.g. "script/u/user/script_to_test"),
+// useful for branching inside a single test script that covers multiple targets.
+//
+// A test that checks its items together can start with `// test once:` instead:
+// changes to any of them then queue a single run, with WM_TESTED_RUNNABLE empty.
 import * as wmill from "windmill-client";
 
 export async function main() {

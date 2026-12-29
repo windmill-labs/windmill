@@ -26,6 +26,7 @@ async fn run_ts(ts: &str, arg_names: &[&str], args: serde_json::Value) -> Prewar
     let js = transpile_ts(ts.to_string()).expect("transpile_ts failed");
     let ann = NativeAnnotation::default();
     let arg_names: Vec<String> = arg_names.iter().map(|s| s.to_string()).collect();
+    crate::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT).expect("V8 init failed");
     let mut iso = PrewarmedIsolate::spawn(String::new(), js, ann, arg_names, None);
     iso.wait_ready().await.expect("isolate failed to pre-warm");
     iso.start_execution(args.to_string())
@@ -233,6 +234,8 @@ export async function main(i: number): Promise<number> {
         let js = js.clone();
         let h = tokio::spawn(async move {
             let ann = NativeAnnotation::default();
+            crate::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+                .expect("V8 init failed");
             let mut iso =
                 PrewarmedIsolate::spawn(String::new(), js, ann, vec!["i".to_string()], None);
             iso.wait_ready().await.expect("pre-warm failed");

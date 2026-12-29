@@ -67,8 +67,6 @@
 	import { isMarkdownFile } from './common/fileDownload/FileTextPreview.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
-	import MapResult from './MapResult.svelte'
-	import ChartResult from './display/ChartResult.svelte'
 	import { isChartResult } from './display/displayCatalog'
 	import { convertJsonToCsv } from './table/tableUtils'
 	import HighlightTheme from './HighlightTheme.svelte'
@@ -1353,15 +1351,23 @@
 						{/if}
 					</div>
 				{:else if !forceJson && resultKind === 'chart'}
-					<ChartResult chart={result.chart} />
+					{#await import('./display/ChartResult.svelte')}
+						<Loader2 class="animate-spin" />
+					{:then Module}
+						<Module.default chart={result.chart} />
+					{/await}
 				{:else if !forceJson && resultKind === 'map'}
 					<div class="h-full" data-interactive>
-						<MapResult
-							lat={result.map.lat}
-							lon={result.map.lon}
-							zoom={result.map.zoom}
-							markers={result.map.markers}
-						/>
+						{#await import('./MapResult.svelte')}
+							<Loader2 class="animate-spin" />
+						{:then Module}
+							<Module.default
+								lat={result.map.lat}
+								lon={result.map.lon}
+								zoom={result.map.zoom}
+								markers={result.map.markers}
+							/>
+						{/await}
 					</div>
 				{:else if !forceJson && resultKind === 'png'}
 					<div class="h-full pt-2">

@@ -6869,7 +6869,7 @@ async fn handle_zombie_jobs(db: &Pool<Postgres>, base_internal_url: &str, node_n
                 if matches!(error_kind, ErrorMessage::SameWorker) {
                     StepFailureKind::Unrecoverable
                 } else {
-                    StepFailureKind::Normal
+                    StepFailureKind::WorkerLost
                 },
                 Some(&same_worker_tx_never_used),
                 "",

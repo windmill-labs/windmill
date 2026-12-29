@@ -38,13 +38,13 @@
 			targetId: string
 			eventHandlers: GraphEventHandlers
 			index: number
-			enableTrigger: boolean
 			disableAi: boolean
 			disableMoveIds: string[]
 			isOwner: boolean
 			shouldOffsetInsertBtnDueToAssetNode?: boolean
 			steps?: string[]
 			bypassed?: true | 'replaced'
+			intoCatch?: true
 		}
 	} = $props()
 
@@ -188,7 +188,6 @@
 			<!-- {data.targetId} B -->
 			<InsertModulePopover
 				disableAi={data.disableAi}
-				allowTrigger={data.index == 0}
 				on:new={(e) => {
 					data?.eventHandlers.insert({
 						sourceId: data.sourceId,

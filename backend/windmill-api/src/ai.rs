@@ -1975,6 +1975,9 @@ async fn complete(
             credentials.provider
         )));
     }
+    if let Some(token) = credentials.azure_workload_identity_token().await? {
+        credentials.access_token = Some(token);
+    }
 
     let base_url = credentials.base_url.clone();
     let mut query_builder = create_query_builder(&credentials, &model.model);
@@ -2673,6 +2676,9 @@ async fn proxy(
     resolve_bedrock_oidc_credentials(&db, &w_id, &authed, &mut credentials).await?;
     resolve_anthropic_federated_credentials(&db, &w_id, &authed, &mut credentials).await?;
     resolve_vertex_workload_identity_credentials(&db, &w_id, &authed, &mut credentials).await?;
+    if let Some(token) = credentials.azure_workload_identity_token().await? {
+        credentials.access_token = Some(token);
+    }
 
     // Before the limits below, so an override cannot lift them.
     if let Some(patched) = apply_request_overrides_to_proxied_body(

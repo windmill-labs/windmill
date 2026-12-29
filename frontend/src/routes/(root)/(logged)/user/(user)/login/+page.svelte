@@ -25,6 +25,7 @@
 	import { refreshSuperadmin } from '$lib/refreshUser'
 	import { isValidLogoutRedirect, toRedirectTarget } from '$lib/logoutRedirect'
 	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
+	import { usePreloadHome } from '$lib/preloadHome'
 	import { parseAccountSettingsHash } from '$lib/components/sidebar/settings'
 
 	const email = page.url.searchParams.get('email') ?? ''
@@ -41,6 +42,8 @@
 	// redirect can honor them, and drops anything that is not a valid target:
 	// a signed-in visitor is redirected without seeing the form.
 	const rd = toRedirectTarget(rawRd) ?? undefined
+
+	usePreloadHome()
 
 	let firstTime = $state(false)
 	// A third-party login creates the account on first use, so the page only offers sign-up

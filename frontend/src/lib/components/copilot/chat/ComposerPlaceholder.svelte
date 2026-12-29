@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { ArrowUp } from 'lucide-svelte'
+	import { ArrowUp, MessagesSquare } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
 	import { Button } from '$lib/components/common'
 	import autosize from '$lib/autosize'
-	import { CHAT_INPUT_PADDING } from './aiChatManagerContext'
 	import type { Snippet } from 'svelte'
 	import {
+		CHAT_INPUT_PADDING,
 		composerBoxClass,
 		COMPOSER_FIELD_RESET,
 		HERO_BOX_CLASS,
@@ -24,7 +24,9 @@
 		autofocus = false,
 		onSelectionChange,
 		onCompositionChange,
-		toolbar
+		onSend,
+		toolbar,
+		oneLine
 	}: {
 		value: string
 		placeholder?: string
@@ -36,7 +38,18 @@
 		onCompositionChange?: (composing: boolean) => void
 		/** Draws the box that opens a session (AIChatInput's `hero`), its controls row in the box. */
 		toolbar?: Snippet
+		/** Draws that box as Home rests it instead: one row, the field then these controls. */
+		oneLine?: Snippet
+		/** Enter and the send button, for a host that can send before the chat loads. */
+		onSend?: () => void
 	} = $props()
+
+	let field: HTMLTextAreaElement | undefined = $state()
+	export function focus() {
+		field?.focus()
+	}
+	const hero = $derived(!!toolbar || !!oneLine)
+	const canSend = $derived(!!onSend && !disabled && value.trim() !== '')
 
 	function trackSelection(e: Event & { currentTarget: HTMLTextAreaElement }) {
 		onSelectionChange?.({
@@ -48,20 +61,34 @@
 
 {#snippet sendButton(size: 'sm' | 'md')}
 	<Button
-		variant="subtle"
+		variant={canSend ? 'accent' : 'subtle'}
 		unifiedSize={size}
 		iconOnly
 		title="Send"
 		startIcon={{ icon: ArrowUp }}
-		disabled
+		disabled={!canSend}
+		onClick={() => onSend?.()}
 	/>
 {/snippet}
 
 <div class="relative mt-1">
-	<div class={twMerge(composerBoxClass(disabled), toolbar && HERO_BOX_CLASS)}>
-		<div class="relative w-full">
+	<div
+		class={twMerge(
+			composerBoxClass(disabled),
+			hero && HERO_BOX_CLASS,
+			oneLine && 'flex flex-row items-center'
+		)}
+	>
+		{#if oneLine}
+			<!-- ContextTextarea's chat icon: the slot is the field's first text line. -->
+			<span class="flex items-center h-5 mt-[13px] ml-4 shrink-0 self-start">
+				<MessagesSquare size={16} class="text-ai" />
+			</span>
+		{/if}
+		<div class="relative w-full {oneLine ? 'flex-1 min-w-0' : ''}">
 			<!-- Text metrics match ContextTextarea's `.textarea-input`, so the swap moves nothing. -->
 			<textarea
+				bind:this={field}
 				{@attach (node) => {
 					if (autofocus) node.focus()
 				}}
@@ -74,7 +101,8 @@
 					'w-full resize-none overflow-clip whitespace-pre-wrap break-words text-xs leading-[1.72] min-h-[1.9rem]',
 					COMPOSER_FIELD_RESET,
 					CHAT_INPUT_PADDING,
-					toolbar && '!pl-4 !pr-4 !pt-3 !pb-1'
+					toolbar && '!pl-4 !pr-4 !pt-3 !pb-1',
+					oneLine && 'no-default-style block !pl-2 !pr-2 !py-3 !leading-5'
 				)}
 				onfocus={trackSelection}
 				oninput={trackSelection}
@@ -95,11 +123,14 @@
 				oncompositionstart={() => onCompositionChange?.(true)}
 				oncompositionend={() => onCompositionChange?.(false)}
 				onkeydown={(e) => {
-					// Enter sends in the real composer; here it must not add a newline to the draft.
-					if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) e.preventDefault()
+					// Without `onSend`, Enter must still not add a newline to the draft: it sends in the
+					// real composer.
+					if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return
+					e.preventDefault()
+					if (canSend) onSend?.()
 				}}
 			></textarea>
-			{#if !toolbar}
+			{#if !hero}
 				<div class="absolute bottom-1 right-1">
 					{@render sendButton('md')}
 				</div>
@@ -108,6 +139,11 @@
 		{#if toolbar}
 			<div class="flex flex-row items-center gap-1.5 px-3 pb-1.5">
 				<div class="flex-1 min-w-0">{@render toolbar()}</div>
+				{@render sendButton('sm')}
+			</div>
+		{:else if oneLine}
+			<div class="flex flex-row items-center gap-1 pr-3 shrink-0">
+				{@render oneLine()}
 				{@render sendButton('sm')}
 			</div>
 		{/if}

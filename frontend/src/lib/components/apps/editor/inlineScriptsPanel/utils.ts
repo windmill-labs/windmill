@@ -1,7 +1,15 @@
 import type { Schema } from '$lib/common'
 import { ScriptService } from '$lib/gen'
 import { sendUserToast } from '$lib/toast'
-import { isRunnableByName, isRunnableByPath, type AppInputs, type InlineScript, type Runnable, type RunnableByName, type CtxInput } from '../../inputType'
+import {
+	isRunnableByName,
+	isRunnableByPath,
+	type AppInputs,
+	type InlineScript,
+	type Runnable,
+	type RunnableByName,
+	type CtxInput
+} from '../../inputType'
 import type { GridItem, HiddenRunnable } from '../../types'
 import { fieldTypeToTsType, schemaToInputsSpec } from '../../utils'
 import type { AppComponent } from '../component'
@@ -11,10 +19,20 @@ export interface AppScriptsList {
 	imported: { name: string; id: string; transformer: boolean }[]
 }
 
+// A user resource permission is granted for one resource type. Saved inputs may lack the format.
+function sameResourceType(oldInput: { format?: string }, newInput: { format?: string }) {
+	return !oldInput.format || oldInput.format === newInput.format
+}
+
 // When the schema is loaded, we need to update the inputs spec
 // in order to render the inputs the component panel
 // Note: fields can include CtxInput for raw apps
-export function computeFields(schema: Schema, defaultUserInput: boolean, fields: AppInputs | Record<string, CtxInput | AppInputs[string]>) {
+export function computeFields(
+	schema: Schema,
+	defaultUserInput: boolean,
+	fields: Record<string, CtxInput | AppInputs[string]>,
+	{ preserveSources = false } = {}
+) {
 	let schemaCopy: Schema = JSON.parse(JSON.stringify(schema))
 
 	const result = {}
@@ -34,9 +52,16 @@ export function computeFields(schema: Schema, defaultUserInput: boolean, fields:
 			if (oldInput.type === 'ctx') {
 				result[key] = oldInput
 			} else if (oldInput.fieldType === undefined) {
-				// For raw app inputs without fieldType, preserve the input but add the fieldType from schema
-				result[key] = Object.assign({}, oldInput, { fieldType: newInput.fieldType })
+				// For raw app inputs without fieldType, preserve the input but add the type from schema.
+				// All of it: a missing format or options would read as a change on the next sync.
+				result[key] = Object.assign({}, oldInput, {
+					fieldType: newInput.fieldType,
+					format: newInput.format,
+					...('selectOptions' in newInput ? { selectOptions: newInput.selectOptions } : {}),
+					...(sameResourceType(oldInput, newInput) ? {} : { allowUserResources: undefined })
+				})
 			} else if (
+				(preserveSources && newInput.fieldType !== oldInput.fieldType) ||
 				fieldTypeToTsType(newInput.fieldType) !== fieldTypeToTsType(oldInput.fieldType) ||
 				newInput.format !== oldInput.format ||
 				newInput.subFieldType !== oldInput.subFieldType ||
@@ -47,7 +72,31 @@ export function computeFields(schema: Schema, defaultUserInput: boolean, fields:
 					oldInput.fieldType === 'select' &&
 					JSON.stringify(newInput.selectOptions) !== JSON.stringify(oldInput.selectOptions))
 			) {
-				result[key] = newInput
+				// Full-code apps derive their deployed input policy from the source. Refreshing
+				// a select's choices must never unlock a static value. A value of another type
+				// would only fail when a viewer runs the function, so it falls back to the default.
+				if (preserveSources && oldInput.type === 'static') {
+					const sameType =
+						fieldTypeToTsType(newInput.fieldType) === fieldTypeToTsType(oldInput.fieldType) &&
+						newInput.format === oldInput.format &&
+						newInput.subFieldType === oldInput.subFieldType
+					result[key] = {
+						...newInput,
+						type: 'static',
+						value: sameType ? oldInput.value : newInput.value
+					}
+				} else if (preserveSources && oldInput.type === 'user') {
+					result[key] = {
+						...newInput,
+						type: 'user',
+						sensitive: oldInput.sensitive,
+						allowUserResources: sameResourceType(oldInput, newInput)
+							? oldInput.allowUserResources
+							: undefined
+					}
+				} else {
+					result[key] = newInput
+				}
 			} else {
 				result[key] = oldInput
 			}
