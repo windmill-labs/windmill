@@ -12,7 +12,12 @@ import {
 	usesOpenAIResponsesApi,
 	type ReasoningProviderModel
 } from '../reasoningRegistry'
-import { getAnthropicCompletion, parseAnthropicCompletion } from './anthropic'
+import {
+	dropReplayedThinking,
+	getAnthropicCompletion,
+	isStaleThinkingError,
+	parseAnthropicCompletion
+} from './anthropic'
 import type { CopilotInfo } from '$lib/aiStore'
 import { modelSupportsVision, usesAnthropicMessagesApi } from '../modelConfig'
 import { boundImagePartBytes, stripImagePartsFromMessages } from './imageUtils'
@@ -464,10 +469,24 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 		// would otherwise send it the history's image parts and fail the turn.
 		// The byte bound is also per iteration because screenshots taken by tools
 		// grow the history mid-loop (see MAX_TOTAL_IMAGE_BYTES).
-		const visibleMessages = modelSupportsVision(modelProvider.provider, modelProvider.model)
-			? boundImagePartBytes(messages)
-			: stripImagePartsFromMessages(messages)
-		const messageParams = [systemMessage, ...sanitizeToolCallArguments(visibleMessages)]
+		const buildMessageParams = () => {
+			const visibleMessages = modelSupportsVision(modelProvider.provider, modelProvider.model)
+				? boundImagePartBytes(messages)
+				: stripImagePartsFromMessages(messages)
+			return [systemMessage, ...sanitizeToolCallArguments(visibleMessages)]
+		}
+		let messageParams = buildMessageParams()
+		// The prompt and tools follow the session (plan mode, attached files, open editors), and
+		// thinking is only valid behind the ones it was produced with. True when the request is
+		// worth resending.
+		const dropStaleThinking = (err: unknown): boolean => {
+			if (!isStaleThinkingError(err) || !dropReplayedThinking(messages)) {
+				return false
+			}
+			console.warn('Replayed thinking rejected; retrying without it:', err)
+			messageParams = buildMessageParams()
+			return true
+		}
 		let toolDefs = tools.map((t) => t.def)
 		// Losing the provider's own search (it refused the tool, or the Responses API is off)
 		// makes the toolset offer the workspace's search tools, and the retry of this same
@@ -648,28 +667,38 @@ export async function runChatLoop(config: ChatLoopConfig): Promise<ChatLoopResul
 				return continueCompletion.shouldContinue
 			}
 
-			try {
-				if (!(await runAnthropic(webSearch))) {
-					break
-				}
-			} catch (err) {
-				if (webSearch && shouldRetryWithoutWebSearch(err)) {
-					markWebSearchUnsupported(webSearchCacheKey, err, config.onWebSearchUnavailable)
-					await reloadToolsWithoutWebSearch()
-					if (!(await runAnthropic(false))) {
-						break
+			// A request can hit both rejections, either one first. Each retry removes what was
+			// refused, so this loops at most once per kind.
+			let useWebSearch = webSearch
+			let shouldContinue: boolean | undefined
+			while (shouldContinue === undefined) {
+				try {
+					shouldContinue = await runAnthropic(useWebSearch)
+				} catch (err) {
+					if (useWebSearch && shouldRetryWithoutWebSearch(err)) {
+						markWebSearchUnsupported(webSearchCacheKey, err, config.onWebSearchUnavailable)
+						useWebSearch = false
+						await reloadToolsWithoutWebSearch()
+					} else if (!dropStaleThinking(err)) {
+						throw err
 					}
-				} else {
-					throw err
 				}
 			}
+			if (!shouldContinue) {
+				break
+			}
 		} else {
-			const completion = await getCompletion(messageParams, abortController, toolDefs, {
-				forceModelProvider: modelProvider,
-				openaiClient: clients.openai,
-				reasoningEffort,
-				promptCaching: true,
-				info
+			const requestCompletion = () =>
+				getCompletion(messageParams, abortController, toolDefs, {
+					forceModelProvider: modelProvider,
+					openaiClient: clients.openai,
+					reasoningEffort,
+					promptCaching: true,
+					info
+				})
+			const completion = await requestCompletion().catch((err) => {
+				if (dropStaleThinking(err)) return requestCompletion()
+				throw err
 			})
 			if (completion) {
 				const continueCompletion = await parseOpenAICompletion(

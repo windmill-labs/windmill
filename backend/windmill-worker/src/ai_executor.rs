@@ -2761,6 +2761,20 @@ pub async fn run_agent(
 
             match attempt {
                 Ok(parsed) => break (parsed, request_message_count),
+                // Memory holds thinking from earlier runs, and a run whose prompt, tools or memory
+                // window differs no longer sends what that thinking was produced behind.
+                Err(error)
+                    if windmill_ai::query_builder::is_stale_thinking_error(&error.to_string())
+                        && messages.drop_replayed_thinking() =>
+                {
+                    append_logs(
+                        &job.id,
+                        &job.workspace_id,
+                        "Claude no longer accepts the reasoning kept from earlier messages; retrying without it.\n".to_string(),
+                        conn,
+                    )
+                    .await;
+                }
                 Err(error)
                     if !retried_context
                         && compactor.is_some()

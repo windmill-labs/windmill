@@ -3,6 +3,8 @@
 //! This module contains common types for OpenAI-compatible message formats
 //! that are used by all AI providers, not just Bedrock.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -174,6 +176,29 @@ pub struct OpenAIMessage {
     pub agent_action: Option<AgentAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Vec<UrlCitation>>,
+}
+
+/// The agent loop stores a reply's text and its tool calls as two messages, with the thinking on
+/// the tool calls. Claude produced `thinking, text, tool_use`, and refuses thinking that comes
+/// after content it did not follow, so the pair has to be sent as the one message it was.
+pub fn rejoin_split_replies(messages: &[OpenAIMessage]) -> Vec<Cow<'_, OpenAIMessage>> {
+    let mut joined: Vec<Cow<'_, OpenAIMessage>> = Vec::with_capacity(messages.len());
+    for message in messages {
+        let has_thinking = message.role == "assistant"
+            && message.content.is_none()
+            && message.tool_calls.iter().flatten().any(|call| {
+                call.extra_content
+                    .as_ref()
+                    .is_some_and(|e| e.anthropic.is_some() || e.bedrock.is_some())
+            });
+        match joined.last_mut() {
+            Some(text) if has_thinking && text.role == "assistant" && text.tool_calls.is_none() => {
+                text.to_mut().tool_calls = message.tool_calls.clone();
+            }
+            _ => joined.push(Cow::Borrowed(message)),
+        }
+    }
+    joined
 }
 
 // ============================================================================

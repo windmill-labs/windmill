@@ -472,6 +472,46 @@ export async function parseAnthropicCompletion(
 	return { shouldContinue: false, tokenUsage }
 }
 
+/**
+ * Whether the API refused a replayed thinking block because what precedes it (the system
+ * prompt, the tools or an earlier message) is not what it was produced with. The docs name
+ * this sentence as the one to match: the error has no code of its own.
+ */
+export function isStaleThinkingError(err: unknown): boolean {
+	const message = err instanceof Error ? err.message : String(err)
+	return message.includes('The block is bound to a different conversation')
+}
+
+/**
+ * Removes every replayed thinking block from `messages`, in the message objects themselves so
+ * the stored history is repaired too. All of them, not only the block the API named: a block is
+ * also tied to the thinking before it. Returns whether there was any.
+ */
+export function dropReplayedThinking(messages: ChatCompletionMessageParam[]): boolean {
+	let dropped = false
+	for (const message of messages as any[]) {
+		if (message._anthropicThinkingBlocks) {
+			delete message._anthropicThinkingBlocks
+			dropped = true
+		}
+		// Claude on Bedrock: the proxy carries the block on the turn's first tool call.
+		for (const call of message.tool_calls ?? []) {
+			if (call.extra_content?.bedrock) {
+				delete call.extra_content.bedrock
+				dropped = true
+			}
+		}
+		const content = message._anthropicContent
+		if (!Array.isArray(content)) continue
+		const kept = content.filter((b) => b.type !== 'thinking' && b.type !== 'redacted_thinking')
+		if (kept.length !== content.length) {
+			message._anthropicContent = kept
+			dropped = true
+		}
+	}
+	return dropped
+}
+
 export function convertOpenAIToAnthropicMessages(messages: ChatCompletionMessageParam[]): {
 	system: TextBlockParam[] | undefined
 	messages: MessageParam[]

@@ -43,7 +43,8 @@ vi.mock('./openai-responses', () => ({
 	buildPromptCacheKey: mocks.buildPromptCacheKey
 }))
 
-vi.mock('./anthropic', () => ({
+vi.mock('./anthropic', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./anthropic')>()),
 	getAnthropicCompletion: mocks.getAnthropicCompletion,
 	parseAnthropicCompletion: mocks.parseAnthropicCompletion
 }))
@@ -397,6 +398,65 @@ describe('runChatLoop web search fallback', () => {
 			(call[2] as { function: { name: string } }[]).map((t) => t.function.name)
 		expect(toolNames(mocks.getCompletion.mock.calls[0])).toEqual(['search_web'])
 		expect(sendsWebSearch(workspace, pro, true)).toBe(false)
+	})
+
+	const stale = () =>
+		Object.assign(
+			new Error(
+				'400 messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block.'
+			),
+			{ status: 400 }
+		)
+
+	it('drops the thinking Bedrock replays with tool calls when it is stale', async () => {
+		const config = createConfig({
+			workspace: `workspace-${randomUUID()}`,
+			modelProvider: { provider: 'aws_bedrock', model: 'global.anthropic.claude-opus-5-6' }
+		})
+		const call = {
+			id: 't1',
+			type: 'function',
+			function: { name: 'list', arguments: '{}' },
+			extra_content: { bedrock: { signature: 's' }, google: { thought_signature: 'g' } }
+		} as any
+		config.messages.push(
+			{ role: 'assistant', tool_calls: [call] },
+			{ role: 'tool', tool_call_id: 't1', content: 'ok' }
+		)
+
+		mocks.getCompletion.mockRejectedValueOnce(stale()).mockResolvedValue({})
+		mocks.parseOpenAICompletion.mockResolvedValue({ shouldContinue: false, tokenUsage })
+		await runChatLoop(config)
+
+		expect(mocks.getCompletion).toHaveBeenCalledTimes(2)
+		expect(call.extra_content).toEqual({ google: { thought_signature: 'g' } })
+	})
+
+	it('drops replayed thinking for good when the API says it is stale, and retries once', async () => {
+		const toolUse = { type: 'tool_use', id: 't1', name: 'list', input: {} }
+		const config = createConfig({
+			workspace: `workspace-${randomUUID()}`,
+			modelProvider: { provider: 'anthropic', model: 'claude-opus-5-6' }
+		})
+		const turn = {
+			role: 'assistant',
+			tool_calls: [{ id: 't1', type: 'function', function: { name: 'list', arguments: '{}' } }],
+			_anthropicContent: [{ type: 'thinking', thinking: 'x', signature: 's' }, toolUse]
+		} as any
+		config.messages.push(turn, { role: 'tool', tool_call_id: 't1', content: 'ok' })
+
+		mocks.getAnthropicCompletion.mockRejectedValueOnce(stale()).mockResolvedValue({})
+		await runChatLoop(config)
+
+		expect(mocks.getAnthropicCompletion).toHaveBeenCalledTimes(2)
+		expect(mocks.getAnthropicCompletion.mock.calls[1][0][2]._anthropicContent).toEqual([toolUse])
+		// The stored message is repaired, so the next turn does not fail again.
+		expect(turn._anthropicContent).toEqual([toolUse])
+
+		// Nothing left to drop: the error surfaces instead of looping.
+		const again = stale()
+		mocks.getAnthropicCompletion.mockRejectedValueOnce(again)
+		await expect(runChatLoop(config)).rejects.toBe(again)
 	})
 
 	it('does not retry Anthropic request errors that only mention web search input', async () => {
