@@ -609,6 +609,9 @@ test("push: an empty schedule handler counts as none", async () => {
       `edited ${path}`,
     ]);
   }
+  // A job argument of the same name is not a handler.
+  const arg = plain.replace("args: {}", "args:\n  on_failure: ''");
+  expect(await diff(local({ [path]: arg }), local({ [path]: arg }), skips)).toEqual([]);
 });
 
 test("a push lists what it would apply, a pull every difference", async () => {

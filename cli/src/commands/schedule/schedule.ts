@@ -127,9 +127,17 @@ export function dropEmptyHandlers(schedule: any) {
   }
 }
 
-/** Whether a schedule file's text states an empty handler, without parsing it. */
-export function statesEmptyHandler(content: string): boolean {
-  return /\bon_(failure|recovery|success)["']?\s*:\s*(''|"")/.test(content);
+/** Whether a schedule file states an empty handler. The text match only spares
+ * parsing most files: job arguments may hold a key of the same name. */
+export function statesEmptyHandler(
+  content: string,
+  parse: (content: string) => any
+): boolean {
+  if (!/\bon_(failure|recovery|success)["']?\s*:\s*(''|"")/.test(content)) {
+    return false;
+  }
+  const schedule = parse(content);
+  return HANDLER_FIELDS.some((field) => schedule?.[field] === "");
 }
 
 export async function pushSchedule(

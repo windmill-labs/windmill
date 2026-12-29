@@ -3242,7 +3242,9 @@ export async function compareDynFSElement(
       const clearsEmptyHandler =
         isEls1Remote === false &&
         /\.schedule\.(yaml|json)$/.test(k) &&
-        statesEmptyHandler(m2[k]);
+        statesEmptyHandler(m2[k], (content) =>
+          k.endsWith(".json") ? JSON.parse(content) : parseYaml(k, content)
+        );
       if (m2[k] == v && !clearsEmptyHandler) {
         continue;
       } else if (k.endsWith(".json") && !isWorkspaceDependencies(k)) {
