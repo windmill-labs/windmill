@@ -52,7 +52,7 @@ git commit -m "Update Python client documentation"
 The documentation is built automatically during the release process:
 
 1. **On release** (`pypi_on_release.yml` workflow triggers on version tags)
-2. Runs `./publish.sh` → calls `./build.sh` → calls `./build_pdoc.sh`
+2. Runs `./build.sh` → calls `./build_pdoc.sh`
 3. Docs are generated and should be committed separately or before the release
 
 ### In Docker Build
