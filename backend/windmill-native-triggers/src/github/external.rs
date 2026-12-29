@@ -4,7 +4,8 @@ use sqlx::PgConnection;
 use std::collections::HashMap;
 use windmill_common::{
     error::{Error, Result},
-    BASE_URL, DB,
+    global_settings::github_webhook_base_url,
+    DB,
 };
 
 use crate::{
@@ -39,11 +40,11 @@ impl External for GitHub {
         db: &DB,
         _tx: &mut PgConnection,
     ) -> Result<Self::CreateResponse> {
-        let base_url = &**BASE_URL.load();
+        let base_url = github_webhook_base_url(db).await?;
 
         // During create, we don't have external_id yet (GitHub assigns the hook ID)
         let webhook_url = generate_webhook_service_url(
-            base_url,
+            &base_url,
             w_id,
             &data.script_path,
             data.is_flow,
@@ -93,11 +94,11 @@ impl External for GitHub {
         db: &DB,
         _tx: &mut PgConnection,
     ) -> Result<serde_json::Value> {
-        let base_url = &**BASE_URL.load();
+        let base_url = github_webhook_base_url(db).await?;
 
         // Now we have external_id, include it in the webhook URL
         let webhook_url = generate_webhook_service_url(
-            base_url,
+            &base_url,
             w_id,
             &data.script_path,
             data.is_flow,
