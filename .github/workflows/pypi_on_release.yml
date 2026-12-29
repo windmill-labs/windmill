@@ -23,8 +23,8 @@ jobs:
       - name: Add swap
         run: |
           df -h / /mnt
-          sudo fallocate -l 32G /mnt/swap-build || sudo fallocate -l 32G /swap-build
-          f=$(ls /mnt/swap-build /swap-build 2>/dev/null | head -1)
+          f=/mnt/swap-build
+          sudo fallocate -l 32G "$f" || { sudo rm -f "$f"; f=/swap-build; sudo fallocate -l 32G "$f"; }
           sudo chmod 600 "$f" && sudo mkswap "$f" && sudo swapon "$f"
           free -g
       - uses: docker/login-action@v3.7.0
