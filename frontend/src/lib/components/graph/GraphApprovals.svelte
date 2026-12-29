@@ -16,6 +16,8 @@
 
 	const { getInternalNode, getNodes, getZoom, setCenter } = useSvelteFlow()
 
+	let panel: HTMLElement | undefined = $state()
+
 	let waits = $derived(approvalWaits(job, suspendStatus))
 
 	/** A step in a collapsed group has no node of its own: the group's stands for it. */
@@ -32,10 +34,14 @@
 		const node = nodeShowing(stepId)
 		if (!node) return
 		const { x, y } = node.internals.positionAbsolute
-		setCenter(x + (node.measured.width ?? 0) / 2, y + (node.measured.height ?? 0) / 2, {
-			zoom: getZoom(),
-			duration: 200
-		})
+		const zoom = getZoom()
+		// Centred in what the panel leaves visible: a tall one covers the middle of the canvas.
+		const covered = panel?.offsetParent ? panel.offsetParent.clientHeight - panel.offsetTop : 0
+		setCenter(
+			x + (node.measured.width ?? 0) / 2,
+			y + (node.measured.height ?? 0) / 2 + covered / 2 / zoom,
+			{ zoom, duration: 200 }
+		)
 	}
 </script>
 
@@ -43,6 +49,7 @@
      neighbouring branch, scales with the zoom and leaves the view with the step. -->
 {#if waits.length > 0}
 	<div
+		bind:this={panel}
 		class="absolute inset-x-2 bottom-14 z-10 mx-auto max-w-xl max-h-[60%] overflow-y-auto rounded-md border border-border-light bg-surface-tertiary shadow-lg [&>*:first-child]:border-t-0"
 	>
 		{#each waits as wait (`${wait.job.id}:${wait.module.id}`)}
