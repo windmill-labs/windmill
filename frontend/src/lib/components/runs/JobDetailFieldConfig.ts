@@ -113,13 +113,13 @@ export function getJobCategory(job: Job): JobCategory {
 }
 
 // For flow/app-shaped jobs `script_hash` is a flow_version/app_version id
-// (i64) serialized as zero-padded 16-char hex.
+// (i64) serialized as zero-padded 16-char hex. Not for a `flownode` (a loop or
+// branch body): its id is a flow_node's, which names no version.
 export function isFlowVersionHash(job: Job): boolean {
 	switch (job.job_kind) {
 		case 'flow':
 		case 'flowpreview':
 		case 'singlestepflow':
-		case 'flownode':
 		case 'flowdependencies':
 		case 'appdependencies':
 			return true
@@ -304,7 +304,6 @@ export const fieldConfigs: Record<JobField, FieldConfig> = {
 				job.job_kind === 'flow' ||
 				job.job_kind === 'flowpreview' ||
 				job.job_kind === 'singlestepflow' ||
-				job.job_kind === 'flownode' ||
 				job.job_kind === 'flowdependencies'
 			if (isFlowKind && job.script_path) {
 				let version: string
@@ -602,6 +601,10 @@ export function getRelevantFields(job: Job): FieldConfig[] {
 			}
 			return fieldsPresence[fieldName]
 		})
-		.map((fieldName) => fieldConfigs[fieldName])
+		.map((fieldName) =>
+			fieldName === 'script_hash' && isFlowVersionHash(job)
+				? { ...fieldConfigs.script_hash, label: 'Version' }
+				: fieldConfigs[fieldName]
+		)
 		.filter((config) => config) // Safety check
 }
