@@ -1152,6 +1152,14 @@ class TestGitSyncAutoPull(GitSyncTestBase):
             f"attach_dev_workspace failed: {attach.content.decode()}",
         )
 
+        # Diverge the dev from the root: this script reaches only the `dev` branch.
+        initial_count = dev_client.count_deployment_callback_jobs()
+        dev_only = f"u/admin/{unique_name('dev_only')}"
+        dev_client.create_script(
+            path=dev_only, content=ts_script("return 'dev only'"), language="bun"
+        )
+        dev_client.wait_for_sync_jobs(initial_count, min_new=1)
+
         # Fork the dev workspace — its parent is the dev, so this is a fork OF
         # a dev workspace.
         fork_id, fork_branch = self._create_fork(dev_client)
@@ -1167,6 +1175,9 @@ class TestGitSyncAutoPull(GitSyncTestBase):
             any(f"wm-fork/dev/{fork_suffix}" in b for b in branches),
             f"fork-of-dev must not live on a wm-fork/<dev-label>/* branch: {branches}",
         )
+        # ...but it is cut from the dev's label branch, so the fork's first pull
+        # does not revert it to the root's content.
+        self._repo_script_file(repo_name, dev_only, branch=fork_branch)
 
         self._gitea.create_file(
             repo_name, script_file, ts_script("return 'fork only'"),
