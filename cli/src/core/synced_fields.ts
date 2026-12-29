@@ -317,7 +317,6 @@ export const SYNCED_FIELDS = {
       restart_unless_cancelled: false,
       visible_to_runner_only: false,
       has_preprocessor: false,
-      delete_after_use: false,
       delete_after_secs: null,
       concurrent_limit: null,
       concurrency_time_window_s: null,
@@ -335,6 +334,7 @@ export const SYNCED_FIELDS = {
     keptIfOmitted: ["schema"],
     neverApplied: [
       ...SERVER_FIELDS,
+      "delete_after_use",
       "is_template",
       "no_main_func",
       "auto_kind",

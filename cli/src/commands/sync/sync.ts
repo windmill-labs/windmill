@@ -3134,11 +3134,13 @@ export async function compareDynFSElement(
   // A push lists what it would apply, so it compares the way the item's push does.
   const misplacedFlowSettingsPaths: string[] = [];
   const forkModePaths: string[] = [];
+  const deleteAfterUsePaths: string[] = [];
   function comparable(k: string, local: any, remote: any): [any, any] {
     const kind = isEls1Remote === false ? pushedKind(k) : undefined;
     if (!kind || !isPlainObject(local) || !isPlainObject(remote)) {
       return [local, remote];
     }
+    if (kind === "script" && local.delete_after_use) deleteAfterUsePaths.push(k);
     if (kind === "flow" && misplacedFlowSettings(local).length > 0) {
       misplacedFlowSettingsPaths.push(k);
     }
@@ -3275,6 +3277,11 @@ export async function compareDynFSElement(
   if (forkModePaths.length > 0) {
     log.warn(
       `Ignoring mode in ${forkModePaths.length} trigger file(s), e.g. ${forkModePaths[0]}: a push into a fork leaves its triggers' mode as it is.`,
+    );
+  }
+  if (deleteAfterUsePaths.length > 0) {
+    log.warn(
+      `Ignoring delete_after_use in ${deleteAfterUsePaths.length} script file(s), e.g. ${deleteAfterUsePaths[0]}: use delete_after_secs instead (0 deletes right after the run).`,
     );
   }
   if (misplacedFlowSettingsPaths.length > 0) {
