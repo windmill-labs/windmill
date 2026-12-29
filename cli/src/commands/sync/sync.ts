@@ -2821,7 +2821,7 @@ function withoutNullMembers(value: any): any {
 }
 /**
  * As the server stores it: `admin` is always a role, and is the default one unless the file
- * says otherwise, with `default_role: null` for none.
+ * says otherwise, with `default_role: null` for none. A role without tenants is granted to nobody.
  */
 function normalizedDatatablePermissions(value: any): any {
   if (!isPlainObject(value)) return value;
@@ -2834,7 +2834,12 @@ function normalizedDatatablePermissions(value: any): any {
           ? {
             ...withoutNullMembers(entry),
             default_role: entry.default_role === undefined ? "admin" : entry.default_role,
-            roles: { admin: [], ...withoutNullMembers(entry.roles ?? {}) },
+            roles: {
+              admin: [],
+              ...Object.fromEntries(
+                Object.entries(entry.roles ?? {}).map(([role, tenants]) => [role, tenants ?? []]),
+              ),
+            },
           }
           : entry,
       ]),
@@ -2896,6 +2901,7 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
     }
     // The export leaves some unset settings out and writes others as null, and the server
     // reads a null member of one as absent.
+    if (settings.datatable_permissions === null) settings.datatable_permissions = {};
     for (const [key, value] of Object.entries(settings)) {
       if (value === null) {
         delete settings[key];
