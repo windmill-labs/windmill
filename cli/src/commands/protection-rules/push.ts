@@ -209,6 +209,7 @@ export async function pushProtectionRules(
             bypass_groups: n.bypass_groups,
             bypass_users: n.bypass_users,
             fork_role_mapping: n.fork_role_mapping ?? {},
+            bypass_by_kind: n.bypass_by_kind ?? {},
           },
         });
         applied.created++;
@@ -223,6 +224,7 @@ export async function pushProtectionRules(
             bypass_groups: n.bypass_groups,
             bypass_users: n.bypass_users,
             fork_role_mapping: n.fork_role_mapping ?? {},
+            bypass_by_kind: n.bypass_by_kind ?? {},
           },
         });
         applied.updated++;

@@ -9165,6 +9165,8 @@ paths:
                   $ref: "#/components/schemas/RuleBypasserUsers"
                 fork_role_mapping:
                   $ref: "#/components/schemas/ForkRoleMapping"
+                bypass_by_kind:
+                  $ref: "#/components/schemas/BypassByKind"
       responses:
         "200":
           description: protection rule created successfully
@@ -9246,6 +9248,8 @@ paths:
                   $ref: "#/components/schemas/RuleBypasserUsers"
                 fork_role_mapping:
                   $ref: "#/components/schemas/ForkRoleMapping"
+                bypass_by_kind:
+                  $ref: "#/components/schemas/BypassByKind"
       responses:
         "200":
           description: protection rule updated successfully
@@ -44582,6 +44586,8 @@ components:
           $ref: "#/components/schemas/RuleBypasserUsers"
         fork_role_mapping:
           $ref: "#/components/schemas/ForkRoleMapping"
+        bypass_by_kind:
+          $ref: "#/components/schemas/BypassByKind"
     ForkRoleMapping:
       type: object
       description: >-
@@ -44590,6 +44596,25 @@ components:
         name wins. On update, omitting it leaves the stored mapping unchanged.
       additionalProperties:
         type: string
+    BypassByKind:
+      type: object
+      description: >-
+        Groups and users who bypass this ruleset's `DisableDirectDeployment` and
+        `RestrictDeployToDeployers` rules for one kind of item only, keyed by that kind: `schedule`,
+        `http`, `websocket`, `postgres`, `kafka`, `nats`, `mqtt`, `amqp`, `sqs`, `gcp`, `azure`,
+        `email`, `nextcloud`, `google` or `github`. Folder permissions and role rights still apply.
+        On update, omitting it leaves the stored lists unchanged.
+      additionalProperties:
+        type: object
+        properties:
+          groups:
+            type: array
+            items:
+              type: string
+          users:
+            type: array
+            items:
+              type: string
     ProtectionRules:
       type: array
       description: Configuration of protection restrictions

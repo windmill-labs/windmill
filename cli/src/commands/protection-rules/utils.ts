@@ -47,6 +47,13 @@ function describeEntry(entry: ProtectionRuleEntry): string {
     const pairs = Object.entries(n.fork_role_mapping).map(([f, t]) => `${f}->${t}`);
     parts.push(`fork_role_mapping=[${pairs.join(", ")}]`);
   }
+  for (const [kind, b] of Object.entries(n.bypass_by_kind ?? {})) {
+    const who = [
+      ...(b.groups ?? []).map((g) => `g/${g}`),
+      ...(b.users ?? []).map((u) => `u/${u}`),
+    ];
+    parts.push(`bypass_by_kind.${kind}=[${who.join(", ")}]`);
+  }
   return parts.join(" ");
 }
 

@@ -25,10 +25,27 @@ function sortedMapping(
     : undefined;
 }
 
+// Absent when nobody is listed, like `sortedMapping`.
+function sortedBypassByKind(
+  m: ProtectionRuleEntry["bypass_by_kind"],
+): Record<string, { groups: string[]; users: string[] }> | undefined {
+  const entries = Object.entries(m ?? {})
+    .map(([kind, b]) =>
+      [kind, {
+        groups: sortedUnique(b?.groups ?? []),
+        users: sortedUnique(b?.users ?? []),
+      }] as const
+    )
+    .filter(([, b]) => b.groups.length > 0 || b.users.length > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 export class ProtectionRulesConverter {
   // Canonicalize a single rule so comparisons are insensitive to array order
   // and duplicates.
   static normalizeEntry(entry: ProtectionRuleEntry): ProtectionRuleEntry {
+    const bypassByKind = sortedBypassByKind(entry.bypass_by_kind);
     return {
       name: entry.name,
       rules: sortedUnique(entry.rules ?? []) as ProtectionRuleEntry["rules"],
@@ -37,6 +54,7 @@ export class ProtectionRulesConverter {
       ...(sortedMapping(entry.fork_role_mapping)
         ? { fork_role_mapping: sortedMapping(entry.fork_role_mapping) }
         : {}),
+      ...(bypassByKind ? { bypass_by_kind: bypassByKind } : {}),
     };
   }
 
@@ -59,6 +77,7 @@ export class ProtectionRulesConverter {
         bypass_groups: [...(r.bypass_groups ?? [])],
         bypass_users: [...(r.bypass_users ?? [])],
         fork_role_mapping: { ...(r.fork_role_mapping ?? {}) },
+        bypass_by_kind: { ...(r.bypass_by_kind ?? {}) },
       })),
     );
   }
@@ -78,7 +97,9 @@ export class ProtectionRulesConverter {
       na.bypass_users.length === nb.bypass_users.length &&
       na.bypass_users.every((v, i) => v === nb.bypass_users[i]) &&
       JSON.stringify(na.fork_role_mapping ?? {}) ===
-        JSON.stringify(nb.fork_role_mapping ?? {})
+        JSON.stringify(nb.fork_role_mapping ?? {}) &&
+      JSON.stringify(na.bypass_by_kind ?? {}) ===
+        JSON.stringify(nb.bypass_by_kind ?? {})
     );
   }
 

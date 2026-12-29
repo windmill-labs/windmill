@@ -249,3 +249,23 @@ describe("fork_role_mapping", () => {
     expect(ProtectionRulesConverter.entriesEqual(empty, rule("forks", []))).toBe(true);
   });
 });
+
+describe("bypass_by_kind", () => {
+  test("a changed list is an update; order and kinds nobody bypasses are no change", () => {
+    const by = (bypass_by_kind: Record<string, { groups?: string[]; users?: string[] }>) => ({
+      ...rule("lock", []),
+      bypass_by_kind,
+    });
+    const plan = ProtectionRulesConverter.computePlan(
+      [by({ schedule: { groups: ["ops"] } })],
+      [rule("lock", [])],
+    );
+    expect(plan.toUpdate.map((e) => e.name)).toEqual(["lock"]);
+    expect(
+      ProtectionRulesConverter.entriesEqual(
+        by({ schedule: { groups: ["b", "a"] }, http: {} }),
+        by({ schedule: { groups: ["a", "b"], users: [] } }),
+      ),
+    ).toBe(true);
+  });
+});

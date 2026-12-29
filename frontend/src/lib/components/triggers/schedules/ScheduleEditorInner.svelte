@@ -50,6 +50,7 @@
 	import LocalDraftBanner from '$lib/components/LocalDraftBanner.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { twMerge } from 'tailwind-merge'
+	import { keepsRunAs } from './scheduleRunAs'
 	import PermissionedAsLine from '../PermissionedAsLine.svelte'
 	import { useActingUser } from '$lib/actingUser.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -603,6 +604,7 @@
 		<PermissionedAsLine
 			{permissionedAs}
 			disabled={!can_write}
+			keepsOnSave={keepsRunAs(scheduleCfg, initialConfig)}
 			{path}
 			onPermissionedAsChange={(pa, preserve) => {
 				selectedPermissionedAs = pa

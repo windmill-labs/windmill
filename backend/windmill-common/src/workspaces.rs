@@ -67,9 +67,62 @@ pub struct ProtectionRuleset {
     /// Role a member of the workspace gets in a fork of it, keyed by the role it holds here.
     /// Unmapped roles carry over unchanged.
     pub fork_role_mapping: ForkRoleMapping,
+    /// Who else passes the ruleset's deploy rules, for one kind of item only, keyed by
+    /// [`UserDraftItemKind::bypass_kind`](crate::user_drafts::UserDraftItemKind::bypass_kind).
+    pub bypass_by_kind: BypassByKind,
 }
 
 pub type ForkRoleMapping = sqlx::types::Json<std::collections::BTreeMap<String, String>>;
+
+pub type BypassByKind = sqlx::types::Json<std::collections::BTreeMap<String, KindBypassers>>;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct KindBypassers {
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+}
+
+/// `by_kind` as it is stored: kinds nobody bypasses dropped. Refuses a kind no ruleset can name.
+pub fn normalize_bypass_by_kind(
+    by_kind: std::collections::BTreeMap<String, KindBypassers>,
+) -> Result<std::collections::BTreeMap<String, KindBypassers>> {
+    let known = || {
+        crate::user_drafts::UserDraftItemKind::ALL
+            .iter()
+            .filter_map(|k| k.bypass_kind())
+    };
+    if let Some(kind) = by_kind.keys().find(|k| !known().any(|known| known == *k)) {
+        return Err(Error::BadRequest(format!(
+            "bypass_by_kind: unknown kind `{kind}`, expected one of {}",
+            known().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(by_kind
+        .into_iter()
+        .filter(|(_, b)| !b.groups.is_empty() || !b.users.is_empty())
+        .collect())
+}
+
+impl ProtectionRuleset {
+    /// Whether the caller is exempt from the ruleset: for every kind of item or, given `kind`,
+    /// for that one.
+    fn bypassed_by(
+        &self,
+        username: &str,
+        user_groups: &[String],
+        kind: Option<crate::user_drafts::UserDraftItemKind>,
+    ) -> bool {
+        let listed = |users: &[String], groups: &[String]| {
+            users.iter().any(|u| u == username) || groups.iter().any(|g| user_groups.contains(g))
+        };
+        listed(&self.bypass_users, &self.bypass_groups)
+            || kind
+                .and_then(|k| self.bypass_by_kind.get(k.bypass_kind()?))
+                .is_some_and(|b| listed(&b.users, &b.groups))
+    }
+}
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1348,7 +1401,8 @@ pub async fn get_protection_rules(
                 rules as "rules: ProtectionRules",
                 bypass_groups,
                 bypass_users,
-                fork_role_mapping as "fork_role_mapping: ForkRoleMapping"
+                fork_role_mapping as "fork_role_mapping: ForkRoleMapping",
+                bypass_by_kind as "bypass_by_kind: BypassByKind"
             FROM workspace_protection_rule
             WHERE workspace_id = $1
             ORDER BY name
@@ -1617,6 +1671,27 @@ pub async fn check_user_against_rule(
     is_admin: bool,
     db: &DB,
 ) -> Result<RuleCheckResult> {
+    check_user_against_rule_for(
+        workspace_id,
+        rule,
+        username,
+        user_groups,
+        is_admin,
+        None,
+        db,
+    )
+    .await
+}
+
+async fn check_user_against_rule_for(
+    workspace_id: &str,
+    rule: &ProtectionRuleKind,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: Option<crate::user_drafts::UserDraftItemKind>,
+    db: &DB,
+) -> Result<RuleCheckResult> {
     if is_admin {
         return Ok(RuleCheckResult::Allowed);
     }
@@ -1633,12 +1708,7 @@ pub async fn check_user_against_rule(
 
     for ruleset in rulesets.iter() {
         if ruleset.rules.contains(rule.flag()) {
-            if ruleset.bypass_users.iter().any(|u| u == username)
-                || ruleset
-                    .bypass_groups
-                    .iter()
-                    .any(|g| user_groups.contains(g))
-            {
+            if ruleset.bypassed_by(username, user_groups, kind) {
                 continue;
             }
             return Ok(RuleCheckResult::Blocked(format!(
@@ -1792,12 +1862,31 @@ pub async fn check_deploy_rules(
     is_admin: bool,
     db: &DB,
 ) -> Result<RuleCheckResult> {
+    check_deploy_rules_for(workspace_id, username, user_groups, is_admin, None, db).await
+}
+
+async fn check_deploy_rules_for(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: Option<crate::user_drafts::UserDraftItemKind>,
+    db: &DB,
+) -> Result<RuleCheckResult> {
     for rule in [
         ProtectionRuleKind::DisableDirectDeployment,
         ProtectionRuleKind::RestrictDeployToDeployers,
     ] {
-        let res = check_user_against_rule(workspace_id, &rule, username, user_groups, is_admin, db)
-            .await?;
+        let res = check_user_against_rule_for(
+            workspace_id,
+            &rule,
+            username,
+            user_groups,
+            is_admin,
+            kind,
+            db,
+        )
+        .await?;
         if matches!(res, RuleCheckResult::Blocked(_)) {
             return Ok(res);
         }
@@ -1814,6 +1903,31 @@ pub async fn require_deploy_allowed(
     db: &DB,
 ) -> Result<()> {
     match check_deploy_rules(workspace_id, username, user_groups, is_admin, db).await? {
+        RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
+        RuleCheckResult::Allowed => Ok(()),
+    }
+}
+
+/// [`require_deploy_allowed`] for a write to an item of `kind`, which a ruleset's
+/// `bypass_by_kind` may open to more callers.
+pub async fn require_deploy_of_kind_allowed(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: crate::user_drafts::UserDraftItemKind,
+    db: &DB,
+) -> Result<()> {
+    match check_deploy_rules_for(
+        workspace_id,
+        username,
+        user_groups,
+        is_admin,
+        Some(kind),
+        db,
+    )
+    .await?
+    {
         RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
         RuleCheckResult::Allowed => Ok(()),
     }

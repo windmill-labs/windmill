@@ -18,7 +18,12 @@
 	} from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
 	import { clone } from '$lib/utils'
-	import { DEV_WORKSPACE_LOCK_RULE_NAME } from '$lib/workspaceProtectionRules.svelte'
+	import {
+		BYPASS_KINDS,
+		DEV_WORKSPACE_LOCK_RULE_NAME,
+		type BypassKind
+	} from '$lib/workspaceProtectionRules.svelte'
+	import { triggerDisplayNamesMap } from '$lib/components/triggers/utils'
 	import { untrack } from 'svelte'
 	import { ArrowRight, Plus, Save, Trash2 } from 'lucide-svelte'
 	import { safeSelectItems } from '$lib/components/select/utils.svelte'
@@ -63,6 +68,15 @@
 		Object.entries(m ?? {}).map(([from, to]) => ({ from, to }))
 	let forkRoleMapping = $state<RoleMapping>(mappingRows(untrack(() => rule)?.fork_role_mapping))
 
+	type KindBypass = { kind: BypassKind | undefined; groups: string[]; users: string[] }[]
+	const kindBypassRows = (m: ProtectionRuleset['bypass_by_kind']): KindBypass =>
+		Object.entries(m ?? {}).map(([kind, b]) => ({
+			kind: kind as BypassKind,
+			groups: [...(b.groups ?? [])],
+			users: [...(b.users ?? [])]
+		}))
+	let kindBypass = $state<KindBypass>(kindBypassRows(untrack(() => rule)?.bypass_by_kind))
+
 	// Initial state for unsaved changes tracking
 	let initialName = $state(untrack(() => rule)?.name ?? '')
 	let initialDisableDirectDeployment = $state(hasRule('DisableDirectDeployment'))
@@ -81,6 +95,7 @@
 	let initialForkRoleMapping = $state<RoleMapping>(
 		mappingRows(untrack(() => rule)?.fork_role_mapping)
 	)
+	let initialKindBypass = $state<KindBypass>(kindBypassRows(untrack(() => rule)?.bypass_by_kind))
 	let initialSelectedUsers = $state<string[]>(
 		untrack(() => rule)?.bypass_users
 			? untrack(() => rule)!.bypass_users.map((u) => u.replace('u/', ''))
@@ -151,7 +166,8 @@
 					requireSso ||
 					selectedGroups.length > 0 ||
 					selectedUsers.length > 0 ||
-					forkRoleMapping.length > 0
+					forkRoleMapping.length > 0 ||
+					kindBypass.length > 0
 			: name !== initialName ||
 					disableDirectDeployment !== initialDisableDirectDeployment ||
 					disableFork !== initialDisableFork ||
@@ -165,7 +181,8 @@
 						JSON.stringify([...initialSelectedGroups].sort()) ||
 					JSON.stringify([...selectedUsers].sort()) !==
 						JSON.stringify([...initialSelectedUsers].sort()) ||
-					JSON.stringify(forkRoleMapping) !== JSON.stringify(initialForkRoleMapping)
+					JSON.stringify(forkRoleMapping) !== JSON.stringify(initialForkRoleMapping) ||
+					JSON.stringify(kindBypass) !== JSON.stringify(initialKindBypass)
 	)
 
 	const mappingError = $derived.by(() => {
@@ -183,6 +200,23 @@
 		Object.fromEntries(forkRoleMapping.map(({ from, to }) => [from!, to!]))
 	)
 
+	const kindBypassError = $derived.by(() => {
+		const seen = new Set<string>()
+		for (const { kind, groups, users } of kindBypass) {
+			if (!kind) return 'Pick a kind of item for every row'
+			const label = triggerDisplayNamesMap[kind]
+			if (seen.has(kind)) return `${label} is listed twice`
+			if (groups.length === 0 && users.length === 0)
+				return `Pick at least one group or user for ${label}`
+			seen.add(kind)
+		}
+		return undefined
+	})
+
+	const bypassByKindBody = $derived(
+		Object.fromEntries(kindBypass.map(({ kind, groups, users }) => [kind!, { groups, users }]))
+	)
+
 	const nameError = $derived.by(() => {
 		if (!name.trim()) return 'Name is required'
 		if (isCreateMode) {
@@ -193,7 +227,7 @@
 		return undefined
 	})
 
-	const canSave = $derived(!nameError && !mappingError && hasUnsavedChanges)
+	const canSave = $derived(!nameError && !mappingError && !kindBypassError && hasUnsavedChanges)
 
 	async function create() {
 		if (!canSave || !$workspaceStore) return
@@ -222,7 +256,8 @@
 					],
 					bypass_groups: selectedGroups,
 					bypass_users: selectedUsers,
-					fork_role_mapping: forkRoleMappingBody
+					fork_role_mapping: forkRoleMappingBody,
+					bypass_by_kind: bypassByKindBody
 				}
 			})
 
@@ -264,7 +299,8 @@
 					],
 					bypass_groups: selectedGroups,
 					bypass_users: selectedUsers,
-					fork_role_mapping: forkRoleMappingBody
+					fork_role_mapping: forkRoleMappingBody,
+					bypass_by_kind: bypassByKindBody
 				}
 			})
 
@@ -283,6 +319,7 @@
 			initialSelectedGroups = clone(selectedGroups)
 			initialSelectedUsers = clone(selectedUsers)
 			initialForkRoleMapping = clone(forkRoleMapping)
+			initialKindBypass = clone(kindBypass)
 
 			onUpdate?.()
 		} catch (error) {
@@ -352,6 +389,61 @@
 					reorderable={false}
 				/>
 			</Label>
+		</Section>
+
+		<Section
+			label="Bypassers for schedules or triggers only"
+			description="Groups and users who can create, edit and delete one kind of item directly, while the deployment restrictions below still hold them for everything else. Folder permissions and roles still apply."
+			class="flex flex-col gap-2"
+		>
+			{#each kindBypass as row, i (i)}
+				<div class="flex items-start gap-2">
+					<div class="w-40 shrink-0">
+						<Select
+							bind:value={row.kind}
+							items={BYPASS_KINDS.map((k) => ({ value: k, label: triggerDisplayNamesMap[k] }))}
+							placeholder="Kind"
+						/>
+					</div>
+					<div class="flex-1 min-w-0">
+						<MultiSelect
+							bind:value={row.groups}
+							items={safeSelectItems(availableGroups)}
+							placeholder="Select groups"
+							reorderable={false}
+						/>
+					</div>
+					<div class="flex-1 min-w-0">
+						<MultiSelect
+							bind:value={row.users}
+							items={safeSelectItems(availableUsers)}
+							placeholder="Select users"
+							reorderable={false}
+						/>
+					</div>
+					<Button
+						variant="subtle"
+						unifiedSize="md"
+						iconOnly
+						startIcon={{ icon: Trash2 }}
+						aria-label="Remove kind"
+						onclick={() => kindBypass.splice(i, 1)}
+					/>
+				</div>
+			{/each}
+			{#if kindBypassError}
+				<p class="text-2xs text-red-500">{kindBypassError}</p>
+			{/if}
+			<div>
+				<Button
+					variant="default"
+					unifiedSize="sm"
+					startIcon={{ icon: Plus }}
+					onclick={() => kindBypass.push({ kind: undefined, groups: [], users: [] })}
+				>
+					Add kind
+				</Button>
+			</div>
 		</Section>
 
 		<Section label="Restrictions" class="flex flex-col gap-4">
@@ -435,7 +527,12 @@
 								size="xs"
 								title="Usually better set on the instance"
 								actions={$superadmin
-									? [{ label: 'Open instance settings', onClick: () => goto('#superadmin-settings') }]
+									? [
+											{
+												label: 'Open instance settings',
+												onClick: () => goto('#superadmin-settings')
+											}
+										]
 									: undefined}
 							>
 								Disable password login in the instance settings to require SSO of every user in

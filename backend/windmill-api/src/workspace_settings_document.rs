@@ -29,8 +29,8 @@ use windmill_common::{
     utils::require_admin,
     variables::build_crypt,
     workspaces::{
-        DataTable, DataTablePermissions, ProtectionRuleKind, ProtectionRules,
-        DATATABLE_TENANT_WILDCARD, DEV_WORKSPACE_LOCK_RULE_NAME,
+        normalize_bypass_by_kind, DataTable, DataTablePermissions, ProtectionRuleKind,
+        ProtectionRules, DATATABLE_TENANT_WILDCARD, DEV_WORKSPACE_LOCK_RULE_NAME,
     },
     DB,
 };
@@ -306,8 +306,8 @@ fn implied_operator_settings(
 /// Protection rules by name, their rules in a fixed order so a reordered file is no change. The
 /// dev workspace lock is left out: the dev workspace setting creates and removes it.
 async fn protection_rules_document(conn: &mut PgConnection, w_id: &str) -> Result<Value> {
-    let rows = sqlx::query_as::<_, (String, i32, Vec<String>, Vec<String>, Value)>(
-        "SELECT name, rules, bypass_groups, bypass_users, fork_role_mapping FROM workspace_protection_rule
+    let rows = sqlx::query_as::<_, (String, i32, Vec<String>, Vec<String>, Value, Value)>(
+        "SELECT name, rules, bypass_groups, bypass_users, fork_role_mapping, bypass_by_kind FROM workspace_protection_rule
          WHERE workspace_id = $1 AND name <> $2 ORDER BY name",
     )
     .bind(w_id)
@@ -317,14 +317,15 @@ async fn protection_rules_document(conn: &mut PgConnection, w_id: &str) -> Resul
     Ok(Value::Object(
         rows.into_iter()
             .map(
-                |(name, bits, bypass_groups, bypass_users, fork_role_mapping)| {
+                |(name, bits, bypass_groups, bypass_users, fork_role_mapping, bypass_by_kind)| {
                     let rules = ProtectionRules::from_bits_truncate(bits);
                     let mut rule = json!({
                         "rules": rule_kinds(rules),
                         "bypass_groups": bypass_groups,
                         "bypass_users": bypass_users,
                     });
-                    with_fork_role_mapping(&mut rule, fork_role_mapping);
+                    set_unless_empty(&mut rule, "fork_role_mapping", fork_role_mapping);
+                    set_unless_empty(&mut rule, "bypass_by_kind", bypass_by_kind);
                     (name, rule)
                 },
             )
@@ -332,10 +333,10 @@ async fn protection_rules_document(conn: &mut PgConnection, w_id: &str) -> Resul
     ))
 }
 
-/// Written only when set, so documents of rulesets that map no role read as they always did.
-fn with_fork_role_mapping(rule: &mut Value, mapping: Value) {
-    if mapping.as_object().is_some_and(|m| !m.is_empty()) {
-        rule["fork_role_mapping"] = mapping;
+/// Written only when set, so documents of rulesets that do not use `key` read as they always did.
+fn set_unless_empty(rule: &mut Value, key: &str, value: Value) {
+    if value.as_object().is_some_and(|m| !m.is_empty()) {
+        rule[key] = value;
     }
 }
 
@@ -936,12 +937,22 @@ fn normalize_protection_rules(v: &Value, warnings: &mut Vec<String>) -> Result<V
         let fork_role_mapping: std::collections::BTreeMap<String, String> =
             serde_json::from_value(rule.get("fork_role_mapping").cloned().unwrap_or(json!({})))
                 .map_err(|e| Error::BadRequest(format!("Invalid {what}.fork_role_mapping: {e}")))?;
+        let bypass_by_kind =
+            serde_json::from_value(rule.get("bypass_by_kind").cloned().unwrap_or(json!({})))
+                .map_err(|e| Error::BadRequest(format!("Invalid {what}.bypass_by_kind: {e}")))?;
+        let bypass_by_kind = normalize_bypass_by_kind(bypass_by_kind)
+            .map_err(|e| Error::BadRequest(format!("{what}: {}", error_message(e))))?;
         let mut normalized = json!({
             "rules": rule_kinds(ProtectionRules::from(&kinds)),
             "bypass_groups": string_list(rule.get("bypass_groups"), &format!("{what}.bypass_groups"))?,
             "bypass_users": string_list(rule.get("bypass_users"), &format!("{what}.bypass_users"))?,
         });
-        with_fork_role_mapping(&mut normalized, json!(fork_role_mapping));
+        set_unless_empty(
+            &mut normalized,
+            "fork_role_mapping",
+            json!(fork_role_mapping),
+        );
+        set_unless_empty(&mut normalized, "bypass_by_kind", json!(bypass_by_kind));
         out.insert(name.clone(), normalized);
     }
     Ok(Value::Object(out))
@@ -2044,6 +2055,7 @@ fn plan_protection_rules(p: &mut Plan, desired: Value) {
                 "bypass_groups": r.get("bypass_groups"),
                 "bypass_users": r.get("bypass_users"),
                 "fork_role_mapping": r.get("fork_role_mapping").cloned().unwrap_or(json!({})),
+                "bypass_by_kind": r.get("bypass_by_kind").cloned().unwrap_or(json!({})),
             })
         };
         match (before, after) {
@@ -2638,7 +2650,8 @@ mod tests {
         );
         let d = doc(json!({ "protection_rules": {
             "new": { "rules": ["RestrictPublicRunSharing", "DisableDirectDeployment"],
-                     "fork_role_mapping": { "operator": "developer" } },
+                     "fork_role_mapping": { "operator": "developer" },
+                     "bypass_by_kind": { "schedule": { "groups": ["ops"] }, "http": {} } },
             "dev_workspace_lock": { "rules": [] },
         } }));
         let p = plan_document(cur, d, false, &mc, &DatatableNames::default()).unwrap();
@@ -2647,7 +2660,8 @@ mod tests {
             p.writes[0].body,
             json!({ "name": "new", "rules": ["DisableDirectDeployment", "RestrictPublicRunSharing"],
                     "bypass_groups": [], "bypass_users": [],
-                    "fork_role_mapping": { "operator": "developer" } })
+                    "fork_role_mapping": { "operator": "developer" },
+                    "bypass_by_kind": { "schedule": { "groups": ["ops"], "users": [] } } })
         );
         assert!(matches!(
             p.writes[1].target,

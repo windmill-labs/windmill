@@ -44,7 +44,7 @@ use windmill_common::{
         escape_ilike_pattern, not_found_if_none, paginate, Pagination, ScheduleType, StripPath,
     },
     worker::to_raw_value,
-    workspaces::require_deploy_allowed,
+    workspaces::require_deploy_of_kind_allowed,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
 use windmill_queue::schedule::push_scheduled_job;
@@ -89,6 +89,78 @@ async fn resolve_permissioned_as_for_create(
     Ok(windmill_common::users::username_to_permissioned_as(
         &authed.username,
     ))
+}
+
+/// The identity an edit leaves the schedule running as when its editor may not choose one: the
+/// stored one, as long as the edit changes only when the schedule runs or how it is described.
+/// Anything that decides what runs, or with what input, must hand the run to the editor, or a
+/// writer of the row would run it as someone else. A user who is no longer an active member is
+/// not kept, so saving the schedule again takes it over.
+///
+/// `before` must have been read under a row lock held until the update.
+async fn kept_permissioned_as(
+    tx: &mut sqlx::PgConnection,
+    w_id: &str,
+    es: &EditSchedule,
+    before: &serde_json::Value,
+) -> Result<Option<String>> {
+    let Some(stored) = before.get("permissioned_as").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    if !runs_the_same(es, before) {
+        return Ok(None);
+    }
+    if let Some(username) = stored.strip_prefix("u/") {
+        let active = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM usr WHERE workspace_id = $1 AND username = $2 AND NOT disabled)",
+            w_id,
+            username
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        if !active {
+            return Ok(None);
+        }
+    }
+    Ok(Some(stored.to_string()))
+}
+
+/// Whether `es` keeps everything but the timing and description of `before`, a stored row. The
+/// target is the caller's to compare. The editor fills in the settings of handlers that are not
+/// set, so those are compared only for a handler that is.
+/// `keepsRunAs` in the frontend's `scheduleRunAs.ts` tells the editor the same: change both.
+fn runs_the_same(es: &EditSchedule, before: &serde_json::Value) -> bool {
+    use serde_json::{json, Value};
+    let set = |v: Value| match &v {
+        Value::Bool(false) => Value::Null,
+        Value::String(s) if s.is_empty() => Value::Null,
+        Value::Object(o) if o.is_empty() => Value::Null,
+        _ => v,
+    };
+    let stored = |field: &str| set(before.get(field).cloned().unwrap_or_default());
+    let same = |field: &str, new: Value| stored(field) == set(new);
+    let same_times = |field: &str, new: Option<i32>| {
+        stored(field).as_i64().unwrap_or(1) == new.unwrap_or(1) as i64
+    };
+
+    same("args", json!(es.args))
+        && same("ws_error_handler_muted", json!(es.ws_error_handler_muted))
+        && same("retry", json!(es.retry))
+        && same("tag", json!(es.tag))
+        && same("dynamic_skip", json!(es.dynamic_skip))
+        && same("on_failure", json!(es.on_failure))
+        && same("on_recovery", json!(es.on_recovery))
+        && same("on_success", json!(es.on_success))
+        && (stored("on_failure").is_null()
+            || same_times("on_failure_times", es.on_failure_times)
+                && same("on_failure_exact", json!(es.on_failure_exact))
+                && same("on_failure_extra_args", json!(es.on_failure_extra_args)))
+        && (stored("on_recovery").is_null()
+            || same_times("on_recovery_times", es.on_recovery_times)
+                && same("on_recovery_extra_args", json!(es.on_recovery_extra_args)))
+        && (stored("on_success").is_null()
+            || same("on_success_extra_args", json!(es.on_success_extra_args)))
 }
 
 fn resolve_edited_by(authed: &ApiAuthed) -> String {
@@ -314,11 +386,12 @@ async fn create_schedule(
 ) -> Result<String> {
     check_scopes(&authed, || format!("schedules:write:{}", ns.path))?;
     reject_reserved_schedule_path(&ns.path)?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &w_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        UserDraftItemKind::TriggerSchedule,
         &db,
     )
     .await?;
@@ -631,11 +704,12 @@ async fn edit_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &w_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        UserDraftItemKind::TriggerSchedule,
         &db,
     )
     .await?;
@@ -719,6 +793,21 @@ async fn edit_schedule(
     if let Some(t) = &new_target {
         check_flow_conflict(&mut tx, &w_id, path, t.is_flow(), t.path()).await?;
     }
+    let (resolved_permissioned_as, resolved_email) = match &before {
+        Some(before) if new_target.is_none() && !can_preserve_on_behalf_of(&authed) => {
+            match kept_permissioned_as(&mut tx, &w_id, &es, before).await? {
+                Some(kept) => {
+                    let email = windmill_common::users::get_email_from_permissioned_as_uncached(
+                        &kept, &w_id, &mut *tx,
+                    )
+                    .await?;
+                    (kept, email)
+                }
+                None => (resolved_permissioned_as, resolved_email),
+            }
+        }
+        _ => (resolved_permissioned_as, resolved_email),
+    };
     // The edit sets the target's args, so its run scope is checked as on create.
     let target = new_target.as_ref().or(stored_target.as_ref());
     check_run_scopes(
@@ -1289,11 +1378,12 @@ pub async fn set_enabled(
     reject_reserved_schedule_path(path)?;
     // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
     if payload.enabled {
-        require_deploy_allowed(
+        require_deploy_of_kind_allowed(
             &w_id,
             &authed.username,
             &authed.groups,
             authed.is_admin,
+            UserDraftItemKind::TriggerSchedule,
             &db,
         )
         .await?;
@@ -1484,11 +1574,12 @@ async fn delete_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &w_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        UserDraftItemKind::TriggerSchedule,
         &db,
     )
     .await?;

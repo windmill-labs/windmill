@@ -11,6 +11,26 @@ export type RuleBypassUser = Pick<UserExt, 'is_admin' | 'is_super_admin' | 'user
 // it, so the UI must not offer those two actions on it; its restrictions stay editable.
 export const DEV_WORKSPACE_LOCK_RULE_NAME = 'dev_workspace_lock'
 
+/** The kinds a ruleset's `bypass_by_kind` can name. Mirrors `UserDraftItemKind::bypass_kind`. */
+export const BYPASS_KINDS = [
+	'schedule',
+	'http',
+	'websocket',
+	'postgres',
+	'kafka',
+	'nats',
+	'mqtt',
+	'amqp',
+	'sqs',
+	'gcp',
+	'azure',
+	'email',
+	'nextcloud',
+	'google',
+	'github'
+] as const
+export type BypassKind = (typeof BYPASS_KINDS)[number]
+
 /**
  * Internal reactive state using Svelte 5 $state rune
  */
@@ -109,9 +129,14 @@ export async function readProtectionRulesForWorkspace(
  * Checks if a user can bypass a specific ruleset
  * @param ruleset The protection ruleset to check
  * @param userInfo The user information
+ * @param kind The kind of item written, for a deploy rule: its own bypassers count too
  * @returns true if user can bypass (is admin or superadmin, in bypass_users, or has group in bypass_groups)
  */
-export function canUserBypassRule(ruleset: ProtectionRuleset, userInfo: RuleBypassUser): boolean {
+export function canUserBypassRule(
+	ruleset: ProtectionRuleset,
+	userInfo: RuleBypassUser,
+	kind?: BypassKind
+): boolean {
 	// The server bypasses on `ApiAuthed.is_admin`, which it builds as `usr.is_admin ||
 	// super_admin`, so testing `is_admin` alone understates a superadmin who is a plain member.
 	if (userInfo.is_admin || userInfo.is_super_admin) {
@@ -126,7 +151,12 @@ export function canUserBypassRule(ruleset: ProtectionRuleset, userInfo: RuleBypa
 		return true
 	}
 
-	return false
+	const ofKind = kind && ruleset.bypass_by_kind?.[kind]
+	return (
+		!!ofKind &&
+		(!!ofKind.users?.includes(userInfo.username) ||
+			!!ofKind.groups?.some((g) => userInfo.groups.includes(g)))
+	)
 }
 
 /**
@@ -208,7 +238,8 @@ export function isRuleUnconditionallyActiveInRulesets(
 		(ruleset) =>
 			ruleset.rules.includes(ruleKind) &&
 			ruleset.bypass_users.length === 0 &&
-			ruleset.bypass_groups.length === 0
+			ruleset.bypass_groups.length === 0 &&
+			Object.keys(ruleset.bypass_by_kind ?? {}).length === 0
 	)
 }
 
@@ -217,12 +248,14 @@ export function isRuleUnconditionallyActiveInRulesets(
  * @param rulesets Array of protection rulesets to check
  * @param ruleKind The rule type to check
  * @param userInfo The user information
+ * @param kind The kind of item written, for a deploy rule
  * @returns true if the rule is not active OR user can bypass ALL rulesets containing it
  */
 export function canUserBypassRuleKindInRulesets(
 	rulesets: ProtectionRuleset[],
 	ruleKind: ProtectionRuleKind,
-	userInfo: RuleBypassUser | undefined
+	userInfo: RuleBypassUser | undefined,
+	kind?: BypassKind
 ): boolean {
 	// If no user info, default to not allowing bypass
 	if (!userInfo) {
@@ -237,7 +270,7 @@ export function canUserBypassRuleKindInRulesets(
 	}
 
 	// User must be able to bypass ALL rulesets containing this rule
-	return rulesetsWithThisRule.every((rs) => canUserBypassRule(rs, userInfo))
+	return rulesetsWithThisRule.every((rs) => canUserBypassRule(rs, userInfo, kind))
 }
 
 /**

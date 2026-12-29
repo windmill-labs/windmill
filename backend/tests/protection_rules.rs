@@ -1133,10 +1133,13 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
         "INSERT INTO workspace (id, name, owner) VALUES ('sched-lock-ws', 'sched-lock-ws', 'test-user');
          INSERT INTO workspace_settings (workspace_id) VALUES ('sched-lock-ws');
          INSERT INTO group_ (workspace_id, name, summary, extra_perms) VALUES
-             ('sched-lock-ws', 'all', 'All users', '{}');
+             ('sched-lock-ws', 'all', 'All users', '{}'),
+             ('sched-lock-ws', 'schedulers', '', '{}');
          INSERT INTO usr (workspace_id, email, username, is_admin, role) VALUES
              ('sched-lock-ws', 'test@windmill.dev', 'test-user', true, 'Admin'),
-             ('sched-lock-ws', 'test2@windmill.dev', 'test-user-2', false, 'User')",
+             ('sched-lock-ws', 'test2@windmill.dev', 'test-user-2', false, 'User');
+         INSERT INTO usr_to_group (workspace_id, usr, group_) VALUES
+             ('sched-lock-ws', 'test-user-2', 'schedulers')",
     )
     .execute(&db)
     .await?;
@@ -1273,6 +1276,73 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
         .await;
         assert_eq!(s, 403, "http trigger delete: {b}");
     }
+
+    // `bypass_by_kind` opens schedules alone, and has to hold in every ruleset with a deploy rule.
+    let set_bypass = |name: &'static str, body: serde_json::Value| {
+        let req = authed(
+            client().post(format!("{base}/workspaces/protection_rules/{name}")),
+            "SECRET_TOKEN",
+        )
+        .json(&body);
+        async move {
+            let resp = req.send().await.unwrap();
+            invalidate_protection_rules_cache("sched-lock-ws");
+            (resp.status().as_u16(), resp.text().await.unwrap())
+        }
+    };
+    let lock = |by_kind: serde_json::Value| {
+        json!({"rules": ["DisableDirectDeployment", "RestrictDeployToDeployers"],
+               "bypass_users": [], "bypass_groups": [], "bypass_by_kind": by_kind})
+    };
+    let (s, b) = set_bypass("lock", lock(json!({"script": {"users": ["test-user-2"]}}))).await;
+    assert_eq!(s, 400, "unknown kind: {b}");
+    let (s, b) = set_bypass("lock", lock(json!({"schedule": {"groups": ["schedulers"]}}))).await;
+    assert_eq!(s, 200, "{b}");
+
+    let (s, b) = set_enabled(true).await;
+    assert_eq!(s, 200, "bypassed enable: {b}");
+    let (s, b) = send(
+        post.clone(),
+        "schedules/create",
+        Some(schedule("u/test-user-2/new")),
+    )
+    .await;
+    assert_eq!(s, 200, "bypassed create: {b}");
+    let (s, b) = send(delete.clone(), "schedules/delete/u/test-user-2/new", None).await;
+    assert_eq!(s, 200, "bypassed delete: {b}");
+    let (s, b) = send(
+        post.clone(),
+        "scripts/create",
+        Some(new_script("u/test-user-2/s2", "s2")),
+    )
+    .await;
+    assert_eq!(s, 403, "script under a schedule bypass: {b}");
+    #[cfg(feature = "http_trigger")]
+    {
+        let body = route("u/test-user-2/new_route", "locked_route");
+        let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
+        assert_eq!(s, 403, "http trigger under a schedule bypass: {b}");
+    }
+
+    let resp = authed(
+        client().post(format!("{base}/workspaces/protection_rules")),
+        "SECRET_TOKEN",
+    )
+    .json(
+        &json!({"name": "second", "rules": ["DisableDirectDeployment"],
+                  "bypass_users": [], "bypass_groups": []}),
+    )
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    invalidate_protection_rules_cache("sched-lock-ws");
+    let (s, b) = send(
+        post.clone(),
+        "schedules/create",
+        Some(schedule("u/test-user-2/new")),
+    )
+    .await;
+    assert_eq!(s, 403, "bypassed in one of two rulesets: {b}");
 
     Ok(())
 }
