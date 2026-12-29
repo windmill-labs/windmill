@@ -3213,7 +3213,8 @@ export async function compareDynFSElement(
       delete b.mode;
     }
     if (
-      (kind === "gcp_trigger" || kind === "azure_trigger") &&
+      ((kind === "gcp_trigger" && local.delivery_type === "push") ||
+        (kind === "azure_trigger" && local.azure_mode !== "namespace_pull")) &&
       local.base_endpoint &&
       deepEqual(a, b)
     ) {
