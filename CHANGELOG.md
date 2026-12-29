@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.922.1](https://github.com/windmill-labs/windmill/compare/v1.922.0...v1.922.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* let sync push edit GCP and Azure push triggers ([#13499](https://github.com/windmill-labs/windmill/issues/13499)) ([87c7eef](https://github.com/windmill-labs/windmill/commit/87c7eefd4d5437bd03efdb8cf777bacb2d4b0702))
+* make sync push apply or stop listing every field ([#13498](https://github.com/windmill-labs/windmill/issues/13498)) ([a228963](https://github.com/windmill-labs/windmill/commit/a228963512de1830040e4e254a0ad9822c90f26a))
+* root a dev workspace fork's branch on the dev's label branch ([#13500](https://github.com/windmill-labs/windmill/issues/13500)) ([8e5610d](https://github.com/windmill-labs/windmill/commit/8e5610d319ab8c4dba2152a1482c6955f09f9e05))
+* stop sync push listing schedules it never changes ([#13496](https://github.com/windmill-labs/windmill/issues/13496)) ([c60bc29](https://github.com/windmill-labs/windmill/commit/c60bc29df568a6d68e9b0ed8cab32890903b1361))
+
 ## [1.922.0](https://github.com/windmill-labs/windmill/compare/v1.921.2...v1.922.0) (2026-12-29)
 
 
