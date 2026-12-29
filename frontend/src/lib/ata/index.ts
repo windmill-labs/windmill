@@ -6,7 +6,6 @@ import {
 	getNPMVersionForModuleReference,
 	getNPMVersionsForModule,
 	isOverlimit,
-	limit,
 	type NPMTreeMeta,
 	type ResLimit
 } from './apis'
@@ -14,6 +13,7 @@ import { mapModuleNameToModule } from './edgeCases'
 
 export interface ATABootstrapConfig {
 	root: string
+	signal?: AbortSignal
 	scriptPath?: string
 	/** A object you pass in to get callbacks */
 	delegate: {
@@ -76,11 +76,11 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 	const moduleMap = new Map<string, ModuleMeta>()
 	const fsMap = new Map<string, string>()
 
-	limit.clearQueue()
 	let estimatedToDownload = 0
 	let estimatedDownloaded = 0
 
-	let resLimit = { usage: 0 }
+	const { signal } = config
+	const resLimit = { usage: 0, signal }
 
 	return async (initialSourceFile: string | DepsToGet) => {
 		estimatedToDownload = 0
@@ -92,6 +92,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		let nb = 0
 		let time = new Date().getTime()
 		while (todo.length && nb < 200 && new Date().getTime() - time < 1000 * 15) {
+			if (signal?.aborted) return
 			const current = todo.shift()!
 			nb += 1
 			const deps = await resolveDeps(current, i, resLimit)
@@ -104,7 +105,7 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 				next = []
 			}
 		}
-		if (estimatedDownloaded > 0) {
+		if (!signal?.aborted && estimatedDownloaded > 0) {
 			config.delegate.finished?.(fsMap)
 		}
 	}
@@ -163,6 +164,19 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		const trees = await Promise.all(
 			depsToGet.map((f) => getFileTreeForModuleWithTag(f.module, f.version, f.raw, resLimit))
 		)
+		if (signal?.aborted) return []
+		const reportOverBudget = (results: object[], names: string[]) => {
+			if (!isOverlimit(resLimit)) return
+			results.forEach((t, i) => {
+				if ('error' in t) {
+					config.logger?.error(`Exceeded the types download budget: could not resolve ${names[i]}`)
+				}
+			})
+		}
+		reportOverBudget(
+			trees,
+			depsToGet.map((d) => d.raw)
+		)
 		const treesOnly = trees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 
 		// These are the modules which we can grab directly
@@ -186,6 +200,11 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			)
 		)
 
+		if (signal?.aborted) return []
+		reportOverBudget(
+			dtTrees,
+			mightBeOnDT.map((f) => `@types/${getDTName(f.raw)}`)
+		)
 		const dtTreesOnly = dtTrees.filter((t) => !('error' in t)) as NPMTreeMeta[]
 		const dtsFilesFromDT = dtTreesOnly.map((t) =>
 			treeToDTSFiles(t, `/node_modules/@types/${getDTName(t.raw).replace('types__', '')}`)
@@ -204,8 +223,10 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 			const pkgJSON = await getDTSFileForModuleWithVersion(
 				tree.moduleName,
 				tree.version,
-				'/package.json'
+				'/package.json',
+				signal
 			)
+			if (signal?.aborted) return []
 			let prefix = `/node_modules/${tree.raw}`
 			if (dtTreesOnly.includes(tree))
 				prefix = `/node_modules/@types/${getDTName(tree.raw).replace('types__', '')}`
@@ -225,13 +246,18 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 				allDTSFiles.map(async (dts) => {
 					if (isOverlimit(resLimit)) {
 						console.warn('Exceeded limit of types downloaded for the needs of the assistant')
+						config.logger?.error(
+							`Exceeded the types download budget: skipped ${dts.path} for ${dts.moduleName}`
+						)
 						return
 					}
 					const dtsCode = await getDTSFileForModuleWithVersion(
 						dts.moduleName,
 						dts.moduleVersion,
-						dts.path
+						dts.path,
+						signal
 					)
+					if (signal?.aborted) return
 					estimatedDownloaded++
 					if (dtsCode instanceof Error) {
 						// TODO?
@@ -267,6 +293,9 @@ function treeToDTSFiles(tree: NPMTreeMeta, vfsPrefix: string) {
 	const dtsRefs: ATADownload[] = []
 
 	for (const file of tree.files) {
+		// ATA loads every declaration as a root, bypassing typesVersions. Bun's TS 7.1
+		// import attributes declare module "*" and mask unresolved imports in Monaco's TS 5.9.
+		if (tree.moduleName === 'bun-types' && file.name.startsWith('/ts7.1/')) continue
 		if (file.name.endsWith('.d.ts')) {
 			dtsRefs.push({
 				moduleName: tree.moduleName,

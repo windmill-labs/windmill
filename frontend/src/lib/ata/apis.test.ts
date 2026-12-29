@@ -10,15 +10,15 @@ vi.mock('$lib/stores', () => ({
 }))
 
 /** Fresh module per case: the registry-configured answer is memoized per session. */
-async function loadApis(fetchImpl: (url: string) => Promise<Response>) {
+async function loadApis(fetchImpl: (url: string, init?: RequestInit) => Promise<Response>) {
 	vi.resetModules()
 	const requested: string[] = []
 	vi.stubGlobal(
 		'fetch',
-		vi.fn((input: RequestInfo | URL) => {
+		vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
 			const url = String(input)
 			requested.push(url)
-			return fetchImpl(url)
+			return fetchImpl(url, init)
 		})
 	)
 	return { apis: await import('./apis'), requested }
@@ -121,5 +121,28 @@ describe('ATA source ordering', () => {
 		const dts = await apis.getDTSFileForModuleWithVersion('lodash', '1.0.0', '/index.d.ts')
 
 		expect(dts).toBe('declare const x: number')
+	})
+
+	it('cancels active and queued declarations without dropping another editor’s request', async () => {
+		const editor = new AbortController()
+		let started = 0
+		const { apis } = await loadApis(async (url, init) => {
+			if (url.endsWith('/config')) return Response.json({ registry_configured: false })
+			if (url.includes('/other@')) return new Response('declare const x: number')
+			started++
+			return new Promise<Response>((_, reject) => {
+				init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+			})
+		})
+		const download = apis.getDTSFileForModuleWithVersion
+		const pending = Array.from({ length: 7 }, (_, i) =>
+			download('large', '1.0.0', `/${i}.d.ts`, editor.signal)
+		)
+		await vi.waitFor(() => expect(started).toBe(6))
+		const other = download('other', '1.0.0', '/index.d.ts')
+		editor.abort()
+		expect((await Promise.all(pending)).every((result) => result instanceof Error)).toBe(true)
+		expect(await other).toBe('declare const x: number')
+		expect(started).toBe(6)
 	})
 })

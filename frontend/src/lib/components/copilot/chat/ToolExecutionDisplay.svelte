@@ -134,8 +134,11 @@
 	const confirmAction = $derived(TOOL_CONFIRM_ACTIONS[message.confirmAction ?? 'confirm'])
 	const askedTargets = $derived(message.askedTargets ?? [])
 
+	// A code check names its target in the header. Open straight to the diagnostics.
 	const hasParameters = $derived(
-		message.parameters !== undefined && Object.keys(message.parameters).length > 0
+		message.parameters !== undefined &&
+			Object.keys(message.parameters).length > 0 &&
+			!(message.toolName === 'get_lint_errors' && message.result !== undefined)
 	)
 
 	const isSuccessful = $derived(

@@ -375,6 +375,8 @@ vi.mock('./rawAppBundlerBridge', () => ({
 	}))
 }))
 
+vi.mock('./headlessTsLint', () => ({ lintTypescriptCode: vi.fn() }))
+
 vi.mock('$lib/infer', async () => ({
 	...(await vi.importActual<any>('$lib/infer')),
 	// Avoid the wasm parser in unit tests. A no-op passes the seeded schema through
@@ -413,10 +415,12 @@ import {
 	saveGlobalAppDraft
 } from './userDraftAdapter'
 import { bundleRawAppDraft } from './rawAppBundlerBridge'
+import { lintTypescriptCode } from './headlessTsLint'
 import { applySessionToolEffects } from './backendSessionTools'
 import {
 	AiService,
 	AppService,
+	DraftService,
 	FlowService,
 	HttpTriggerService,
 	ResourceService,
@@ -552,6 +556,59 @@ describe('global AI tools', () => {
 		failingReads.clear()
 		clearGlobalDrafts(WORKSPACE)
 		vi.clearAllMocks()
+	})
+
+	it('does not lint deployed code when the draft response is unreadable', async () => {
+		vi.mocked(DraftService.getOwnDraft).mockResolvedValueOnce(undefined as any)
+		await expect(
+			callGlobalTool('get_lint_errors', { type: 'script', path: 'f/test/script' })
+		).rejects.toThrow('Could not read the draft')
+		expect(ScriptService.getScriptByPath).not.toHaveBeenCalled()
+	})
+
+	it('keeps diagnostics in the expandable check row and names the step in its label', async () => {
+		const path = 'f/test/flow'
+		const value = { type: 'rawscript', language: 'bun', content: 'const x: string = 1' }
+		seedBackendDraft('flow', path, { value: { modules: [{ id: 'total', value }] } })
+		vi.mocked(lintTypescriptCode).mockResolvedValueOnce({
+			status: 'done',
+			result: {
+				errorCount: 1,
+				warningCount: 0,
+				errors: [{ startLineNumber: 1, startColumn: 7, message: 'Expected a string' }],
+				warnings: []
+			},
+			uncheckedImports: [],
+			untypedPackages: [],
+			incompletePackages: []
+		})
+		await callGlobalTool('get_lint_errors', { type: 'flow', path, module_id: 'total' })
+		expect(toolCallbacks.setToolStatus).toHaveBeenLastCalledWith('test-get_lint_errors', {
+			content: 'Checked step total in f/test/flow',
+			showDetails: true,
+			result: 'Error on line 1, column 7\nExpected a string'
+		})
+	})
+
+	it('discards clean diagnostics when the draft changes during lint', async () => {
+		const path = 'f/test/script'
+		seedBackendDraft('script', path, { language: 'bun', content: 'const x = 1' })
+		vi.mocked(lintTypescriptCode).mockImplementationOnce(async () => {
+			seedBackendDraft('script', path, { language: 'bun', content: 'const x: string = 1' })
+			return {
+				status: 'done',
+				result: { errorCount: 0, warningCount: 0, errors: [], warnings: [] },
+				uncheckedImports: [],
+				untypedPackages: [],
+				incompletePackages: []
+			}
+		})
+		const result = await callGlobalTool('get_lint_errors', { type: 'script', path })
+		expect(result).toContain('code changed')
+		expect(toolCallbacks.setToolStatus).toHaveBeenLastCalledWith(
+			'test-get_lint_errors',
+			expect.objectContaining({ content: `Couldn’t finish checking code in ${path}` })
+		)
 	})
 
 	it('defaults the datatable instruction subject to the TypeScript SQL SDK', async () => {

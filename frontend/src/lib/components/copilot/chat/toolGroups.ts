@@ -34,6 +34,8 @@ const ITEM_READ_TOOLS: Record<string, EditedItemKind> = {
 	read_app_file: 'app',
 	search_app: 'app'
 }
+// Reads whose item's kind is the call's `type`.
+const TYPED_READ_TOOLS = new Set(['read_workspace_item', 'get_lint_errors'])
 // The edits a test group takes between two runs of a script, besides the flow and app tools
 // above.
 const SCRIPT_EDIT_TOOLS = new Set(['write_script', 'edit_script'])
@@ -166,7 +168,7 @@ function itemMembership(message: DisplayMessage): Membership | undefined {
 	if (Object.hasOwn(ITEM_READ_TOOLS, tool)) {
 		return { kind: ITEM_READ_TOOLS[tool], path, edit: false }
 	}
-	if (tool === 'read_workspace_item' && (params.type === 'flow' || params.type === 'app') && path) {
+	if (TYPED_READ_TOOLS.has(tool) && (params.type === 'flow' || params.type === 'app') && path) {
 		return { kind: params.type, path, edit: false }
 	}
 	return undefined
@@ -338,7 +340,7 @@ function touchesTestedItem(message: DisplayMessage, item: TestedItem): boolean {
 	const kind: TestedItemKind | undefined =
 		testedEditKind(message) ??
 		ITEM_READ_TOOLS[tool] ??
-		(tool === 'read_workspace_item' && (type === 'script' || type === 'flow' || type === 'app')
+		(TYPED_READ_TOOLS.has(tool) && (type === 'script' || type === 'flow' || type === 'app')
 			? type
 			: tool === 'read_workspace_item' && message.readsAgent
 				? 'agent'
@@ -481,6 +483,8 @@ function mcpServerPath(call: ToolDisplayMessage): string | undefined {
 
 function callName(call: ToolDisplayMessage): string {
 	if (call.readsAgent) return 'read agent'
+	// Its tool name would read as if errors had been found.
+	if (call.toolName === 'get_lint_errors') return 'check code'
 	const mcpTool = call.parameters?.tool
 	const name =
 		call.toolName === 'call_mcp_read_tool' && typeof mcpTool === 'string'

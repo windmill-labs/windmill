@@ -108,7 +108,7 @@ export async function updateSqlQueriesInWorker(
 		// This method is added by our sqlTypePlugin.worker.js
 		if (typeof worker.updateSqlQueries === 'function') {
 			await worker.updateSqlQueries(uriString, queries)
-			revalidateModel(model)
+			await revalidateModel(model, worker)
 		} else {
 			console.warn(
 				'[SqlTypeService] Custom worker method updateSqlQueries not found. Is the custom worker loaded?'
@@ -122,17 +122,16 @@ export async function updateSqlQueriesInWorker(
 
 // https://stackoverflow.com/questions/56050816/is-there-a-way-to-trigger-validation-manually-in-monaco-editor
 // Trick to force re-validation of the model to show updated markers
-async function revalidateModel(model: editor.ITextModel) {
-	if (!model || model.isDisposed()) return
-
-	const getWorker = await getTypeScriptWorker()
-	const worker = await getWorker(model.uri)
+async function revalidateModel(model: editor.ITextModel, worker: TypeScriptWorker) {
+	if (model.isDisposed()) return
+	const version = model.getVersionId()
 	const diagnostics = (
 		await Promise.all([
 			worker.getSyntacticDiagnostics(model.uri.toString()),
 			worker.getSemanticDiagnostics(model.uri.toString())
 		])
 	).reduce((a, it) => a.concat(it))
+	if (model.isDisposed() || model.getVersionId() !== version) return
 
 	const markers = diagnostics.map((d) => {
 		const start = model.getPositionAt(d.start ?? 1)
