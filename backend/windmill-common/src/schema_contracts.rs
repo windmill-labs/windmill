@@ -466,9 +466,10 @@ pub fn diff_metric_contract(
 /// Load captured schemas + producer modes and run the contract check for one
 /// consumer script's parsed refs.
 ///
-/// Runs on the caller's RLS-scoped transaction (`user_db`), consistent with
-/// the `listAssetSchemas` read path: a producer script the caller cannot read
-/// simply stays unresolved and keeps the default `warn` behavior. Draft-only
+/// Captured schemas are read whoever produced them, unlike `listAssetSchemas`: the
+/// caller must be allowed to write code, which already lets it query the lake.
+/// Producers are resolved on the caller's RLS-scoped transaction (`user_db`): a
+/// producer script the caller cannot read simply stays unresolved and keeps the default `warn` behavior. Draft-only
 /// producers have no `asset` write edges yet and likewise default to `warn`.
 pub async fn check_schema_contracts(
     tx: &mut Transaction<'_, Postgres>,

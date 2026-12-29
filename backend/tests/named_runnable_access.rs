@@ -16,7 +16,8 @@ const MEMBER: &str = "SECRET_TOKEN_2";
 
 /// `f/closed` is readable by the admin only, `f/open` by every member. `f/closed/s` runs as the
 /// admin, `f/closed/plain` as whoever runs it, and `f/closed/f` steps through `f/closed/s`. Of
-/// `f/closed/d`, which runs as the admin, the member reads only a deleted version.
+/// `f/closed/d` and `f/closed/r`, which run as the admin, the member reads only a deleted and an
+/// archived version.
 async fn plant(db: &Pool<Postgres>) -> anyhow::Result<()> {
     sqlx::raw_sql(
         r#"INSERT INTO folder (workspace_id, name, display_name, owners, extra_perms) VALUES
@@ -26,9 +27,11 @@ async fn plant(db: &Pool<Postgres>) -> anyhow::Result<()> {
              ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/s', 4101, 'bash', '', 'u/test-user'),
              ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/open/s', 4102, 'bash', '', NULL),
              ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/plain', 4103, 'bash', '', NULL);
-           INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, on_behalf_of, deleted, extra_perms, created_at) VALUES
-             ('test-workspace', 'test-user', '', '{}', '', '', 'f/closed/d', 4104, 'bash', '', 'u/test-user', true, '{"u/test-user-2": false}', now() - interval '1 day'),
-             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/d', 4105, 'bash', '', 'u/test-user', false, '{}', now());
+           INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock, on_behalf_of, archived, deleted, extra_perms, created_at) VALUES
+             ('test-workspace', 'test-user', '', '{}', '', '', 'f/closed/d', 4104, 'bash', '', 'u/test-user', true, true, '{"u/test-user-2": false}', now() - interval '1 day'),
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/d', 4105, 'bash', '', 'u/test-user', false, false, '{}', now()),
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/r', 4106, 'bash', '', 'u/test-user', true, false, '{"u/test-user-2": false}', now() - interval '1 day'),
+             ('test-workspace', 'test-user', 'echo', '{}', '', '', 'f/closed/r', 4107, 'bash', '', 'u/test-user', false, false, '{}', now());
            INSERT INTO flow (workspace_id, summary, description, path, versions, schema, value, edited_by) VALUES
              ('test-workspace', '', '', 'f/closed/f', '{}', '{}', '{"modules": []}', 'test-user');
            WITH v AS (
@@ -199,6 +202,12 @@ async fn a_saved_definition_names_what_runs_as_others_only_if_its_author_can_rea
             "create, closed script whose only readable version is deleted",
             format!("{ws}/flows/create"),
             json!({"path": "u/test-user-2/e", "summary": "", "value": flow(vec![step("script", "f/closed/d")])}),
+            false,
+        ),
+        (
+            "create, closed script whose only readable version is archived",
+            format!("{ws}/flows/create"),
+            json!({"path": "u/test-user-2/g", "summary": "", "value": flow(vec![step("script", "f/closed/r")])}),
             false,
         ),
         (

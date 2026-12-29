@@ -337,6 +337,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'workspaces.set_datatable_permissions',
 	'workspaces.set_slack_oauth_config',
 	'workspaces.set_slack_signing_secret',
+	'workspaces.set_slack_app_token',
 	'workspaces.unarchive',
 	'workspaces.update',
 	'workspaces.update_operator_settings',

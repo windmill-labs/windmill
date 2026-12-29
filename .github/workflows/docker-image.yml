@@ -4,6 +4,10 @@ env:
     'workflow_dispatch' && github.repository || 'windmill-labs/windmill-test' }}
   DEV_SHA: ${{ github.event_name != 'pull_request' && github.event_name !=
     'workflow_dispatch' && 'dev' || github.event.inputs.tag || github.sha }}
+  # CE has its own Depot project; EE uses the one in depot.json. Both autoscale past one build per
+  # builder, and Depot discards what the extra builders cache. In one project, CE and EE start
+  # together on every push, so one of them would always lose its cache.
+  DEPOT_PROJECT_CE: k161qz86fg
 name: Build windmill:main
 on:
   push:
@@ -96,6 +100,7 @@ jobs:
         id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
@@ -182,7 +187,7 @@ jobs:
             ./.github/docker-bake-ee.hcl
             ${{ steps.meta-ee-public.outputs.bake-file-tags }}
             ${{ steps.meta-ee-public.outputs.bake-file-labels }}
-          targets: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && 'image,debuginfo' || 'image' }}
+          targets: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && 'image,debuginfo,frontend' || 'image' }}
 
       - name: Read image digest
         id: digest
@@ -221,6 +226,18 @@ jobs:
               "s3://windmill-ee-debuginfo/$TAG/windmill-ee-$arch.debug" \
               --storage-class GLACIER_IR --only-show-errors
           done
+
+      # A failure here surfaces in publish_ecr_s3, which cannot download the artifact,
+      # rather than failing build_ee and every release job that waits on it.
+      - name: Hand the frontend build to publish_ecr_s3
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: frontend
+          path: ./frontend_export/
+          if-no-files-found: error
+          retention-days: 1
 
   attach_amd64_binary_to_release:
     needs: [build, build_ee]
@@ -557,34 +574,24 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
     steps:
-      - uses: actions/checkout@v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2.10.0
-
-      - name: Login to registry
-        uses: docker/login-action@v3.7.0
+      - uses: actions/download-artifact@v4.3.0
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          name: frontend
+          path: ./frontend
 
-      - uses: shrink/actions-docker-extract@v3.1.0
-        id: extract
-        with:
-          image: |-
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
-          path: "/static_frontend/."
-
+      # CloudFront serves /ui_builder/assets/* from this bucket with no fallback, and tabs
+      # still open on an older release load that release's files from it: upload without
+      # deleting.
       - uses: reggionick/s3-deploy@v4.0.0
         with:
-          folder: ${{ steps.extract.outputs.destination }}
+          folder: ./frontend
           bucket: windmill-frontend
           bucket-region: us-east-1
 
   build_ee_cuda:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build_ee]
+    # After build_ee_full, the more urgent image. See build_full for why the two must not overlap.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
+    needs: [build_ee, build_ee_full]
     runs-on: ubicloud
     steps:
       - uses: actions/checkout@v4.4.0
@@ -672,13 +679,16 @@ jobs:
         id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileSlim"
+          target: slim
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+            features=ce
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
@@ -732,9 +742,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileSlimEe"
+          target: slim
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+            features=ee
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
@@ -749,8 +761,10 @@ jobs:
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_full:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build]
+    # Waits for the project's other builds: an overlapping one loses its cache writes, and the full
+    # toolchain layers rebuilt next release would be downloaded again. Their failure must not block it.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
+    needs: [build, build_slim]
     runs-on: ubicloud
     steps:
       - uses: actions/checkout@v4.4.0
@@ -781,13 +795,16 @@ jobs:
         id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileFull"
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+            IMAGE_RUNTIME=full_runtime
+            features=ce
           tags: |
             ${{ steps.meta-public.outputs.tags }}
           labels: |
@@ -801,8 +818,9 @@ jobs:
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_ee_full:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build_ee]
+    # See build_full.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
+    needs: [build_ee, build_ee_slim]
     runs-on: ubicloud
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
@@ -839,9 +857,11 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileFullEe"
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+            IMAGE_RUNTIME=full_ee_runtime
+            features=ee
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |

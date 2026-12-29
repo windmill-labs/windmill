@@ -6,6 +6,8 @@
 		icon: any
 		title: string
 		description?: string
+		/** Use reduced vertical padding in height-constrained panels. */
+		compact?: boolean
 		action?: {
 			label: string
 			icon?: any
@@ -27,11 +29,13 @@
 		children?: Snippet
 	}
 
-	let { icon: Icon, title, description, action, children }: Props = $props()
+	let { icon: Icon, title, description, compact = false, action, children }: Props = $props()
 </script>
 
 <div
-	class="flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-border-light px-6 py-16 text-center"
+	class="flex flex-col items-center justify-center gap-4 rounded-lg border border-dashed border-border-light px-6 text-center {compact
+		? 'py-2'
+		: 'py-16'}"
 >
 	<div class="text-secondary">
 		<Icon size={32} />

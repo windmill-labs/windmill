@@ -1214,6 +1214,7 @@ pub fn asks_for_sandbox(language: Option<ScriptLang>, content: &str) -> bool {
         Some(ScriptLang::Python3) => {
             windmill_common::worker::PythonAnnotations::parse(content).sandbox
         }
+        Some(ScriptLang::Bash) => windmill_common::worker::BashAnnotations::parse(content).sandbox,
         _ => windmill_common::worker::TypeScriptAnnotations::parse(content).sandbox,
     }
 }
@@ -5097,6 +5098,9 @@ pub enum StepFailureKind {
     /// leaves state worth pinning to: in the first case that worker is gone, in the second the
     /// flow's own bookkeeping is what just broke.
     Unrecoverable,
+    /// The step's worker stopped pinging, but the step was not pinned to it: the step's error
+    /// policy applies, only an enclosing `trycatch` must not handle it.
+    WorkerLost,
     /// The flow was cancelled by its wall-clock `timeout`: nothing may run but its failure module.
     FlowTimeout,
 }
@@ -5105,7 +5109,7 @@ impl StepFailureKind {
     /// Whether the failed module's own `retry` / `continue_on_error` still describe the
     /// failure at hand. When they don't, the failure module is the only way forward.
     pub fn honors_step_error_policy(self) -> bool {
-        matches!(self, Self::Normal)
+        matches!(self, Self::Normal | Self::WorkerLost)
     }
 
     /// Whether follow-up work may still be pinned to the worker that ran the previous step,
@@ -7392,7 +7396,6 @@ pub async fn run_language_executor(
     // Deno is jailed on unix only; elsewhere it reads `./shared` itself.
     let mounts_shared =
         job.same_worker && (cfg!(unix) || job.script_lang != Some(ScriptLang::Deno));
-    #[allow(unused_mut)]
     let mut shared_mount = if mounts_shared {
         let folder = if job.script_lang == Some(ScriptLang::Go) {
             "/go"
@@ -7420,7 +7423,6 @@ mount {{
 
     // println!("handle lang job {:?}",  SystemTime::now());
 
-    #[allow(unused_mut)]
     let mut envs = build_envs(envs.as_ref())?;
     // `get_reserved_variables` keeps the workspace's env vars off the process that execs
     // nsjail: they go, overriding the script's own, to the jailed child only.
@@ -7475,24 +7477,41 @@ mount {{
         }
     }
 
+    let comment_prefix = match language {
+        ScriptLang::Python3
+        | ScriptLang::Bash
+        | ScriptLang::Powershell
+        | ScriptLang::Ansible
+        | ScriptLang::Ruby
+        | ScriptLang::Rlang => "#",
+        ScriptLang::Deno
+        | ScriptLang::Bun
+        | ScriptLang::Bunnative
+        | ScriptLang::Nativets
+        | ScriptLang::Go
+        | ScriptLang::Php => "//",
+        _ => "",
+    };
+
+    // Held until the job ends, so that its binaries are not removed under it.
+    let binaries = Box::pin(crate::binaries::setup_binaries(
+        &code,
+        comment_prefix,
+        is_sandboxing_enabled() || asks_for_sandbox(Some(language), &code),
+        job,
+        conn,
+        mem_peak,
+        canceled_by,
+        worker_name,
+        occupancy_metrics,
+        &mut envs,
+        &mut shared_mount,
+    ))
+    .await?;
+
     // Volume mount setup (requires workspace S3 storage; CE has file count/size limits)
     #[cfg(feature = "parquet")]
     let volume_mounts = {
-        let comment_prefix = match language {
-            ScriptLang::Python3
-            | ScriptLang::Bash
-            | ScriptLang::Powershell
-            | ScriptLang::Ansible
-            | ScriptLang::Ruby
-            | ScriptLang::Rlang => "#",
-            ScriptLang::Deno
-            | ScriptLang::Bun
-            | ScriptLang::Bunnative
-            | ScriptLang::Nativets
-            | ScriptLang::Go
-            | ScriptLang::Php => "//",
-            _ => "",
-        };
         let raw_mounts = windmill_worker_volumes::parse_volume_annotations(&code, comment_prefix);
         let args_ref = job.args.as_ref().map(|a| &**a);
         let mut interpolated = Vec::new();
@@ -7691,6 +7710,7 @@ mount {{
                 precomputed_agent_info,
                 has_stream,
                 modules,
+                &binaries.bun_caches,
             ))
             .await
         }

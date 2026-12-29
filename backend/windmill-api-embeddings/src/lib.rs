@@ -2,11 +2,9 @@
 use anyhow::{anyhow, Error, Result};
 #[cfg(feature = "embedding")]
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
-#[cfg(feature = "embedding")]
 use windmill_common::utils::HTTP_CLIENT_PERMISSIVE as HTTP_CLIENT;
 #[cfg(feature = "embedding")]
 use windmill_common::DEFAULT_HUB_BASE_URL;
-#[cfg(feature = "embedding")]
 use windmill_common::HUB_BASE_URL;
 
 use axum::{
@@ -21,7 +19,7 @@ use candle_nn::VarBuilder;
 #[cfg(feature = "embedding")]
 use candle_transformers::models::bert::{BertModel, Config, DTYPE};
 #[cfg(feature = "embedding")]
-use hf_hub::api::tokio::Api;
+use hf_hub::api::tokio::ApiBuilder;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "embedding")]
 use sqlx::{Pool, Postgres};
@@ -34,7 +32,6 @@ use tinyvector::{
 use tokenizers::Tokenizer;
 #[cfg(feature = "embedding")]
 use tokio::sync::RwLock;
-#[cfg(feature = "embedding")]
 use windmill_common::utils::http_get_from_hub;
 use windmill_common::{db::DB, error::JsonResult};
 
@@ -53,7 +50,6 @@ lazy_static::lazy_static! {
     pub static ref RESOURCE_TYPE_EMBEDDINGS_CHECK_INTERVAL_SECS: u64 = std::env::var("RESOURCE_TYPE_EMBEDDINGS_CHECK_INTERVAL_SECS").ok().map(|x| x.parse::<u64>().ok()).flatten().unwrap_or(60);
 }
 
-#[cfg(feature = "embedding")]
 #[derive(Deserialize)]
 struct HubScriptsQuery {
     text: String,
@@ -68,7 +64,6 @@ struct HubScriptsQuery {
 /// What a script search may return. `allowed` (integrations lowercased) is applied inside the
 /// similarity search, so scripts the role cannot use take no place in the top results or the
 /// score cut: filtering them out afterwards could leave nothing.
-#[cfg(feature = "embedding")]
 #[derive(Default)]
 struct ScriptFilter {
     kind: Option<String>,
@@ -76,21 +71,17 @@ struct ScriptFilter {
     allowed: Option<windmill_common::roles::HubAllowance>,
 }
 
-#[cfg(feature = "embedding")]
 impl ScriptFilter {
-    fn admits(&self, metadata: &HashMap<String, String>) -> bool {
-        let field = |k: &str| metadata.get(k).map(String::as_str);
-        self.kind
-            .as_deref()
-            .is_none_or(|k| field("kind") == Some(k))
-            && self.app.as_deref().is_none_or(|a| field("app") == Some(a))
-            && self.allowed.as_ref().is_none_or(|allowed| {
-                field("app").is_some_and(|a| allowed.allows(a, field("read_only") == Some("true")))
-            })
+    fn admits(&self, kind: &str, app: &str, read_only: bool) -> bool {
+        self.kind.as_deref().is_none_or(|k| k == kind)
+            && self.app.as_deref().is_none_or(|a| a == app)
+            && self
+                .allowed
+                .as_ref()
+                .is_none_or(|allowed| allowed.allows(app, read_only))
     }
 }
 
-#[cfg(feature = "embedding")]
 #[derive(Serialize)]
 pub struct HubScriptResult {
     ask_id: i64,
@@ -105,10 +96,17 @@ pub struct HubScriptResult {
     score: f32,
 }
 
-#[cfg(feature = "embedding")]
+/// Tells the pickers which search answered, so they can say when it only matched words. Read by
+/// `hubSearchMode.ts` in the frontend.
+const HUB_SEARCH_HEADER: &str = "x-windmill-hub-search";
+
 async fn query_hub_scripts(
+    Extension(db): Extension<DB>,
     Query(query): Query<HubScriptsQuery>,
-) -> JsonResult<Vec<HubScriptResult>> {
+) -> windmill_common::error::Result<(
+    [(&'static str, &'static str); 1],
+    Json<Vec<HubScriptResult>>,
+)> {
     let allowed = query
         .allowed
         .map(|a| {
@@ -121,19 +119,181 @@ async fn query_hub_scripts(
         .transpose()?;
     let filter = ScriptFilter { kind: query.kind, app: query.app, allowed };
 
-    let embeddings_db = EMBEDDINGS_DB.read().await;
-
-    if let Some(embeddings_db) = embeddings_db.as_ref() {
-        let results = embeddings_db
-            .query_hub_scripts(&query.text, query.limit, filter)
-            .await?;
-
-        Ok(Json(results))
-    } else {
-        Err(windmill_common::error::Error::internal_err(
-            "Embeddings db not initialized".to_string(),
-        ))
+    #[cfg(feature = "embedding")]
+    if let Some(embeddings_db) = EMBEDDINGS_DB.read().await.as_ref() {
+        if embeddings_db.scripts_hub.as_ref() == Some(&**HUB_BASE_URL.load()) {
+            let results = embeddings_db
+                .query_hub_scripts(&query.text, query.limit, filter)
+                .await?;
+            return Ok(([(HUB_SEARCH_HEADER, "semantic")], Json(results)));
+        }
     }
+    let scripts = list_hub_scripts(&db).await?;
+    let results = match_hub_scripts_by_text(&scripts, &query.text, query.limit, &filter);
+    Ok(([(HUB_SEARCH_HEADER, "text")], Json(results)))
+}
+
+#[derive(Deserialize)]
+struct ListedHubScript {
+    ask_id: i64,
+    id: i64,
+    version_id: i64,
+    summary: String,
+    description: Option<String>,
+    app: String,
+    kind: String,
+    #[serde(default)]
+    read_only: bool,
+}
+
+const LISTED_HUB_SCRIPTS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+lazy_static::lazy_static! {
+    /// The hub's scripts, most viewed first, with the hub they came from. A picker searches on
+    /// every pause in typing, so the list is read once a minute rather than once a search.
+    static ref LISTED_HUB_SCRIPTS: std::sync::Mutex<Option<(String, std::time::Instant, std::sync::Arc<Vec<ListedHubScript>>)>> =
+        std::sync::Mutex::new(None);
+}
+
+async fn list_hub_scripts(
+    db: &DB,
+) -> windmill_common::error::Result<std::sync::Arc<Vec<ListedHubScript>>> {
+    use windmill_common::error::Error;
+
+    #[derive(Deserialize)]
+    struct TopScripts {
+        asks: Vec<ListedHubScript>,
+    }
+
+    let hub = (**HUB_BASE_URL.load()).clone();
+    if let Some((from, at, scripts)) = LISTED_HUB_SCRIPTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        if *from == hub && at.elapsed() < LISTED_HUB_SCRIPTS_TTL {
+            return Ok(scripts.clone());
+        }
+    }
+    let response = http_get_from_hub(
+        &HTTP_CLIENT,
+        &format!("{hub}/scripts/top"),
+        false,
+        // The hub answers 50 scripts when no limit is given.
+        Some(vec![("limit", "100000".to_string())]),
+        Some(db),
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(Error::internal_err(format!(
+            "The hub at {hub} answered {} when asked for its scripts",
+            response.status()
+        )));
+    }
+    let listed: TopScripts = response.json().await.map_err(|e| {
+        Error::internal_err(format!("Failed to parse the scripts listed by {hub}: {e}"))
+    })?;
+    let scripts = std::sync::Arc::new(listed.asks);
+    *LISTED_HUB_SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((hub, std::time::Instant::now(), scripts.clone()));
+    Ok(scripts)
+}
+
+/// Serves the search when there is no index of the configured hub's scripts: a build without the
+/// `embedding` feature, an instance that cannot load the model, or a private hub that serves no
+/// embeddings. `scripts` come most viewed first, which breaks ties.
+fn match_hub_scripts_by_text(
+    scripts: &[ListedHubScript],
+    text: &str,
+    limit: Option<i64>,
+    filter: &ScriptFilter,
+) -> Vec<HubScriptResult> {
+    let words = search_words(text);
+    let mut ranked: Vec<(f32, &ListedHubScript)> = scripts
+        .iter()
+        .filter(|s| filter.admits(&s.kind, &s.app, s.read_only))
+        .map(|s| {
+            let name = format!("{} {}", s.app, s.summary);
+            let description = s.description.as_deref().unwrap_or_default();
+            // A query that names the app ("zendesk") ranks its scripts above another app's that
+            // share a verb ("Open a support ticket").
+            // A word inside the app's name counts only when it is most of it: "postgres" names
+            // `postgresql`, "post" does not, nor "send" `resend`.
+            let app = s.app.to_lowercase();
+            let app_words = words
+                .iter()
+                .filter(|w| {
+                    let score = word_score(w, &app);
+                    score == 2.0 || (score > 0.0 && w.len() * 3 > app.len() * 2)
+                })
+                .count();
+            (
+                text_match_score(&words, &name, description) + app_words as f32,
+                s,
+            )
+        })
+        // One common word of a long query ("send") says nothing about a script.
+        .filter(|(score, _)| *score > 0.0 && *score * 2.0 >= words.len() as f32)
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Half the best score keeps a script that has every word in its description only, and drops
+    // those sharing one word of a longer query.
+    let mut ranked = trim_to_top_score(ranked, 0.5, |r| r.0);
+    ranked.truncate(limit.unwrap_or(10).max(0) as usize);
+    ranked
+        .into_iter()
+        .map(|(score, s)| HubScriptResult {
+            ask_id: s.ask_id,
+            id: s.id,
+            version_id: s.version_id,
+            summary: s.summary.clone(),
+            description: s.description.clone().filter(|d| !d.is_empty()),
+            app: s.app.clone(),
+            kind: s.kind.clone(),
+            read_only: s.read_only,
+            score,
+        })
+        .collect()
+}
+
+/// The query's words, without the ones that say nothing about a script or a type: as a name
+/// part, "a" and "to" match half the hub. A query of only such words keeps them.
+fn search_words(text: &str) -> Vec<String> {
+    const FILLER: &[&str] = &[
+        "a", "an", "the", "to", "of", "in", "on", "for", "with", "and", "or", "from", "into", "by",
+        "at", "my", "me", "i", "is", "it", "its", "this", "that", "using", "via", "how",
+    ];
+    let mut words: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    words.retain(|w| seen.insert(w.clone()));
+    if words.iter().any(|w| !FILLER.contains(&w.as_str())) {
+        words.retain(|w| !FILLER.contains(&w.as_str()));
+    }
+    words
+}
+
+/// The word with a plural or verb ending taken off, so "tweets" finds "Tweet" and "sending"
+/// finds "send". The stem keeps at least 3 letters, 4 for "-ing", "-ed" and "-ies": "string" is
+/// no "str".
+fn word_stem(word: &str) -> Option<&str> {
+    let stem = if let Some(stem) = word.strip_suffix("ing").filter(|s| s.len() >= 4) {
+        stem
+    } else if let Some(stem) = word.strip_suffix("ed").filter(|s| s.len() >= 4) {
+        stem
+    } else if let Some(stem) = word.strip_suffix("ies").filter(|s| s.len() >= 4) {
+        // "entries" -> "entr", which still finds "entry"; "series" is not "ser".
+        stem
+    } else if word.ends_with("ss") {
+        return None;
+    } else {
+        word.strip_suffix('s').filter(|s| s.len() >= 3)?
+    };
+    Some(stem)
 }
 
 #[derive(Deserialize)]
@@ -153,7 +313,6 @@ pub struct ResourceTypeResult {
 /// match, so a strong hit isn't diluted by weakly-related entries that merely
 /// clear the similarity floor. Expects `results` sorted by descending score and
 /// a positive top score (guaranteed by the caller's similarity threshold).
-#[cfg(feature = "embedding")]
 fn trim_to_top_score<T>(
     results: Vec<T>,
     max_relative_drop: f32,
@@ -195,12 +354,7 @@ async fn match_resource_types_by_text(
     text: &str,
     limit: Option<i64>,
 ) -> windmill_common::error::Result<Vec<ResourceTypeResult>> {
-    let words: Vec<String> = text
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_string)
-        .collect();
+    let words = search_words(text);
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT workspace_id, name, description FROM resource_type WHERE (workspace_id = $1 OR workspace_id = 'admins') AND NOT deprecated",
     )
@@ -244,31 +398,48 @@ async fn match_resource_types_by_text(
         .collect())
 }
 
-/// A word found in the name counts twice a word found in the description: names are what
-/// a query for a service spells out ("postgres" in `postgresql`, "sheets" in `gsheets`).
-/// A word under 3 characters ("s3", "ai") would sit inside too many names, so it counts only
-/// as a whole name or one of its `_`-separated parts.
+/// A word found in the name counts more than one found in the description: names are what a
+/// query for a service spells out. See [`word_score`] for how a word is found in a name.
 fn text_match_score(words: &[String], name: &str, description: &str) -> f32 {
     let name = name.to_lowercase();
     let description = description.to_lowercase();
     words
         .iter()
         .map(|word| {
-            let short = word.len() < 3;
-            let in_name = if short {
-                name.split('_').any(|part| part == word)
-            } else {
-                name.contains(word.as_str())
-            };
-            if in_name {
-                2.0
-            } else if !short && description.contains(word.as_str()) {
+            let in_name = word_score(word, &name);
+            if in_name > 0.0 {
+                in_name
+            } else if word.len() >= 3
+                && (description.contains(word.as_str())
+                    || word_stem(word).is_some_and(|stem| description.contains(stem)))
+            {
                 1.0
             } else {
                 0.0
             }
         })
         .sum()
+}
+
+/// 2 for a whole part of the lowercased `name` (the parts punctuation and spaces separate), 1.5
+/// for a word inside a part ("postgres" in `postgresql`, "sheets" in `gsheets`), so "post" ranks
+/// a script posting something above `postgresql`. The word's stem counts like the word. A word
+/// under 3 characters ("s3", "ai") would sit inside too many names, so it counts only whole.
+fn word_score(word: &str, name: &str) -> f32 {
+    let stem = word_stem(word);
+    let is_part = |w: &str| {
+        name.split(|c: char| !c.is_alphanumeric())
+            .any(|part| part == w)
+    };
+    if is_part(word) || stem.is_some_and(is_part) {
+        2.0
+    } else if word.len() >= 3
+        && (name.contains(word) || stem.is_some_and(|stem| name.contains(stem)))
+    {
+        1.5
+    } else {
+        0.0
+    }
 }
 
 #[cfg(feature = "embedding")]
@@ -333,10 +504,10 @@ fn rank_hub_scripts(
     filter: &ScriptFilter,
 ) -> Result<Vec<HubScriptResult>> {
     let admits = |embedding: &Embedding| {
-        embedding
-            .metadata
-            .as_ref()
-            .is_some_and(|m| filter.admits(m))
+        embedding.metadata.as_ref().is_some_and(|m| {
+            let field = |k: &str| m.get(k).map(String::as_str).unwrap_or_default();
+            filter.admits(field("kind"), field("app"), field("read_only") == "true")
+        })
     };
 
     let results = collection.get_similarity(
@@ -376,14 +547,49 @@ pub struct ModelInstance {
 }
 
 #[cfg(feature = "embedding")]
+const MODEL_REPO: &str = "thenlper/gte-small";
+#[cfg(feature = "embedding")]
+const MODEL_FILES: [&str; 3] = ["config.json", "tokenizer.json", "model.safetensors"];
+/// Where the instance object store holds the model's files for servers that cannot reach
+/// HuggingFace. The self-hosting docs give this path: keep them in step.
+#[cfg(feature = "embedding")]
+pub const MODEL_STORAGE_PREFIX: &str = "embedding_model/thenlper/gte-small";
+
+/// Set once files copied from the instance object store fail to load: retrying would copy the
+/// same bad files, so later attempts go to HuggingFace until the server restarts.
+#[cfg(feature = "embedding")]
+static SKIP_INSTANCE_STORAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Where `locate_model_files` got the model's files.
+#[cfg(feature = "embedding")]
+#[derive(Clone, Copy, PartialEq)]
+enum ModelSource {
+    Local,
+    InstanceStorage,
+    HuggingFace,
+    PrivateHub,
+}
+
+/// Only an EE instance with a private hub downloads the model from it, and only once neither the
+/// object store nor HuggingFace had it, so the hub serves the few servers that cannot get it
+/// otherwise. A CE build never sets a license key id.
+#[cfg(feature = "embedding")]
+fn private_hub_may_serve_model(hub: &str) -> bool {
+    use windmill_common::ee_oss::{LICENSE_KEY_ID, LICENSE_KEY_VALID};
+    hub != DEFAULT_HUB_BASE_URL
+        && !LICENSE_KEY_ID.load().is_empty()
+        && LICENSE_KEY_VALID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "embedding")]
 impl ModelInstance {
     async fn get_hf_file(
         repo_api: &hf_hub::api::tokio::ApiRepo,
         filename: &str,
     ) -> Result<PathBuf> {
-        // HuggingFace downloads have no built-in retry, so a single transient
-        // network blip would fail the whole image build. Retry with exponential
-        // backoff (1s, 2s, 4s, 8s, capped at 8s) up to MAX_ATTEMPTS times.
+        // HuggingFace downloads have no built-in retry: retry a transient network blip with
+        // exponential backoff (1s, 2s, 4s, 8s, capped at 8s) up to MAX_ATTEMPTS times.
         const MAX_ATTEMPTS: u32 = 5;
         let mut attempt: u32 = 0;
         loop {
@@ -414,24 +620,223 @@ impl ModelInstance {
         }
     }
 
+    /// The image does not ship the model: a server downloads it on first start, into a folder a
+    /// volume of its own can keep across restarts (one over the whole cache root would hide what
+    /// each new image bakes in). `HF_HOME` overrides it, and `HF_ENDPOINT` points the download
+    /// at a mirror.
+    fn model_cache_dir() -> PathBuf {
+        match std::env::var("HF_HOME") {
+            Ok(home) => PathBuf::from(home).join("hub"),
+            Err(_) => {
+                PathBuf::from(&*windmill_common::worker::ROOT_CACHE_DIR).join("huggingface/hub")
+            }
+        }
+    }
+
+    /// The model's files, first from the local cache, then from the instance object store, where
+    /// an operator can put them for servers that cannot reach HuggingFace, then from HuggingFace,
+    /// then on EE from the private hub. Loaded first as a server would: a copy that fails to load
+    /// is deleted rather than returned, so running it again fetches a new one.
     pub async fn load_model_files() -> Result<(PathBuf, PathBuf, PathBuf)> {
-        let api = Api::new()?;
-        let repo_api = api.model("thenlper/gte-small".to_string());
+        Self::new().await?;
+        Ok(Self::locate_model_files().await?.0)
+    }
 
-        let (config_filename, tokenizer_filename, weights_filename) = (
-            Self::get_hf_file(&repo_api, "config.json").await?,
-            Self::get_hf_file(&repo_api, "tokenizer.json").await?,
-            Self::get_hf_file(&repo_api, "model.safetensors").await?,
-        );
+    async fn locate_model_files() -> Result<((PathBuf, PathBuf, PathBuf), ModelSource)> {
+        let cache_dir = Self::model_cache_dir();
+        let hf_cache = hf_hub::Cache::new(cache_dir.clone()).model(MODEL_REPO.to_string());
+        let copy_dir = Self::copy_dir(&cache_dir);
+        let local = MODEL_FILES
+            .iter()
+            .map(|f| hf_cache.get(f))
+            .collect::<Option<Vec<_>>>()
+            .or_else(|| {
+                MODEL_FILES
+                    .iter()
+                    .map(|f| Some(copy_dir.join(f)).filter(|p| p.is_file()))
+                    .collect()
+            });
+        let (files, source) = match local {
+            Some(files) => (files, ModelSource::Local),
+            None => {
+                let from_storage =
+                    if SKIP_INSTANCE_STORAGE.load(std::sync::atomic::Ordering::Relaxed) {
+                        None
+                    } else {
+                        Self::copy_from_instance_storage(&copy_dir).await
+                    };
+                match from_storage {
+                    Some(files) => (files, ModelSource::InstanceStorage),
+                    None => match Self::download_from_hf(&cache_dir).await {
+                        Ok(files) => (files, ModelSource::HuggingFace),
+                        Err(e) => match Self::download_from_private_hub(&copy_dir).await {
+                            Some(files) => (files, ModelSource::PrivateHub),
+                            None => return Err(e),
+                        },
+                    },
+                }
+            }
+        };
+        let [config, tokenizer, weights]: [PathBuf; 3] = files
+            .try_into()
+            .map_err(|_| anyhow!("expected the model's {} files", MODEL_FILES.len()))?;
+        Ok(((config, tokenizer, weights), source))
+    }
 
-        Ok((config_filename, tokenizer_filename, weights_filename))
+    /// Where files copied from the object store or the private hub go.
+    fn copy_dir(cache_dir: &std::path::Path) -> PathBuf {
+        cache_dir.join("copied").join(MODEL_REPO)
+    }
+
+    /// Writes one copied file whole before renaming it into place. Servers sharing the cache
+    /// volume may copy at once: each writes its own partial file.
+    async fn write_copy(dir: &std::path::Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+        let path = dir.join(name);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or_default();
+        let partial = dir.join(format!("{name}.{}.{nanos}.partial", std::process::id()));
+        let written = async {
+            tokio::fs::create_dir_all(dir).await?;
+            tokio::fs::write(&partial, bytes).await?;
+            tokio::fs::rename(&partial, &path).await
+        };
+        match written.await {
+            Ok(()) => Some(path),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to write the embedding model file {}: {e}",
+                    path.display()
+                );
+                let _ = tokio::fs::remove_file(&partial).await;
+                None
+            }
+        }
+    }
+
+    /// `None` unless `private_hub_may_serve_model` and the hub serves every file.
+    async fn download_from_private_hub(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        let hub = (**HUB_BASE_URL.load()).clone();
+        if !private_hub_may_serve_model(&hub) {
+            return None;
+        }
+        tracing::info!("Downloading the embedding model from the private hub at {hub}");
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            // The client's 30s timeout is too short for the 67 MB of weights.
+            let mut request = HTTP_CLIENT
+                .get(format!("{hub}/embeddings/model/{f}"))
+                .timeout(std::time::Duration::from_secs(600))
+                // Without JSON here the hub answers a wrong secret with a redirect to its login
+                // page, whose HTML would be saved as the model.
+                .header("Accept", "application/octet-stream, application/json");
+            if let Some(secret) = (**windmill_common::utils::HUB_API_SECRET.load()).clone() {
+                request = request.header("X-api-secret", secret);
+            }
+            let bytes = async { request.send().await?.error_for_status()?.bytes().await };
+            match bytes.await {
+                Ok(bytes) => files.push(Self::write_copy(dir, f, &bytes).await?),
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to download {f} of the embedding model from the private hub: {e}"
+                    );
+                    return None;
+                }
+            }
+        }
+        tracing::info!("Downloaded the embedding model from the private hub");
+        Some(files)
+    }
+
+    async fn download_from_hf(cache_dir: &std::path::Path) -> Result<Vec<PathBuf>> {
+        let api = ApiBuilder::from_env()
+            .with_cache_dir(cache_dir.to_path_buf())
+            .build()?;
+        let repo_api = api.model(MODEL_REPO.to_string());
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            files.push(Self::get_hf_file(&repo_api, f).await?);
+        }
+        Ok(files)
+    }
+
+    /// `None` when there is no instance object store, or it lacks a file: the caller then
+    /// downloads from HuggingFace. A file is renamed into place once written whole.
+    #[cfg(feature = "parquet")]
+    async fn copy_from_instance_storage(dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        use windmill_object_store::object_store_reexports::{ObjectStoreError, Path};
+
+        let store = windmill_object_store::get_object_store().await?;
+        let mut files = Vec::with_capacity(MODEL_FILES.len());
+        for f in MODEL_FILES {
+            let key = format!("{MODEL_STORAGE_PREFIX}/{f}");
+            let bytes = match store.get(&Path::from(key.as_str())).await {
+                Ok(object) => object.bytes().await,
+                Err(e) => Err(e),
+            };
+            let bytes = match bytes {
+                Ok(bytes) => bytes,
+                Err(ObjectStoreError::NotFound { .. }) => {
+                    tracing::info!("No {key} in the instance object store, downloading the embedding model from HuggingFace");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to read {key} from the instance object store, downloading the embedding model from HuggingFace: {e}");
+                    return None;
+                }
+            };
+            files.push(Self::write_copy(dir, f, &bytes).await?);
+        }
+        tracing::info!("Read the embedding model from the instance object store");
+        Some(files)
+    }
+
+    #[cfg(not(feature = "parquet"))]
+    async fn copy_from_instance_storage(_dir: &std::path::Path) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// Writes the model's files to `dir` under the names the instance object store expects them
+    /// at (`MODEL_STORAGE_PREFIX`), loading them first like a server does.
+    pub async fn export_model_files(dir: &std::path::Path) -> Result<()> {
+        let (config, tokenizer, weights) = Self::load_model_files().await?;
+        tokio::fs::create_dir_all(dir).await?;
+        for (name, from) in MODEL_FILES.iter().zip([config, tokenizer, weights]) {
+            // An interrupted run must not leave a truncated file to be copied to the store.
+            let partial = dir.join(format!("{name}.partial"));
+            tokio::fs::copy(&from, &partial).await?;
+            tokio::fs::rename(&partial, dir.join(name)).await?;
+        }
+        Ok(())
     }
 
     pub async fn new() -> Result<Self> {
         tracing::info!("Loading embedding model...");
+        let (files, source) = Self::locate_model_files().await?;
+        let loaded = Self::load(files.clone());
+        if let Err(e) = &loaded {
+            // The local copy always wins over every download: a bad one (truncated, a git-lfs
+            // pointer) would fail every retry until removed by hand.
+            for path in [&files.0, &files.1, &files.2] {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+            // Only a copy this attempt made says the store's files are bad: an older one may
+            // have been damaged on disk since.
+            if source == ModelSource::InstanceStorage {
+                SKIP_INSTANCE_STORAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    "The embedding model files in the instance object store under {MODEL_STORAGE_PREFIX} failed to load ({e}): downloading from HuggingFace instead until the server restarts"
+                );
+            }
+        }
+        loaded
+    }
+
+    fn load(
+        (config_filename, tokenizer_filename, weights_filename): (PathBuf, PathBuf, PathBuf),
+    ) -> Result<Self> {
         let device = Device::Cpu;
-        let (config_filename, tokenizer_filename, weights_filename) =
-            Self::load_model_files().await?;
         let config = std::fs::read_to_string(config_filename)?;
         let config: Config = serde_json::from_str(&config)?;
         let tokenizer = Tokenizer::from(
@@ -476,6 +881,9 @@ impl ModelInstance {
 #[cfg(feature = "embedding")]
 pub struct EmbeddingsDb {
     db: Db,
+    /// The hub the scripts collection was filled from, `None` without one. The index outlives a
+    /// change of `hub_base_url` whose refill fails, and must not answer for the new hub.
+    scripts_hub: Option<String>,
     model_instance: Arc<ModelInstance>,
     /// Kept from the last full fill, so the resource types can be re-indexed between fills
     /// without downloading the hub's embeddings again.
@@ -502,6 +910,7 @@ impl EmbeddingsDb {
     fn empty(model_instance: Arc<ModelInstance>) -> Self {
         Self {
             db: Db::new(),
+            scripts_hub: None,
             model_instance,
             hub_resource_type_embeddings: Arc::new(HashMap::new()),
             resource_types_fingerprint: None,
@@ -516,8 +925,7 @@ impl EmbeddingsDb {
     }
 
     /// The resource types alone, all embedded locally, for when the full fill cannot download
-    /// the hub's embeddings: an air-gapped instance, or a private hub serving none. Hub script
-    /// search keeps failing, since it has no collection to search.
+    /// the hub's embeddings: an air-gapped instance, or a private hub serving none.
     async fn resource_types_only(
         pg_db: &Pool<Postgres>,
         model_instance: Arc<ModelInstance>,
@@ -595,6 +1003,7 @@ impl EmbeddingsDb {
             };
             self.db.insert_into_collection("scripts", embedding)?;
         }
+        self.scripts_hub = Some(hub_base_url.clone());
 
         let response = match hub_base_url.as_str() {
             DEFAULT_HUB_BASE_URL => {
@@ -881,10 +1290,12 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
         tokio::spawn(async move {
             // Keep retrying model init: a transient failure here must not
             // permanently disable embeddings until the next process restart.
-            // Backoff decays to the pulling interval so an environment where it
-            // can never succeed (e.g. air-gapped, embeddings left enabled)
-            // settles into ~1 attempt/interval rather than a tight error loop.
-            let mut backoff_secs = *HUB_EMBEDDINGS_RETRY_INTERVAL_SECS;
+            // Backoff grows to an hour so an environment where it can never
+            // succeed (e.g. air-gapped, embeddings left enabled) settles into
+            // ~1 attempt/hour, while a private hub or object store configured
+            // after start is still tried the same hour.
+            const MAX_MODEL_RETRY_SECS: u64 = 3600;
+            let mut backoff_secs = (*HUB_EMBEDDINGS_RETRY_INTERVAL_SECS).min(MAX_MODEL_RETRY_SECS);
             loop {
                 match ModelInstance::new().await {
                     Ok(model_instance) => {
@@ -899,9 +1310,7 @@ pub fn load_embeddings_db(db: &Pool<Postgres>) -> () {
                             backoff_secs
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                        backoff_secs = backoff_secs
-                            .saturating_mul(2)
-                            .min(*HUB_EMBEDDINGS_PULLING_INTERVAL_SECS);
+                        backoff_secs = backoff_secs.saturating_mul(2).min(MAX_MODEL_RETRY_SECS);
                     }
                 }
             }
@@ -973,14 +1382,8 @@ pub fn workspaced_service() -> Router {
     Router::new().route("/query_resource_types", get(query_resource_types))
 }
 
-#[cfg(feature = "embedding")]
 pub fn global_service() -> Router {
     Router::new().route("/query_hub_scripts", get(query_hub_scripts))
-}
-
-#[cfg(not(feature = "embedding"))]
-pub fn global_service() -> Router {
-    Router::new()
 }
 
 #[cfg(all(test, feature = "embedding"))]
@@ -1080,7 +1483,58 @@ mod tests {
 
 #[cfg(test)]
 mod text_match_tests {
-    use super::text_match_score;
+    use super::{match_hub_scripts_by_text, text_match_score, ListedHubScript, ScriptFilter};
+
+    #[test]
+    fn matches_hub_scripts_by_text_within_the_filter() {
+        let script =
+            |id: i64, app: &str, summary: &str, description: Option<&str>| ListedHubScript {
+                ask_id: id,
+                id,
+                version_id: id,
+                summary: summary.to_string(),
+                description: description.map(str::to_string),
+                app: app.to_string(),
+                kind: "script".to_string(),
+                read_only: id == 3,
+            };
+        let scripts = [
+            script(1, "acme", "Create invoice", None),
+            script(2, "acme", "Close order", Some("Sends the final invoice")),
+            script(3, "Billing", "Get invoice", None),
+            script(4, "slack", "Send message", None),
+        ];
+        let ids = |text: &str, filter: ScriptFilter| -> Vec<i64> {
+            match_hub_scripts_by_text(&scripts, text, None, &filter)
+                .iter()
+                .map(|r| r.ask_id)
+                .collect()
+        };
+
+        assert_eq!(ids("invoice", ScriptFilter::default()), vec![1, 3, 2]);
+        // 3 shares one word of the three.
+        assert_eq!(
+            ids("acme create invoice", ScriptFilter::default()),
+            vec![1, 2]
+        );
+        assert_eq!(
+            ids(
+                "close zendesk support ticket quickly",
+                ScriptFilter::default()
+            ),
+            Vec::<i64>::new()
+        );
+        let acme = ScriptFilter { app: Some("acme".to_string()), ..Default::default() };
+        assert_eq!(ids("invoice", acme), vec![1, 2]);
+        use windmill_common::roles::{HubAccess, HubAllowance};
+        let read = ScriptFilter {
+            allowed: Some(HubAllowance::List(
+                [("*".to_string(), HubAccess::Read)].into(),
+            )),
+            ..Default::default()
+        };
+        assert_eq!(ids("invoice", read), vec![3]);
+    }
 
     // A query names the service, which a type's name only contains ("postgres" in
     // `postgresql`): an exact comparison finds nothing for "postgres database".
@@ -1089,13 +1543,47 @@ mod text_match_tests {
         let words = vec!["postgres".to_string(), "database".to_string()];
         assert_eq!(
             text_match_score(&words, "PostgreSQL", "PostgreSQL connection"),
-            2.0
+            1.5
         );
         assert_eq!(
             text_match_score(&words, "mysql", "MySQL database credentials"),
             1.0
         );
         assert_eq!(text_match_score(&words, "slack", "Slack bot token"), 0.0);
+    }
+
+    // Each of these ranked another app's script first: "a" matched as a name part, "tweets"
+    // missed "Tweet", "post" inside `postgresql` scored like a word, and naming the app counted
+    // for no more than a shared verb.
+    #[test]
+    fn ranks_the_named_app_and_whole_words_first() {
+        let script = |id: i64, app: &str, summary: &str| ListedHubScript {
+            ask_id: id,
+            id,
+            version_id: id,
+            summary: summary.to_string(),
+            description: None,
+            app: app.to_string(),
+            kind: "script".to_string(),
+            read_only: false,
+        };
+        let scripts = [
+            script(1, "linode", "Open a support ticket"),
+            script(2, "postgresql", "Execute arbitrary Query"),
+            script(3, "zendesk", "Create Ticket"),
+            script(4, "twitter", "Post a Tweet"),
+            script(5, "postgresql", "Create table"),
+            script(6, "linkedin", "Create Post"),
+        ];
+        let first = |text: &str| {
+            match_hub_scripts_by_text(&scripts, text, None, &ScriptFilter::default())
+                .first()
+                .map(|r| r.ask_id)
+        };
+        assert_eq!(first("open a zendesk ticket"), Some(3));
+        assert_eq!(first("post tweets"), Some(4));
+        assert_eq!(first("query postgres"), Some(2));
+        assert_eq!(first("create post"), Some(6));
     }
 
     // Many services go by a short name; matching it inside other names would rank `ms365`

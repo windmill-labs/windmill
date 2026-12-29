@@ -331,9 +331,12 @@ impl<'a> ReferenceSources<'a> {
                         .known
                         .get_or_init(|| {
                             self.inputs
-                                .values()
-                                .filter(|v| may_hold_reference(v.get()))
-                                .filter_map(|v| references(v.get()))
+                                .iter()
+                                .filter(|(k, v)| {
+                                    k.as_str() != crate::jobs::CAUGHT_ERROR_ARG
+                                        && may_hold_reference(v.get())
+                                })
+                                .filter_map(|(_, v)| references(v.get()))
                                 .flatten()
                                 .collect()
                         })
@@ -1321,7 +1324,7 @@ pub async fn get_reserved_variables(
     ContextualVariable {
         name: "WM_TESTED_RUNNABLE".to_string(),
         value: tested_runnable.unwrap_or_else(|| "".to_string()),
-        description: "Qualified path ({kind}/{path}) of the runnable that triggered this CI test. Empty string unless the job was triggered by a CI test annotation.".to_string(),
+        description: "Qualified path ({kind}/{path}) of the runnable that triggered this CI test. Empty string unless the job was triggered by a CI test annotation, and for a `test once:` test, which covers all its items in one run.".to_string(),
         is_custom: false,
     },
 ].into_iter().chain(custom_envs.into_iter().map(|(name, value)| ContextualVariable {

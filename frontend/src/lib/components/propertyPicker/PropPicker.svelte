@@ -285,7 +285,7 @@
 				/>
 			</div>
 		{/if}
-		{#if error}
+		{#if error || pickableProperties.hasCaughtError}
 			<span class={categoryTitleClasses}>Error</span>
 			<div class={categoryContentClasses}>
 				<ObjectViewer

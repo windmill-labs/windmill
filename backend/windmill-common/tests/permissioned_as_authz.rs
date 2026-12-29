@@ -79,3 +79,48 @@ async fn test_disabled_member_never_resolves_to_a_same_named_superadmin(db: Pool
         );
     }
 }
+
+/// Disabling an account on the instance leaves its `usr` rows enabled, so nothing but the
+/// `password` flag stops what runs as it.
+#[sqlx::test(migrations = "../migrations", fixtures("base"))]
+async fn test_instance_disabled_account_has_no_run_identity(db: Pool<Postgres>) {
+    // A member, a superadmin who is not one (by username and by address), and an account that
+    // holds the address a group runs under.
+    sqlx::query(
+        "INSERT INTO password(email, password_hash, login_type, super_admin, verified, name, username)
+         VALUES ('outside@windmill.dev', 'x', 'password', true, true, 'Outside', 'outside'),
+                ('group-all@windmill.dev', 'x', 'password', false, true, 'Squatter', NULL)",
+    )
+    .execute(&db)
+    .await
+    .expect("create the accounts");
+    let accounts = [
+        ("u/test-user-2", "test2@windmill.dev"),
+        ("u/outside", "outside@windmill.dev"),
+        ("outside@windmill.dev", "outside@windmill.dev"),
+    ];
+
+    for disabled in [true, false] {
+        sqlx::query("UPDATE password SET disabled = $1")
+            .bind(disabled)
+            .execute(&db)
+            .await
+            .expect("set the flag");
+        for (principal, email) in accounts {
+            let authed =
+                fetch_authed_from_permissioned_as(principal, email, "test-workspace", &db).await;
+            if disabled {
+                // NotFound is what makes a schedule push disable the schedule.
+                assert!(
+                    matches!(authed, Err(windmill_common::error::Error::NotFound(_))),
+                    "{principal} must not resolve while disabled"
+                );
+            } else {
+                authed.unwrap_or_else(|e| panic!("{principal} must resolve once enabled: {e}"));
+            }
+        }
+        fetch_authed_from_permissioned_as("g/all", "group-all@windmill.dev", "test-workspace", &db)
+            .await
+            .expect("a group does not depend on the account holding its address");
+    }
+}

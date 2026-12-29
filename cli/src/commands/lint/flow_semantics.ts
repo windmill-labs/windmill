@@ -106,6 +106,10 @@ function walkModules(
           walkModules(b?.modules, `${at}/branches/${bi}/modules`, lists, agents)
         );
         break;
+      case "trycatch":
+        walkModules(value.try, `${at}/try`, lists, agents);
+        walkModules(value.catch, `${at}/catch`, lists, agents);
+        break;
       case "aiagent":
         collectAgents(m, `${pointer}/${i}`, agents);
         break;

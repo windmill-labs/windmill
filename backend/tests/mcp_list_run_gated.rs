@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use sqlx::{Pool, Postgres};
 use windmill_test_utils::*;
 
+/// The roles of `test-workspace` are cached per process, so tests setting them take turns.
+static ROLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn mcp(
     port: u16,
     path: &str,
@@ -32,6 +35,7 @@ async fn mcp(
 
 #[sqlx::test(fixtures("base"))]
 async fn test_view_only_role_lists_no_runnable_tools(db: Pool<Postgres>) -> anyhow::Result<()> {
+    let _roles = ROLES.lock().await;
     initialize_tracing().await;
     sqlx::raw_sql(
         "INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock)
@@ -143,6 +147,105 @@ async fn test_view_only_role_lists_no_runnable_tools(db: Pool<Postgres>) -> anyh
     assert!(
         msg.contains("in workspace test-workspace this session can only read"),
         "run must stay refused: {run}"
+    );
+    Ok(())
+}
+
+/// A role's MCP setting leaves defined MCP servers to their sharing, and a role that cannot run
+/// still runs nothing through one.
+#[sqlx::test(fixtures("base"))]
+async fn test_role_mcp_setting_leaves_mcp_servers_to_their_sharing(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    let _roles = ROLES.lock().await;
+    initialize_tracing().await;
+    sqlx::raw_sql(
+        "INSERT INTO script (workspace_id, created_by, content, schema, summary, description, path, hash, language, lock)
+         VALUES ('test-workspace', 'test-user-3', 'export function main() { return 1 }', '{}', '', '', 'u/test-user-3/hello', 7788202, 'bun', '');
+         INSERT INTO mcp_toolset (workspace_id, path, scripts, flows, enabled, edited_by, email)
+         VALUES ('test-workspace', 'u/test-user-3/mine', ARRAY['u/test-user-3/hello'], '{}', true, 'test-user-3', 'test3@windmill.dev'),
+                ('test-workspace', 'u/test-user-2/theirs', ARRAY['u/test-user-3/hello'], '{}', true, 'test-user-2', 'test2@windmill.dev');
+         INSERT INTO token (token_hash, token_prefix, email, label, super_admin, scopes, workspace_id)
+         VALUES (encode(sha256('SERVER_MCP_TOKEN'::bytea), 'hex'), 'SERVER_MCP', 'test3@windmill.dev', 'mcp', false,
+                 ARRAY['mcp:toolset:u/test-user-3/mine', 'mcp:toolset:u/test-user-2/theirs'], 'test-workspace'),
+                (encode(sha256('VIEWER_MCP_TOKEN'::bytea), 'hex'), 'VIEWER_MCP', 'test3@windmill.dev', 'mcp', false,
+                 ARRAY['mcp:toolset:u/test-user-3/mine'], 'test-workspace'),
+                (encode(sha256('SELECTION_MCP_TOKEN'::bytea), 'hex'), 'SELECTION_', 'test3@windmill.dev', 'mcp', false,
+                 ARRAY['mcp:scripts:u/test-user-3/hello'], 'test-workspace');",
+    )
+    .execute(&db)
+    .await?;
+    let server = ApiServer::start_mcp(db.clone()).await?;
+    let port = server.addr.port();
+    const SERVER: &str = "/api/mcp/w/test-workspace/mcp/u/test-user-3/mine";
+
+    let set_role = |role: Value| {
+        let db = db.clone();
+        async move {
+            sqlx::query("UPDATE workspace_settings SET role_overrides = $1 WHERE workspace_id = 'test-workspace'")
+                .bind(json!({ "developer": role }))
+                .execute(&db)
+                .await?;
+            windmill_common::roles::invalidate_workspace_roles_cache("test-workspace");
+            anyhow::Ok(())
+        }
+    };
+    let lists_hello = |list: &Value| {
+        list["result"]["tools"]
+            .as_array()
+            .is_some_and(|t| t.iter().any(|t| t["name"] == "hello"))
+    };
+    // No tool has this name, so a call that is let through fails on the name and starts no job.
+    let call = json!({"name": "nope", "arguments": {}});
+
+    for access in ["off", "read_only"] {
+        set_role(json!({"mcp": {"access": access}})).await?;
+        let list = mcp(port, SERVER, "SERVER_MCP_TOKEN", "tools/list", json!({})).await?;
+        assert!(lists_hello(&list), "{access}: {list}");
+        let through = mcp(port, SERVER, "SERVER_MCP_TOKEN", "tools/call", call.clone()).await?;
+        let refused = mcp(
+            port,
+            "/api/mcp/w/test-workspace/mcp",
+            "SELECTION_MCP_TOKEN",
+            "tools/call",
+            call.clone(),
+        )
+        .await?;
+        assert!(refused["error"].is_object(), "{access}: {refused}");
+        assert_ne!(
+            through["error"]["message"], refused["error"]["message"],
+            "{access}: the role's limit must refuse a selection, not a server"
+        );
+    }
+
+    let unshared = reqwest::Client::new()
+        .post(format!(
+            "http://localhost:{port}/api/mcp/w/test-workspace/mcp/u/test-user-2/theirs"
+        ))
+        .bearer_auth("SERVER_MCP_TOKEN")
+        .header("accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .send()
+        .await?;
+    assert_eq!(unshared.status(), 404);
+
+    // A token of its own: whether a role is restricted is cached with the authenticated token.
+    set_role(json!({"capabilities": {"run": false}})).await?;
+    let list = mcp(port, SERVER, "VIEWER_MCP_TOKEN", "tools/list", json!({})).await?;
+    assert!(!lists_hello(&list), "{list}");
+    let run = mcp(
+        port,
+        SERVER,
+        "VIEWER_MCP_TOKEN",
+        "tools/call",
+        json!({"name": "hello", "arguments": {}}),
+    )
+    .await?;
+    assert!(
+        run["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Your role cannot run")),
+        "{run}"
     );
     Ok(())
 }

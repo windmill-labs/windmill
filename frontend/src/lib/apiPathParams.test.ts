@@ -3,6 +3,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { apiPath, encodePathParam } from './apiPathParams'
+import { remoteDeployWorkspace } from './remoteDeploy'
 
 describe('encodePathParam', () => {
 	it('keeps slashes in path-like values', () => {
@@ -31,6 +32,19 @@ describe('encodePathParam', () => {
 		expect(encodePathParam('workspace', 'acme-1_x')).toBe('acme-1_x')
 		expect(encodePathParam('workspace', 'acme/jobs/run?x=1')).toBe('acme%2Fjobs%2Frun%3Fx%3D1')
 		expect(() => encodePathParam('workspace', '..')).toThrow()
+	})
+
+	it('keeps the proxy route of a remote-deploy workspace', () => {
+		const connection = { proxy_key: 'aB3', remote_email: 'a@b.c', connected_at: '' }
+		const remote = (ws: string) => remoteDeployWorkspace(ws, connection)
+		expect(apiPath`/api/w/${remote('dev')}/flows/create`).toBe(
+			'/api/w/dev/remote_deploy/proxy/aB3/flows/create'
+		)
+		expect(encodePathParam('workspace', remote('a?b'))).toBe('a%3Fb/remote_deploy/proxy/aB3')
+		expect(() => encodePathParam('workspace', remote('..'))).toThrow()
+		for (const v of [`${remote('dev')}/jobs`, `${remote('dev')}?x=1`, remote('a/b')]) {
+			expect(encodePathParam('workspace', v)).toBe(encodeURIComponent(v))
+		}
 	})
 
 	it('encodes percent signs so they are not decoded twice', () => {

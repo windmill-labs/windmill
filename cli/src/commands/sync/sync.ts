@@ -94,6 +94,7 @@ import {
   getEffectiveSettings,
   inferWsNameFromProfile,
   inferWsNameFromForkBranch,
+  isOwnWorkspaceEntry,
   resolveWsNameForConfigFromFlags,
   mergeConfigWithConfigFile,
   parseSyncBehavior,
@@ -105,8 +106,11 @@ import {
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
   preCheckPermissionedAs,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
+import { dropEmptyHandlers, statesEmptyHandler } from "../schedule/schedule.ts";
 import {
   fromWorkspaceSpecificPath,
   toWorkspaceSpecificPath,
@@ -165,6 +169,7 @@ import {
   newPathAssigner,
   newRawAppPathAssigner,
   PathAssigner,
+  SupportedLanguage,
 } from "../../../windmill-utils-internal/src/path-utils/path-assigner.ts";
 import {
   extractInlineScripts as extractInlineScriptsForFlows,
@@ -1263,10 +1268,9 @@ export function ZipFSElement(
   // `!inline` references (module id -> file). The export carries script
   // source, never a reference, so without a checkout to defer to every file
   // is named from the step summary, and a file the checkout names otherwise
-  // reads as a delete + add on every push while the resolved flows are equal.
-  localFlowInlineMapping?: (
-    flowDir: string,
-  ) => Promise<Record<string, string>>,
+  // reads as a delete + add on every push, and is renamed by every pull,
+  // while the resolved flows are equal.
+  localFlowInlineMapping?: (flowDir: string) => Promise<CheckoutInlineNames>,
 ): DynFSElement {
   // Pre-scan: find zip base paths of scripts that have modules.
   // These scripts use the folder layout: {basePath}__mod/script.{ext}
@@ -1420,9 +1424,38 @@ export function ZipFSElement(
                 }
                 return [f, scripts];
               };
-              const inlineMapping = localFlowInlineMapping
+              const checkout = localFlowInlineMapping
                 ? await localFlowInlineMapping(finalPath)
-                : {};
+                : undefined;
+              // Only a name of the shape sync itself writes is kept: one file
+              // in the flow folder ending in the extension its step's language
+              // gets, for a step whose language did not change. Any other name
+              // can fall to one of the differ's filename filters (extension,
+              // metadata format, item suffixes), hiding an edit on both sides.
+              const remoteLanguages = inlineStepLanguages(flow.value);
+              const shapeOf = newPathAssigner(defaultTs, {
+                skipInlineScriptSuffix: getNonDottedPaths(),
+              });
+              // `.inline_script.py`, or `.py` with non-dotted paths: the
+              // assigner's base name carries everything after its first dot.
+              const shapeSuffix = (language: string) => {
+                const [base, ext] = shapeOf.assignPath(
+                  "x",
+                  language as SupportedLanguage,
+                );
+                return base.slice(base.indexOf(".")) + ext;
+              };
+              const inlineMapping = Object.fromEntries(
+                Object.entries(checkout?.names ?? {}).filter(([id, ref]) => {
+                  const language = remoteLanguages[id];
+                  return (
+                    language !== undefined &&
+                    checkout!.languages[id] === language &&
+                    !/[\\/]/.test(ref) &&
+                    ref.endsWith(shapeSuffix(language))
+                  );
+                }),
+              );
               let rendered = render(flow, inlineMapping);
               // The assigner keeps the names it hands out unique, not the
               // checkout's: one of those equal to another step's
@@ -2787,6 +2820,7 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
 function liftInFileCustomPaths(
   localMap: Record<string, string>,
   json: boolean,
+  ignore: (path: string, isDirectory: boolean) => boolean,
 ): void {
   for (const key of Object.keys(localMap)) {
     const normalized = key.replaceAll(SEP, "/");
@@ -2816,7 +2850,7 @@ function liftInFileCustomPaths(
     const fileKey =
       appPath.replaceAll("/", SEP) +
       (json ? ".custom_path.json" : ".custom_path.yaml");
-    if (customPath && !(fileKey in localMap)) {
+    if (customPath && !(fileKey in localMap) && !ignore(fileKey, false)) {
       const file = { custom_path: customPath };
       localMap[fileKey] = json
         ? JSON.stringify(file, null, 2)
@@ -2953,7 +2987,7 @@ export async function compareDynFSElement(
   }
 
   if (isEls1Remote === false) {
-    liftInFileCustomPaths(m1, json);
+    liftInFileCustomPaths(m1, json, ignore);
     // `custom_path: ''` clears the deployed one, after which the export has
     // no file to match it: an empty value with nothing deployed is in sync.
     for (const [k, v] of Object.entries(m1)) {
@@ -3016,6 +3050,16 @@ export async function compareDynFSElement(
 
   const codebaseChanges: Record<string, string> = {};
 
+  // Sets aside what a push would not apply from a local schedule or trigger file.
+  const ignoredOwnerPaths: string[] = [];
+  function dropUnappliedLocalFields(k: string, local: any) {
+    if (isEls1Remote !== false) return;
+    const typ = getTypeStrFromPath(k);
+    if (typ !== "schedule" && !typ.endsWith("_trigger")) return;
+    if (dropIgnoredPermissionedAs(local)) ignoredOwnerPaths.push(k);
+    if (typ === "schedule") dropEmptyHandlers(local);
+  }
+
   for (let [k, v] of Object.entries(m1)) {
     const isScriptMetadata =
       k.endsWith(".script.yaml") || k.endsWith(".script.json");
@@ -3032,9 +3076,20 @@ export async function compareDynFSElement(
         }
         log.info(`Adding workspace dependencies file: ${k}`);
       }
+      if (isEls1Remote === false && /\.(schedule|\w+_trigger)\.(yaml|json)$/.test(k)) {
+        dropUnappliedLocalFields(
+          k,
+          k.endsWith(".json") ? JSON.parse(v) : parseYaml(k, v),
+        );
+      }
       changes.push({ name: "added", path: k, content: v });
     } else {
-      if (m2[k] == v) {
+      // An empty handler stored on both sides still has to be cleared remotely.
+      const clearsEmptyHandler =
+        isEls1Remote === false &&
+        /\.schedule\.(yaml|json)$/.test(k) &&
+        statesEmptyHandler(m2[k]);
+      if (m2[k] == v && !clearsEmptyHandler) {
         continue;
       } else if (k.endsWith(".json") && !isWorkspaceDependencies(k)) {
         let parsedV, parsedM2;
@@ -3065,6 +3120,7 @@ export async function compareDynFSElement(
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
           stripUnappliedSettingsFields(parsedV, parsedM2);
         }
+        dropUnappliedLocalFields(k, parsedV);
         if (deepEqual(parsedV, parsedM2)) {
           continue;
         }
@@ -3082,6 +3138,7 @@ export async function compareDynFSElement(
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
           stripUnappliedSettingsFields(after, before);
         }
+        dropUnappliedLocalFields(k, after);
         if (
           deepEqual(before, after) ||
           (isScriptMetadata && sameScriptMetadataModuloTar(before, after))
@@ -3116,6 +3173,8 @@ export async function compareDynFSElement(
       });
     }
   }
+
+  warnIgnoredPermissionedAs(ignoredOwnerPaths);
 
   const remoteCodebase: Record<string, string> = {};
   for (const [k] of Object.entries(m2)) {
@@ -4026,9 +4085,15 @@ export async function pull(
   // If wsNameForConfig wasn't set from flags, infer from the resolved profile,
   // then (for a fork) from the parent's entry
   if (!wsNameForConfig) {
-    wsNameForConfig =
-      inferWsNameFromProfile(opts, workspace) ??
-      inferWsNameFromForkBranch(opts, workspace.workspaceId);
+    wsNameForConfig = inferWsNameFromProfile(opts, workspace);
+  }
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
+  if (!wsNameForConfig) {
+    wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
 
   // Resolve effective sync options with workspace awareness
@@ -4113,6 +4178,14 @@ export async function pull(
     opts.includeDatatablePermissions,
   );
 
+  // Not for a stateful pull: it diffs against `.wmill`, whose names are the
+  // summary-derived ones, so a checkout name would come back as an "added"
+  // row and overwrite the working-tree file with no conflict check.
+  const localFlowInlineMapping = opts.stateful
+    ? undefined
+    : (flowDir: string) =>
+        checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
+
   const remote = ZipFSElement(
     zipFile!,
     !opts.json,
@@ -4121,6 +4194,7 @@ export async function pull(
     resourceTypeToIsFileset,
     true,
     parseSyncBehavior(opts.syncBehavior) >= 1,
+    localFlowInlineMapping,
   );
 
   const local = !opts.stateful
@@ -4130,7 +4204,11 @@ export async function pull(
   const { changes, localMap } = await compareDynFSElement(
     remote,
     local,
-    await ignoreF(opts),
+    skipForkCustomPaths(
+      await ignoreF(opts),
+      workspace.workspaceId,
+      hasOwnEntry,
+    ),
     opts.json ?? false,
     opts,
     false,
@@ -4977,17 +5055,44 @@ async function checkServerLockJobs(
   }
 }
 
-// The checkout's `!inline` references of one flow (module id -> file), as
-// `ZipFSElement`'s `localFlowInlineMapping` names the remote render. Empty
-// when the flow has no local flow.yaml.
+export type CheckoutInlineNames = {
+  names: Record<string, string>;
+  languages: Record<string, string>;
+};
+
+// Inline-script step id -> language, at any depth (loops, branches,
+// try/catch, AI agent tools).
+export function inlineStepLanguages(
+  node: unknown,
+  out: Record<string, string> = {},
+): Record<string, string> {
+  if (Array.isArray(node)) {
+    for (const n of node) inlineStepLanguages(n, out);
+  } else if (node && typeof node === "object") {
+    const o = node as any;
+    if (
+      typeof o.id === "string" &&
+      o.value?.type === "rawscript" &&
+      typeof o.value.language === "string"
+    ) {
+      out[o.id] = o.value.language;
+    }
+    for (const v of Object.values(o)) inlineStepLanguages(v, out);
+  }
+  return out;
+}
+
+// The checkout's `!inline` references of one flow (module id -> file) and
+// its steps' languages, as `ZipFSElement`'s `localFlowInlineMapping` names
+// the remote render. Empty when the flow has no local flow.yaml.
 export async function checkoutInlineNames(
   flowYamlPath: string,
-): Promise<Record<string, string>> {
+): Promise<CheckoutInlineNames> {
   let flow: any;
   try {
     flow = await yamlParseFile(flowYamlPath);
   } catch {
-    return {};
+    return { names: {}, languages: {} };
   }
   const mapping = extractCurrentMapping(
     flow?.value?.modules,
@@ -5002,7 +5107,20 @@ export async function checkoutInlineNames(
       delete mapping[id];
     }
   }
-  return mapping;
+  return { names: mapping, languages: inlineStepLanguages(flow?.value) };
+}
+
+// A `wm-fork-` fork without its own entry names its files after its parent,
+// but its custom path is never the parent's: leave the files out so it
+// neither rewrites nor deletes the parent's, and its own never reaches git.
+export function skipForkCustomPaths(
+  ignore: (path: string, isDirectory: boolean) => boolean,
+  workspaceId: string,
+  hasOwnEntry: boolean,
+): (path: string, isDirectory: boolean) => boolean {
+  if (hasOwnEntry || !isForkWorkspace(workspaceId)) return ignore;
+  return (p, isDirectory) =>
+    (!isDirectory && isCustomPathFile(p)) || ignore(p, isDirectory);
 }
 
 // For a path the parent also has, a fork's export writes the parent's
@@ -5114,9 +5232,15 @@ export async function push(
   // If wsNameForConfig wasn't set from flags, infer from the resolved profile,
   // then (for a fork) from the parent's entry
   if (!wsNameForConfig) {
-    wsNameForConfig =
-      inferWsNameFromProfile(opts, workspace) ??
-      inferWsNameFromForkBranch(opts, workspace.workspaceId);
+    wsNameForConfig = inferWsNameFromProfile(opts, workspace);
+  }
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
+  if (!wsNameForConfig) {
+    wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
 
   // Resolve effective sync options with workspace awareness
@@ -5260,7 +5384,11 @@ export async function push(
   const { changes, localMap } = await compareDynFSElement(
     local,
     remote,
-    await ignoreF(opts),
+    skipForkCustomPaths(
+      await ignoreF(opts),
+      workspace.workspaceId,
+      hasOwnEntry,
+    ),
     opts.json ?? false,
     opts,
     true,

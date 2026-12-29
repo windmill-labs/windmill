@@ -475,6 +475,35 @@ Incorrect shape (identity has no resume URLs — not a real approval):
     type: identity
 ```
 
+## Try/Catch
+
+To handle errors of some steps without failing the flow, wrap them in a `trycatch` step. Prefer it over `continue_on_error` followed by a branch when several steps share the same handling, and over `failure_module` when the flow must carry on.
+
+```yaml
+- id: charge
+  value:
+    type: trycatch
+    try:
+      - id: call_api
+        value: { type: rawscript, language: bun, content: '...', input_transforms: {} }
+    catch:
+      - id: refund
+        value:
+          type: rawscript
+          language: bun
+          content: 'export async function main(reason: string) { ... }'
+          input_transforms:
+            reason: { type: javascript, expr: error.message }
+    catch_if: "error.name === 'RateLimited'"
+```
+
+- `try` runs first. When a step in it fails after its own retries, the rest of `try` is skipped and `catch` runs
+- Every expression of a step in `catch`, at any depth, reads the caught error as `error`, with `error.message`, `error.name`, `error.stack` and `error.step_id`. When iterations or branches running in parallel fail, `error.name` is `MultipleErrors` and `error.errors` lists each failure
+- Steps in `catch` cannot read `results.<id>` of steps in `try`; they can read those of steps before the `trycatch`
+- `catch_if` is optional: without it every error is caught. When it is false, or when a step in `catch` fails, the `trycatch` step fails like any other step: its own `retry` and `continue_on_error` apply, then `failure_module`
+- A caught error does not run `failure_module`. A cancel, the timeout of the whole flow, a worker crash and an out of memory kill are never caught, so keep a `failure_module` for alerting
+- After it, use `results.<trycatch_id>`: the result of the last step of `try`, or of `catch` if it ran. Make both return the same fields. With an empty `catch`, the result is `{ error: { ... } }` when `try` failed
+
 ## Branch Result Scope Rules
 
 - A `branchone` runs the first of its `branches` whose `expr` is true, in order, and its `default` modules when none is; a `branchall` runs every branch (concurrently with `parallel: true`)

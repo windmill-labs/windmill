@@ -118,6 +118,10 @@ fn visit_scripts(modules: Option<&mut Value>, f: &mut dyn FnMut(&str, &mut Map<S
         match kind.as_str() {
             "rawscript" => f(&id, value),
             "forloopflow" | "whileloopflow" => visit_scripts(value.get_mut("modules"), f),
+            "trycatch" => {
+                visit_scripts(value.get_mut("try"), f);
+                visit_scripts(value.get_mut("catch"), f);
+            }
             "branchone" | "branchall" => {
                 if let Some(Value::Array(branches)) = value.get_mut("branches") {
                     for branch in branches {
@@ -184,6 +188,10 @@ fn walk(modules: Option<&mut Value>, in_tool: bool, f: &mut dyn FnMut(&mut Value
         let kind = value_type(value).to_string();
         match kind.as_str() {
             "forloopflow" | "whileloopflow" => walk(value.get_mut("modules"), in_tool, f),
+            "trycatch" => {
+                walk(value.get_mut("try"), in_tool, f);
+                walk(value.get_mut("catch"), in_tool, f);
+            }
             "branchone" | "branchall" => {
                 if kind == "branchone" {
                     walk(value.get_mut("default"), in_tool, f);
