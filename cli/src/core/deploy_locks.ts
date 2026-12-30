@@ -79,20 +79,17 @@ export async function findFailedLocks(
   items: Item[],
 ): Promise<LockFailure[]> {
   const failedScripts = new Set<string>();
-  const perPage = 1000;
   if (items.some((i) => i.kind === "script")) {
-    for (let page = 1; ; page++) {
-      const scripts = await wmill.listScripts({
-        workspace,
-        page,
-        perPage,
-        includeWithoutMain: true,
-        withoutDescription: true,
-      });
-      for (const s of scripts) {
-        if (s.has_deploy_errors) failedScripts.add(s.path);
-      }
-      if (scripts.length < perPage) break;
+    // In one page: the server drops the scripts a scoped token may not read after
+    // paging, so a short page does not mean the last one.
+    const scripts = await wmill.listScripts({
+      workspace,
+      perPage: 1_000_000,
+      includeWithoutMain: true,
+      withoutDescription: true,
+    });
+    for (const s of scripts) {
+      if (s.has_deploy_errors) failedScripts.add(s.path);
     }
   }
   const failed: LockFailure[] = [];

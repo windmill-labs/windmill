@@ -5238,7 +5238,11 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
 function lockedItemsOf(files: string[]): LockedItem[] {
   const items: LockedItem[] = [];
   for (const file of files) {
-    const script = file.match(/^(.+)\.script\.(yaml|json)$/)?.[1];
+    const script =
+      file.match(/^(.+)\.script\.(yaml|json)$/)?.[1] ??
+      (isModuleEntryPoint(file) && /\.(yaml|json)$/.test(file)
+        ? getScriptBasePathFromModulePath(file)
+        : undefined);
     if (script) {
       items.push({ kind: "script", path: script.replaceAll(SEP, "/") });
     } else if (isFlowFolderMetadataFile(file)) {
