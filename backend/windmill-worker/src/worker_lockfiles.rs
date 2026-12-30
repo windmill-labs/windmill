@@ -539,6 +539,7 @@ pub async fn handle_dependency_job(
                     w_id,
                     script_path,
                     current_hash,
+                    script_data.lock.is_some(),
                     Some(&content),
                     updated_modules.as_ref(),
                     None,
@@ -725,6 +726,7 @@ pub async fn handle_dependency_job(
                     w_id,
                     script_path,
                     hash,
+                    script_data.lock.is_some(),
                     None,
                     None,
                     Some(&error_logs),
@@ -810,13 +812,15 @@ enum RelockOutcome {
 /// A result equal to the live version's lock and module locks writes nothing: the importer's
 /// dependencies did not move, and a new version would deploy byte-identical content and then
 /// walk its own importers for nothing. A `lock` of `None` is a failed generation: it deploys a
-/// version that carries the error, unless the live one already is such a version, which then
-/// takes the new error.
+/// version that carries the error, but only over a version that `had_lock` when the generation
+/// started. One without was already failed, and takes the new error, or was waiting for its own
+/// dependency job, whose outcome stands whether or not it has landed since.
 async fn commit_relock(
     db: &DB,
     w_id: &str,
     script_path: &str,
     generated_for: ScriptHash,
+    had_lock: bool,
     lock: Option<&str>,
     modules: Option<&HashMap<String, ScriptModule>>,
     lock_error_logs: Option<&str>,
@@ -858,9 +862,10 @@ async fn commit_relock(
             return Ok(RelockOutcome::Unchanged);
         }
     }
-    if lock.is_none() && head.lock.is_none() && head.lock_error_logs.is_some() {
+    if lock.is_none() && !had_lock {
         sqlx::query!(
-            "UPDATE script SET lock_error_logs = $1 WHERE hash = $2 AND workspace_id = $3",
+            "UPDATE script SET lock_error_logs = $1 WHERE hash = $2 AND workspace_id = $3
+             AND lock IS NULL AND lock_error_logs IS NOT NULL",
             lock_error_logs,
             head.hash.0,
             w_id

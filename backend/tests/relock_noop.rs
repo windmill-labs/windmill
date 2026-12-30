@@ -317,6 +317,65 @@ async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
     Ok(())
 }
 
+/// A version still waiting for its first lock has its own dependency job to say whether it locks:
+/// a relock of it that fails must not mark it as failed.
+#[sqlx::test(fixtures("base"))]
+async fn failed_relock_leaves_a_version_waiting_for_its_first_lock_alone(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    std::env::set_var("DEPENDENCY_JOB_DEBOUNCE_DELAY", "0");
+    let (client, port, _s) = init_client(db.clone()).await;
+    let mut completed = listen_for_completed_jobs(&db).await;
+
+    in_test_worker(
+        &db,
+        async {
+            for (path, content) in [("f/rel/a", A), ("f/rel/b", B)] {
+                client
+                    .create_script(W, &py_script(path, content, None))
+                    .await
+                    .unwrap();
+                wait_for_jobs(&db, &mut completed, 1).await;
+            }
+            sqlx::query("UPDATE script SET lock = NULL, content = $1 WHERE path = 'f/rel/b'")
+                .bind(B_UNLOCKABLE)
+                .execute(&db)
+                .await
+                .unwrap();
+            let since = chrono::Utc::now();
+            let a_hash = live(&versions(&db, "f/rel/a").await).hash;
+            client
+                .create_script(
+                    W,
+                    &py_script("f/rel/a", A_COMMENTED, Some(format!("{a_hash:016x}"))),
+                )
+                .await
+                .unwrap();
+            wait_for_jobs(&db, &mut completed, 2).await;
+
+            let jobs = dependency_jobs_since(&db, since).await;
+            assert_eq!(
+                (jobs[1].0.as_str(), jobs[1].1.as_str()),
+                ("f/rel/b", "failure")
+            );
+            let errors: Vec<Option<String>> =
+                sqlx::query_scalar("SELECT lock_error_logs FROM script WHERE path = 'f/rel/b'")
+                    .fetch_all(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                errors,
+                [None],
+                "b must still be the one version, without an error"
+            );
+        },
+        port,
+    )
+    .await;
+
+    Ok(())
+}
+
 /// A relock that has to wait on its head's row lock, because a deploy of the same path holds
 /// it, must find the version that deploy left and requeue itself for it rather than fail. The
 /// blocked statement re-checks only the row it selected, which the deploy archived, and comes
