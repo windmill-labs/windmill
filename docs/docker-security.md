@@ -74,7 +74,7 @@ Release and `main` images are signed and attested at publish time:
 - **cosign keyless signature** on the pushed manifest digest (index and
   per-arch manifests), via GitHub OIDC — no long-lived signing key exists
   (`.github/actions/sign-attest-image`).
-- **SBOMs** are generated at build time (`sbom: true` on the depot build
+- **SBOMs** (release images only) are generated at build time (`sbom: true` on the depot build
   step) and embedded in the image index as BuildKit attestation manifests —
   one SPDX document per platform. They are part of the signed index digest,
   so the cosign signature covers them. They are not sent to a transparency
@@ -89,10 +89,11 @@ Release and `main` images are signed and attested at publish time:
   `windmill-slim`, `windmill-ee-slim`, `windmill-full`, `windmill-ee-full`
   (`.github/workflows/docker-image.yml`), `windmill-cli`
   (`build_cli_image.yml`) and `windmill-extra` (`publish_extra.yml`).
-  `:latest` is the newest release, so it verifies the same way.
+  `:latest` always points to a release, so it verifies the same way.
 - **`main` builds**: the `:main` tag of `windmill`, `windmill-ee` and
   `windmill-ee-slim`, and `caddy-l4`, signed with the `main` branch as
-  identity instead of a tag.
+  identity instead of a tag. A signing outage does not block these builds, so
+  one can occasionally be unsigned.
 
 Development images (`:dev` between `main` builds, branch builds,
 `windmill-test`) and the dispatch-only RHEL/rpi images are not signed.
@@ -110,7 +111,8 @@ cosign verify \
   ghcr.io/windmill-labs/windmill:<version>
 ```
 
-For `:main` and `caddy-l4`, which are built from the `main` branch:
+For `caddy-l4` and the `:main` tags, which are built from the `main` branch
+(replace the image name):
 
 ```bash
 cosign verify \

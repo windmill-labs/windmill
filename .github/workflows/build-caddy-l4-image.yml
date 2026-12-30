@@ -110,6 +110,7 @@ jobs:
 
       - name: Sign and attest image
         if: github.ref == 'refs/heads/main'
+        continue-on-error: true
         uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
