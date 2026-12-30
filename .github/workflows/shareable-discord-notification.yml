@@ -51,7 +51,7 @@ permissions: {}
 
 jobs:
   open_thread:
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-latest
     if: ${{ inputs.PR_STATUS == 'opened' }}
     steps:
       - name: Send Discord notification and start a thread
