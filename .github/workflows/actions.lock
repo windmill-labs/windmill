@@ -162,7 +162,6 @@ workflows:
         - 'oven-sh/setup-bun@v2.2.0'
     '.github/workflows/go_on_release.yml':
         - 'actions/checkout@v4.4.0'
-        - 'actions/create-github-app-token@v2.2.2'
         - 'actions/setup-go@v7.0.0'
     '.github/workflows/helmchart_on_release.yml':
         - 'actions/checkout@v3.7.0'

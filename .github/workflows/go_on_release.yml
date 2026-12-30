@@ -11,6 +11,8 @@ permissions:
 jobs:
   build_go_and_push_to_repo:
     runs-on: ubuntu-latest
+    # holds the deploy key and only admits v* tags
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'go-client' || '' }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -26,21 +28,13 @@ jobs:
           ./build.sh
           go build
       # Everything below publishes, so a dispatch on a branch only checks the build.
-      - uses: actions/create-github-app-token@v2.2.2
-        if: startsWith(github.ref, 'refs/tags/v')
-        id: app
-        with:
-          app-id: ${{ vars.INTERNAL_APP_ID }}
-          private-key: ${{ secrets.INTERNAL_APP_KEY }}
-          owner: windmill-labs
-          repositories: windmill-go-client
-          permission-contents: write
       - uses: actions/checkout@v4.4.0
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           repository: windmill-labs/windmill-go-client
           ref: main
-          token: ${{ steps.app.outputs.token }}
+          # a deploy key of that repository only
+          ssh-key: ${{ secrets.GO_CLIENT_DEPLOY_KEY }}
           path: go-client-repo
       - name: Push client and tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -48,8 +42,8 @@ jobs:
           set -euo pipefail
           rsync -a --delete --exclude=/.git go-client/ go-client-repo/
           cd go-client-repo
-          git config user.email "windmill-internal-app[bot]@users.noreply.github.com"
-          git config user.name "windmill-internal-app[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
           git add -A
           git diff --cached --quiet || git commit -m "See https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA from $GITHUB_REF"
           git tag -a "$GITHUB_REF_NAME" -m "$GITHUB_REF_NAME"
