@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH archived AS (UPDATE workspace SET deleted = true WHERE id = 'test-workspace') INSERT INTO ci_test_batch (workspace_id, items) VALUES ('test-workspace', $1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb97e53ac1730c65b4992db2fcd7cd9f3c71cae4e52941e27f7f9798a3af1315"
+}

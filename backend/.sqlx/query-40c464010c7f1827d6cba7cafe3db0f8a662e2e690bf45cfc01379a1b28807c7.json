@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ci_test_batch (workspace_id, items, claimed_at) VALUES ('test-workspace', $1, now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "40c464010c7f1827d6cba7cafe3db0f8a662e2e690bf45cfc01379a1b28807c7"
+}
