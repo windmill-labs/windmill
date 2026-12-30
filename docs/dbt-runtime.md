@@ -294,7 +294,10 @@ run code as the worker. So `ensure_adapter_installable` gates that install on
 whatever an operator lists in `DBT_EXTRA_ADAPTERS`: the author chooses which
 adapter to use, the admin decides which packages this instance trusts. The list
 takes adapter types, not package names: `saphanacloud` installs SAP's
-`dbt-sap-hana-cloud`, which is not on PyPI and must come from a private index. Nothing
+`dbt-sap-hana-cloud`, which is not on PyPI and must come from a private index. An
+extra index alone does not reserve that name: the default uv index strategy takes the
+highest version across all indexes, PyPI included. So either that index replaces PyPI
+as the main index URL and does not proxy the name, or the strategy is `first-index`. Nothing
 else is gated — a profile still renders for any adapter, and `dbt-core-2x` and
 `fusion` carry their adapters in the binary, install nothing, and take any
 `type` at all.

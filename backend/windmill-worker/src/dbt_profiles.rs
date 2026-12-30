@@ -347,7 +347,7 @@ impl KnownAdapter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbtAdapter {
     known: Option<KnownAdapter>,
-    /// dbt's own `type:` spelling, lowercased. Also the pip package's suffix.
+    /// dbt's own `type:` spelling, lowercased. `pip_package` derives the package from it.
     name: String,
 }
 
