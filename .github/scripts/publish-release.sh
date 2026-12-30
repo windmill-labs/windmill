@@ -25,6 +25,10 @@ if [ "${ALLOW_MISSING:-false}" != true ]; then
   for wf in "${ASSET_WORKFLOWS[@]}"; do
     status=$(GH_TOKEN="${RUNS_TOKEN:-$GH_TOKEN}" gh api -X GET "repos/$REPO/actions/workflows/$wf/runs" \
       -f branch="$TAG" -f event=push -f per_page=1 --jq '.workflow_runs[0].status // "not started"')
+    if [ "$status" = "not started" ]; then
+      echo "::error::$TAG stays a draft: $wf has no run for this tag"
+      exit 1
+    fi
     if [ "$status" != completed ]; then
       echo "$wf is $status: its completion triggers this again"
       exit 0
@@ -46,7 +50,8 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 # A release held back for a missing asset must not take "latest" from a newer one.
-newest=$( (gh api "repos/$REPO/releases/latest" --jq .tag_name; echo "$TAG") | sort -V | tail -1)
+current=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+newest=$(printf '%s\n' "$current" "$TAG" | sort -V | tail -1)
 latest=$([ "$newest" = "$TAG" ] && echo true || echo false)
 
 echo "publishing $TAG (latest=$latest)"
