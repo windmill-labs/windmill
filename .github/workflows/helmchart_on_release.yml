@@ -1,8 +1,12 @@
 name: Publish Helm Chart on Release
 
+# Called by docker-image.yml on a release tag, once the windmill-ee image is pushed and signed:
+# the chart must not point at an image that does not exist yet.
 on:
-  release:
-    types: [published]
+  workflow_call:
+    secrets:
+      INTERNAL_APP_KEY:
+        required: true
 
 permissions:
   contents: read

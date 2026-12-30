@@ -627,6 +627,13 @@ jobs:
   #         ignore-unchanged: true
   #         only-fixed: true
 
+  bump_helm_chart:
+    needs: [build_ee]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
+    uses: ./.github/workflows/helmchart_on_release.yml
+    secrets:
+      INTERNAL_APP_KEY: ${{ secrets.INTERNAL_APP_KEY }}
+
   publish_ecr_s3:
     needs: [build_ee]
     runs-on: ubuntu-latest
