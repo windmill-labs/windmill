@@ -4697,62 +4697,69 @@ export async function pull(
     const rawWorkspaceDependencies: Record<string, string> =
       await getRawWorkspaceDependencies(true);
 
-    for (const change of tracker.scripts) {
-      await generateScriptMetadataInternal(
-        change,
-        workspace,
-        opts,
-        false,
-        true,
-        rawWorkspaceDependencies,
-        codebases,
-        true,
-      );
-    }
-    for (const change of tracker.flows) {
-      log.info(`Updating lock for flow ${change}`);
-      await generateFlowLockInternal(
-        change,
-        false,
-        workspace,
-        opts,
-        true,
-        false,
-      );
-    }
+    // Unbatched, every item rereads and rewrites the whole lockfile, which makes
+    // a large pull quadratic.
+    await beginLockfileBatch();
+    try {
+      for (const change of tracker.scripts) {
+        await generateScriptMetadataInternal(
+          change,
+          workspace,
+          opts,
+          false,
+          true,
+          rawWorkspaceDependencies,
+          codebases,
+          true,
+        );
+      }
+      for (const change of tracker.flows) {
+        log.info(`Updating lock for flow ${change}`);
+        await generateFlowLockInternal(
+          change,
+          false,
+          workspace,
+          opts,
+          true,
+          false,
+        );
+      }
 
-    if (tracker.apps.length > 0) {
-      log.info(
-        colors.gray(
-          `Apps ${tracker.apps.join(
-            ", ",
-          )} inline scripts were changed but ignoring metadata regeneration for now`,
-        ),
-      );
-    }
-    for (const change of tracker.rawApps) {
-      log.info(`Updating lock metadata for raw app ${change}`);
-      await generateAppLocksInternal(
-        change,
-        true,
-        false,
-        workspace,
-        opts,
-        true,
-        true,
-      );
-    }
-    for (const change of tracker.apps) {
-      log.info(`Updating lock metadata for app ${change}`);
-      await generateAppLocksInternal(
-        change,
-        false,
-        false,
-        workspace,
-        opts,
-        true,
-        true,
-      );
+      if (tracker.apps.length > 0) {
+        log.info(
+          colors.gray(
+            `Apps ${tracker.apps.join(
+              ", ",
+            )} inline scripts were changed but ignoring metadata regeneration for now`,
+          ),
+        );
+      }
+      for (const change of tracker.rawApps) {
+        log.info(`Updating lock metadata for raw app ${change}`);
+        await generateAppLocksInternal(
+          change,
+          true,
+          false,
+          workspace,
+          opts,
+          true,
+          true,
+        );
+      }
+      for (const change of tracker.apps) {
+        log.info(`Updating lock metadata for app ${change}`);
+        await generateAppLocksInternal(
+          change,
+          false,
+          false,
+          workspace,
+          opts,
+          true,
+          true,
+        );
+      }
+    } finally {
+      await flushLockfileBatch();
     }
 
     if (opts.jsonOutput) {
