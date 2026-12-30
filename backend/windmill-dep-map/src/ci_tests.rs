@@ -178,6 +178,10 @@ pub async fn trigger_ci_tests_for_batch(
 /// a stuck lock job cannot leave the batch untested.
 const DEFERRED_BATCH_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// How long a server holds a batch while queueing its tests; past it another pass takes the
+/// batch over. Longer than a monitor pass may last, so that only a dead claim expires.
+const DEFERRED_BATCH_CLAIM: Duration = Duration::from_secs(15 * 60);
+
 /// Hand a batch to `queue_deferred_ci_test_batches`. Same permission contract as
 /// `trigger_ci_tests_for_batch`: nothing checks the caller again when the tests are queued.
 pub async fn defer_ci_test_batch(
@@ -195,15 +199,33 @@ pub async fn defer_ci_test_batch(
     Ok(())
 }
 
+struct DeferredBatch {
+    id: i64,
+    workspace_id: String,
+    items: serde_json::Value,
+    overdue: bool,
+}
+
 /// Queue the CI tests of every deferred batch whose locks have landed. Run by each server on
-/// every monitor pass; the row lock keeps two of them from queueing the same batch.
+/// every monitor pass.
 pub async fn queue_deferred_ci_test_batches(db: &sqlx::Pool<sqlx::Postgres>) -> error::Result<()> {
-    let ids = sqlx::query_scalar!("SELECT id FROM ci_test_batch ORDER BY id")
-        .fetch_all(db)
-        .await?;
-    for id in ids {
-        if let Err(e) = queue_deferred_ci_test_batch(db, id).await {
-            tracing::error!("Error queueing the CI tests of deferred batch {id}: {e:#}");
+    let batches = sqlx::query_as!(
+        DeferredBatch,
+        "SELECT id, workspace_id, items, \
+         created_at < now() - make_interval(secs => $1) AS \"overdue!\" \
+         FROM ci_test_batch \
+         WHERE claimed_at IS NULL OR claimed_at < now() - make_interval(secs => $2) ORDER BY id",
+        DEFERRED_BATCH_MAX_WAIT.as_secs_f64(),
+        DEFERRED_BATCH_CLAIM.as_secs_f64()
+    )
+    .fetch_all(db)
+    .await?;
+    for batch in batches {
+        let (id, w_id) = (batch.id, batch.workspace_id.clone());
+        if let Err(e) = queue_deferred_ci_test_batch(db, batch).await {
+            tracing::error!(
+                "Error queueing the CI tests of deferred batch {id} in workspace {w_id}: {e:#}"
+            );
         }
     }
     Ok(())
@@ -211,49 +233,58 @@ pub async fn queue_deferred_ci_test_batches(db: &sqlx::Pool<sqlx::Postgres>) -> 
 
 async fn queue_deferred_ci_test_batch(
     db: &sqlx::Pool<sqlx::Postgres>,
-    id: i64,
+    batch: DeferredBatch,
 ) -> error::Result<()> {
-    let mut tx = db.begin().await?;
-    let Some(batch) = sqlx::query!(
-        "SELECT workspace_id, items, \
-         created_at < now() - make_interval(secs => $2) AS \"overdue!\" \
-         FROM ci_test_batch WHERE id = $1 FOR UPDATE SKIP LOCKED",
-        id,
-        DEFERRED_BATCH_MAX_WAIT.as_secs_f64()
-    )
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        return Ok(());
-    };
-    let w_id = &batch.workspace_id;
-    let expanded = match serde_json::from_value(batch.items) {
-        Ok(items) => expand_ci_test_batch(db, w_id, items).await,
+    let DeferredBatch { id, workspace_id: w_id, items, overdue } = batch;
+    let expanded = match serde_json::from_value(items) {
+        Ok(items) => expand_ci_test_batch(db, &w_id, items).await,
         Err(e) => Err(e.into()),
     };
-    match expanded {
-        Ok((_, pending)) if !pending.is_empty() && !batch.overdue => return Ok(()),
-        // The batch is dropped even when queueing fails: the error may come after some of its
-        // tests were queued, and a retry would run those again on every pass.
-        Ok((items, _)) => match trigger_ci_tests_for_items(db, w_id, &items).await {
-            Ok(runs) => tracing::info!(
-                "Queued {} CI test(s) of deferred batch {id} in workspace {w_id}",
-                runs.job_ids.len()
-            ),
-            Err(e) => tracing::error!(
-                "CI tests of deferred batch {id} in workspace {w_id} not all queued: {e:#}"
-            ),
-        },
-        Err(e) if !batch.overdue => return Err(e),
-        Err(e) => {
-            tracing::error!("Dropping deferred CI test batch {id} in workspace {w_id}: {e:#}")
-        }
+    if !overdue && !matches!(&expanded, Ok((_, pending)) if pending.is_empty()) {
+        return expanded.map(|_| ());
     }
-    sqlx::query!("DELETE FROM ci_test_batch WHERE id = $1", id)
-        .execute(&mut *tx)
+    // Two servers never queue the same batch. A claim rather than a row lock, which can
+    // deadlock with a workspace deletion when held across the pushes, and rather than a
+    // delete, which loses the tests of a server that stops before it has queued them.
+    let archived = sqlx::query_scalar!(
+        "UPDATE ci_test_batch b SET claimed_at = now() FROM workspace w \
+         WHERE b.id = $1 AND w.id = b.workspace_id \
+           AND (b.claimed_at IS NULL OR b.claimed_at < now() - make_interval(secs => $2)) \
+         RETURNING w.deleted",
+        id,
+        DEFERRED_BATCH_CLAIM.as_secs_f64()
+    )
+    .fetch_optional(db)
+    .await?;
+    let queued = match archived {
+        None => return Ok(()),
+        Some(true) => Ok(()),
+        Some(false) => match expanded {
+            Ok((items, _)) => trigger_ci_tests_for_items(db, &w_id, &items)
+                .await
+                .map(|runs| {
+                    tracing::info!(
+                        "Queued {} CI test(s) of deferred batch {id} in workspace {w_id}",
+                        runs.job_ids.len()
+                    )
+                }),
+            Err(e) => Err(e),
+        },
+    };
+    if queued.is_err() && !overdue {
+        // An error means that none of the tests was queued: the next pass tries again.
+        sqlx::query!(
+            "UPDATE ci_test_batch SET claimed_at = NULL WHERE id = $1",
+            id
+        )
+        .execute(db)
         .await?;
-    tx.commit().await?;
-    Ok(())
+    } else {
+        sqlx::query!("DELETE FROM ci_test_batch WHERE id = $1", id)
+            .execute(db)
+            .await?;
+    }
+    queued
 }
 
 /// The batch with the scripts its deploys relock, and the paths its tests read that are still

@@ -635,6 +635,43 @@ mod ci_tests {
         assert_eq!(triggered["deferred"], serde_json::json!(false));
         assert_eq!(triggered["job_ids"].as_array().map(|a| a.len()), Some(1));
 
+        // A server that stopped while queueing a batch leaves it claimed.
+        let queued = ci_jobs().await?.unwrap_or(0);
+        sqlx::query!(
+            "INSERT INTO ci_test_batch (workspace_id, items, claimed_at) \
+             VALUES ('test-workspace', $1, now())",
+            serde_json::json!([{ "kind": "script", "path": "u/test-user/batch_target" }])
+        )
+        .execute(&db)
+        .await?;
+        sweep().await?;
+        assert_eq!(
+            ci_jobs().await?,
+            Some(queued),
+            "queued a batch claimed by another server"
+        );
+        sqlx::query!("UPDATE ci_test_batch SET claimed_at = now() - interval '1 hour'")
+            .execute(&db)
+            .await?;
+        sweep().await?;
+        assert_eq!(
+            ci_jobs().await?,
+            Some(queued + 1),
+            "an abandoned batch was lost"
+        );
+
+        // Archiving cancels the lock jobs a batch waits for, which must not release its tests.
+        let queued = ci_jobs().await?;
+        sqlx::query!(
+            "WITH archived AS (UPDATE workspace SET deleted = true WHERE id = 'test-workspace') \
+             INSERT INTO ci_test_batch (workspace_id, items) VALUES ('test-workspace', $1)",
+            serde_json::json!([{ "kind": "script", "path": "u/test-user/batch_target" }])
+        )
+        .execute(&db)
+        .await?;
+        sweep().await?;
+        assert_eq!(ci_jobs().await?, queued, "an archived workspace ran tests");
+
         Ok(())
     }
 

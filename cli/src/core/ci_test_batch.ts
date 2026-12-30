@@ -57,7 +57,7 @@ export async function closeCiTestBatch(workspace: string): Promise<string[]> {
       });
       if (res.deferred) {
         log.info(
-          `The server will queue the CI tests once the locks of ${listPaths(res.pending)} are generated`,
+          `The server will queue the CI tests once the locks of ${listPaths(res.pending)} are generated. Each tested item shows their results, or why one did not run`,
         );
         return [];
       }
