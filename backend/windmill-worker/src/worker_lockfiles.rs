@@ -328,6 +328,7 @@ pub async fn handle_dependency_job(
     // when the job was pushed: a deploy can land during the debounce delay, after which that
     // hash names an archived version. What it generates is committed against the live version
     // re-read under a row lock, so a deploy landing mid-generation is caught there too.
+    let mut live_locks = None;
     let target_hash = if triggered_by_relative_import {
         let head = live_head(db, w_id, script_path).await?;
         if head.is_codebase {
@@ -345,6 +346,7 @@ pub async fn handle_dependency_job(
                 json!({ "status": NEWER_VERSION_REQUEUED }),
             ));
         }
+        live_locks = Some((head.lock, head.modules.map(|m| m.0)));
         Some(ScriptHash(head.hash))
     } else {
         job.runnable_id
@@ -361,10 +363,13 @@ pub async fn handle_dependency_job(
         Some(hash) if triggered_by_relative_import => {
             let raw = cache::script::fetch_script_from_db(db, hash, std::panic::Location::caller())
                 .await?;
+            // Forks share the hash, so `raw` may be another workspace's row: same code, but
+            // locked on its own.
+            let (lock, modules) = live_locks.unwrap_or_default();
             Cow::Owned(std::sync::Arc::new(cache::ScriptData {
-                lock: raw.lock,
+                lock,
                 code: raw.content,
-                modules: raw.modules,
+                modules,
             }))
         }
         Some(hash) => match cache::script::fetch(&Connection::from(db.clone()), hash).await {
@@ -766,6 +771,8 @@ pub async fn handle_dependency_job(
 
 struct LiveHead {
     hash: i64,
+    lock: Option<String>,
+    modules: Option<Json<HashMap<String, ScriptModule>>>,
     is_codebase: bool,
 }
 
@@ -775,7 +782,7 @@ struct LiveHead {
 async fn live_head(db: &DB, w_id: &str, script_path: &str) -> error::Result<LiveHead> {
     sqlx::query_as!(
         LiveHead,
-        "SELECT hash, codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
+        "SELECT hash, lock, modules AS \"modules: _\", codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
         script_path,
         w_id
     )
@@ -802,8 +809,9 @@ enum RelockOutcome {
 ///
 /// A result equal to the live version's lock and module locks writes nothing: the importer's
 /// dependencies did not move, and a new version would deploy byte-identical content and then
-/// walk its own importers for nothing. A `lock` of `None` is a failed generation and always
-/// deploys, as the version that carries the error.
+/// walk its own importers for nothing. A `lock` of `None` is a failed generation: it deploys a
+/// version that carries the error, unless the live one already is such a version, which then
+/// takes the new error.
 async fn commit_relock(
     db: &DB,
     w_id: &str,
@@ -849,6 +857,18 @@ async fn commit_relock(
             tx.commit().await?;
             return Ok(RelockOutcome::Unchanged);
         }
+    }
+    if lock.is_none() && head.lock.is_none() && head.lock_error_logs.is_some() {
+        sqlx::query!(
+            "UPDATE script SET lock_error_logs = $1 WHERE hash = $2 AND workspace_id = $3",
+            lock_error_logs,
+            head.hash.0,
+            w_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(RelockOutcome::Unchanged);
     }
     let new_hash = deploy_relocked_version(
         &mut tx,

@@ -265,6 +265,23 @@ async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
                     .unwrap();
                 wait_for_jobs(&db, &mut completed, 1).await;
             }
+            // A fork shares the hash of `b`'s failed version but has a lock for it. Rewriting the
+            // original last makes an unscoped read of that hash find the fork's row first.
+            let plant_fork = async || {
+                sqlx::raw_sql(
+                    "INSERT INTO workspace (id, name, owner) VALUES ('fork', 'fork', 'test-user');
+                     INSERT INTO script (workspace_id, hash, path, summary, description, content,
+                         created_by, language, lock)
+                     SELECT 'fork', hash, path, summary, description, content, created_by,
+                         language, '# of the fork' FROM script
+                     WHERE path = 'f/rel/b' AND NOT archived;
+                     UPDATE script SET summary = 'moved' WHERE workspace_id = 'test-workspace'
+                         AND path = 'f/rel/b' AND NOT archived;",
+                )
+                .execute(&db)
+                .await
+                .unwrap();
+            };
             for (path, content, jobs) in [("f/rel/b", B_UNLOCKABLE, 1), ("f/rel/a", A_COMMENTED, 2)]
             {
                 let parent = live(&versions(&db, path).await).hash;
@@ -273,6 +290,9 @@ async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
                     .await
                     .unwrap();
                 wait_for_jobs(&db, &mut completed, jobs).await;
+                if path == "f/rel/b" {
+                    plant_fork().await;
+                }
             }
 
             let b = versions(&db, "f/rel/b").await;
@@ -281,6 +301,7 @@ async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
                 None,
                 "b was given a lock it never had: {b:?}"
             );
+            assert_eq!(b.len(), 2, "failing again must not mint a version: {b:?}");
             assert_eq!(
                 windmill_common::get_latest_script_hash(&db, "f/rel/b", W)
                     .await
