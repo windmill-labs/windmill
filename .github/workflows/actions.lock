@@ -162,8 +162,6 @@ workflows:
     '.github/workflows/helmchart_on_release.yml':
         - 'actions/checkout@v3.7.0'
         - 'actions/create-github-app-token@v2.2.2'
-    '.github/workflows/jsr_on_release.yml':
-        - 'actions/checkout@v4.4.0'
     '.github/workflows/npm_on_release.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-node@v7.1.0'
