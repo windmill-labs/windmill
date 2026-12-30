@@ -13,6 +13,29 @@ permissions:
   contents: read
 
 jobs:
+  # A standalone crate without EE code, built next to the worker to save its ~18 minutes.
+  cargo_build_windows_duckdb:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1.17.0
+        with:
+          cache: false
+          toolchain: 1.97.0
+
+      - name: Cargo build dynamic libraries windows
+        timeout-minutes: 180
+        run: |
+          cd backend/windmill-duckdb-ffi-internal
+          cargo build --release -p windmill_duckdb_ffi_internal
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: windmill_duckdb_runner.exe
+          path: ./backend/windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner.exe
+          if-no-files-found: error
+
   cargo_build_windows:
     runs-on: windows-2025
     steps:
@@ -56,12 +79,6 @@ jobs:
           New-Item -Path . -Name "windmill-api/openapi-deref.json" -ItemType "File" -Force
           cargo check --features=ee_windows
 
-      - name: Cargo build dynamic libraries windows
-        timeout-minutes: 180
-        run: |
-          cd backend/windmill-duckdb-ffi-internal
-          cargo build --release -p windmill_duckdb_ffi_internal
-
       - name: Cargo build binary windows
         timeout-minutes: 180
         run: |
@@ -80,9 +97,3 @@ jobs:
         with:
           name: windmill-ee-binary
           path: ./backend/target/release/windmill-ee.exe
-
-      - name: Upload dynamic libraries artifact
-        uses: actions/upload-artifact@v4.6.2
-        with:
-          name: windmill_duckdb_runner.exe
-          path: ./backend/windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner.exe
