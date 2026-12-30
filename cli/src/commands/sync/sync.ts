@@ -34,7 +34,6 @@ import {
   openCiTestBatch,
 } from "../../core/ci_test_batch.ts";
 import {
-  findFailedLocks,
   type Item as LockedItem,
   type LockFailure,
   waitForLocks,
@@ -91,6 +90,7 @@ import {
   removeExtensionToPath,
   filePathExtensionFromContentType,
   hasScriptExt,
+  isStandaloneScriptFile,
 } from "../script/script.ts";
 
 import { DbtPathCollisionError, handleFile } from "../script/script.ts";
@@ -5230,55 +5230,44 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
   );
 }
 
-// A script pushed without a local lock queues a server-side dependency job; if
-// that job fails the script deploys broken (no lock/assets) with no CLI signal.
-// One-shot (no polling): report this push's already-failed + still-running
-// dependency jobs.
 /** The scripts and flows among the files of a sync folder. */
-function lockedItemsOf(files: string[]): LockedItem[] {
-  const items: LockedItem[] = [];
-  for (const file of files) {
-    const script =
-      file.match(/^(.+)\.script\.(yaml|json)$/)?.[1] ??
-      (isModuleEntryPoint(file) && /\.(yaml|json)$/.test(file)
-        ? getScriptBasePathFromModulePath(file)
-        : undefined);
-    if (script) {
-      items.push({ kind: "script", path: script.replaceAll(SEP, "/") });
-    } else if (isFlowFolderMetadataFile(file)) {
-      const flow = extractResourceName(file, "flow");
-      if (flow) items.push({ kind: "flow", path: flow });
+export function lockedItemsOf(files: string[]): LockedItem[] {
+  const items = new Map<string, LockedItem>();
+  for (const file of files.map((f) => f.replaceAll(SEP, "/"))) {
+    let item: LockedItem | undefined;
+    if (isFlowFolderMetadataFile(file)) {
+      item = { kind: "flow", path: extractResourceName(file, "flow")! };
+    } else if (
+      // `--includes` can select the source of a script without its metadata.
+      /\.script\.(yaml|json)$/.test(file) ||
+      isModuleEntryPoint(file) ||
+      isStandaloneScriptFile(file)
+    ) {
+      item = { kind: "script", path: scriptPathToRemotePath(file) };
     }
+    if (item) items.set(`${item.kind}:${item.path}`, item);
   }
-  return items;
+  return [...items.values()];
 }
 
 /**
- * `--wait-locks`: wait for what was pushed, then look for what an earlier push
- * left without a lock.
+ * `--wait-locks`: wait for the locks of what was pushed, and of the rest of the
+ * folder. A push deploys nothing for an item that did not change, so pushing
+ * again after a failure would otherwise pass.
  */
-async function checkLocks(
+function checkLocks(
   workspaceId: string,
   pushed: LockedItem[],
   localFiles: string[],
 ): Promise<LockFailure[]> {
-  const failed = await waitForLocks(workspaceId, pushed);
   const pushedKeys = new Set(pushed.map((i) => `${i.kind}:${i.path}`));
   const unchanged = lockedItemsOf(localFiles).filter(
     (i) => !pushedKeys.has(`${i.kind}:${i.path}`),
   );
-  let stillFailed: LockFailure[];
-  try {
-    stillFailed = await findFailedLocks(workspaceId, unchanged);
-  } catch (e) {
-    // The tests of what was pushed still have to be queued.
-    await closeCiTestBatch(workspaceId);
-    throw e;
-  }
-  return [
-    ...failed,
-    ...stillFailed.map((f) => ({ ...f, unchanged: true })),
-  ];
+  return waitForLocks(workspaceId, [
+    ...pushed,
+    ...unchanged.map((i) => ({ ...i, unchanged: true })),
+  ]);
 }
 
 function reportFailedLocks(failedLocks: LockFailure[]) {
@@ -5299,6 +5288,10 @@ function reportFailedLocks(failedLocks: LockFailure[]) {
   );
 }
 
+// A script pushed without a local lock queues a server-side dependency job; if
+// that job fails the script deploys broken (no lock/assets) with no CLI signal.
+// One-shot (no polling): report this push's already-failed + still-running
+// dependency jobs.
 async function checkServerLockJobs(
   workspaceId: string,
   sinceIso: string,

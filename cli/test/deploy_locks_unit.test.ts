@@ -1,6 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
+import { sep as SEP } from "node:path";
 import { OpenAPI } from "../gen/index.ts";
-import { findFailedLocks, waitForLocks } from "../src/core/deploy_locks.ts";
+import { lockedItemsOf } from "../src/commands/sync/sync.ts";
+import { waitForLocks } from "../src/core/deploy_locks.ts";
 
 // Successive answers per item; the last one repeats.
 let answers: Record<string, unknown[]> = {};
@@ -12,7 +14,9 @@ const server = Bun.serve({
     const path = url.split("/p/")[1] ?? url.split("/").pop()!;
     const queue = answers[path];
     if (!queue) return new Response("not found", { status: 404 });
-    return Response.json(queue.length > 1 ? queue.shift() : queue[0]);
+    const answer = queue.length > 1 ? queue.shift() : queue[0];
+    if (answer === 500) return new Response("down", { status: 500 });
+    return Response.json(answer);
   },
 });
 const previousBase = OpenAPI.BASE;
@@ -59,22 +63,42 @@ test("a lock that never lands is a failure", async () => {
   ]);
 });
 
-test("finds what an earlier push left without a lock", async () => {
+test("reports what an earlier push left without a lock", async () => {
   answers = {
-    list: [
-      [
-        { path: "f/bad", has_deploy_errors: true },
-        { path: "f/not_local", has_deploy_errors: true },
-        { path: "f/ok", has_deploy_errors: false },
-      ],
-    ],
     "f/bad": [{ lock_error_logs: "no such package" }],
-    "f/bad_flow": [{ lock_error_logs: "step a failed" }],
-    "f/flow": [{}],
+    // Its job is not read: it may be gone.
+    "f/bad_flow": [{ lock_error_logs: "step a failed", job_id: "gone" }],
+    "f/flow": [{ lock_error_logs: "" }, { job_id: "gone" }],
   };
-  const failed = await findFailedLocks("w", [
-    ...["f/bad", "f/ok"].map(script),
-    ...["f/flow", "f/bad_flow", "f/not_deployed"].map(flow),
-  ]);
+  const items = [script("f/bad"), flow("f/bad_flow"), flow("f/flow")];
+  const failed = await waitForLocks(
+    "w",
+    [...items, flow("f/not_deployed")].map((i) => ({ ...i, unchanged: true })),
+  );
   expect(failed.map((f) => f.path).sort()).toEqual(["f/bad", "f/bad_flow"]);
+});
+
+test("a temporary server error is retried", async () => {
+  answers = { "f/ok": [500, { lock: "" }] };
+  expect(await waitForLocks("w", [script("f/ok")])).toEqual([]);
+});
+
+test("finds the scripts and flows of a folder", () => {
+  const files = [
+    "f/a.script.yaml",
+    "f/a.py",
+    "f/source_only.ts",
+    "f/folder__mod/script.yaml",
+    "f/folder__mod/helper.ts",
+    "f/b.flow/flow.yaml",
+    "f/b.flow/step.ts",
+    "f/c.app/inline.ts",
+    "f/r.resource.yaml",
+  ].map((f) => f.replaceAll("/", SEP));
+  expect(lockedItemsOf(files)).toEqual([
+    script("f/a"),
+    script("f/source_only"),
+    script("f/folder"),
+    flow("f/b"),
+  ]);
 });

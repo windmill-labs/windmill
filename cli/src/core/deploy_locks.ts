@@ -9,8 +9,13 @@ import {
 } from "./ci_test_batch.ts";
 import * as log from "./log.ts";
 
-export type Item = { kind: CiTestedKind; path: string };
-export type LockFailure = Item & { error: string; unchanged?: boolean };
+export type Item = {
+  kind: CiTestedKind;
+  path: string;
+  /** Not deployed by this push: an earlier one may have left it without a lock. */
+  unchanged?: boolean;
+};
+export type LockFailure = Item & { error: string };
 
 const MAX_WAIT_MS = 10 * 60 * 1000;
 
@@ -37,7 +42,7 @@ async function jobOutcome(
 /** The error of a failed lock, "" once locked, undefined while neither is known. */
 async function lockOutcome(
   workspace: string,
-  { kind, path }: Item,
+  { kind, path, unchanged }: Item,
 ): Promise<string | undefined> {
   if (kind === "flow") {
     // The error is the flow's, not the version's: a job of an earlier version or
@@ -46,7 +51,8 @@ async function lockOutcome(
       workspace,
       path,
     });
-    const outcome = job_id
+    // The job of an earlier push may be gone.
+    const outcome = job_id && !unchanged
       ? await jobOutcome(workspace, job_id)
       : lock_error_logs === ""
         ? undefined
@@ -57,7 +63,7 @@ async function lockOutcome(
   if (script.lock_error_logs != null) {
     return script.lock_error_logs || "no logs";
   }
-  if (script.dedicated_worker) {
+  if (script.dedicated_worker && !unchanged) {
     // Its job runs even when it was deployed with a lock, and can still fail it.
     const { job_id } = await wmill.getScriptDeploymentStatus({
       workspace,
@@ -67,59 +73,6 @@ async function lockOutcome(
   }
   // A codebase script carries its imports in its bundle and is never locked.
   return script.lock != null || script.codebase ? "" : undefined;
-}
-
-/**
- * The given scripts and flows whose deployed version failed to lock earlier. A
- * push deploys nothing for an item that did not change, so pushing again after a
- * failure would otherwise pass.
- */
-export async function findFailedLocks(
-  workspace: string,
-  items: Item[],
-): Promise<LockFailure[]> {
-  const failedScripts = new Set<string>();
-  if (items.some((i) => i.kind === "script")) {
-    // In one page: the server drops the scripts a scoped token may not read after
-    // paging, so a short page does not mean the last one.
-    const scripts = await wmill.listScripts({
-      workspace,
-      perPage: 1_000_000,
-      includeWithoutMain: true,
-      withoutDescription: true,
-    });
-    for (const s of scripts) {
-      if (s.has_deploy_errors) failedScripts.add(s.path);
-    }
-  }
-  const failed: LockFailure[] = [];
-  const toRead = items.filter(
-    (i) => i.kind === "flow" || failedScripts.has(i.path),
-  );
-  for (let i = 0; i < toRead.length; i += STATUS_CONCURRENCY) {
-    await Promise.all(
-      toRead.slice(i, i + STATUS_CONCURRENCY).map(async (item) => {
-        try {
-          const { lock_error_logs: error } =
-            item.kind === "flow"
-              ? await wmill.getFlowDeploymentStatus({
-                  workspace,
-                  path: item.path,
-                })
-              : await wmill.getScriptByPath({ workspace, path: item.path });
-          if (error) failed.push({ ...item, error });
-        } catch (e: any) {
-          // Not deployed: the push reported why.
-          if (e?.status === 404) return;
-          failed.push({
-            ...item,
-            error: `its lock cannot be read: ${errorMessage(e)}`,
-          });
-        }
-      }),
-    );
-  }
-  return failed;
 }
 
 /**
@@ -148,7 +101,9 @@ export async function waitForLocks(
             const error = await lockOutcome(workspace, item);
             if (error === undefined) next.push(item);
             else if (error) failed.push({ ...item, error });
-          } catch (e) {
+          } catch (e: any) {
+            // Not deployed: the push reported why.
+            if (item.unchanged && e?.status === 404) return;
             if (isRefusal(e)) {
               failed.push({
                 ...item,
