@@ -214,8 +214,9 @@ fn ensure_adapter_installable(adapter: &DbtAdapter) -> error::Result<()> {
     }
     Err(Error::BadRequest(format!(
         "`{name}` is not an adapter this instance installs: the dbt-core 1.x engine would have \
-         to fetch `dbt-{name}` from PyPI, and `dbt-` is not a reserved name there. An admin adds \
-         it to DBT_EXTRA_ADAPTERS, or use an engine that ships its adapters (`engine: fusion`)"
+         to fetch `{}` from a package index, and `dbt-` is not a reserved name on PyPI. An admin adds \
+         `{name}` to DBT_EXTRA_ADAPTERS, or use an engine that ships its adapters (`engine: fusion`)",
+        adapter.pip_package()
     )))
 }
 
