@@ -197,11 +197,10 @@ export const SYNCED_FIELDS = {
   ),
   email_trigger: trigger({ workspaced_local_part: false }, ["local_part"]),
   resource: {
-    defaults: { description: "", labels: [] },
+    defaults: { description: "", labels: [], extra_perms: {} },
     keptIfOmitted: ["value", "resource_type"],
     neverApplied: [
       ...SERVER_FIELDS,
-      "extra_perms",
       "is_oauth",
       "is_linked",
       "is_refreshed",
@@ -514,7 +513,7 @@ function reconcileRunAs(local: any, remote: any) {
 }
 
 /** Kinds whose granular permissions go through their own endpoint, never the item's body. */
-const PERMS_SYNCED_APART: SyncedKind[] = ["script", "flow", "app", "variable"];
+const PERMS_SYNCED_APART: SyncedKind[] = ["script", "flow", "app", "variable", "resource"];
 
 /**
  * Whether the item an API call returned already is what the file states. It may carry fields
