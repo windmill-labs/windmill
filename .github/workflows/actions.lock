@@ -209,6 +209,7 @@ workflows:
         - 'actions/upload-artifact@v4.6.2'
     '.github/workflows/pypi_on_release.yml':
         - 'actions/checkout@v4.4.0'
+        - 'pypa/gh-action-pypi-publish@v1.14.3'
     '.github/workflows/refresh-docs-snapshot.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/create-github-app-token@v2.2.2'
@@ -324,6 +325,11 @@ dependencies:
         commit: 'sha1-949feb2413d6458794dcd2491c4babbbce0c15c1'
         owner_id: 44036562
         repo_id: 189476904
+    'actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405':
+        ref: 'v6.2.0'
+        commit: 'sha1-a309ff8b426b58ec0e2a45f0f869d46889d02405'
+        owner_id: 44036562
+        repo_id: 192625525
     'actions/setup-python@v7.1.0':
         ref: 'v7.1.0'
         commit: 'sha1-6d4fd22b20465ccc0f7354476588e8df7c9ca0e0'
@@ -436,6 +442,13 @@ dependencies:
         commit: 'sha1-c5a7806660adbe173f04e3e038b0ccdcd758773c'
         owner_id: 18365890
         repo_id: 197176365
+    'pypa/gh-action-pypi-publish@v1.14.3':
+        ref: 'v1.14.3'
+        commit: 'sha1-7245906fb61fa33a13554f9d5fb856fe61758086'
+        owner_id: 647025
+        repo_id: 178055147
+        uses:
+            - 'actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405'
     'reggionick/s3-deploy@v4.0.0':
         ref: 'v4.0.0'
         commit: 'sha1-04c48f45adfd7a34c66348cf9cd1b6cd117cc467'
