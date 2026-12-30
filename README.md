@@ -309,11 +309,8 @@ All other variables (database pool, queue, runtimes, private registries, certifi
 
 ## Contributing
 
-At this time, we are not seeking outside contribution. Bug reports and feature requests remain very
-welcome, and small, trivially-verified PRs that fix a problem are still accepted. See
-[CONTRIBUTING.md](./CONTRIBUTING.md) for the full policy.
-
-To run Windmill from source, see [frontend/README_DEV.md](./frontend/README_DEV.md).
+We do not accept outside code contributions. Bug reports and feature requests are very welcome:
+see [CONTRIBUTING.md](./CONTRIBUTING.md) for the full policy.
 
 ## Copyright
 
