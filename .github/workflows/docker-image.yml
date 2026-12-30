@@ -37,12 +37,14 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: false
 
+# Jobs that hold write tokens, sign or publish run on GitHub-hosted runners only: the builds
+# themselves run on Depot, so these runners do little work. Third-party runners get read-only tokens.
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -131,7 +133,7 @@ jobs:
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_ee:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -258,10 +260,12 @@ jobs:
 
   attach_amd64_binary_to_release:
     needs: [build, build_ee]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: read
+      id-token: write
+      attestations: write
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     env:
       ARCH: amd64
@@ -297,6 +301,11 @@ jobs:
             /usr/src/app/windmill_duckdb_runner windmill_duckdb_runner
           extract "$EE_IMAGE" /usr/src/app/windmill "windmill-ee-$ARCH"
           ls -la release
+
+      - name: Attest binaries
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: release/*
 
       - name: Attach binary to release
         uses: softprops/action-gh-release@v2.6.2
@@ -348,7 +357,7 @@ jobs:
   #           ${{ steps.extract-ee.outputs.destination }}/*
 
   run_integration_test:
-    runs-on: ubicloud
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/v') && 'ubuntu-latest' || 'ubicloud' }}
     needs: [build_ee]
     steps:
       - uses: actions/checkout@v4.4.0
@@ -373,7 +382,7 @@ jobs:
             integration_tests/logs
 
   tag_latest:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -422,7 +431,7 @@ jobs:
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${GITHUB_REF_NAME#v}"
 
   tag_latest_ee:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -475,7 +484,7 @@ jobs:
   # Runs even if a build failed (build_ee_full fails on flaky downloads), so the images that were
   # published still get scanned; the entry of an image that was not built fails on its digest.
   scan_release_images:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write
@@ -623,7 +632,7 @@ jobs:
 
   publish_ecr_s3:
     needs: [build_ee]
-    runs-on: ubicloud-standard-2-arm
+    runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -647,7 +656,7 @@ jobs:
     # After build_ee_full, the more urgent image. See build_full for why the two must not overlap.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
     needs: [build_ee, build_ee_full]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -707,7 +716,7 @@ jobs:
   build_slim:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     needs: [build]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -768,7 +777,7 @@ jobs:
 
   build_ee_slim:
     needs: [build_ee]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -838,7 +847,7 @@ jobs:
     # toolchain layers rebuilt next release would be downloaded again. Their failure must not block it.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
     needs: [build, build_slim]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
@@ -899,7 +908,7 @@ jobs:
     # See build_full.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
     needs: [build_ee, build_ee_slim]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write

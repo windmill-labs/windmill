@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write

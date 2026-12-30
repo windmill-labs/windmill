@@ -199,6 +199,7 @@ workflows:
         - 'softprops/action-gh-release@v2.6.2'
     '.github/workflows/publish_windows_worker.yml':
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
+        - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v4.4.0'
         - 'actions/download-artifact@v4.3.0'
         - 'actions/upload-artifact@v4.6.2'

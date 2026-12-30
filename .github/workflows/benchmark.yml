@@ -337,7 +337,7 @@ jobs:
             *.json
 
   benchmark_graphs:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     needs:

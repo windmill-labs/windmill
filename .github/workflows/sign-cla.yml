@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   CLAssistant:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       actions: write
       contents: write

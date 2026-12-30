@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build_ee:
-    runs-on: ubicloud-standard-4
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write

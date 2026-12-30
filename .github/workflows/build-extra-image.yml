@@ -18,14 +18,14 @@ permissions:
 
 jobs:
   sleep:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     steps:
       - name: Sleep for 900 seconds waiting for pypi to update index
         if: startsWith(github.ref, 'refs/tags/v')
         run: sleep 900
         shell: bash
   build_extra:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write

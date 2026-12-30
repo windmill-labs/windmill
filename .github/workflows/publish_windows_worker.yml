@@ -15,8 +15,32 @@ permissions:
   contents: read
 
 jobs:
+  # A standalone crate without EE code, built next to the worker to save its ~18 minutes.
+  cargo_build_windows_duckdb:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1.17.0
+        with:
+          cache: false
+          toolchain: 1.97.0
+
+      - name: Cargo build dynamic libraries windows
+        timeout-minutes: 180
+        run: |
+          cd backend/windmill-duckdb-ffi-internal
+          cargo build --release -p windmill_duckdb_ffi_internal
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: windows-duckdb
+          path: ./backend/windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner.exe
+          if-no-files-found: error
+          retention-days: 1
+
   cargo_build_windows:
-    runs-on: blacksmith-16vcpu-windows-2025
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4.4.0
 
@@ -37,19 +61,14 @@ jobs:
 
       - uses: actions-rust-lang/setup-rust-toolchain@v1.17.0
         with:
-          cache-workspaces: backend
+          # Test jobs on third-party runners write to the caches this would restore.
+          cache: false
           toolchain: 1.97.0
 
       - name: Substitute EE code
         shell: bash
         run: |
           ./backend/substitute_ee_code.sh --copy --dir ./windmill-ee-private
-
-      - name: Cargo build dynamic libraries windows
-        timeout-minutes: 180
-        run: |
-          cd backend/windmill-duckdb-ffi-internal
-          cargo build --release -p windmill_duckdb_ffi_internal
 
       - name: Cargo build windows
         timeout-minutes: 180
@@ -71,31 +90,35 @@ jobs:
 
       - uses: actions/upload-artifact@v4.6.2
         with:
-          name: windows-binaries
-          path: |
-            ./backend/target/release/windmill-ee.exe
-            ./backend/windmill-duckdb-ffi-internal/target/release/windmill_duckdb_runner.exe
+          name: windows-worker
+          path: ./backend/target/release/windmill-ee.exe
           if-no-files-found: error
           retention-days: 1
 
   attach_windows_binaries_to_release:
-    needs: [cargo_build_windows]
+    needs: [cargo_build_windows, cargo_build_windows_duckdb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4.3.0
         with:
-          name: windows-binaries
+          pattern: windows-*
           path: artifact
 
-      # The artifact keeps the directory layout of its two source paths.
       - name: Collect binaries
         run: |
           mkdir release
           find artifact -name '*.exe' -exec mv -t release {} +
           test -f release/windmill-ee.exe
           test -f release/windmill_duckdb_runner.exe
+
+      - name: Attest binaries
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: release/*.exe
 
       - name: Attach binaries to release
         uses: softprops/action-gh-release@v2.6.2
