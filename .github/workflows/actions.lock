@@ -134,6 +134,7 @@ workflows:
         - 'actions/checkout@v4.4.0'
         - 'actions/download-artifact@v4.3.0'
         - 'actions/upload-artifact@v4.6.2'
+        - 'aws-actions/configure-aws-credentials@v6.3.2'
         - 'depot/bake-action@v1.13.0'
         - 'depot/build-push-action@v1.19.0'
         - 'depot/setup-action@v1.7.2'
@@ -341,6 +342,11 @@ dependencies:
         commit: 'sha1-68559e99cc807c1eb7e9238fd43a15bba460eec2'
         owner_id: 115962839
         repo_id: 846733598
+    'aws-actions/configure-aws-credentials@v6.3.2':
+        ref: 'v6.3.2'
+        commit: 'sha1-dc15517bef6b1d2dbba9c6871a971c61ecfbc08e'
+        owner_id: 57468012
+        repo_id: 220391287
     'cachix/install-nix-action@v31.11.5':
         ref: 'v31.11.5'
         commit: 'sha1-3dc140bfc76c49fbd4dd958429132e3746bcb086'

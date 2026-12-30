@@ -223,6 +223,15 @@ jobs:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee
           digest: ${{ steps.digest.outputs.digest }}
 
+      # The role only accepts runs on v* tags.
+      - name: Log in to AWS
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::976079455550:role/github-windmill-release-uploads
+          aws-region: us-east-1
+
       # The debug file names every EE function with its source file and line, so it
       # goes to a private bucket, never to the public release. A failed upload must
       # not fail build_ee: every EE image and the release binary wait on it.
@@ -230,9 +239,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         continue-on-error: true
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: us-east-1
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -246,9 +252,9 @@ jobs:
               --storage-class GLACIER_IR --only-show-errors
           done
 
-      # A failure here surfaces in publish_ecr_s3, which cannot download the artifact,
+      # A failure here surfaces in publish_frontend_s3, which cannot download the artifact,
       # rather than failing build_ee and every release job that waits on it.
-      - name: Hand the frontend build to publish_ecr_s3
+      - name: Hand the frontend build to publish_frontend_s3
         if: startsWith(github.ref, 'refs/tags/v')
         continue-on-error: true
         uses: actions/upload-artifact@v4.6.2
@@ -634,18 +640,22 @@ jobs:
     secrets:
       INTERNAL_APP_KEY: ${{ secrets.INTERNAL_APP_KEY }}
 
-  publish_ecr_s3:
+  publish_frontend_s3:
     needs: [build_ee]
     runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    permissions:
+      id-token: write
     steps:
       - uses: actions/download-artifact@v4.3.0
         with:
           name: frontend
           path: ./frontend
+
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::976079455550:role/github-windmill-release-uploads
+          aws-region: us-east-1
 
       # CloudFront serves /ui_builder/assets/* from this bucket with no fallback, and tabs
       # still open on an older release load that release's files from it: upload without
