@@ -275,7 +275,7 @@ async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
                      SELECT 'fork', hash, path, summary, description, content, created_by,
                          language, '# of the fork' FROM script
                      WHERE path = 'f/rel/b' AND NOT archived;
-                     UPDATE script SET summary = 'moved' WHERE workspace_id = 'test-workspace'
+                     UPDATE script SET lock_error_logs = 'first failure' WHERE workspace_id = 'test-workspace'
                          AND path = 'f/rel/b' AND NOT archived;",
                 )
                 .execute(&db)
@@ -302,6 +302,18 @@ async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
                 "b was given a lock it never had: {b:?}"
             );
             assert_eq!(b.len(), 2, "failing again must not mint a version: {b:?}");
+            let error: Option<String> = sqlx::query_scalar(
+                "SELECT lock_error_logs FROM script WHERE workspace_id = $1 AND hash = $2",
+            )
+            .bind(W)
+            .bind(live(&b).hash)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert!(
+                error.as_deref().is_some_and(|e| e != "first failure"),
+                "the error must be the one of the last attempt: {error:?}"
+            );
             assert_eq!(
                 windmill_common::get_latest_script_hash(&db, "f/rel/b", W)
                     .await
