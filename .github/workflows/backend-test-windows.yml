@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   cargo_test_windows:
-    runs-on: blacksmith-16vcpu-windows-2025
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4.4.0
 
