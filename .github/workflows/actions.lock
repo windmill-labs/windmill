@@ -225,8 +225,6 @@ workflows:
         - 'astral-sh/setup-uv@v10.3.3'
         - 'oven-sh/setup-bun@v2.2.0'
     '.github/workflows/shareable-discord-notification.yml': []
-    '.github/workflows/sign-cla.yml':
-        - 'contributor-assistant/github-action@v2.6.1'
     '.github/workflows/validate-openapi.yml':
         - 'actions/cache@v3.5.0'
         - 'actions/checkout@v4.4.0'
@@ -348,11 +346,6 @@ dependencies:
         commit: 'sha1-3dc140bfc76c49fbd4dd958429132e3746bcb086'
         owner_id: 36824654
         repo_id: 212301524
-    'contributor-assistant/github-action@v2.6.1':
-        ref: 'v2.6.1'
-        commit: 'sha1-ca4a40a7d1004f18d9960b404b97e5f30a505a08'
-        owner_id: 83762583
-        repo_id: 233005322
     'denoland/setup-deno@v2.0.5':
         ref: 'v2.0.5'
         commit: 'sha1-22d081ff2d3a40755e97629de92e3bcbfa7cf2ed'

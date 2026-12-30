@@ -61,7 +61,6 @@ https://github.com/user-attachments/assets/d80de1d9-64de-4d89-aacd-6df23fa81fc4
     - [License](#license)
     - [Integrations](#integrations)
   - [Environment Variables](#environment-variables)
-  - [Contributing](#contributing)
   - [Copyright](#copyright)
 
 ## Build with AI, ship with review
@@ -306,14 +305,6 @@ The variables most deployments set:
 | LICENSE_KEY (EE only)     | None                  | License key checked at startup for the Enterprise Edition of Windmill                                        | Worker                |
 
 All other variables (database pool, queue, runtimes, private registries, certificates, zombie jobs and more) are documented in the [environment variables reference](https://www.windmill.dev/docs/core_concepts/environment_variables).
-
-## Contributing
-
-At this time, we are not seeking outside contribution. Bug reports and feature requests remain very
-welcome, and small, trivially-verified PRs that fix a problem are still accepted. See
-[CONTRIBUTING.md](./CONTRIBUTING.md) for the full policy.
-
-To run Windmill from source, see [frontend/README_DEV.md](./frontend/README_DEV.md).
 
 ## Copyright
 
