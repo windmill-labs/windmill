@@ -122,8 +122,11 @@ jobs:
           labels: |
             ${{ steps.meta-public.outputs.labels }}
 
-      - name: Sign and attest release image
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+      # main builds are signed too (with the main branch as identity); a signing outage must not
+      # block them, unlike a release
+      - name: Sign and attest image
+        if: github.event_name == 'push'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -210,8 +213,11 @@ jobs:
           digest=$(jq -er '.image["containerimage.digest"]' <<<"$METADATA")
           echo "digest=$digest" | tee -a "$GITHUB_OUTPUT"
 
-      - name: Sign and attest release image
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+      # main builds are signed too (with the main branch as identity); a signing outage must not
+      # block them, unlike a release
+      - name: Sign and attest image
+        if: github.event_name == 'push'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee
@@ -393,16 +399,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag main and latest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        # :latest is the newest release. A patch release of an older version moves neither tag.
         run: |
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main
+          set -euo pipefail
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          tags=()
+          case "$GITHUB_REF" in
+            refs/heads/main) tags=(main) ;;
+            "refs/tags/$newest") tags=(main latest) ;;
+          esac
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create "$IMAGE@$DIGEST" --tag "$IMAGE:$tag"
+          done
 
       - uses: sigstore/cosign-installer@v4.1.2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           cosign-release: "v2.6.5"
       # end-to-end release guard: the version tag pushed by this run must
-      # verify against this exact run's identity (the mutable :latest/:dev
+      # verify against this exact run's identity (the mutable :main/:dev
       # tags race with concurrent main builds, so they are not asserted here)
       - name: Verify release image is signed
         if: startsWith(github.ref, 'refs/tags/v')
@@ -430,16 +448,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag main and latest for ee
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee
+          DIGEST: ${{ needs.build_ee.outputs.digest }}
+        # :latest is the newest release. A patch release of an older version moves neither tag.
         run: |
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:latest
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:main
+          set -euo pipefail
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          tags=()
+          case "$GITHUB_REF" in
+            refs/heads/main) tags=(main) ;;
+            "refs/tags/$newest") tags=(main latest) ;;
+          esac
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create "$IMAGE@$DIGEST" --tag "$IMAGE:$tag"
+          done
 
       - uses: sigstore/cosign-installer@v4.1.2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           cosign-release: "v2.6.5"
       # end-to-end release guard: the version tag pushed by this run must
-      # verify against this exact run's identity (the mutable :latest/:dev
+      # verify against this exact run's identity (the mutable :main/:dev
       # tags race with concurrent main builds, so they are not asserted here)
       - name: Verify release ee image is signed
         if: startsWith(github.ref, 'refs/tags/v')
@@ -449,7 +479,7 @@ jobs:
             --certificate-identity "https://github.com/windmill-labs/windmill/.github/workflows/docker-image.yml@${GITHUB_REF}" \
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:${GITHUB_REF_NAME#v}"
 
-  # Scans the digests this run built, never a tag: :main and :latest race with concurrent main
+  # Scans the digests this run built, never a tag: :main and :dev race with concurrent main
   # builds. Release artifacts are uploaded before the gate so a failing gate still publishes them.
   # Runs even if a build failed (build_ee_full fails on flaky downloads), so the images that were
   # published still get scanned; the entry of an image that was not built fails on its digest.
@@ -799,8 +829,11 @@ jobs:
             ${{ steps.meta-ee-public.outputs.labels }}
             org.opencontainers.image.licenses=Windmill-Enterprise-License
 
-      - name: Sign and attest release image
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+      # main builds are signed too (with the main branch as identity); a signing outage must not
+      # block them, unlike a release
+      - name: Sign and attest image
+        if: github.event_name == 'push'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
         uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-slim

@@ -25,7 +25,7 @@ use windmill_common::{
     db::UserDB,
     error::{Error, JsonResult, Result},
     runnable_ref::RunnableRef,
-    workspaces::require_deploy_allowed,
+    workspaces::require_deploy_of_kind_allowed,
     DB,
 };
 
@@ -167,11 +167,12 @@ async fn create_native_trigger<T: External>(
     check_scopes(&authed, || {
         format!("native_triggers:write:{}", &data.script_path)
     })?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &workspace_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        service_name.as_draft_kind(),
         &db,
     )
     .await?;
@@ -317,11 +318,12 @@ async fn update_native_trigger_handler<T: External>(
     check_scopes(&authed, || {
         format!("native_triggers:write:{}", &data.script_path)
     })?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &workspace_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        service_name.as_draft_kind(),
         &db,
     )
     .await?;
@@ -643,11 +645,12 @@ async fn delete_native_trigger_handler<T: External>(
     Extension(user_db): Extension<UserDB>,
     Path((workspace_id, external_id)): Path<(String, String)>,
 ) -> Result<String> {
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &workspace_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        service_name.as_draft_kind(),
         &db,
     )
     .await?;
@@ -754,11 +757,12 @@ async fn set_native_trigger_enabled_handler<T: External>(
 ) -> Result<String> {
     // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
     if payload.enabled {
-        require_deploy_allowed(
+        require_deploy_of_kind_allowed(
             &workspace_id,
             &authed.username,
             &authed.groups,
             authed.is_admin,
+            service_name.as_draft_kind(),
             &db,
         )
         .await?;

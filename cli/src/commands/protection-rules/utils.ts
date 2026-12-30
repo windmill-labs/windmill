@@ -3,7 +3,11 @@ import process from "node:process";
 import { colors } from "@cliffy/ansi/colors";
 import * as log from "../../core/log.ts";
 import { ProtectionRuleEntry } from "./types.ts";
-import { ProtectionRulesConverter, ProtectionRulesPlan } from "./converter.ts";
+import {
+  ProtectionRulesConverter,
+  ProtectionRulesPlan,
+  splitBypassers,
+} from "./converter.ts";
 
 export function outputResult(
   opts: { jsonOutput?: boolean },
@@ -37,15 +41,19 @@ export function fail(
 function describeEntry(entry: ProtectionRuleEntry): string {
   const n = ProtectionRulesConverter.normalizeEntry(entry);
   const parts = [`rules=[${n.rules.join(", ")}]`];
-  if (n.bypass_groups.length > 0) {
-    parts.push(`bypass_groups=[${n.bypass_groups.join(", ")}]`);
-  }
-  if (n.bypass_users.length > 0) {
-    parts.push(`bypass_users=[${n.bypass_users.join(", ")}]`);
-  }
+  const { groups, users, byKind } = splitBypassers(n);
+  if (groups.length > 0) parts.push(`bypass_groups=[${groups.join(", ")}]`);
+  if (users.length > 0) parts.push(`bypass_users=[${users.join(", ")}]`);
   if (n.fork_role_mapping) {
     const pairs = Object.entries(n.fork_role_mapping).map(([f, t]) => `${f}->${t}`);
     parts.push(`fork_role_mapping=[${pairs.join(", ")}]`);
+  }
+  for (const b of byKind) {
+    const who = [
+      ...b.groups.map((g) => `g/${g}`),
+      ...b.users.map((u) => `u/${u}`),
+    ];
+    parts.push(`bypassers(${b.kinds.join(", ")})=[${who.join(", ")}]`);
   }
   return parts.join(" ");
 }

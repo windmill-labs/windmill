@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   bump-helm-version:
+    # not a third-party runner: it holds the App key
     runs-on: ubuntu-latest
 
     steps:

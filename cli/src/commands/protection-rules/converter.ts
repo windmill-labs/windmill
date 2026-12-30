@@ -1,4 +1,4 @@
-import { ProtectionRuleEntry } from "./types.ts";
+import { BypassersEntry, ProtectionRuleEntry } from "./types.ts";
 import { ProtectionRuleset } from "../../../gen/types.gen.ts";
 
 // Reconciliation plan produced by diffing the local protection rules
@@ -25,15 +25,88 @@ function sortedMapping(
     : undefined;
 }
 
+type FullBypassers = { groups: string[]; users: string[] };
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+// Split an entry's bypassers into who bypasses every kind of item and the rows limited to
+// some kinds. A row whose `kinds` is misspelt, blank or empty is refused: read as absent, it
+// would exempt from everything.
+export function splitBypassers(entry: ProtectionRuleEntry): FullBypassers & {
+  byKind: Required<BypassersEntry>[];
+} {
+  const legacy = {
+    groups: sortedUnique(entry.bypass_groups ?? []),
+    users: sortedUnique(entry.bypass_users ?? []),
+  };
+  if (!entry.bypassers) return { ...legacy, byKind: [] };
+
+  const invalid = (msg: string) =>
+    new Error(`Protection rule '${entry.name}': ${msg}`);
+  const full: FullBypassers = { groups: [], users: [] };
+  const byKind = new Map<string, Required<BypassersEntry>>();
+  for (const row of entry.bypassers) {
+    const { groups, users, kinds, ...unknown } = row;
+    const extra = Object.keys(unknown)[0];
+    if (extra) throw invalid(`unknown field '${extra}' in bypassers`);
+    if ("kinds" in row && !kinds?.length) {
+      throw invalid(
+        "a bypassers row has an empty 'kinds', omit it to bypass every kind",
+      );
+    }
+    if (!kinds) {
+      full.groups.push(...(groups ?? []));
+      full.users.push(...(users ?? []));
+    } else if (groups?.length || users?.length) {
+      const sorted = {
+        groups: sortedUnique(groups ?? []),
+        users: sortedUnique(users ?? []),
+        kinds: sortedUnique(kinds),
+      };
+      byKind.set(JSON.stringify(sorted), sorted);
+    }
+  }
+  const all = {
+    groups: sortedUnique(full.groups),
+    users: sortedUnique(full.users),
+  };
+  if (
+    (entry.bypass_groups && !same(legacy.groups, all.groups)) ||
+    (entry.bypass_users && !same(legacy.users, all.users))
+  ) {
+    throw invalid(
+      "bypass_groups or bypass_users disagree with bypassers: move them to a bypassers row without 'kinds'",
+    );
+  }
+  return {
+    ...all,
+    byKind: [...byKind.keys()].sort().map((k) => byKind.get(k)!),
+  };
+}
+
+// Every bypasser as one list. An empty side is left out of the file.
+export function listBypassers(entry: ProtectionRuleEntry): BypassersEntry[] {
+  const { groups, users, byKind } = splitBypassers(entry);
+  return [{ groups, users }, ...byKind]
+    .filter((b) => b.groups.length > 0 || b.users.length > 0)
+    .map((b) => ({
+      ...(b.groups.length > 0 ? { groups: b.groups } : {}),
+      ...(b.users.length > 0 ? { users: b.users } : {}),
+      ...("kinds" in b ? { kinds: b.kinds as string[] } : {}),
+    }));
+}
+
 export class ProtectionRulesConverter {
   // Canonicalize a single rule so comparisons are insensitive to array order
   // and duplicates.
   static normalizeEntry(entry: ProtectionRuleEntry): ProtectionRuleEntry {
+    const { groups, users, byKind } = splitBypassers(entry);
     return {
       name: entry.name,
       rules: sortedUnique(entry.rules ?? []) as ProtectionRuleEntry["rules"],
-      bypass_groups: sortedUnique(entry.bypass_groups ?? []),
-      bypass_users: sortedUnique(entry.bypass_users ?? []),
+      ...(byKind.length > 0
+        ? { bypassers: listBypassers(entry) }
+        : { bypass_groups: groups, bypass_users: users }),
       ...(sortedMapping(entry.fork_role_mapping)
         ? { fork_role_mapping: sortedMapping(entry.fork_role_mapping) }
         : {}),
@@ -56,8 +129,10 @@ export class ProtectionRulesConverter {
       rulesets.map((r) => ({
         name: r.name,
         rules: [...(r.rules ?? [])],
-        bypass_groups: [...(r.bypass_groups ?? [])],
-        bypass_users: [...(r.bypass_users ?? [])],
+        // A server that predates `bypassers` returns the two lists alone.
+        ...(r.bypassers
+          ? { bypassers: r.bypassers }
+          : { bypass_groups: r.bypass_groups, bypass_users: r.bypass_users }),
         fork_role_mapping: { ...(r.fork_role_mapping ?? {}) },
       })),
     );
@@ -67,18 +142,9 @@ export class ProtectionRulesConverter {
     a: ProtectionRuleEntry,
     b: ProtectionRuleEntry,
   ): boolean {
-    const na = ProtectionRulesConverter.normalizeEntry(a);
-    const nb = ProtectionRulesConverter.normalizeEntry(b);
-    return (
-      na.name === nb.name &&
-      na.rules.length === nb.rules.length &&
-      na.rules.every((v, i) => v === nb.rules[i]) &&
-      na.bypass_groups.length === nb.bypass_groups.length &&
-      na.bypass_groups.every((v, i) => v === nb.bypass_groups[i]) &&
-      na.bypass_users.length === nb.bypass_users.length &&
-      na.bypass_users.every((v, i) => v === nb.bypass_users[i]) &&
-      JSON.stringify(na.fork_role_mapping ?? {}) ===
-        JSON.stringify(nb.fork_role_mapping ?? {})
+    return same(
+      ProtectionRulesConverter.normalizeEntry(a),
+      ProtectionRulesConverter.normalizeEntry(b),
     );
   }
 

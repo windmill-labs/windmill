@@ -9,7 +9,13 @@ import { GlobalOptions } from "../../types.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import { readConfigFile } from "../../core/conf.ts";
 
-import { ProtectionRulesConverter, ProtectionRulesPlan } from "./converter.ts";
+import {
+  listBypassers,
+  ProtectionRulesConverter,
+  ProtectionRulesPlan,
+  splitBypassers,
+} from "./converter.ts";
+import { ProtectionRuleEntry } from "./types.ts";
 import {
   getProtectionRulesPath,
   readProtectionRulesFile,
@@ -30,6 +36,16 @@ interface WsPlan {
   wsId: string;
   plan: ProtectionRulesPlan;
   wipesAll: boolean;
+}
+
+// The two lists are what a server that predates `bypassers` reads, and requires.
+function bypassersBody(entry: ProtectionRuleEntry) {
+  const { groups, users } = splitBypassers(entry);
+  return {
+    bypass_groups: groups,
+    bypass_users: users,
+    bypassers: listBypassers(entry),
+  };
 }
 
 export async function pushProtectionRules(
@@ -81,7 +97,9 @@ export async function pushProtectionRules(
   let hadError = false;
   for (const ws of targets) {
     let wsId: string;
+    let local: ProtectionRuleEntry[];
     try {
+      local = ProtectionRulesConverter.normalizeList(file[ws]);
       wsId = await configureClientForWorkspace(opts, ws, resolver);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -108,7 +126,6 @@ export async function pushProtectionRules(
       fail(opts, { error: `Failed to fetch protection rules: ${msg}` });
     }
 
-    const local = ProtectionRulesConverter.normalizeList(file[ws]);
     const plan = ProtectionRulesConverter.computePlan(local, backend);
     wsPlans.push({
       ws,
@@ -206,8 +223,7 @@ export async function pushProtectionRules(
           requestBody: {
             name: n.name,
             rules: n.rules,
-            bypass_groups: n.bypass_groups,
-            bypass_users: n.bypass_users,
+            ...bypassersBody(n),
             fork_role_mapping: n.fork_role_mapping ?? {},
           },
         });
@@ -220,8 +236,7 @@ export async function pushProtectionRules(
           ruleName: n.name,
           requestBody: {
             rules: n.rules,
-            bypass_groups: n.bypass_groups,
-            bypass_users: n.bypass_users,
+            ...bypassersBody(n),
             fork_role_mapping: n.fork_role_mapping ?? {},
           },
         });

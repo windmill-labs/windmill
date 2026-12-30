@@ -1006,7 +1006,11 @@
 				{/if}
 			</div>
 		</PageHeader>
-		<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
+		<NoDirectDeployAlert
+			kind="trigger"
+			bypassKind={triggerKind}
+			onUpdateCanEditStatus={(v) => (canDirectDeploy = v)}
+		/>
 
 		{#if config.cloudDisabled && isCloudHosted()}
 			<Alert title="Not compatible with multi-tenant cloud" type="warning">

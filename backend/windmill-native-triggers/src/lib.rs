@@ -120,6 +120,15 @@ impl ServiceName {
         }
     }
 
+    pub fn as_draft_kind(&self) -> windmill_common::user_drafts::UserDraftItemKind {
+        use windmill_common::user_drafts::UserDraftItemKind;
+        match self {
+            ServiceName::Nextcloud => UserDraftItemKind::TriggerNextcloud,
+            ServiceName::Google => UserDraftItemKind::TriggerGoogle,
+            ServiceName::Github => UserDraftItemKind::TriggerGithub,
+        }
+    }
+
     /// Returns the corresponding JobTriggerKind for this service.
     pub fn as_job_trigger_kind(&self) -> windmill_common::jobs::JobTriggerKind {
         match self {

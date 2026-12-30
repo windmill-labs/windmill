@@ -37,6 +37,7 @@ const DEPLOY_RULES: Class = Class {
     guards: &[
         "check_deploy_rules",
         "require_deploy_allowed",
+        "require_deploy_of_kind_allowed",
         "check_runtime_write_deploy_rules",
     ],
     via: &[

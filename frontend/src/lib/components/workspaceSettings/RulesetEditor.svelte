@@ -14,11 +14,17 @@
 		UserService,
 		WorkspaceService,
 		type ProtectionRuleKind,
-		type ProtectionRuleset
+		type ProtectionRuleset,
+		type RuleBypassers
 	} from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
 	import { clone } from '$lib/utils'
-	import { DEV_WORKSPACE_LOCK_RULE_NAME } from '$lib/workspaceProtectionRules.svelte'
+	import {
+		BYPASS_KINDS,
+		DEV_WORKSPACE_LOCK_RULE_NAME,
+		kindBypassers
+	} from '$lib/workspaceProtectionRules.svelte'
+	import { triggerDisplayNamesMap } from '$lib/components/triggers/utils'
 	import { untrack } from 'svelte'
 	import { ArrowRight, Plus, Save, Trash2 } from 'lucide-svelte'
 	import { safeSelectItems } from '$lib/components/select/utils.svelte'
@@ -52,12 +58,23 @@
 	let restrictGuestAppDeployment = $state(hasRule('RestrictGuestAppDeployment'))
 	let requireIsolatedForks = $state(hasRule('RequireIsolatedForks'))
 	let requireSso = $state(hasRule('RequireSso'))
-	let selectedGroups = $state<string[]>(
-		untrack(() => rule)?.bypass_groups?.map((g) => g.replace('g/', '')) ?? []
-	)
-	let selectedUsers = $state<string[]>(
-		untrack(() => rule)?.bypass_users?.map((u) => u.replace('u/', '')) ?? []
-	)
+	// `kinds` empty is every kind of item.
+	type BypasserRow = { groups: string[]; users: string[]; kinds: string[] }
+	function bypasserRows(r: ProtectionRuleset | undefined): BypasserRow[] {
+		const full = {
+			groups: (r?.bypass_groups ?? []).map((g) => g.replace('g/', '')),
+			users: (r?.bypass_users ?? []).map((u) => u.replace('u/', '')),
+			kinds: []
+		}
+		const byKind = (r ? kindBypassers(r) : []).map((b) => ({
+			groups: [...(b.groups ?? [])],
+			users: [...(b.users ?? [])],
+			kinds: [...(b.kinds ?? [])]
+		}))
+		const hasFull = full.groups.length > 0 || full.users.length > 0
+		return hasFull || byKind.length === 0 ? [full, ...byKind] : byKind
+	}
+	let bypassers = $state<BypasserRow[]>(bypasserRows(untrack(() => rule)))
 	type RoleMapping = { from: string | undefined; to: string | undefined }[]
 	const mappingRows = (m: Record<string, string> | undefined): RoleMapping =>
 		Object.entries(m ?? {}).map(([from, to]) => ({ from, to }))
@@ -73,19 +90,10 @@
 	let initialRestrictGuestAppDeployment = $state(hasRule('RestrictGuestAppDeployment'))
 	let initialRequireIsolatedForks = $state(hasRule('RequireIsolatedForks'))
 	let initialRequireSso = $state(hasRule('RequireSso'))
-	let initialSelectedGroups = $state<string[]>(
-		untrack(() => rule)?.bypass_groups
-			? untrack(() => rule)!.bypass_groups.map((g) => g.replace('g/', ''))
-			: []
-	)
 	let initialForkRoleMapping = $state<RoleMapping>(
 		mappingRows(untrack(() => rule)?.fork_role_mapping)
 	)
-	let initialSelectedUsers = $state<string[]>(
-		untrack(() => rule)?.bypass_users
-			? untrack(() => rule)!.bypass_users.map((u) => u.replace('u/', ''))
-			: []
-	)
+	let initialBypassers = $state(bypassersBodyOf(bypasserRows(untrack(() => rule))))
 
 	// Available options
 	let availableGroups = $state<string[]>([])
@@ -126,16 +134,21 @@
 		async (workspace) =>
 			workspace ? await WorkspaceService.listPasswordLoginMembers({ workspace }) : []
 	)
+	const fullBypassers = $derived(bypassers.filter((b) => b.kinds.length === 0))
 	const heldPasswordMembers = $derived(
 		(passwordMembers.current ?? []).filter(
 			(m) =>
-				!selectedUsers.includes(m.username) && !m.groups.some((g) => selectedGroups.includes(g))
+				!fullBypassers.some(
+					(b) => b.users.includes(m.username) || m.groups.some((g) => b.groups.includes(g))
+				)
 		)
 	)
 	const passwordLoginDisabled = resource(
 		() => requireSso && !isCloudHosted(),
 		async (shown) => (shown ? await UserService.isPasswordLoginDisabled() : undefined)
 	)
+
+	const bypassersBody = $derived(bypassersBodyOf(bypassers))
 
 	// Computed properties
 	const hasUnsavedChanges = $derived(
@@ -149,8 +162,7 @@
 					restrictGuestAppDeployment ||
 					requireIsolatedForks ||
 					requireSso ||
-					selectedGroups.length > 0 ||
-					selectedUsers.length > 0 ||
+					bypassersBody.length > 0 ||
 					forkRoleMapping.length > 0
 			: name !== initialName ||
 					disableDirectDeployment !== initialDisableDirectDeployment ||
@@ -161,10 +173,7 @@
 					restrictGuestAppDeployment !== initialRestrictGuestAppDeployment ||
 					requireIsolatedForks !== initialRequireIsolatedForks ||
 					requireSso !== initialRequireSso ||
-					JSON.stringify([...selectedGroups].sort()) !==
-						JSON.stringify([...initialSelectedGroups].sort()) ||
-					JSON.stringify([...selectedUsers].sort()) !==
-						JSON.stringify([...initialSelectedUsers].sort()) ||
+					JSON.stringify(bypassersBody) !== JSON.stringify(initialBypassers) ||
 					JSON.stringify(forkRoleMapping) !== JSON.stringify(initialForkRoleMapping)
 	)
 
@@ -183,6 +192,22 @@
 		Object.fromEntries(forkRoleMapping.map(({ from, to }) => [from!, to!]))
 	)
 
+	function bypassersBodyOf(rows: BypasserRow[]): RuleBypassers {
+		return rows
+			.map(({ groups, users, kinds }) => ({
+				groups: [...groups].sort(),
+				users: [...users].sort(),
+				...(kinds.length > 0 ? { kinds: [...kinds].sort() } : {})
+			}))
+			.filter((b) => b.groups.length > 0 || b.users.length > 0 || b.kinds)
+	}
+
+	const bypassersError = $derived(
+		bypassers.some((b) => b.kinds.length > 0 && b.groups.length === 0 && b.users.length === 0)
+			? 'Pick at least one group or user for every row limited to some kinds'
+			: undefined
+	)
+
 	const nameError = $derived.by(() => {
 		if (!name.trim()) return 'Name is required'
 		if (isCreateMode) {
@@ -193,7 +218,7 @@
 		return undefined
 	})
 
-	const canSave = $derived(!nameError && !mappingError && hasUnsavedChanges)
+	const canSave = $derived(!nameError && !mappingError && !bypassersError && hasUnsavedChanges)
 
 	async function create() {
 		if (!canSave || !$workspaceStore) return
@@ -220,8 +245,7 @@
 						...(requireIsolatedForks ? ['RequireIsolatedForks' as ProtectionRuleKind] : []),
 						...(requireSso ? ['RequireSso' as ProtectionRuleKind] : [])
 					],
-					bypass_groups: selectedGroups,
-					bypass_users: selectedUsers,
+					bypassers: bypassersBody,
 					fork_role_mapping: forkRoleMappingBody
 				}
 			})
@@ -262,8 +286,7 @@
 						...(requireIsolatedForks ? ['RequireIsolatedForks' as ProtectionRuleKind] : []),
 						...(requireSso ? ['RequireSso' as ProtectionRuleKind] : [])
 					],
-					bypass_groups: selectedGroups,
-					bypass_users: selectedUsers,
+					bypassers: bypassersBody,
 					fork_role_mapping: forkRoleMappingBody
 				}
 			})
@@ -280,8 +303,7 @@
 			initialRestrictGuestAppDeployment = restrictGuestAppDeployment
 			initialRequireIsolatedForks = requireIsolatedForks
 			initialRequireSso = requireSso
-			initialSelectedGroups = clone(selectedGroups)
-			initialSelectedUsers = clone(selectedUsers)
+			initialBypassers = clone(bypassersBody)
 			initialForkRoleMapping = clone(forkRoleMapping)
 
 			onUpdate?.()
@@ -300,6 +322,22 @@
 <!-- `pl-11` lines the text up with the toggle's label: the `sm` track is 36px plus its 8px gap. -->
 {#snippet description(text: string)}
 	<p class="text-xs text-secondary pl-11">{text}</p>
+{/snippet}
+
+{#snippet bypasserColumn(
+	row: number,
+	label: string,
+	get: () => string[],
+	set: (value: string[]) => void,
+	items: { value: string; label?: string }[],
+	placeholder: string
+)}
+	<div class="flex flex-col gap-1 min-w-0">
+		{#if row === 0}
+			<span class="text-xs font-semibold text-emphasis">{label}</span>
+		{/if}
+		<MultiSelect bind:value={get, set} {items} {placeholder} reorderable={false} />
+	</div>
 {/snippet}
 
 <DrawerContent
@@ -330,28 +368,63 @@
 
 		<Section
 			label="Bypassers"
-			description="Groups and users who are exempt from the restrictions below."
-			class="flex flex-col gap-4"
+			description="Groups and users who are exempt from the restrictions below. Limit a row to schedules or some triggers to let its members create, edit and delete those directly: only the two deployment restrictions are lifted, and folder permissions and roles still apply."
+			class="flex flex-col gap-2"
 		>
-			<Label label="Groups">
-				{#snippet action()}
-					<ManageGroupsLink onReturn={loadAvailableGroups} />
-				{/snippet}
-				<MultiSelect
-					bind:value={selectedGroups}
-					items={safeSelectItems(availableGroups)}
-					placeholder="Select groups"
-					reorderable={false}
-				/>
-			</Label>
-			<Label label="Users">
-				<MultiSelect
-					bind:value={selectedUsers}
-					items={safeSelectItems(availableUsers)}
-					placeholder="Select users"
-					reorderable={false}
-				/>
-			</Label>
+			{#snippet action()}
+				<ManageGroupsLink onReturn={loadAvailableGroups} />
+			{/snippet}
+			{#each bypassers as row, i (i)}
+				<div class="flex items-end gap-2">
+					<div class="grid grid-cols-3 gap-2 grow min-w-0">
+						{@render bypasserColumn(
+							i,
+							'Groups',
+							() => row.groups,
+							(v) => (row.groups = v),
+							safeSelectItems(availableGroups),
+							'Select groups'
+						)}
+						{@render bypasserColumn(
+							i,
+							'Users',
+							() => row.users,
+							(v) => (row.users = v),
+							safeSelectItems(availableUsers),
+							'Select users'
+						)}
+						{@render bypasserColumn(
+							i,
+							'Only for',
+							() => row.kinds,
+							(v) => (row.kinds = v),
+							BYPASS_KINDS.map((k) => ({ value: k, label: triggerDisplayNamesMap[k] })),
+							'Everything'
+						)}
+					</div>
+					<Button
+						variant="subtle"
+						unifiedSize="md"
+						iconOnly
+						startIcon={{ icon: Trash2 }}
+						aria-label="Remove bypassers"
+						onclick={() => bypassers.splice(i, 1)}
+					/>
+				</div>
+			{/each}
+			{#if bypassersError}
+				<p class="text-2xs text-red-500">{bypassersError}</p>
+			{/if}
+			<div>
+				<Button
+					variant="default"
+					unifiedSize="sm"
+					startIcon={{ icon: Plus }}
+					onclick={() => bypassers.push({ groups: [], users: [], kinds: [] })}
+				>
+					Add bypassers
+				</Button>
+			</div>
 		</Section>
 
 		<Section label="Restrictions" class="flex flex-col gap-4">
@@ -435,7 +508,12 @@
 								size="xs"
 								title="Usually better set on the instance"
 								actions={$superadmin
-									? [{ label: 'Open instance settings', onClick: () => goto('#superadmin-settings') }]
+									? [
+											{
+												label: 'Open instance settings',
+												onClick: () => goto('#superadmin-settings')
+											}
+										]
 									: undefined}
 							>
 								Disable password login in the instance settings to require SSO of every user in
