@@ -1,4 +1,5 @@
 import * as wmill from "../../gen/services.gen.ts";
+import type { TriggerCiTestsBatchResponse } from "../../gen/types.gen.ts";
 import * as log from "./log.ts";
 
 type CiTestedKind = "script" | "flow" | "resource";
@@ -34,11 +35,14 @@ function listPaths(paths: string[]): string {
 
 const POLL_MS = 2000;
 const MAX_WAIT_MS = 10 * 60 * 1000;
+const SERVER_TOO_OLD = "this server is too old for its CI tests to be waited for";
 
 type QueuedCiTests = {
   job_ids: string[];
   skipped: { test_script_path: string; tested_item: string; reason: string }[];
   deferred: boolean;
+  /** Why passing tests would not vouch for the push. */
+  unverified: { path: string; error: string }[];
 };
 
 /**
@@ -64,7 +68,7 @@ async function queueCiTests(
       log.info(
         `The server will queue the CI tests once the locks of ${listPaths(res.pending)} are generated`,
       );
-      return { job_ids: [], skipped: [], deferred: true };
+      return { job_ids: [], skipped: [], deferred: true, unverified: [] };
     }
     if (res.pending.length === 0 || ignorePending) {
       if (res.job_ids.length > 0) {
@@ -77,7 +81,12 @@ async function queueCiTests(
           `CI test ${s.test_script_path} for ${s.tested_item} not run: ${s.reason}`,
         );
       }
-      return { job_ids: res.job_ids, skipped, deferred: false };
+      return {
+        job_ids: res.job_ids,
+        skipped,
+        deferred: false,
+        unverified: unverifiedPaths(res),
+      };
     }
     if (!announced) {
       log.info(
@@ -87,6 +96,31 @@ async function queueCiTests(
     }
     await new Promise((r) => setTimeout(r, POLL_MS));
   }
+}
+
+function unverifiedPaths(res: TriggerCiTestsBatchResponse) {
+  // Typed as required, but absent from servers that predate it.
+  if (res.lock_failed === undefined) {
+    return [{ path: "", error: SERVER_TOO_OLD }];
+  }
+  const unverified = [
+    ...res.lock_failed.map((path) => ({
+      path,
+      error:
+        "its lock could not be generated, so tests run its previous version",
+    })),
+    ...res.pending.map((path) => ({
+      path,
+      error: "its lock was still being generated when the tests were queued",
+    })),
+  ];
+  if (res.unsupported) {
+    unverified.push({
+      path: "",
+      error: "CI tests cover the pushed changes, but this server runs none",
+    });
+  }
+  return unverified;
 }
 
 function takeBatch() {
@@ -135,11 +169,15 @@ export async function runCiTestBatch(
   } catch (e: any) {
     const error =
       e?.status === 404
-        ? "this server is too old for its CI tests to be waited for"
+        ? SERVER_TOO_OLD
         : `failed to queue the CI tests: ${errorMessage(e)}`;
     log.error(error);
     results.failed.push({ path: "", error });
     return results;
+  }
+  for (const u of queued.unverified) {
+    log.error(u.path ? `${u.path}: ${u.error}` : u.error);
+    results.failed.push(u);
   }
   for (const s of queued.skipped) {
     results.failed.push({
@@ -148,7 +186,7 @@ export async function runCiTestBatch(
     });
   }
   if (queued.job_ids.length === 0) {
-    if (queued.skipped.length === 0) {
+    if (results.failed.length === 0) {
       log.info("No CI test covers the pushed changes");
     }
     return results;
@@ -168,6 +206,7 @@ async function waitForCiTests(
   results: CiTestResults,
 ) {
   log.info(`Waiting for ${jobIds.length} CI test(s) to finish...`);
+  const paths = new Map<string, string>();
   let running = new Set(jobIds);
   let failedPolls = 0;
   let lastProgress = Date.now();
@@ -179,6 +218,18 @@ async function waitForCiTests(
       await Promise.all(
         ids.slice(i, i + STATUS_CONCURRENCY).map(async (id) => {
           try {
+            // Read first: a token restricted to some tags sees a job of another
+            // tag as never completing, where this read is refused.
+            if (!paths.has(id)) {
+              const job = await wmill.getJob({
+                workspace,
+                id,
+                noLogs: true,
+                noCode: true,
+              });
+              paths.set(id, job.script_path ?? id);
+            }
+            const path = paths.get(id)!;
             const res = await wmill.getCompletedJobResultMaybe({
               workspace,
               id,
@@ -197,8 +248,6 @@ async function waitForCiTests(
               next.add(replacedBy);
               return;
             }
-            const job = await wmill.getJob({ workspace, id, noLogs: true });
-            const path = job.script_path ?? id;
             if (res.success) {
               results.passed.push({ path, job_id: id });
               log.info(`✓ CI test ${path} passed`);
@@ -208,7 +257,17 @@ async function waitForCiTests(
               results.failed.push({ path, job_id: id, error });
               log.error(`✗ CI test ${path} failed (job ${id}): ${error}`);
             }
-          } catch (e) {
+          } catch (e: any) {
+            if ([400, 401, 403, 404].includes(e?.status)) {
+              const error = `its result cannot be read: ${errorMessage(e)}`;
+              results.failed.push({
+                path: paths.get(id) ?? id,
+                job_id: id,
+                error,
+              });
+              log.error(`✗ CI test job ${id}: ${error}`);
+              return;
+            }
             pollError = e;
             next.add(id);
           }
@@ -218,10 +277,10 @@ async function waitForCiTests(
     running = next;
     failedPolls = pollError ? failedPolls + 1 : 0;
     if (failedPolls >= MAX_FAILED_POLLS) {
-      const error = `could not read the result: ${errorMessage(pollError)}`;
+      const error = `its result cannot be read: ${errorMessage(pollError)}`;
       log.error(`${running.size} CI test(s): ${error}`);
       for (const id of running) {
-        results.failed.push({ path: id, job_id: id, error });
+        results.failed.push({ path: paths.get(id) ?? id, job_id: id, error });
       }
       return;
     }

@@ -39,6 +39,11 @@ pub struct CiTestBatchOutcome {
     pub skipped: Vec<CiTestSkip>,
     /// The server queues the tests itself once nothing is pending: the caller is done.
     pub deferred: bool,
+    /// What the tests read whose latest version failed to lock: running it by path runs the
+    /// last version that did lock, so a test that passes says nothing about the latest.
+    pub lock_failed: Vec<String>,
+    /// CI tests cover the batch, but this build runs none.
+    pub unsupported: bool,
 }
 
 /// A CI test run that was not queued, and why.
@@ -159,12 +164,28 @@ pub async fn trigger_ci_tests_for_batch(
     items: Vec<CiTestBatchItem>,
     ignore_pending: bool,
 ) -> error::Result<CiTestBatchOutcome> {
-    let (items, pending) = expand_ci_test_batch(db, w_id, items).await?;
+    let ExpandedBatch { items, pending, watched } = expand_ci_test_batch(db, w_id, items).await?;
     if !pending.is_empty() && !ignore_pending {
         return Ok(CiTestBatchOutcome { pending, ..Default::default() });
     }
+    let lock_failed = sqlx::query_scalar!(
+        "SELECT path AS \"path!\" FROM ( \
+             SELECT DISTINCT ON (path) path, lock_error_logs FROM script \
+             WHERE workspace_id = $1 AND path = ANY($2) AND NOT archived AND NOT deleted \
+             ORDER BY path, created_at DESC \
+         ) s WHERE lock_error_logs IS NOT NULL \
+         UNION \
+         SELECT path FROM flow WHERE workspace_id = $1 AND path = ANY($2) AND NOT archived \
+             AND lock_error_logs IS NOT NULL",
+        w_id,
+        &watched
+    )
+    .fetch_all(db)
+    .await?;
     let runs = trigger_ci_tests_for_items(db, w_id, &items).await?;
     Ok(CiTestBatchOutcome {
+        lock_failed,
+        unsupported: cfg!(not(feature = "private")) && !items.is_empty(),
         pending,
         job_ids: runs.job_ids,
         skipped: runs.skipped,
@@ -191,7 +212,7 @@ pub async fn queue_ci_tests_once_locked(
         tokio::time::sleep(DEFERRED_BATCH_POLL).await;
         let overdue = start.elapsed() > DEFERRED_BATCH_MAX_WAIT;
         match expand_ci_test_batch(db, w_id, batch.clone()).await {
-            Ok((items, pending)) if pending.is_empty() || overdue => break items,
+            Ok(b) if b.pending.is_empty() || overdue => break b.items,
             Err(e) if overdue => return Err(e),
             Ok(_) => {}
             Err(e) => tracing::warn!("Checking the locks of a CI test batch in {w_id}: {e:#}"),
@@ -210,13 +231,22 @@ pub async fn queue_ci_tests_once_locked(
     Ok(())
 }
 
-/// The batch with the scripts its deploys relock, and the paths its tests read that are still
-/// being locked. Both are empty when no CI test covers the batch.
+/// Empty when no CI test covers the batch.
+#[derive(Default)]
+struct ExpandedBatch {
+    /// The batch with the scripts its deploys relock.
+    items: Vec<CiTestBatchItem>,
+    /// The paths its tests read.
+    watched: Vec<String>,
+    /// Those of them still being locked.
+    pending: Vec<String>,
+}
+
 async fn expand_ci_test_batch(
     db: &sqlx::Pool<sqlx::Postgres>,
     w_id: &str,
     items: Vec<CiTestBatchItem>,
-) -> error::Result<(Vec<CiTestBatchItem>, Vec<String>)> {
+) -> error::Result<ExpandedBatch> {
     let mut items: BTreeSet<CiTestBatchItem> = items
         .into_iter()
         .filter(|i| matches!(i.kind.as_str(), "script" | "flow" | "resource"))
@@ -286,7 +316,7 @@ async fn expand_ci_test_batch(
     }
     // Waiting on the batch's locks is only worth it when there is a test to run after them.
     if to_visit.is_empty() {
-        return Ok((vec![], vec![]));
+        return Ok(ExpandedBatch::default());
     }
     while !to_visit.is_empty() {
         let imported = sqlx::query_scalar!(
@@ -355,7 +385,7 @@ async fn expand_ci_test_batch(
             pending.push(path);
         }
     }
-    Ok((items.into_iter().collect(), pending))
+    Ok(ExpandedBatch { items: items.into_iter().collect(), watched: watched_paths, pending })
 }
 
 /// Queue the CI tests a script's new lock affects, once its dependency job has committed it:

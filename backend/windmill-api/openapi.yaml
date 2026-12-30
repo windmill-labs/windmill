@@ -13401,7 +13401,17 @@ paths:
                   deferred:
                     type: boolean
                     description: the server queues the tests itself, no other call is needed
-                required: [pending, job_ids, skipped, deferred]
+                  lock_failed:
+                    type: array
+                    items:
+                      type: string
+                    description: |
+                      paths the tests read whose latest version failed to lock. Running one by
+                      path runs its last version that did lock
+                  unsupported:
+                    type: boolean
+                    description: CI tests cover the items, but this server runs none
+                required: [pending, job_ids, skipped, deferred, lock_failed, unsupported]
   /w/{workspace}/scripts/check_schema_contracts:
     post:
       summary: check a script's asset references against captured producer schemas

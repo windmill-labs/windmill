@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE script SET lock_error_logs = 'failed' WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/batch_target'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "be99b8a3d3084f802e543be8e96843683f0a5a81e70816c604506d961994eec3"
+}

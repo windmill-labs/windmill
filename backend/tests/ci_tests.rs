@@ -647,6 +647,20 @@ mod ci_tests {
         tokio::time::sleep(poll * 2).await;
         assert_eq!(ci_jobs().await?, Some(2));
 
+        // Running the script by path would run the version before the one that failed to lock.
+        sqlx::query!(
+            "UPDATE script SET lock_error_logs = 'failed' \
+             WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/batch_target'"
+        )
+        .execute(&db)
+        .await?;
+        let unlocked = trigger_batch(false).await?;
+        assert_eq!(
+            unlocked["lock_failed"],
+            serde_json::json!(["u/test-user/batch_target"])
+        );
+        let queued = ci_jobs().await?;
+
         // Archiving cancels the lock jobs a batch waits for, which must not release its tests.
         sqlx::query!("UPDATE workspace SET deleted = true WHERE id = 'test-workspace'")
             .execute(&db)
@@ -657,7 +671,7 @@ mod ci_tests {
         }];
         windmill_dep_map::ci_tests::queue_ci_tests_once_locked(&db, "test-workspace", batch)
             .await?;
-        assert_eq!(ci_jobs().await?, Some(2), "an archived workspace ran tests");
+        assert_eq!(ci_jobs().await?, queued, "an archived workspace ran tests");
 
         Ok(())
     }

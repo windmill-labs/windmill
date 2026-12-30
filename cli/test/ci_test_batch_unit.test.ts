@@ -10,6 +10,7 @@ import {
 const REPLACED = "00000000-0000-4000-8000-000000000001";
 const REPLACEMENT = "00000000-0000-4000-8000-000000000002";
 const PASSING = "00000000-0000-4000-8000-000000000003";
+const UNREADABLE = "00000000-0000-4000-8000-000000000004";
 
 let batchResponse: Record<string, unknown> = {};
 let batchRequests: any[] = [];
@@ -24,6 +25,8 @@ const server = Bun.serve({
     }
     const id = url.pathname.split("/").pop()!;
     if (url.pathname.includes("/get_result_maybe/")) {
+      // What a token restricted to other tags is told, however long it asks.
+      if (id === UNREADABLE) return Response.json({ completed: false });
       return Response.json(
         {
           [REPLACED]: {
@@ -41,6 +44,7 @@ const server = Bun.serve({
         }[id],
       );
     }
+    if (id === UNREADABLE) return new Response("not found", { status: 404 });
     return Response.json({ id, script_path: `f/tests/${id.slice(-1)}` });
   },
 });
@@ -65,6 +69,7 @@ test("waiting reports the outcome of the run that replaced a queued one, and the
     skipped: [
       { test_script_path: "f/tests/s", tested_item: "script/f/a", reason: "no author" },
     ],
+    lock_failed: [],
   });
   const res = await runCiTestBatch("w");
   expect(batchRequests[0].defer).toBe(false);
@@ -73,6 +78,19 @@ test("waiting reports the outcome of the run that replaced a queued one, and the
     { path: "f/tests/s", error: "not run for script/f/a: no author" },
     { path: "f/tests/2", job_id: REPLACEMENT, error: "expected 42" },
   ]);
+});
+
+test("passing tests do not vouch for a push they could not check", async () => {
+  const failures = async (response: Record<string, unknown>) => {
+    deploy({ pending: [], job_ids: [PASSING], skipped: [], ...response });
+    return (await runCiTestBatch("w")).failed.map((f) => f.path);
+  };
+  expect(await failures({ lock_failed: [] })).toEqual([]);
+  expect(await failures({ lock_failed: ["f/a"] })).toEqual(["f/a"]);
+  expect(await failures({ lock_failed: [], job_ids: [UNREADABLE] })).toEqual([UNREADABLE]);
+  expect(await failures({ lock_failed: [], job_ids: [], unsupported: true })).toEqual([""]);
+  // A server that cannot tell which locks failed.
+  expect(await failures({})).toEqual([""]);
 });
 
 test("a push that does not wait hands the batch over in one call", async () => {
