@@ -162,8 +162,8 @@ workflows:
         - 'oven-sh/setup-bun@v2.2.0'
     '.github/workflows/go_on_release.yml':
         - 'actions/checkout@v4.4.0'
+        - 'actions/create-github-app-token@v2.2.2'
         - 'actions/setup-go@v7.0.0'
-        - 'cpina/github-action-push-to-another-repository@v1.7.3'
     '.github/workflows/helmchart_on_release.yml':
         - 'actions/checkout@v3.7.0'
         - 'actions/create-github-app-token@v2.2.2'
@@ -364,11 +364,6 @@ dependencies:
         commit: 'sha1-ca4a40a7d1004f18d9960b404b97e5f30a505a08'
         owner_id: 83762583
         repo_id: 233005322
-    'cpina/github-action-push-to-another-repository@v1.7.3':
-        ref: 'v1.7.3'
-        commit: 'sha1-55306faa4ed53b815ae49e564af8cfb359d32ae2'
-        owner_id: 489071
-        repo_id: 251053788
     'denoland/setup-deno@v2.0.5':
         ref: 'v2.0.5'
         commit: 'sha1-22d081ff2d3a40755e97629de92e3bcbfa7cf2ed'
