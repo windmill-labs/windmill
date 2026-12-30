@@ -190,7 +190,11 @@ export async function pushResource(
   await resolveInlineContent();
 
   if (resource) {
-    if (!isUpToDate("resource", localResource, resource)) {
+    // A sync push sends the flag on its own only for a resource it lists no other
+    // change for, and a permissions-only change is one.
+    const flagPending =
+      wsSpecific === true && (resource as Resource).ws_specific === false;
+    if (flagPending || !isUpToDate("resource", localResource, resource)) {
       if (claimed) {
         log.info(`Preserving ${claimed} as permissioned_as for agent ${remotePath}`);
       }
