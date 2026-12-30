@@ -552,6 +552,68 @@ describe("variable", () => {
 // =============================================================================
 
 describe("resource", () => {
+  test("a perm-only edit leaves file and fileset resources unwritten", async () => {
+    await withTestBackend(async (backend, tempDir) => {
+      await setupWorkspaceProfile(backend);
+
+      const id = Date.now();
+      const api = async (path: string, body?: unknown) => {
+        const resp = await backend.apiRequest!(
+          `/api/w/${backend.workspace}/${path}`,
+          body === undefined ? undefined : {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }
+        );
+        expect(resp.status).toBeLessThan(300);
+        return resp;
+      };
+      const kinds = [
+        { name: `c_file_${id}`, format_extension: "txt", value: { content: "hello" } },
+        { name: `c_set_${id}`, is_fileset: true, value: { "a.txt": "hello" } },
+      ];
+      for (const { value, ...type } of kinds) {
+        await (await api("resources/type/create", { ...type, schema: {} })).text();
+        await (await api("resources/create", {
+          path: `f/test/${type.name}`,
+          value,
+          resource_type: type.name,
+        })).text();
+        await (await api(`acls/add/resource/f/test/${type.name}`, {
+          owner: "g/all",
+          write: true,
+        })).text();
+      }
+      await writeFile(
+        join(tempDir, "wmill.yaml"),
+        `defaultTs: bun\nincludes:\n  - "f/test/c_*_${id}*"\n  - "f/test/c_*_${id}*/**"\nexcludes: []\n`,
+        "utf-8"
+      );
+      expect(
+        (await backend.runCLICommand(["sync", "pull", "--yes"], tempDir)).code
+      ).toEqual(0);
+
+      const before: Record<string, any> = {};
+      for (const { name } of kinds) {
+        before[name] = await (await api(`resources/get/f/test/${name}`)).json();
+        const file = join(tempDir, `f/test/${name}.resource.yaml`);
+        const pulled = await readFile(file, "utf-8");
+        expect(pulled).toContain("!inline");
+        await writeFile(file, pulled.replace("g/all: true", "g/all: false"));
+      }
+      expect(
+        (await backend.runCLICommand(["sync", "push", "--yes"], tempDir)).code
+      ).toEqual(0);
+      for (const { name, value } of kinds) {
+        const after = await (await api(`resources/get/f/test/${name}`)).json();
+        expect(after.extra_perms).toEqual({ "g/all": false });
+        expect(after.edited_at).toEqual(before[name].edited_at);
+        expect(after.value).toEqual(value);
+      }
+    });
+  });
+
   test("extra_perms round-trips and pushes via /acls/* without rewriting the resource", async () => {
     await withTestBackend(async (backend, tempDir) => {
       await setupWorkspaceProfile(backend);

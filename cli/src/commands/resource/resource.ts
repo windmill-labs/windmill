@@ -186,10 +186,11 @@ export async function pushResource(
     }
   };
 
+  // Before the comparison: the deployed value holds the content, not its pointer.
+  await resolveInlineContent();
+
   if (resource) {
     if (!isUpToDate("resource", localResource, resource)) {
-      // Only resolve inline content if we're actually updating
-      await resolveInlineContent();
       if (claimed) {
         log.info(`Preserving ${claimed} as permissioned_as for agent ${remotePath}`);
       }
@@ -212,9 +213,6 @@ export async function pushResource(
       ciTestBatchDeployed("resource", remotePath.replaceAll(SEP, "/"));
     }
   } else {
-    // New resource - resolve inline content
-    await resolveInlineContent();
-
     if (localResource.is_oauth) {
       log.info(
         colors.yellow(
