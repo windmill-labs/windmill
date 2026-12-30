@@ -29,7 +29,7 @@ use windmill_common::{
     },
     utils::{check_proper_path, paginate, Pagination, StripPath},
     worker::CLOUD_HOSTED,
-    workspaces::require_deploy_allowed,
+    workspaces::require_deploy_of_kind_allowed,
     DB,
 };
 use windmill_git_sync::DeployedObject;
@@ -616,11 +616,12 @@ async fn create_trigger<T: TriggerCrud>(
         )
     })?;
     check_proper_path(&new_trigger.base.path)?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &workspace_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        T::DRAFT_KIND,
         &db,
     )
     .await?;
@@ -900,11 +901,12 @@ async fn update_trigger<T: TriggerCrud>(
             &edit_trigger.base.path
         )
     })?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &workspace_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        T::DRAFT_KIND,
         &db,
     )
     .await?;
@@ -1114,11 +1116,12 @@ async fn delete_trigger<T: TriggerCrud>(
     check_scopes(&authed, || {
         format!("{}:write:{}", T::scope_domain_name(), &path)
     })?;
-    require_deploy_allowed(
+    require_deploy_of_kind_allowed(
         &workspace_id,
         &authed.username,
         &authed.groups,
         authed.is_admin,
+        T::DRAFT_KIND,
         &db,
     )
     .await?;
@@ -1266,11 +1269,12 @@ async fn set_trigger_mode<T: TriggerCrud>(
     // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
     if payload.mode != TriggerMode::Disabled {
         ensure_available_on_instance::<T>()?;
-        require_deploy_allowed(
+        require_deploy_of_kind_allowed(
             &workspace_id,
             &authed.username,
             &authed.groups,
             authed.is_admin,
+            T::DRAFT_KIND,
             &db,
         )
         .await?;

@@ -5,6 +5,7 @@
 	import {
 		fetchProtectionRulesForWorkspace,
 		isRuleActiveInRulesets,
+		bypassKindOf,
 		canUserBypassRuleKindInRulesets,
 		getActiveRulesetsForKindInRulesets
 	} from '$lib/workspaceProtectionRules.svelte'
@@ -14,12 +15,15 @@
 	let {
 		parentWorkspaceId,
 		displayName,
+		kinds = [],
 		onUpdateCanDeploy = (value) => {}
 	}: {
 		parentWorkspaceId: string
 		/** How to name the target in the message, when its id is not what a reader would recognize
 		 * — a remote deploy target is addressed through a proxy path. */
 		displayName?: string
+		/** The kinds about to be deployed, which the user may bypass the rule for one by one. */
+		kinds?: string[]
 		onUpdateCanDeploy?: (value: boolean) => void
 	} = $props()
 
@@ -50,13 +54,32 @@
 		canUserBypassRuleKindInRulesets(parentRulesets, 'DisableDirectDeployment', parentUserInfo)
 	)
 
+	// A right for these kinds alone, so nothing to override: one other kind selected closes it.
+	let openForKinds = $derived(
+		kinds.length > 0 &&
+			kinds.every((kind) => {
+				const bypassKind = bypassKindOf(kind)
+				return (
+					!!bypassKind &&
+					canUserBypassRuleKindInRulesets(
+						parentRulesets,
+						'DisableDirectDeployment',
+						parentUserInfo,
+						bypassKind
+					)
+				)
+			}) &&
+			!canBypass
+	)
+
 	// Block deploy until the parent's rules/identity have loaded: while loading `parentRulesets` is
 	// empty, which would otherwise read as "no lock" and briefly enable deploy before the real
 	// lock/bypass check resolves.
 	let canDeploy = $derived(
 		!parentDataResource.loading &&
 			(!isRuleActiveInRulesets(parentRulesets, 'DisableDirectDeployment') ||
-				(canBypass && overrideChecked))
+				(canBypass && overrideChecked) ||
+				openForKinds)
 	)
 
 	// Reset override when parent workspace changes
@@ -71,7 +94,7 @@
 	})
 </script>
 
-{#if ($roleCapabilities.code || $roleCapabilities.flows !== 'none' || $roleCapabilities.apps !== 'none') && activeDeployRulesets.length > 0}
+{#if ($roleCapabilities.code || $roleCapabilities.flows !== 'none' || $roleCapabilities.apps !== 'none') && activeDeployRulesets.length > 0 && !openForKinds}
 	<!-- Named for the deploy destination, not the lineage: the merge UI also points
 	     this at a target outside the fork lineage. -->
 	<Alert type="info" title="Target workspace protection active" class="my-2">

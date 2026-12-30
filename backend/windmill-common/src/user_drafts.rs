@@ -176,6 +176,21 @@ impl UserDraftItemKind {
         }
     }
 
+    /// The name a ruleset's `bypassers` give this kind, for the kinds it can name:
+    /// schedules and each kind of trigger with rows of its own.
+    pub fn bypass_kind(&self) -> Option<&'static str> {
+        use UserDraftItemKind::*;
+        match self {
+            TriggerSchedule | TriggerEmail | TriggerHttp | TriggerWebsocket | TriggerPostgres
+            | TriggerKafka | TriggerNats | TriggerMqtt | TriggerAmqp | TriggerSqs | TriggerGcp
+            | TriggerAzure | TriggerNextcloud | TriggerGoogle | TriggerGithub => {
+                self.as_str().strip_prefix("trigger_")
+            }
+            Script | Flow | App | RawApp | Resource | Variable | DataPipeline | TriggerWebhook
+            | TriggerDefaultEmail | TriggerPoll | TriggerCli => None,
+        }
+    }
+
     /// The `draft.value` key holding the user-typed target path — where a
     /// deploy of this draft would land when the user staged a rename. A script
     /// draft round-trips its own `path`; flows and apps write a separate

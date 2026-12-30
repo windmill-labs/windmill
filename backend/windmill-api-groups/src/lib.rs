@@ -109,7 +109,8 @@ static LEFTOVERS_QUERY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|
          AND default_permissioned_as @> jsonb_build_array(jsonb_build_object('permissioned_as', $2)))"
             .to_string(),
         "EXISTS(SELECT 1 FROM workspace_protection_rule WHERE workspace_id = $1 \
-         AND starts_with($2, 'g/') AND substr($2, 3) = ANY(bypass_groups))"
+         AND starts_with($2, 'g/') AND (substr($2, 3) = ANY(bypass_groups) \
+         OR EXISTS(SELECT 1 FROM jsonb_array_elements(kind_bypassers) b WHERE b->'groups' ? substr($2, 3))))"
             .to_string(),
     ];
     format!(

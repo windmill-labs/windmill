@@ -5,7 +5,6 @@ import {
 	checkDeployPermission,
 	deployPermissionForKind,
 	deployPermissionForKinds,
-	kindGatedByDeployRules,
 	checkPathWritePermission,
 	deployItem,
 	diffActionableInDirection,
@@ -226,6 +225,33 @@ describe('workspace-level deploy permission', () => {
 		)
 	})
 
+	// Drafts, comparisons and the deploy drawer spell a trigger kind differently.
+	it('opens only the kinds a member bypasses in every ruleset', async () => {
+		const ops = { ...member, groups: ['ops'] }
+		const lock = {
+			...ruleset('lock', ['DisableDirectDeployment']),
+			bypassers: [
+				{ groups: ['ops'], kinds: ['schedule'] },
+				{ users: [ops.username], kinds: ['http'] }
+			]
+		}
+		const perm = await permission(ops, [lock])
+		const ok = (p: DeployPermission, kind: string) => deployPermissionForKind(p, kind as any).ok
+		expect(
+			['schedule', 'trigger_schedule', 'http_trigger', 'trigger_http', 'routes'].filter(
+				(k) => !ok(perm, k)
+			)
+		).toEqual([])
+		expect(['script', 'kafka_trigger', 'variable'].map((k) => ok(perm, k))).toEqual([
+			false,
+			false,
+			false
+		])
+
+		const both = await permission(ops, [lock, ruleset('gate', ['RestrictDeployToDeployers'])])
+		expect(ok(both, 'schedule')).toBe(false)
+	})
+
 	// whoami reports is_admin and is_super_admin separately; the server sees them merged.
 	it('lets a superadmin who is a plain member deploy', async () => {
 		const su = { ...member, is_super_admin: true }
@@ -265,36 +291,20 @@ describe('scoping a refusal to the kinds the server gates', () => {
 		refusedBy: 'RestrictDeployToDeployers'
 	}
 
-	// The kinds whose handlers call check_deploy_rules, against those that reach no gate.
-	it('gates the item kinds the server gates, and no others', () => {
+	// Drafts spell trigger kinds `trigger_http`, comparisons `http_trigger`: both must be held.
+	it('holds every kind but data table migrations to a direct-deployment lock', () => {
 		for (const k of [
 			'script',
-			'flow',
-			'app',
-			'raw_app',
-			'resource',
-			'resource_type',
 			'variable',
-			'folder'
+			'schedule',
+			'trigger_schedule',
+			'http_trigger',
+			'trigger_http',
+			'trigger'
 		] as const) {
-			expect(kindGatedByDeployRules(k)).toBe(true)
+			expect(deployPermissionForKind(locked, k).ok).toBe(false)
 		}
-		for (const k of ['schedule', 'http_trigger', 'email_trigger', 'data_pipeline'] as const) {
-			expect(kindGatedByDeployRules(k)).toBe(false)
-		}
-	})
-
-	// Draft rows speak UserDraftItemKind; the gated names coincide, the ungated ones don't.
-	it('reads draft kinds with the same lookup', () => {
-		expect(kindGatedByDeployRules('variable')).toBe(true)
-		expect(kindGatedByDeployRules('trigger_schedule')).toBe(false)
-		expect(kindGatedByDeployRules('trigger_http')).toBe(false)
-	})
-
-	it('keeps a direct-deployment refusal off the kinds the server never gates', () => {
-		expect(deployPermissionForKind(locked, 'script').ok).toBe(false)
-		expect(deployPermissionForKind(locked, 'schedule').ok).toBe(true)
-		expect(deployPermissionForKind(locked, 'trigger_schedule').ok).toBe(true)
+		expect(deployPermissionForKind(locked, 'datatable_migration').ok).toBe(true)
 	})
 
 	// The deployers-only term over-reaches the same way, but it does so on main too. Narrowing it
@@ -312,8 +322,8 @@ describe('scoping a refusal to the kinds the server gates', () => {
 	})
 
 	it('blocks a mixed selection but frees an all-ungated one', () => {
-		expect(deployPermissionForKinds(locked, ['schedule', 'script']).ok).toBe(false)
-		expect(deployPermissionForKinds(locked, ['schedule', 'http_trigger']).ok).toBe(true)
+		expect(deployPermissionForKinds(locked, ['datatable_migration', 'schedule']).ok).toBe(false)
+		expect(deployPermissionForKinds(locked, ['datatable_migration']).ok).toBe(true)
 		expect(deployPermissionForKinds(deployersOnly, ['schedule']).ok).toBe(false)
 	})
 })

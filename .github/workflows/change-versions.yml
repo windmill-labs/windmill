@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   change_version:
+    # not a third-party runner: it holds the App key
     runs-on: ubuntu-latest
     container: node:18
     steps:
@@ -17,6 +18,7 @@ jobs:
         with:
           app-id: ${{ vars.INTERNAL_APP_ID }}
           private-key: ${{ secrets.INTERNAL_APP_KEY }}
+          permission-contents: write
       - uses: actions/checkout@v4.4.0
         with:
           token: ${{ steps.app.outputs.token }}

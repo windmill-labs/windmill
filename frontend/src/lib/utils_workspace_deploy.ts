@@ -28,8 +28,11 @@ import { capabilitiesIn } from '$lib/roleCapabilities'
 import { roleCanAuthor } from '$lib/editRights'
 import type { ProtectionRuleset, RoleCapabilities } from '$lib/gen'
 import {
+	BYPASS_KINDS,
+	bypassKindOf,
 	fetchProtectionRulesForWorkspace,
-	canUserBypassRuleKindInRulesets
+	canUserBypassRuleKindInRulesets,
+	type BypassKind
 } from '$lib/workspaceProtectionRules.svelte'
 import {
 	existsTrigger,
@@ -767,51 +770,21 @@ export async function createFolderIfAbsent(
 /** Which term refused, so a caller can scope a refusal the server applies to only some kinds. */
 export type DeployRefusal = 'operator' | 'DisableDirectDeployment' | 'RestrictDeployToDeployers'
 
-export type DeployPermission = { ok: boolean; reason?: string; refusedBy?: DeployRefusal }
-
-// The server reaches `check_deploy_rules` from the item handlers, and only these kinds call it
-// (windmill-api-{scripts,flows,groups}, windmill-api/src/apps.rs, windmill-store/src/{resources,
-// variables}.rs). Schedules and triggers hit no gate at all, so a protection rule must not
-// disable them here. Exhaustive by construction: a new `Kind` fails to compile without a verdict.
-const KIND_GATED_BY_DEPLOY_RULES: Record<Kind, boolean> = {
-	script: true,
-	flow: true,
-	app: true,
-	raw_app: true,
-	resource: true,
-	resource_type: true,
-	variable: true,
-	folder: true,
-	schedule: false,
-	http_trigger: false,
-	websocket_trigger: false,
-	kafka_trigger: false,
-	nats_trigger: false,
-	postgres_trigger: false,
-	mqtt_trigger: false,
-	amqp_trigger: false,
-	sqs_trigger: false,
-	gcp_trigger: false,
-	azure_trigger: false,
-	email_trigger: false,
-	datatable_migration: false,
-	trigger: false,
-	// Deploying a pipeline deploys its scripts.
-	data_pipeline: true
+export type DeployPermission = {
+	ok: boolean
+	reason?: string
+	refusedBy?: DeployRefusal
+	/** Kinds the user may still deploy, through the rulesets' bypassers for some kinds. */
+	openKinds?: BypassKind[]
 }
 
-// Every gated kind is spelled identically in `Kind` and `UserDraftItemKind`, so one lookup serves
-// both taxonomies and the drafts surface needs no bridge. The kinds whose spellings diverge
-// (`trigger_http` vs `http_trigger`) are exactly the ungated ones — so if a trigger kind ever
-// becomes gated server-side, it needs its draft spelling added here too.
-const GATED_KIND_NAMES = new Set(
-	Object.entries(KIND_GATED_BY_DEPLOY_RULES)
-		.filter(([, gated]) => gated)
-		.map(([kind]) => kind)
-)
-
+/**
+ * Whether the server's create and update handlers for `kind` call `check_deploy_rules`. All do but
+ * the data table migrations' (windmill-api-workspaces/src/datatable_migrations.rs), so a rule must
+ * not disable those here.
+ */
 export function kindGatedByDeployRules(kind: Kind | UserDraftItemKind): boolean {
-	return GATED_KIND_NAMES.has(kind)
+	return kind !== 'datatable_migration'
 }
 
 // The kinds whose item handlers refuse a role per kind (`check_role_can_code`,
@@ -851,6 +824,8 @@ export function deployPermissionForKind(
 	if (perm.refusedBy === 'DisableDirectDeployment' && !kindGatedByDeployRules(kind)) {
 		return { ok: true }
 	}
+	const bypassKind = bypassKindOf(kind)
+	if (bypassKind && perm.openKinds?.includes(bypassKind)) return { ok: true }
 	return perm
 }
 
@@ -901,6 +876,16 @@ export async function checkDeployRules(
 		// so dropping either term here refuses a deploy the server accepts.
 		if (!userInfo.is_admin && !userInfo.is_super_admin) {
 			const rulesets = knownRulesets ?? (await fetchProtectionRulesForWorkspace(workspace))
+			// `wm_deployers` membership is an implicit pass on this rule only, so it cannot
+			// short-circuit the fetch above the way admin does.
+			const passesDeployersOnly = (kind?: BypassKind) =>
+				userInfo.groups.includes('wm_deployers') ||
+				canUserBypassRuleKindInRulesets(rulesets, 'RestrictDeployToDeployers', userInfo, kind)
+			const openKinds = BYPASS_KINDS.filter(
+				(kind) =>
+					canUserBypassRuleKindInRulesets(rulesets, 'DisableDirectDeployment', userInfo, kind) &&
+					passesDeployersOnly(kind)
+			)
 			if (!canUserBypassRuleKindInRulesets(rulesets, 'DisableDirectDeployment', userInfo)) {
 				// The reserved dev-workspace lock carries DisableWorkspaceForking alongside this rule,
 				// so suggesting a fork unconditionally would point at a second blocked action.
@@ -915,20 +900,16 @@ export async function checkDeployRules(
 				return {
 					ok: false,
 					reason: `Direct deployment to ${workspace} is disabled — ${advice}`,
-					refusedBy: 'DisableDirectDeployment'
+					refusedBy: 'DisableDirectDeployment',
+					openKinds
 				}
 			}
-			// `wm_deployers` membership is an implicit pass on this rule only, so it cannot
-			// short-circuit the fetch above the way admin does.
-			const isDeployer = userInfo.groups.includes('wm_deployers')
-			if (
-				!isDeployer &&
-				!canUserBypassRuleKindInRulesets(rulesets, 'RestrictDeployToDeployers', userInfo)
-			) {
+			if (!passesDeployersOnly()) {
 				return {
 					ok: false,
 					reason: `Only workspace admins and members of wm_deployers can deploy to ${workspace}`,
-					refusedBy: 'RestrictDeployToDeployers'
+					refusedBy: 'RestrictDeployToDeployers',
+					openKinds
 				}
 			}
 		}

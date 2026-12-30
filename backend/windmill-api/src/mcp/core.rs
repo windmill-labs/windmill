@@ -1211,6 +1211,7 @@ mod tests {
             bypass_groups: vec![],
             bypass_users: vec!["admin".to_string()],
             fork_role_mapping: Default::default(),
+            kind_bypassers: Default::default(),
         };
         let held = [ruleset(ProtectionRules::DISABLE_DIRECT_DEPLOYMENT)];
         let open = [ruleset(ProtectionRules::RESTRICT_DEPLOY_TO_DEPLOYERS)];

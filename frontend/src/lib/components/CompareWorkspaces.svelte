@@ -1213,8 +1213,7 @@
 		}
 	})
 	let workspaceDeployPerm = $derived(deployPerms[deployTargetWorkspace] ?? { ok: true })
-	// A direct-deployment lock never reaches schedules or triggers server-side, so it must not
-	// disable a selection made only of those. One refused kind still blocks the whole action.
+	// One refused kind blocks the whole action.
 	let deployPerm = $derived(
 		deployPermissionForKinds(
 			workspaceDeployPerm,
@@ -1716,6 +1715,7 @@
 					{#if mergeIntoParent}
 						<ParentWorkspaceProtectionAlert
 							{parentWorkspaceId}
+							kinds={selectedDiffs.map((d) => d.kind)}
 							onUpdateCanDeploy={(canDeploy) => {
 								canDeployToParent = canDeploy
 							}}

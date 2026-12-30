@@ -1697,6 +1697,7 @@ async fn test_schedule_update_preserves_email(db: Pool<Postgres>) -> anyhow::Res
     .json(&json!({
         "schedule": "0 0 */4 * * *",
         "timezone": "UTC",
+        "args": {"x": 1},
         "permissioned_as": "u/original-user",
         "preserve_permissioned_as": true
     }))
@@ -2434,6 +2435,121 @@ async fn test_schedule_group_permissioned_as(db: Pool<Postgres>) -> anyhow::Resu
         schedule.edited_by, "test-user",
         "edited_by should be the deploying user, not the group"
     );
+
+    Ok(())
+}
+
+/// An editor who may not choose the run-as identity keeps the stored one only while the edit
+/// leaves what the schedule runs, and its input, as they are.
+#[sqlx::test(fixtures("preserve_on_behalf_of"))]
+async fn test_schedule_timing_edit_keeps_permissioned_as(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace",
+        server.addr.port()
+    );
+    let path = "u/test-user-2/timing_edit";
+    let script = "u/test-user-2/timing_edit_script";
+
+    let resp = authed(
+        client().post(format!("{base}/scripts/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&new_script_with_on_behalf_of(script, None, false))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 201, "{}", resp.text().await?);
+    let resp = authed(
+        client().post(format!("{base}/schedules/create")),
+        "SECRET_TOKEN",
+    )
+    .json(&json!({
+        "path": path, "schedule": "0 0 */6 * * *", "timezone": "UTC", "script_path": script,
+        "is_flow": false, "enabled": false, "args": {"x": 1}, "on_failure": "script/u/a/handler"
+    }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+
+    let edit = |change: serde_json::Value| {
+        let mut body = json!({
+            "schedule": "0 0 */6 * * *", "timezone": "UTC", "args": {"x": 1},
+            "on_failure": "script/u/a/handler"
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let req = authed(
+            client().post(format!("{base}/schedules/update/{path}")),
+            "SECRET_TOKEN_2",
+        )
+        .json(&body);
+        let db = db.clone();
+        async move {
+            // Every case starts from a schedule running as another member.
+            sqlx::query("UPDATE schedule SET permissioned_as = 'u/original-user', email = 'original@windmill.dev', args = '{\"x\": 1}', on_failure = 'script/u/a/handler' WHERE path = $1")
+                .bind(path)
+                .execute(&db)
+                .await
+                .unwrap();
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT permissioned_as, email, edited_by FROM schedule WHERE path = $1",
+            )
+            .bind(path)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    let row = |p: &str, e: &str| (p.to_string(), e.to_string(), "test-user-2".to_string());
+    let kept = row("u/original-user", "original@windmill.dev");
+    let taken = row("u/test-user-2", "test2@windmill.dev");
+
+    assert_eq!(
+        edit(json!({"schedule": "0 0 */3 * * *", "summary": "s", "on_failure_times": 1})).await,
+        kept
+    );
+    for change in [
+        json!({"args": {"x": 2}}),
+        json!({"on_failure": "script/u/a/other"}),
+        json!({"on_failure_extra_args": {"a": 1}}),
+        json!({"on_success": "script/u/a/handler"}),
+        json!({"retry": {"constant": {"attempts": 1, "seconds": 1}}}),
+        json!({"tag": "other"}),
+        json!({"dynamic_skip": script}),
+        json!({"ws_error_handler_muted": true}),
+    ] {
+        // Undo what an earlier case stored outside the columns reset above.
+        sqlx::query("UPDATE schedule SET on_failure_extra_args = NULL, on_success = NULL, retry = NULL, tag = NULL, dynamic_skip = NULL, ws_error_handler_muted = false WHERE path = $1")
+            .bind(path)
+            .execute(&db)
+            .await?;
+        assert_eq!(edit(change.clone()).await, taken, "{change}");
+    }
+
+    // Saving again is how a schedule is taken over from someone whose runs are refused, whether
+    // the workspace or the instance disabled them.
+    for disable in [
+        "UPDATE usr SET disabled = true WHERE workspace_id = 'test-workspace' AND username = 'original-user'",
+        "UPDATE password SET disabled = true WHERE email = 'original@windmill.dev'",
+    ] {
+        sqlx::query("UPDATE schedule SET ws_error_handler_muted = false WHERE path = $1")
+            .bind(path)
+            .execute(&db)
+            .await?;
+        sqlx::query(disable).execute(&db).await?;
+        assert_eq!(
+            edit(json!({"schedule": "0 0 */4 * * *"})).await,
+            taken,
+            "{disable}"
+        );
+        sqlx::query("UPDATE usr SET disabled = false WHERE workspace_id = 'test-workspace'")
+            .execute(&db)
+            .await?;
+    }
 
     Ok(())
 }
