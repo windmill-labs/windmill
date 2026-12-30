@@ -24,8 +24,7 @@ jobs:
       github.event.issue.pull_request &&
       (contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) || needs.check-access.outputs.authorized == 'true') &&
       startsWith(github.event.comment.body, '/eeref')
-    # not a third-party runner: it holds the App key
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     permissions:
       contents: write
       pull-requests: write
@@ -36,9 +35,6 @@ jobs:
         with:
           app-id: ${{ vars.INTERNAL_APP_ID }}
           private-key: ${{ secrets.INTERNAL_APP_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-          permission-issues: write
 
       - name: Comment on PR - Starting
         uses: actions/github-script@v6.4.1
@@ -118,8 +114,7 @@ jobs:
       github.event.issue.pull_request &&
       (contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) || needs.check-access.outputs.authorized == 'true') &&
       startsWith(github.event.comment.body, '/docs')
-    # not a third-party runner: it holds the App key
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     permissions:
       contents: read
       pull-requests: read
@@ -133,7 +128,6 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: |
             windmilldocs
-          permission-contents: write
 
       - name: Trigger docs update
         env:
