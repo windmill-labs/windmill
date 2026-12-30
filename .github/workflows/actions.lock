@@ -224,6 +224,7 @@ workflows:
     '.github/workflows/rust_on_release.yml':
         - 'actions/checkout@v4.4.0'
         - 'cachix/install-nix-action@v31.11.5'
+        - 'rust-lang/crates-io-auth-action@v1.0.6'
     '.github/workflows/sdk-tests.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-node@v7.1.0'
@@ -465,6 +466,11 @@ dependencies:
         commit: 'sha1-b3aaceaef7e0ee231b499e7b5f49c03fc1d32199'
         owner_id: 210414
         repo_id: 231208785
+    'rust-lang/crates-io-auth-action@v1.0.6':
+        ref: 'v1.0.6'
+        commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
+        owner_id: 5430905
+        repo_id: 1008931044
     'shivammathur/setup-php@2.40.0':
         ref: '2.40.0'
         commit: 'sha1-eb7c497e18156a6bbabfef1d3a82760b9eda3962'

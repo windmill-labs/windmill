@@ -9,11 +9,24 @@ permissions:
   contents: read
 
 jobs:
+  # crates.io trusted publishing (OIDC): it matches this file name and the `crates-io` environment,
+  # so changing either breaks releases. The environment only admits v* tags.
   build_rust_and_publish_to_crates_io:
-    runs-on: ubicloud-standard-8
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@v31.11.5
-      - run: cd rust-client && nix develop ../ --command ./dev.nu --check --publish 
+      # Checked first: the publishing token below lasts 30 minutes.
+      - run: cd rust-client && nix develop ../ --command ./dev.nu --check && git clean -fdxq -e target . && git checkout -q .
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        id: auth
+      - run: cd rust-client && nix develop ../ --command ./dev.nu --publish
         env:
-          CRATES_IO_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CRATES_IO_TOKEN: ${{ steps.auth.outputs.token }}
