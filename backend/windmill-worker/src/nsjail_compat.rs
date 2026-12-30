@@ -113,6 +113,10 @@ mod tests {
             .env("PATH", "/usr/bin:/bin")
             .env("REQ", &req)
             .env("TARGET", &target)
+            .env(
+                "EXTRA_INDEX_URL",
+                "https://a.test/simple,https://b.test/simple",
+            )
             .output()
             .expect("run download_deps.sh");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -124,6 +128,12 @@ mod tests {
         assert!(
             stdout.contains(&format!("<{req}>\n")),
             "the requirement must be one literal argv word; stdout was:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "<--extra-index-url>\n<https://a.test/simple>\n<--extra-index-url>\n<https://b.test/simple>\n"
+            ),
+            "each comma-separated extra index must be its own flag; stdout was:\n{stdout}"
         );
         assert!(
             stdout.contains(&format!("<--target>\n<{}>\n", target.display())),

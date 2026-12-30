@@ -1,7 +1,11 @@
 #/bin/sh
 
 INDEX_URL_ARG=$([ -z "$INDEX_URL" ] && echo ""|| echo "--index-url $INDEX_URL" )
-EXTRA_INDEX_URL_ARG=$([ -z "$EXTRA_INDEX_URL" ] && echo ""|| echo "--extra-index-url $EXTRA_INDEX_URL" )
+EXTRA_INDEX_URL_ARG=""
+OLD_IFS="$IFS"
+IFS=","
+for u in $EXTRA_INDEX_URL; do EXTRA_INDEX_URL_ARG="$EXTRA_INDEX_URL_ARG --extra-index-url $u"; done
+IFS="$OLD_IFS"
 TRUSTED_HOST_ARG=""
 for h in $TRUSTED_HOST; do TRUSTED_HOST_ARG="$TRUSTED_HOST_ARG --trusted-host $h"; done
 
