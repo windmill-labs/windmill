@@ -24,6 +24,8 @@ const A: &str = "def main():\n    return 'a'\n";
 const A_COMMENTED: &str = "# same dependencies, different content\ndef main():\n    return 'a'\n";
 const A_WITH_TINY: &str = "import tiny\n\ndef main():\n    return 'a'\n";
 const B: &str = "from f.rel.a import main as a\n\ndef main():\n    return 'b' + a()\n";
+const B_UNLOCKABLE: &str =
+    "import wm_no_such_package_0\nfrom f.rel.a import main as a\n\ndef main():\n    return 'b' + a()\n";
 const C: &str = "from f.rel.b import main as b\n\ndef main():\n    return 'c' + b()\n";
 
 fn py_script(path: &str, content: &str, parent_hash: Option<String>) -> NewScript {
@@ -234,6 +236,58 @@ async fn relative_import_relock_deploys_only_when_the_lock_changed(
                     vs[1].lock
                 );
             }
+        },
+        port,
+    )
+    .await;
+
+    Ok(())
+}
+
+/// An importer whose latest version failed to lock has no lock a relock could keep: the one of
+/// the version before it was generated from other code, and handing it over would clear the
+/// failure and make runs resolve to a version whose dependencies were never installed.
+#[sqlx::test(fixtures("base"))]
+async fn relock_of_a_version_that_failed_to_lock_does_not_reuse_an_older_lock(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    std::env::set_var("DEPENDENCY_JOB_DEBOUNCE_DELAY", "0");
+    let (client, port, _s) = init_client(db.clone()).await;
+    let mut completed = listen_for_completed_jobs(&db).await;
+
+    in_test_worker(
+        &db,
+        async {
+            for (path, content) in [("f/rel/a", A), ("f/rel/b", B)] {
+                client
+                    .create_script(W, &py_script(path, content, None))
+                    .await
+                    .unwrap();
+                wait_for_jobs(&db, &mut completed, 1).await;
+            }
+            for (path, content, jobs) in [("f/rel/b", B_UNLOCKABLE, 1), ("f/rel/a", A_COMMENTED, 2)]
+            {
+                let parent = live(&versions(&db, path).await).hash;
+                client
+                    .create_script(W, &py_script(path, content, Some(format!("{parent:016x}"))))
+                    .await
+                    .unwrap();
+                wait_for_jobs(&db, &mut completed, jobs).await;
+            }
+
+            let b = versions(&db, "f/rel/b").await;
+            assert_eq!(
+                live(&b).lock,
+                None,
+                "b was given a lock it never had: {b:?}"
+            );
+            assert_eq!(
+                windmill_common::get_latest_script_hash(&db, "f/rel/b", W)
+                    .await
+                    .unwrap(),
+                Some(b[0].hash),
+                "runs keep resolving to the version that locked"
+            );
         },
         port,
     )

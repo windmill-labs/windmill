@@ -449,11 +449,10 @@ pub async fn handle_dependency_job(
                 script_data.modules.as_ref(),
                 occupancy_metrics,
                 &raw_workspace_dependencies_o,
-                None,
+                script_data.lock.as_deref(),
                 triggered_by_relative_import,
                 script_path,
                 None,
-                "script",
                 &temp_script_refs,
             )
             .await
@@ -507,12 +506,9 @@ pub async fn handle_dependency_job(
                             occupancy_metrics,
                             &raw_workspace_dependencies_o,
                             module.lock.as_deref(),
-                            // A module that was never locked has nothing a skip could hand
-                            // back; the path's lock is the parent script's, not its own.
-                            triggered_by_relative_import && module.lock.is_some(),
+                            triggered_by_relative_import,
                             script_path,
                             None,
-                            "script",
                             &None,
                         )
                         .await
@@ -2157,7 +2153,6 @@ async fn lock_modules(
             triggered_by_relative_import,
             job_path,
             Some(&e.id),
-            "flow",
             &temp_script_refs,
         )
         .await;
@@ -2708,7 +2703,6 @@ async fn lock_modules_app(
                                 triggered_by_relative_import,
                                 &job.runnable_path(),
                                 container_id.as_deref(),
-                                "app",
                                 temp_script_refs,
                             )
                             .await;
@@ -3439,14 +3433,12 @@ async fn try_skip_relock(
     w_id: &str,
     base_path: &str,
     step_id: Option<&str>,
-    runnable_type: &str,
     existing_lock: Option<&str>,
 ) -> error::Result<Option<String>> {
     tracing::debug!(
         workspace_id = %w_id,
         base_path = %base_path,
         step_id = ?step_id,
-        runnable_type = %runnable_type,
         has_existing_lock = existing_lock.is_some(),
         "try_skip_relock: checking if we can skip"
     );
@@ -3509,34 +3501,9 @@ async fn try_skip_relock(
         return Ok(None);
     }
 
-    // Fetch existing lock based on runnable type
-    let lock = match (runnable_type, existing_lock) {
-        // A script's module asks with the script's own type and hands over the lock it last
-        // deployed with. The path's lock below is the parent script's, and a module given
-        // that loses whatever it resolves on its own.
-        ("script", Some(module_lock)) => Some(module_lock.to_string()),
-        ("script", None) => sqlx::query_scalar!(
-            "SELECT lock FROM script WHERE path = $1 AND workspace_id = $2 AND lock IS NOT NULL
-             AND deleted = false ORDER BY created_at DESC LIMIT 1",
-            base_path,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?
-        .flatten(),
-
-        ("flow" | "app", existing_lock) => existing_lock.map(|s| s.to_string()),
-        _ => None,
-    };
-
-    tracing::debug!(
-        workspace_id = %w_id,
-        base_path = %base_path,
-        lock_found = lock.is_some(),
-        "try_skip_relock: lock fetch result"
-    );
-
-    Ok(lock)
+    // Nothing to keep when the version being relocked never locked. An earlier version's lock is
+    // no substitute: it was generated from other code, and committing it would clear the failure.
+    Ok(existing_lock.map(|s| s.to_string()))
 }
 
 /// Captures dependencies for a script and generates a lockfile.
@@ -3566,7 +3533,6 @@ async fn capture_dependency_job(
     //   not the `script_path` which may have `/flow` or `/app` appended.
     base_path: &str,
     step_id: Option<&str>,
-    runnable_type: &str, // "script", "flow", or "app"
     // Map of script path -> content hash for resolving imports from temp storage (CLI).
     temp_script_refs: &Option<HashMap<String, String>>,
 ) -> error::Result<String> {
@@ -3579,7 +3545,7 @@ async fn capture_dependency_job(
     // - Must be triggered by relative import
     // - Debug flag must not be set
     if triggered_by_relative_import && !*WMDEBUG_NO_RELOCK_SKIP_OPTIMIZATION {
-        match try_skip_relock(db, w_id, base_path, step_id, runnable_type, existing_lock).await {
+        match try_skip_relock(db, w_id, base_path, step_id, existing_lock).await {
             Ok(Some(lock)) => {
                 let log_msg = match step_id {
                     Some(id) => format!(
