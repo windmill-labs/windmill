@@ -292,7 +292,14 @@ sandboxing an unbounded name would still let a script author publish `dbt-<x>` a
 run code as the worker. So `ensure_adapter_installable` gates that install on
 `PUBLISHED_ADAPTERS` plus
 whatever an operator lists in `DBT_EXTRA_ADAPTERS`: the author chooses which
-adapter to use, the admin decides which packages this instance trusts. Nothing
+adapter to use, the admin decides which packages this instance trusts. The list
+takes adapter types, not package names: `saphanacloud` installs SAP's
+`dbt-sap-hana-cloud`, which is not on PyPI and must come from a private index. The
+index settings are Enterprise-only: a CE build ignores them with a log line and asks
+PyPI for the name, so leave `saphanacloud` out of the list there. An
+extra index alone does not reserve that name: Windmill's default uv index strategy (`unsafe-best-match`) takes the
+highest version across all indexes, PyPI included. So either that index replaces PyPI
+as the main index URL and does not proxy the name, or the strategy is `first-index`. Nothing
 else is gated — a profile still renders for any adapter, and `dbt-core-2x` and
 `fusion` carry their adapters in the binary, install nothing, and take any
 `type` at all.
