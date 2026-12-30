@@ -153,7 +153,7 @@ jobs:
         run: bun test --timeout 120000 test/
 
   test-windows:
-    runs-on: blacksmith-16vcpu-windows-2025
+    runs-on: windows-2025
 
     steps:
       - name: Checkout code
