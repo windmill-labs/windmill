@@ -35,7 +35,6 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     steps:
-      # An App token rather than GITHUB_TOKEN, whose events do not trigger helmchart_on_release.yml.
       - uses: actions/create-github-app-token@v2.2.2
         id: app
         with:
