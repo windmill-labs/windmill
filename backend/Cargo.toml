@@ -298,7 +298,6 @@ tokio-stream.workspace = true
 dotenv.workspace = true
 windmill-ai = { workspace = true, default-features = false }
 windmill-queue.workspace = true
-windmill-dep-map.workspace = true
 windmill-common = { workspace = true, default-features = false }
 windmill-object-store.workspace = true
 windmill-git-sync.workspace = true
@@ -356,6 +355,7 @@ tikv-jemalloc-ctl = { optional = true, workspace = true }
 serde_json.workspace = true
 reqwest.workspace = true
 windmill-queue = { workspace = true, features = ["failpoints"] }
+windmill-dep-map.workspace = true
 windmill-test-utils.workspace = true
 windmill-worker-volumes.workspace = true
 windmill-types.workspace = true

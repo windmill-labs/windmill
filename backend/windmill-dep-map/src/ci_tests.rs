@@ -11,8 +11,6 @@ use windmill_common::error;
 use windmill_common::scripts::ScriptLang;
 use windmill_common::workspace_dependencies::WorkspaceDependencies;
 
-use crate::scoped_dependency_map::ScopedDependencyMap;
-
 /// `skip_ci_tests` on a deploy endpoint. A caller deploying several items in a row sets it
 /// and queues the CI tests once the whole batch has landed (`trigger_ci_tests_for_batch`): a
 /// test run between two of its deploys resolves imports against a half-deployed workspace.
@@ -26,7 +24,7 @@ pub struct SkipCiTestsQuery {
 /// that deploy queues no dependency job, so until then nothing shows the relock is coming.
 pub const LOCKED_DEPLOY_RELOCK_DELAY: Duration = Duration::from_secs(10);
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CiTestBatchItem {
     pub kind: String,
     pub path: String,
@@ -39,7 +37,7 @@ pub struct CiTestBatchOutcome {
     pub pending: Vec<String>,
     pub job_ids: Vec<Uuid>,
     pub skipped: Vec<CiTestSkip>,
-    /// The server queues the batch itself once nothing is pending: the caller is done.
+    /// The server queues the tests itself once nothing is pending: the caller is done.
     pub deferred: bool,
 }
 
@@ -174,117 +172,42 @@ pub async fn trigger_ci_tests_for_batch(
     })
 }
 
+const DEFERRED_BATCH_POLL: Duration = Duration::from_secs(2);
+
 /// How long a deferred batch waits for its locks. Past it the tests are queued regardless, so
 /// a stuck lock job cannot leave the batch untested.
 const DEFERRED_BATCH_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 
-/// How long a server holds a batch while queueing its tests; past it another pass takes the
-/// batch over. Longer than a monitor pass may last, so that only a dead claim expires.
-const DEFERRED_BATCH_CLAIM: Duration = Duration::from_secs(15 * 60);
-
-/// Hand a batch to `queue_deferred_ci_test_batches`. Same permission contract as
-/// `trigger_ci_tests_for_batch`: nothing checks the caller again when the tests are queued.
-pub async fn defer_ci_test_batch(
+/// `trigger_ci_tests_for_batch` once nothing is pending, for a caller that does not wait. Same
+/// permission contract. The batch is only in memory: like the relocks it waits for
+/// (`LOCKED_DEPLOY_RELOCK_DELAY`), it is lost when the server stops.
+pub async fn queue_ci_tests_once_locked(
     db: &sqlx::Pool<sqlx::Postgres>,
     w_id: &str,
-    items: &[CiTestBatchItem],
+    batch: Vec<CiTestBatchItem>,
 ) -> error::Result<()> {
-    sqlx::query!(
-        "INSERT INTO ci_test_batch (workspace_id, items) VALUES ($1, $2)",
-        w_id,
-        serde_json::to_value(items)?
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-struct DeferredBatch {
-    id: i64,
-    workspace_id: String,
-    items: serde_json::Value,
-    overdue: bool,
-}
-
-/// Queue the CI tests of every deferred batch whose locks have landed. Run by each server on
-/// every monitor pass.
-pub async fn queue_deferred_ci_test_batches(db: &sqlx::Pool<sqlx::Postgres>) -> error::Result<()> {
-    let batches = sqlx::query_as!(
-        DeferredBatch,
-        "SELECT id, workspace_id, items, \
-         created_at < now() - make_interval(secs => $1) AS \"overdue!\" \
-         FROM ci_test_batch \
-         WHERE claimed_at IS NULL OR claimed_at < now() - make_interval(secs => $2) ORDER BY id",
-        DEFERRED_BATCH_MAX_WAIT.as_secs_f64(),
-        DEFERRED_BATCH_CLAIM.as_secs_f64()
-    )
-    .fetch_all(db)
-    .await?;
-    for batch in batches {
-        let (id, w_id) = (batch.id, batch.workspace_id.clone());
-        if let Err(e) = queue_deferred_ci_test_batch(db, batch).await {
-            tracing::error!(
-                "Error queueing the CI tests of deferred batch {id} in workspace {w_id}: {e:#}"
-            );
+    let start = std::time::Instant::now();
+    let items = loop {
+        tokio::time::sleep(DEFERRED_BATCH_POLL).await;
+        let overdue = start.elapsed() > DEFERRED_BATCH_MAX_WAIT;
+        match expand_ci_test_batch(db, w_id, batch.clone()).await {
+            Ok((items, pending)) if pending.is_empty() || overdue => break items,
+            Err(e) if overdue => return Err(e),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Checking the locks of a CI test batch in {w_id}: {e:#}"),
         }
+    };
+    // Archiving a workspace cancels its lock jobs, which must not release the tests.
+    let live = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM workspace WHERE id = $1 AND NOT deleted) AS \"live!\"",
+        w_id
+    )
+    .fetch_one(db)
+    .await?;
+    if live {
+        trigger_ci_tests_for_items(db, w_id, &items).await?;
     }
     Ok(())
-}
-
-async fn queue_deferred_ci_test_batch(
-    db: &sqlx::Pool<sqlx::Postgres>,
-    batch: DeferredBatch,
-) -> error::Result<()> {
-    let DeferredBatch { id, workspace_id: w_id, items, overdue } = batch;
-    let expanded = match serde_json::from_value(items) {
-        Ok(items) => expand_ci_test_batch(db, &w_id, items).await,
-        Err(e) => Err(e.into()),
-    };
-    if !overdue && !matches!(&expanded, Ok((_, pending)) if pending.is_empty()) {
-        return expanded.map(|_| ());
-    }
-    // Two servers never queue the same batch. A claim rather than a row lock, which can
-    // deadlock with a workspace deletion when held across the pushes, and rather than a
-    // delete, which loses the tests of a server that stops before it has queued them.
-    let archived = sqlx::query_scalar!(
-        "UPDATE ci_test_batch b SET claimed_at = now() FROM workspace w \
-         WHERE b.id = $1 AND w.id = b.workspace_id \
-           AND (b.claimed_at IS NULL OR b.claimed_at < now() - make_interval(secs => $2)) \
-         RETURNING w.deleted",
-        id,
-        DEFERRED_BATCH_CLAIM.as_secs_f64()
-    )
-    .fetch_optional(db)
-    .await?;
-    let queued = match archived {
-        None => return Ok(()),
-        Some(true) => Ok(()),
-        Some(false) => match expanded {
-            Ok((items, _)) => trigger_ci_tests_for_items(db, &w_id, &items)
-                .await
-                .map(|runs| {
-                    tracing::info!(
-                        "Queued {} CI test(s) of deferred batch {id} in workspace {w_id}",
-                        runs.job_ids.len()
-                    )
-                }),
-            Err(e) => Err(e),
-        },
-    };
-    if queued.is_err() && !overdue {
-        // An error means that none of the tests was queued: the next pass tries again.
-        sqlx::query!(
-            "UPDATE ci_test_batch SET claimed_at = NULL WHERE id = $1",
-            id
-        )
-        .execute(db)
-        .await?;
-    } else {
-        sqlx::query!("DELETE FROM ci_test_batch WHERE id = $1", id)
-            .execute(db)
-            .await?;
-    }
-    queued
 }
 
 /// The batch with the scripts its deploys relock, and the paths its tests read that are still
@@ -305,18 +228,23 @@ async fn expand_ci_test_batch(
         .map(|i| i.path.clone())
         .collect();
     let mut relocks: Vec<(String, String)> = vec![];
-    while let Some(path) = frontier.pop() {
-        for d in ScopedDependencyMap::get_dependents(&path, w_id, db).await? {
-            if d.importer_kind != "script" {
-                continue;
-            }
-            relocks.push((path.clone(), d.importer_path.clone()));
+    while !frontier.is_empty() {
+        let dependents = sqlx::query!(
+            "SELECT DISTINCT imported_path, importer_path FROM dependency_map \
+             WHERE workspace_id = $1 AND imported_path = ANY($2) AND importer_kind = 'script'",
+            w_id,
+            &std::mem::take(&mut frontier)
+        )
+        .fetch_all(db)
+        .await?;
+        for d in dependents {
             if items.insert(CiTestBatchItem {
                 kind: "script".to_string(),
                 path: d.importer_path.clone(),
             }) {
-                frontier.push(d.importer_path);
+                frontier.push(d.importer_path.clone());
             }
+            relocks.push((d.imported_path, d.importer_path));
         }
     }
 
@@ -333,18 +261,17 @@ async fn expand_ci_test_batch(
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut to_visit: Vec<String> = vec![];
     for r in refs {
-        let mut tested = items
-            .iter()
-            .filter(|i| {
-                i.kind == r.tested_item_kind
-                    && if r.has_wildcard {
-                        windmill_common::schema::ci_test_path_matches(&i.path, &r.tested_item_path)
-                    } else {
-                        i.path == r.tested_item_path
-                    }
-            })
-            .peekable();
-        if tested.peek().is_none() {
+        let named = CiTestBatchItem { kind: r.tested_item_kind, path: r.tested_item_path };
+        let tested: Vec<_> = if r.has_wildcard {
+            let matches = |i: &&CiTestBatchItem| {
+                i.kind == named.kind
+                    && windmill_common::schema::ci_test_path_matches(&i.path, &named.path)
+            };
+            items.iter().filter(matches).collect()
+        } else {
+            items.get(&named).into_iter().collect()
+        };
+        if tested.is_empty() {
             continue;
         }
         for i in tested {
@@ -361,12 +288,12 @@ async fn expand_ci_test_batch(
     if to_visit.is_empty() {
         return Ok((vec![], vec![]));
     }
-    while let Some(path) = to_visit.pop() {
+    while !to_visit.is_empty() {
         let imported = sqlx::query_scalar!(
             "SELECT DISTINCT imported_path FROM dependency_map \
-             WHERE workspace_id = $1 AND importer_path = $2 AND importer_kind = 'script'",
+             WHERE workspace_id = $1 AND importer_path = ANY($2) AND importer_kind = 'script'",
             w_id,
-            &path
+            &std::mem::take(&mut to_visit)
         )
         .fetch_all(db)
         .await?;
@@ -378,7 +305,7 @@ async fn expand_ci_test_batch(
     }
     watched.extend(visited);
 
-    let watched: Vec<String> = watched.into_iter().collect();
+    let watched_paths: Vec<String> = watched.iter().cloned().collect();
     let mut pending = sqlx::query_scalar!(
         "SELECT DISTINCT j.runnable_path AS \"path!\" FROM v2_job_queue q
          JOIN v2_job j ON j.id = q.id
@@ -386,7 +313,7 @@ async fn expand_ci_test_batch(
            AND j.kind IN ('dependencies', 'flowdependencies')
            AND j.runnable_path = ANY($2)",
         w_id,
-        &watched
+        &watched_paths
     )
     .fetch_all(db)
     .await?;

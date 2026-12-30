@@ -5585,7 +5585,13 @@ async fn trigger_ci_tests_batch(
     )
     .await?;
     if let Some(items) = deferrable.filter(|_| !outcome.pending.is_empty() && !req.ignore_pending) {
-        windmill_dep_map::ci_tests::defer_ci_test_batch(&db, &w_id, &items).await?;
+        tokio::spawn(async move {
+            if let Err(e) =
+                windmill_dep_map::ci_tests::queue_ci_tests_once_locked(&db, &w_id, items).await
+            {
+                tracing::error!("CI tests of a deployed batch in {w_id} not all queued: {e:#}");
+            }
+        });
         outcome.deferred = true;
     }
     Ok(Json(outcome))

@@ -4807,18 +4807,6 @@ pub async fn monitor_db(
         }
     };
 
-    // Every pass: the tests of a push start on the pass after its last lock lands.
-    let deferred_ci_tests_f = async {
-        if server_mode && !initial_load {
-            if let Some(db) = conn.as_sql() {
-                if let Err(e) = windmill_dep_map::ci_tests::queue_deferred_ci_test_batches(db).await
-                {
-                    tracing::error!("Error queueing deferred CI tests: {e:#}");
-                }
-            }
-        }
-    };
-
     // run every 30 iterations (~5min at the default LISTEN_NEW_EVENTS_INTERVAL_SEC).
     let stranded_jobs_f = async {
         if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(30) {
@@ -5033,7 +5021,6 @@ pub async fn monitor_db(
         reconcile_unarmed_schedules_f,
         stranded_jobs_f,
         wake_ai_agents_f,
-        deferred_ci_tests_f,
     );
 }
 

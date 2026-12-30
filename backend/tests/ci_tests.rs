@@ -546,9 +546,8 @@ mod ci_tests {
         Ok(())
     }
 
-    /// A deploy made with `skip_ci_tests` queues no test, even from its dependency job. The
-    /// batch trigger holds the tests back until that lock has landed, and a deferred batch is
-    /// queued by the server's own pass, once.
+    /// A deploy made with `skip_ci_tests` queues no test, even from its dependency job, and
+    /// the batch trigger holds the tests back until that lock has landed.
     #[sqlx::test(fixtures("base"))]
     async fn test_ci_tests_deferred_to_batch(db: Pool<Postgres>) -> anyhow::Result<()> {
         let (client, port, _s) = init_client(db.clone()).await;
@@ -597,7 +596,6 @@ mod ci_tests {
                     .await
             }
         };
-        let sweep = || windmill_dep_map::ci_tests::queue_deferred_ci_test_batches(&db);
         let ci_jobs = || {
             sqlx::query_scalar!(
                 "SELECT count(*) FROM v2_job WHERE workspace_id = 'test-workspace' \
@@ -606,15 +604,12 @@ mod ci_tests {
             .fetch_one(&db)
         };
 
-        let pending = trigger_batch(true).await?;
+        let pending = trigger_batch(false).await?;
         assert_eq!(
             pending["pending"],
             serde_json::json!(["u/test-user/batch_target"])
         );
         assert_eq!(pending["job_ids"], serde_json::json!([]));
-        assert_eq!(pending["deferred"], serde_json::json!(true));
-        sweep().await?;
-        assert_eq!(ci_jobs().await?, Some(0), "queued before the lock landed");
 
         let mut completed = listen_for_completed_jobs(&db).await;
         in_test_worker(&db, completed.next(), port).await;
@@ -625,52 +620,44 @@ mod ci_tests {
             "the lock generation queued a CI test"
         );
 
-        sweep().await?;
-        assert_eq!(ci_jobs().await?, Some(1));
-        sweep().await?;
-        assert_eq!(ci_jobs().await?, Some(1), "a batch was queued twice");
-
-        let triggered = trigger_batch(true).await?;
+        let triggered = trigger_batch(false).await?;
         assert_eq!(triggered["pending"], serde_json::json!([]));
-        assert_eq!(triggered["deferred"], serde_json::json!(false));
         assert_eq!(triggered["job_ids"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(ci_jobs().await?, Some(1));
 
-        // A server that stopped while queueing a batch leaves it claimed.
-        let queued = ci_jobs().await?.unwrap_or(0);
+        // Handed to the server, the same batch waits for a lock job, then is queued once.
+        let lock_job = uuid::Uuid::new_v4();
         sqlx::query!(
-            "INSERT INTO ci_test_batch (workspace_id, items, claimed_at) \
-             VALUES ('test-workspace', $1, now())",
-            serde_json::json!([{ "kind": "script", "path": "u/test-user/batch_target" }])
+            "WITH j AS (INSERT INTO v2_job (id, workspace_id, kind, runnable_path) \
+                 VALUES ($1, 'test-workspace', 'dependencies', 'u/test-user/batch_target')) \
+             INSERT INTO v2_job_queue (id, workspace_id, scheduled_for) \
+             VALUES ($1, 'test-workspace', now())",
+            lock_job
         )
         .execute(&db)
         .await?;
-        sweep().await?;
-        assert_eq!(
-            ci_jobs().await?,
-            Some(queued),
-            "queued a batch claimed by another server"
-        );
-        sqlx::query!("UPDATE ci_test_batch SET claimed_at = now() - interval '1 hour'")
+        let deferred = trigger_batch(true).await?;
+        assert_eq!(deferred["deferred"], serde_json::json!(true));
+        let poll = std::time::Duration::from_secs(3);
+        tokio::time::sleep(poll).await;
+        assert_eq!(ci_jobs().await?, Some(1), "queued before the lock landed");
+        sqlx::query!("DELETE FROM v2_job_queue WHERE id = $1", lock_job)
             .execute(&db)
             .await?;
-        sweep().await?;
-        assert_eq!(
-            ci_jobs().await?,
-            Some(queued + 1),
-            "an abandoned batch was lost"
-        );
+        tokio::time::sleep(poll * 2).await;
+        assert_eq!(ci_jobs().await?, Some(2));
 
         // Archiving cancels the lock jobs a batch waits for, which must not release its tests.
-        let queued = ci_jobs().await?;
-        sqlx::query!(
-            "WITH archived AS (UPDATE workspace SET deleted = true WHERE id = 'test-workspace') \
-             INSERT INTO ci_test_batch (workspace_id, items) VALUES ('test-workspace', $1)",
-            serde_json::json!([{ "kind": "script", "path": "u/test-user/batch_target" }])
-        )
-        .execute(&db)
-        .await?;
-        sweep().await?;
-        assert_eq!(ci_jobs().await?, queued, "an archived workspace ran tests");
+        sqlx::query!("UPDATE workspace SET deleted = true WHERE id = 'test-workspace'")
+            .execute(&db)
+            .await?;
+        let batch = vec![windmill_dep_map::ci_tests::CiTestBatchItem {
+            kind: "script".to_string(),
+            path: "u/test-user/batch_target".to_string(),
+        }];
+        windmill_dep_map::ci_tests::queue_ci_tests_once_locked(&db, "test-workspace", batch)
+            .await?;
+        assert_eq!(ci_jobs().await?, Some(2), "an archived workspace ran tests");
 
         Ok(())
     }
