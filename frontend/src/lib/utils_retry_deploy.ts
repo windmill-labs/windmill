@@ -1,4 +1,4 @@
-import { FlowService, ScriptService, type Flow, type FlowModule } from '$lib/gen'
+import { FlowService, ScriptService, type Flow, type FlowModule, type RawScript } from '$lib/gen'
 import { forEachFlowModule } from './components/flows/dfs'
 import { deployedPermissionedAs } from './components/itemSettings/onBehalfOf'
 
@@ -16,8 +16,27 @@ export function retryKeepsRunAs(
 	return !runsAs || deployedPermissionedAs(user, runsAs) === runsAs
 }
 
+// Their lock is never empty once generated, so an empty one is a missing one. The other
+// languages can be locked with an empty lock (`capture_dependency_job` in the worker).
+const NEVER_LOCKED_EMPTY: RawScript['language'][] = [
+	'python3',
+	'bun',
+	'bunnative',
+	'deno',
+	'go',
+	'rust',
+	'csharp',
+	'java',
+	'ruby',
+	'ansible'
+]
+
+function isUnlocked({ lock, language }: RawScript): boolean {
+	return lock == null || (!lock.trim() && NEVER_LOCKED_EMPTY.includes(language))
+}
+
 /**
- * Whether an inline step has no lock at all. A deploy locks only those: when a relock failed
+ * Whether an inline step has no lock. A deploy locks only those: when a relock failed
  * instead, every step still has its previous lock, and deploying again would clear the error
  * without locking anything.
  */
@@ -27,7 +46,7 @@ export function flowHasUnlockedStep(flow: Pick<Flow, 'value'>): boolean {
 	forEachFlowModule(
 		[...modules, failure_module, preprocessor_module].filter((m): m is FlowModule => !!m),
 		({ value }) => {
-			if (value.type === 'rawscript' && value.lock == null) unlocked = true
+			if (value.type === 'rawscript' && isUnlocked(value)) unlocked = true
 		}
 	)
 	return unlocked

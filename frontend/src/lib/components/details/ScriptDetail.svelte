@@ -1026,6 +1026,7 @@
 											actions={canEdit &&
 											showEditButtons &&
 											retryKeepsRunAs(actingUser, script) &&
+											!script.codebase &&
 											!topHash &&
 											!script.archived &&
 											!script.deleted

@@ -7,8 +7,8 @@ vi.mock('$lib/gen', () => ({
 	ScriptService: {}
 }))
 
-const step = (id: string, lock?: string) =>
-	({ id, value: { type: 'rawscript', language: 'bun', content: '', lock } }) as FlowModule
+const step = (id: string, lock?: string, language = 'bun') =>
+	({ id, value: { type: 'rawscript', language, content: '', lock } }) as FlowModule
 const loop = (...modules: FlowModule[]) =>
 	({ id: 'l', value: { type: 'forloopflow', modules } }) as unknown as FlowModule
 
@@ -18,9 +18,12 @@ describe('retrying a failed deployment', () => {
 			true
 		)
 		expect(
-			flowHasUnlockedStep({ value: { modules: [step('a', '')], failure_module: step('failure') } })
+			flowHasUnlockedStep({ value: { modules: [step('a', 'x')], failure_module: step('failure') } })
 		).toBe(true)
-		expect(flowHasUnlockedStep({ value: { modules: [step('a', 'x'), step('b', '')] } })).toBe(false)
+		expect(flowHasUnlockedStep({ value: { modules: [step('a', ' ')] } })).toBe(true)
+		expect(
+			flowHasUnlockedStep({ value: { modules: [step('a', 'x'), step('b', '', 'bash')] } })
+		).toBe(false)
 	})
 
 	it('is refused to a user who would take over the run-as identity', () => {
