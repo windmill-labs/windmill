@@ -5542,6 +5542,8 @@ struct TriggerCiTestsBatchRequest {
     items: Vec<CiTestBatchItem>,
     #[serde(default)]
     ignore_pending: bool,
+    #[serde(default)]
+    defer: bool,
 }
 
 async fn trigger_ci_tests_batch(
@@ -5574,15 +5576,19 @@ async fn trigger_ci_tests_batch(
         .await?;
     }
 
-    Ok(Json(
-        windmill_dep_map::ci_tests::trigger_ci_tests_for_batch(
-            &db,
-            &w_id,
-            req.items,
-            req.ignore_pending,
-        )
-        .await?,
-    ))
+    let deferrable = req.defer.then(|| req.items.clone());
+    let mut outcome = windmill_dep_map::ci_tests::trigger_ci_tests_for_batch(
+        &db,
+        &w_id,
+        req.items,
+        req.ignore_pending,
+    )
+    .await?;
+    if let Some(items) = deferrable.filter(|_| !outcome.pending.is_empty() && !req.ignore_pending) {
+        windmill_dep_map::ci_tests::defer_ci_test_batch(&db, &w_id, &items).await?;
+        outcome.deferred = true;
+    }
+    Ok(Json(outcome))
 }
 
 async fn get_ci_test_results_batch(

@@ -26,7 +26,7 @@ pub struct SkipCiTestsQuery {
 /// that deploy queues no dependency job, so until then nothing shows the relock is coming.
 pub const LOCKED_DEPLOY_RELOCK_DELAY: Duration = Duration::from_secs(10);
 
-#[derive(serde::Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CiTestBatchItem {
     pub kind: String,
     pub path: String,
@@ -39,6 +39,8 @@ pub struct CiTestBatchOutcome {
     pub pending: Vec<String>,
     pub job_ids: Vec<Uuid>,
     pub skipped: Vec<CiTestSkip>,
+    /// The server queues the batch itself once nothing is pending: the caller is done.
+    pub deferred: bool,
 }
 
 /// A CI test run that was not queued, and why.
@@ -159,6 +161,108 @@ pub async fn trigger_ci_tests_for_batch(
     items: Vec<CiTestBatchItem>,
     ignore_pending: bool,
 ) -> error::Result<CiTestBatchOutcome> {
+    let (items, pending) = expand_ci_test_batch(db, w_id, items).await?;
+    if !pending.is_empty() && !ignore_pending {
+        return Ok(CiTestBatchOutcome { pending, ..Default::default() });
+    }
+    let runs = trigger_ci_tests_for_items(db, w_id, &items).await?;
+    Ok(CiTestBatchOutcome {
+        pending,
+        job_ids: runs.job_ids,
+        skipped: runs.skipped,
+        deferred: false,
+    })
+}
+
+/// How long a deferred batch waits for its locks. Past it the tests are queued regardless, so
+/// a stuck lock job cannot leave the batch untested.
+const DEFERRED_BATCH_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Hand a batch to `queue_deferred_ci_test_batches`. Same permission contract as
+/// `trigger_ci_tests_for_batch`: nothing checks the caller again when the tests are queued.
+pub async fn defer_ci_test_batch(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    items: &[CiTestBatchItem],
+) -> error::Result<()> {
+    sqlx::query!(
+        "INSERT INTO ci_test_batch (workspace_id, items) VALUES ($1, $2)",
+        w_id,
+        serde_json::to_value(items)?
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Queue the CI tests of every deferred batch whose locks have landed. Run by each server on
+/// every monitor pass; the row lock keeps two of them from queueing the same batch.
+pub async fn queue_deferred_ci_test_batches(db: &sqlx::Pool<sqlx::Postgres>) -> error::Result<()> {
+    let ids = sqlx::query_scalar!("SELECT id FROM ci_test_batch ORDER BY id")
+        .fetch_all(db)
+        .await?;
+    for id in ids {
+        if let Err(e) = queue_deferred_ci_test_batch(db, id).await {
+            tracing::error!("Error queueing the CI tests of deferred batch {id}: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+async fn queue_deferred_ci_test_batch(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    id: i64,
+) -> error::Result<()> {
+    let mut tx = db.begin().await?;
+    let Some(batch) = sqlx::query!(
+        "SELECT workspace_id, items, \
+         created_at < now() - make_interval(secs => $2) AS \"overdue!\" \
+         FROM ci_test_batch WHERE id = $1 FOR UPDATE SKIP LOCKED",
+        id,
+        DEFERRED_BATCH_MAX_WAIT.as_secs_f64()
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let w_id = &batch.workspace_id;
+    let expanded = match serde_json::from_value(batch.items) {
+        Ok(items) => expand_ci_test_batch(db, w_id, items).await,
+        Err(e) => Err(e.into()),
+    };
+    match expanded {
+        Ok((_, pending)) if !pending.is_empty() && !batch.overdue => return Ok(()),
+        // The batch is dropped even when queueing fails: the error may come after some of its
+        // tests were queued, and a retry would run those again on every pass.
+        Ok((items, _)) => match trigger_ci_tests_for_items(db, w_id, &items).await {
+            Ok(runs) => tracing::info!(
+                "Queued {} CI test(s) of deferred batch {id} in workspace {w_id}",
+                runs.job_ids.len()
+            ),
+            Err(e) => tracing::error!(
+                "CI tests of deferred batch {id} in workspace {w_id} not all queued: {e:#}"
+            ),
+        },
+        Err(e) if !batch.overdue => return Err(e),
+        Err(e) => {
+            tracing::error!("Dropping deferred CI test batch {id} in workspace {w_id}: {e:#}")
+        }
+    }
+    sqlx::query!("DELETE FROM ci_test_batch WHERE id = $1", id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The batch with the scripts its deploys relock, and the paths its tests read that are still
+/// being locked. Both are empty when no CI test covers the batch.
+async fn expand_ci_test_batch(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    items: Vec<CiTestBatchItem>,
+) -> error::Result<(Vec<CiTestBatchItem>, Vec<String>)> {
     let mut items: BTreeSet<CiTestBatchItem> = items
         .into_iter()
         .filter(|i| matches!(i.kind.as_str(), "script" | "flow" | "resource"))
@@ -224,7 +328,7 @@ pub async fn trigger_ci_tests_for_batch(
     }
     // Waiting on the batch's locks is only worth it when there is a test to run after them.
     if to_visit.is_empty() {
-        return Ok(CiTestBatchOutcome::default());
+        return Ok((vec![], vec![]));
     }
     while let Some(path) = to_visit.pop() {
         let imported = sqlx::query_scalar!(
@@ -293,13 +397,7 @@ pub async fn trigger_ci_tests_for_batch(
             pending.push(path);
         }
     }
-    if !pending.is_empty() && !ignore_pending {
-        return Ok(CiTestBatchOutcome { pending, ..Default::default() });
-    }
-
-    let items: Vec<CiTestBatchItem> = items.into_iter().collect();
-    let runs = trigger_ci_tests_for_items(db, w_id, &items).await?;
-    Ok(CiTestBatchOutcome { pending, job_ids: runs.job_ids, skipped: runs.skipped })
+    Ok((items.into_iter().collect(), pending))
 }
 
 /// Queue the CI tests a script's new lock affects, once its dependency job has committed it:

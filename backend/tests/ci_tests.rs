@@ -546,8 +546,9 @@ mod ci_tests {
         Ok(())
     }
 
-    /// A deploy made with `skip_ci_tests` queues no test, even from its dependency job, and
-    /// the batch trigger holds the tests back until that lock has landed.
+    /// A deploy made with `skip_ci_tests` queues no test, even from its dependency job. The
+    /// batch trigger holds the tests back until that lock has landed, and a deferred batch is
+    /// queued by the server's own pass, once.
     #[sqlx::test(fixtures("base"))]
     async fn test_ci_tests_deferred_to_batch(db: Pool<Postgres>) -> anyhow::Result<()> {
         let (client, port, _s) = init_client(db.clone()).await;
@@ -580,18 +581,23 @@ mod ci_tests {
             .await?
             .error_for_status()?;
 
-        let trigger_batch = || async {
-            http.post(format!("{api}/trigger_ci_tests_batch"))
-                .bearer_auth("SECRET_TOKEN")
-                .json(&serde_json::json!({
-                    "items": [{ "kind": "script", "path": "u/test-user/batch_target" }]
-                }))
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await
+        let trigger_batch = |defer: bool| {
+            let (http, api) = (&http, &api);
+            async move {
+                http.post(format!("{api}/trigger_ci_tests_batch"))
+                    .bearer_auth("SECRET_TOKEN")
+                    .json(&serde_json::json!({
+                        "items": [{ "kind": "script", "path": "u/test-user/batch_target" }],
+                        "defer": defer
+                    }))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<serde_json::Value>()
+                    .await
+            }
         };
+        let sweep = || windmill_dep_map::ci_tests::queue_deferred_ci_test_batches(&db);
         let ci_jobs = || {
             sqlx::query_scalar!(
                 "SELECT count(*) FROM v2_job WHERE workspace_id = 'test-workspace' \
@@ -600,12 +606,15 @@ mod ci_tests {
             .fetch_one(&db)
         };
 
-        let pending = trigger_batch().await?;
+        let pending = trigger_batch(true).await?;
         assert_eq!(
             pending["pending"],
             serde_json::json!(["u/test-user/batch_target"])
         );
         assert_eq!(pending["job_ids"], serde_json::json!([]));
+        assert_eq!(pending["deferred"], serde_json::json!(true));
+        sweep().await?;
+        assert_eq!(ci_jobs().await?, Some(0), "queued before the lock landed");
 
         let mut completed = listen_for_completed_jobs(&db).await;
         in_test_worker(&db, completed.next(), port).await;
@@ -616,10 +625,15 @@ mod ci_tests {
             "the lock generation queued a CI test"
         );
 
-        let triggered = trigger_batch().await?;
-        assert_eq!(triggered["pending"], serde_json::json!([]));
-        assert_eq!(triggered["job_ids"].as_array().map(|a| a.len()), Some(1));
+        sweep().await?;
         assert_eq!(ci_jobs().await?, Some(1));
+        sweep().await?;
+        assert_eq!(ci_jobs().await?, Some(1), "a batch was queued twice");
+
+        let triggered = trigger_batch(true).await?;
+        assert_eq!(triggered["pending"], serde_json::json!([]));
+        assert_eq!(triggered["deferred"], serde_json::json!(false));
+        assert_eq!(triggered["job_ids"].as_array().map(|a| a.len()), Some(1));
 
         Ok(())
     }

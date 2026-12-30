@@ -443,29 +443,16 @@ export async function deployItem(
 	return conflict?.hit ? { ...result, conflict: true } : result
 }
 
-const CI_TEST_BATCH_POLL_MS = 2000
-const CI_TEST_BATCH_MAX_WAIT_MS = 10 * 60 * 1000
-
 /**
- * Queue the CI tests of items deployed with `skipCiTests`, once the server reports none of
- * them is still being locked; after `CI_TEST_BATCH_MAX_WAIT_MS` they are queued regardless,
- * so a stuck lock job cannot leave the batch untested.
+ * Queue the CI tests of items deployed with `skipCiTests`. While any of them is still being
+ * locked the server holds the tests back and queues them itself, so the page can be closed.
  */
 export async function triggerCiTestsForBatch(
 	workspace: string,
 	items: { kind: 'script' | 'flow' | 'resource'; path: string }[]
-): Promise<string[]> {
-	if (items.length === 0) return []
-	const deadline = Date.now() + CI_TEST_BATCH_MAX_WAIT_MS
-	while (true) {
-		const ignorePending = Date.now() >= deadline
-		const res = await ScriptService.triggerCiTestsBatch({
-			workspace,
-			requestBody: { items, ignore_pending: ignorePending }
-		})
-		if (res.pending.length === 0 || ignorePending) return res.job_ids
-		await new Promise((r) => setTimeout(r, CI_TEST_BATCH_POLL_MS))
-	}
+): Promise<void> {
+	if (items.length === 0) return
+	await ScriptService.triggerCiTestsBatch({ workspace, requestBody: { items, defer: true } })
 }
 
 /**

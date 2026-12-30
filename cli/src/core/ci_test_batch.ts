@@ -27,13 +27,20 @@ export function ciTestBatchDeployed(kind: CiTestedKind, path: string) {
   batch?.set(`${kind}:${path}`, { kind, path });
 }
 
+function listPaths(paths: string[]): string {
+  const more = paths.length > 5 ? ` and ${paths.length - 5} more` : "";
+  return paths.slice(0, 5).join(", ") + more;
+}
+
 const POLL_MS = 2000;
 const MAX_WAIT_MS = 10 * 60 * 1000;
 
 /**
- * Queue the CI tests of everything deployed since `openCiTestBatch`, once the
- * server reports none of it is still being locked. After `MAX_WAIT_MS` they are
- * queued regardless, so a stuck lock job cannot leave the batch untested.
+ * Queue the CI tests of everything deployed since `openCiTestBatch`, once none
+ * of it is still being locked. The server does the waiting; one that predates
+ * `defer` answers without `deferred`, and is polled instead. After `MAX_WAIT_MS`
+ * the tests are queued regardless, so a stuck lock job cannot leave the batch
+ * untested.
  */
 export async function closeCiTestBatch(workspace: string): Promise<string[]> {
   const items = [...(batch?.values() ?? [])];
@@ -46,8 +53,14 @@ export async function closeCiTestBatch(workspace: string): Promise<string[]> {
       const ignorePending = Date.now() >= deadline;
       const res = await wmill.triggerCiTestsBatch({
         workspace,
-        requestBody: { items, ignore_pending: ignorePending },
+        requestBody: { items, ignore_pending: ignorePending, defer: true },
       });
+      if (res.deferred) {
+        log.info(
+          `The server will queue the CI tests once the locks of ${listPaths(res.pending)} are generated`,
+        );
+        return [];
+      }
       if (res.pending.length === 0 || ignorePending) {
         if (res.job_ids.length > 0) {
           log.info(`Queued ${res.job_ids.length} CI test job(s)`);
@@ -61,11 +74,8 @@ export async function closeCiTestBatch(workspace: string): Promise<string[]> {
         return res.job_ids;
       }
       if (!announced) {
-        const shown = res.pending.slice(0, 5).join(", ");
-        const more =
-          res.pending.length > 5 ? ` and ${res.pending.length - 5} more` : "";
         log.info(
-          `Waiting for lock generation of ${shown}${more} before running CI tests...`,
+          `Waiting for lock generation of ${listPaths(res.pending)} before running CI tests...`,
         );
         announced = true;
       }
