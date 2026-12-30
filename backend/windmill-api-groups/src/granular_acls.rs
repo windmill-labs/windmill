@@ -361,6 +361,19 @@ async fn add_granular_acl(
             )
             .await?
         }
+        "resource" => {
+            handle_deployment_metadata(
+                &authed.email,
+                &authed.username,
+                &db,
+                &w_id,
+                DeployedObject::Resource { path: path.to_string(), parent_path: None },
+                Some(format!("Resource '{}' changed permissions", path)),
+                true,
+                None,
+            )
+            .await?
+        }
         _ => (),
     }
 
@@ -586,6 +599,19 @@ async fn remove_granular_acl(
                     &w_id,
                     DeployedObject::Variable { path: path.to_string(), parent_path: None },
                     Some(format!("Variable '{}' changed permissions", path)),
+                    true,
+                    None,
+                )
+                .await?
+            }
+            "resource" => {
+                handle_deployment_metadata(
+                    &authed.email,
+                    &authed.username,
+                    &db,
+                    &w_id,
+                    DeployedObject::Resource { path: path.to_string(), parent_path: None },
+                    Some(format!("Resource '{}' changed permissions", path)),
                     true,
                     None,
                 )

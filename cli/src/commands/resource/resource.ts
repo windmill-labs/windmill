@@ -23,6 +23,7 @@ import {
   readInlinePathSync,
   readTextFile,
 } from "../../utils/utils.ts";
+import { applyExtraPermsDiff } from "../../core/extra_perms.ts";
 import { isWorkspaceSpecificFile } from "../../core/specific_items.ts";
 import { getCurrentGitBranch } from "../../utils/git.ts";
 import {
@@ -36,6 +37,7 @@ export interface ResourceFile {
   description?: string;
   resource_type: string;
   is_oauth?: boolean; // deprecated
+  extra_perms?: Record<string, boolean>;
 }
 
 async function readFilesetDirectory(dirPath: string): Promise<Record<string, string>> {
@@ -137,6 +139,9 @@ export async function pushResource(
   } catch {
     // flow doesn't exist
   }
+  // Synced through /acls/* below, so a perm-only edit never rewrites the resource.
+  const { extra_perms: localPerms, ...localBody } = localResource;
+  localResource = localBody;
   const claimed = agentOnBehalfOf(
     resource,
     localResource,
@@ -182,32 +187,30 @@ export async function pushResource(
   };
 
   if (resource) {
-    if (isUpToDate("resource", localResource, resource)) {
-      return;
-    }
+    if (!isUpToDate("resource", localResource, resource)) {
+      // Only resolve inline content if we're actually updating
+      await resolveInlineContent();
+      if (claimed) {
+        log.info(`Preserving ${claimed} as permissioned_as for agent ${remotePath}`);
+      }
 
-    // Only resolve inline content if we're actually updating
-    await resolveInlineContent();
-    if (claimed) {
-      log.info(`Preserving ${claimed} as permissioned_as for agent ${remotePath}`);
+      await wmill.updateResource({
+        workspace: workspace,
+        path: remotePath.replaceAll(SEP, "/"),
+        ...ciTestBatchSkip(),
+        requestBody: {
+          ...withResets("resource", localResource, resource),
+          ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
+          ...(claimed
+            ? {
+                value: { ...localResource.value, on_behalf_of: claimed },
+                preserve_on_behalf_of: true,
+              }
+            : {}),
+        },
+      });
+      ciTestBatchDeployed("resource", remotePath.replaceAll(SEP, "/"));
     }
-
-    await wmill.updateResource({
-      workspace: workspace,
-      path: remotePath.replaceAll(SEP, "/"),
-      ...ciTestBatchSkip(),
-      requestBody: {
-        ...withResets("resource", localResource, resource),
-        ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
-        ...(claimed
-          ? {
-              value: { ...localResource.value, on_behalf_of: claimed },
-              preserve_on_behalf_of: true,
-            }
-          : {}),
-      },
-    });
-    ciTestBatchDeployed("resource", remotePath.replaceAll(SEP, "/"));
   } else {
     // New resource - resolve inline content
     await resolveInlineContent();
@@ -232,6 +235,16 @@ export async function pushResource(
     });
     ciTestBatchDeployed("resource", remotePath.replaceAll(SEP, "/"));
   }
+
+  // Synced whether or not the body changed. No refetch: the body carries no
+  // extra_perms, so what getResource read above is still the deployed value.
+  await applyExtraPermsDiff(
+    workspace,
+    "resource",
+    remotePath.replaceAll(SEP, "/"),
+    localPerms,
+    resource?.extra_perms,
+  );
 }
 
 /**
