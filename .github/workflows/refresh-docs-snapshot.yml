@@ -15,7 +15,8 @@ permissions:
 
 jobs:
   refresh:
-    runs-on: ubicloud
+    # not a third-party runner: it holds the App key
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
@@ -25,6 +26,8 @@ jobs:
         with:
           app-id: ${{ vars.INTERNAL_APP_ID }}
           private-key: ${{ secrets.INTERNAL_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - uses: actions/checkout@v4.4.0
         with:
           token: ${{ steps.app.outputs.token }}
