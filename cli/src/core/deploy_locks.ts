@@ -9,10 +9,30 @@ import {
 } from "./ci_test_batch.ts";
 import * as log from "./log.ts";
 
-type Item = { kind: CiTestedKind; path: string };
-type LockFailure = Item & { error: string };
+export type Item = { kind: CiTestedKind; path: string };
+export type LockFailure = Item & { error: string; unchanged?: boolean };
 
 const MAX_WAIT_MS = 10 * 60 * 1000;
+
+/** The error of the job, "" once it succeeded, undefined while it runs. */
+async function jobOutcome(
+  workspace: string,
+  id: string,
+): Promise<string | undefined> {
+  const job = await wmill.getJob({ workspace, id, noLogs: true, noCode: true });
+  if (job.type !== "CompletedJob") return undefined;
+  const result = job.result as any;
+  // A job replaced by a later one ends as a success: the replacement decides.
+  const replacedBy =
+    typeof result === "string"
+      ? result.match(/^Debounced by ([0-9a-f-]{36})$/)?.[1]
+      : undefined;
+  if (replacedBy) return jobOutcome(workspace, replacedBy);
+  if (job.success) return "";
+  return job.canceled
+    ? "its lock job was cancelled"
+    : (result?.error?.message ?? "its lock job failed");
+}
 
 /** The error of a failed lock, "" once locked, undefined while neither is known. */
 async function lockOutcome(
@@ -20,25 +40,96 @@ async function lockOutcome(
   { kind, path }: Item,
 ): Promise<string | undefined> {
   if (kind === "flow") {
-    // Set to "" by a deploy, and cleared once every step is locked.
-    const { lock_error_logs } = await wmill.getFlowDeploymentStatus({
+    // The error is the flow's, not the version's: a job of an earlier version or
+    // of an import can still change it, so the version's own job decides.
+    const { lock_error_logs, job_id } = await wmill.getFlowDeploymentStatus({
       workspace,
       path,
     });
-    return lock_error_logs === "" ? undefined : (lock_error_logs ?? "");
+    const outcome = job_id
+      ? await jobOutcome(workspace, job_id)
+      : lock_error_logs === ""
+        ? undefined
+        : (lock_error_logs ?? "");
+    return outcome && (lock_error_logs || outcome);
   }
   const script = await wmill.getScriptByPath({ workspace, path });
   if (script.lock_error_logs != null) {
     return script.lock_error_logs || "no logs";
+  }
+  if (script.dedicated_worker) {
+    // Its job runs even when it was deployed with a lock, and can still fail it.
+    const { job_id } = await wmill.getScriptDeploymentStatus({
+      workspace,
+      hash: script.hash,
+    });
+    if (job_id) return jobOutcome(workspace, job_id);
   }
   // A codebase script carries its imports in its bundle and is never locked.
   return script.lock != null || script.codebase ? "" : undefined;
 }
 
 /**
+ * The given scripts and flows whose deployed version failed to lock earlier. A
+ * push deploys nothing for an item that did not change, so pushing again after a
+ * failure would otherwise pass.
+ */
+export async function findFailedLocks(
+  workspace: string,
+  items: Item[],
+): Promise<LockFailure[]> {
+  const failedScripts = new Set<string>();
+  const perPage = 1000;
+  if (items.some((i) => i.kind === "script")) {
+    for (let page = 1; ; page++) {
+      const scripts = await wmill.listScripts({
+        workspace,
+        page,
+        perPage,
+        includeWithoutMain: true,
+        withoutDescription: true,
+      });
+      for (const s of scripts) {
+        if (s.has_deploy_errors) failedScripts.add(s.path);
+      }
+      if (scripts.length < perPage) break;
+    }
+  }
+  const failed: LockFailure[] = [];
+  const toRead = items.filter(
+    (i) => i.kind === "flow" || failedScripts.has(i.path),
+  );
+  for (let i = 0; i < toRead.length; i += STATUS_CONCURRENCY) {
+    await Promise.all(
+      toRead.slice(i, i + STATUS_CONCURRENCY).map(async (item) => {
+        try {
+          const { lock_error_logs: error } =
+            item.kind === "flow"
+              ? await wmill.getFlowDeploymentStatus({
+                  workspace,
+                  path: item.path,
+                })
+              : await wmill.getScriptByPath({ workspace, path: item.path });
+          if (error) failed.push({ ...item, error });
+        } catch (e: any) {
+          // Not deployed: the push reported why.
+          if (e?.status === 404) return;
+          failed.push({
+            ...item,
+            error: `its lock cannot be read: ${errorMessage(e)}`,
+          });
+        }
+      }),
+    );
+  }
+  return failed;
+}
+
+/**
  * Wait for the latest version of each script and flow to be locked, and return
- * those that were not. An outcome that cannot be read, or is still unknown
- * after `maxWaitMs`, is a failure: a cancelled lock job never reports one.
+ * those that were not. An outcome that cannot be read is a failure, and so are
+ * those still unknown once none was settled for `maxWaitMs`: a cancelled lock job
+ * leaves its script without one.
  */
 export async function waitForLocks(
   workspace: string,
@@ -47,7 +138,7 @@ export async function waitForLocks(
 ): Promise<LockFailure[]> {
   let waiting = items.filter((i) => i.kind !== "resource");
   const failed: LockFailure[] = [];
-  const deadline = Date.now() + maxWaitMs;
+  let deadline = Date.now() + maxWaitMs;
   let announced = false;
   let failedPolls = 0;
   while (true) {
@@ -74,6 +165,7 @@ export async function waitForLocks(
         }),
       );
     }
+    if (next.length < waiting.length) deadline = Date.now() + maxWaitMs;
     waiting = next;
     if (waiting.length === 0) return failed;
     failedPolls = pollError ? failedPolls + 1 : 0;

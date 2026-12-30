@@ -33,7 +33,12 @@ import {
   runCiTestBatch,
   openCiTestBatch,
 } from "../../core/ci_test_batch.ts";
-import { waitForLocks } from "../../core/deploy_locks.ts";
+import {
+  findFailedLocks,
+  type Item as LockedItem,
+  type LockFailure,
+  waitForLocks,
+} from "../../core/deploy_locks.ts";
 import { RETIRED_SETTINGS, SETTINGS_MANAGED_ONLY_WHEN_PRESENT } from "../../core/settings.ts";
 import * as path from "node:path";
 import { sep as SEP } from "node:path";
@@ -5229,6 +5234,67 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
 // that job fails the script deploys broken (no lock/assets) with no CLI signal.
 // One-shot (no polling): report this push's already-failed + still-running
 // dependency jobs.
+/** The scripts and flows among the files of a sync folder. */
+function lockedItemsOf(files: string[]): LockedItem[] {
+  const items: LockedItem[] = [];
+  for (const file of files) {
+    const script = file.match(/^(.+)\.script\.(yaml|json)$/)?.[1];
+    if (script) {
+      items.push({ kind: "script", path: script.replaceAll(SEP, "/") });
+    } else if (isFlowFolderMetadataFile(file)) {
+      const flow = extractResourceName(file, "flow");
+      if (flow) items.push({ kind: "flow", path: flow });
+    }
+  }
+  return items;
+}
+
+/**
+ * `--wait-locks`: wait for what was pushed, then look for what an earlier push
+ * left without a lock.
+ */
+async function checkLocks(
+  workspaceId: string,
+  pushed: LockedItem[],
+  localFiles: string[],
+): Promise<LockFailure[]> {
+  const failed = await waitForLocks(workspaceId, pushed);
+  const pushedKeys = new Set(pushed.map((i) => `${i.kind}:${i.path}`));
+  const unchanged = lockedItemsOf(localFiles).filter(
+    (i) => !pushedKeys.has(`${i.kind}:${i.path}`),
+  );
+  let stillFailed: LockFailure[];
+  try {
+    stillFailed = await findFailedLocks(workspaceId, unchanged);
+  } catch (e) {
+    // The tests of what was pushed still have to be queued.
+    await closeCiTestBatch(workspaceId);
+    throw e;
+  }
+  return [
+    ...failed,
+    ...stillFailed.map((f) => ({ ...f, unchanged: true })),
+  ];
+}
+
+function reportFailedLocks(failedLocks: LockFailure[]) {
+  if (failedLocks.length === 0) return;
+  for (const f of failedLocks) {
+    // The cause is at the end of the job's logs.
+    const cause = f.error.trimEnd().split("\n").slice(-10).join("\n  ");
+    log.error(
+      `✗ ${f.kind} ${f.path} is not locked${
+        f.unchanged ? " since an earlier deploy, and did not change" : ""
+      }:\n  ${cause}`,
+    );
+  }
+  log.error(
+    colors.bold.red(
+      `${failedLocks.length} deployed script(s) or flow(s) could not be locked`,
+    ),
+  );
+}
+
 async function checkServerLockJobs(
   workspaceId: string,
   sinceIso: string,
@@ -7371,7 +7437,11 @@ export async function push(
     // The server waits for the same locks: hand the tests over before waiting here.
     if (!opts.waitCiTests) await closeCiTestBatch(workspace.workspaceId);
     const failedLocks = opts.waitLocks
-      ? await waitForLocks(workspace.workspaceId, pushedItems)
+      ? await checkLocks(
+          workspace.workspaceId,
+          pushedItems,
+          Object.keys(localMap),
+        )
       : undefined;
     const lockJobs = await checkServerLockJobs(
       workspace.workspaceId,
@@ -7473,18 +7543,7 @@ export async function push(
         ),
       );
     }
-    if (failedLocks && locksFailed) {
-      for (const f of failedLocks) {
-        // The cause is at the end of the job's logs.
-        const cause = f.error.trimEnd().split("\n").slice(-10).join("\n  ");
-        log.error(`✗ ${f.kind} ${f.path} is not locked:\n  ${cause}`);
-      }
-      log.error(
-        colors.bold.red(
-          `The changes are deployed, but ${failedLocks.length} script(s) or flow(s) could not be locked`,
-        ),
-      );
-    }
+    if (failedLocks) reportFailedLocks(failedLocks);
     if (ciTests && ciTestsFailed) {
       log.error(
         colors.bold.red(
@@ -7514,6 +7573,14 @@ export async function push(
         process.exitCode = 1;
       }
     }
+    const failedLocks =
+      opts.waitLocks && !opts.dryRun
+        ? await checkLocks(workspace.workspaceId, [], Object.keys(localMap))
+        : undefined;
+    if (failedLocks?.length) {
+      reportFailedLocks(failedLocks);
+      process.exitCode = 1;
+    }
     // No changes pushed, so no new datatable migrations to run.
     if (opts.jsonOutput) {
       // Shared UI is out-of-band from the file diff (total counts diffed
@@ -7521,7 +7588,8 @@ export async function push(
       console.log(
         JSON.stringify(
           {
-            success: sharedUiError === undefined,
+            success: sharedUiError === undefined && !failedLocks?.length,
+            ...(failedLocks ? { failed_locks: failedLocks } : {}),
             message: sharedUiError !== undefined
               ? "Failed to push shared UI changes"
               : sharedUiPushed
@@ -7700,7 +7768,7 @@ const command = new Command()
   )
   .option(
     "--wait-locks",
-    "Wait for the pushed scripts and flows to be locked, and exit with an error if one cannot be. The changes stay deployed",
+    "Wait for the pushed scripts and flows to be locked, and exit with an error if one of the folder's scripts or flows could not be. The changes stay deployed",
   )
   .option(
     "--wait-ci-tests",
