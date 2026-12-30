@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   bump-helm-version:
-    runs-on: ubicloud-standard-2
+    # not a third-party runner: it holds the App key
+    runs-on: ubuntu-latest
 
     steps:
       - name: Generate an installation token

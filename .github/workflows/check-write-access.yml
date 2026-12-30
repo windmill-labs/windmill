@@ -46,6 +46,7 @@ jobs:
           app-id: ${{ vars.INTERNAL_APP_ID }}
           private-key: ${{ secrets.INTERNAL_APP_KEY }}
           owner: ${{ github.repository_owner }}
+          permission-metadata: read
 
       - name: Resolve authorization
         id: check
