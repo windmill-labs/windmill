@@ -2,10 +2,10 @@ on:
   push:
     branches: [main]
 
-name: release-please
 permissions:
   contents: read
 
+name: release-please
 jobs:
   release-please:
     name: "Release please"
@@ -23,6 +23,8 @@ jobs:
       # a `release-type` input instead re-derives the last released version by
       # paginating every GitHub release, which on a repo this size is slow enough
       # to fail intermittently.
+      # Releases are created as drafts (with their tag): publish-release.yml publishes them once
+      # every asset is attached, because a published release is immutable.
       - uses: googleapis/release-please-action@v5.0.0
         with:
           token: ${{ steps.app.outputs.token }}
