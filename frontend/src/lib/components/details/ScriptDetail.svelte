@@ -52,7 +52,7 @@
 
 	import { PLAN_MODE_MESSAGES } from '$lib/components/copilot/chat/planModeMessages'
 	import { sendUserToast } from '$lib/toast'
-	import { retryScriptDeploy } from '$lib/utils_retry_deploy'
+	import { retryKeepsRunAs, retryScriptDeploy } from '$lib/utils_retry_deploy'
 	import { latestRequest } from '$lib/utils/latestRequest'
 	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import MacrosNotLoadedAlert from '$lib/components/assets/MacrosNotLoadedAlert.svelte'
@@ -1023,7 +1023,12 @@
 										<Alert
 											type="error"
 											title="Deployment failed"
-											actions={canEdit && !topHash && !script.archived && !script.deleted
+											actions={canEdit &&
+											showEditButtons &&
+											retryKeepsRunAs(actingUser, script) &&
+											!topHash &&
+											!script.archived &&
+											!script.deleted
 												? [
 														{
 															label: 'Retry deployment',
