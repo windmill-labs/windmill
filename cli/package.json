@@ -47,7 +47,7 @@
     "windmill-parser-wasm-ts": "1.880.1",
     "windmill-parser-wasm-yaml": "1.770.0",
     "windmill-yaml-validator": "1.1.1",
-    "ws": "8.21.3",
+    "ws": "8.23.0",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
