@@ -746,7 +746,11 @@
 				</Button>
 			{/if}
 		</PageHeader>
-		<NoDirectDeployAlert kind="schedule" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
+		<NoDirectDeployAlert
+			kind="schedule"
+			bypassKind="schedule"
+			onUpdateCanEditStatus={(v) => (canDirectDeploy = v)}
+		/>
 		<div class="w-full h-full flex flex-col">
 			<div class="flex flex-row flex-wrap items-center justify-end gap-x-4 gap-y-2 pb-4">
 				<TreeViewControls {tree} forceExpanded={treeForceExpanded} class="mr-auto" />

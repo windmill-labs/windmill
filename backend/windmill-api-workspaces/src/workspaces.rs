@@ -51,11 +51,12 @@ use windmill_common::workspaces::GitRepositorySettings;
 use windmill_common::workspaces::WorkspaceDeploymentUISettings;
 use windmill_common::workspaces::{
     check_deploy_rules, check_user_against_rule, get_datatable_resource_from_db,
-    get_datatable_resource_from_db_unchecked, parse_datatable_ref_for, resolve_governing_datatable,
-    validate_dev_workspace_id, validate_fork_workspace_id, validate_workspace_name, DataTable,
-    DataTableCatalogResourceType, DataTableForkBehavior, DatatableAccess, GoverningDatatable,
-    ProtectionRuleKind, ProtectionRules, ProtectionRuleset, RuleCheckResult,
-    WorkspaceGitSyncSettings, DEV_WORKSPACE_LOCK_RULE_NAME,
+    get_datatable_resource_from_db_unchecked, list_bypassers, parse_datatable_ref_for,
+    resolve_governing_datatable, validate_dev_workspace_id, validate_fork_workspace_id,
+    validate_workspace_name, Bypassers, DataTable, DataTableCatalogResourceType,
+    DataTableForkBehavior, DatatableAccess, GoverningDatatable, ProtectionRuleKind,
+    ProtectionRules, ProtectionRuleset, RuleCheckResult, StoredBypassers, WorkspaceGitSyncSettings,
+    DEV_WORKSPACE_LOCK_RULE_NAME,
 };
 use windmill_common::workspaces::{Ducklake, DucklakeCatalogResourceType};
 use windmill_common::PgDatabase;
@@ -13830,10 +13831,11 @@ pub async fn get_public_app_rate_limit(db: &DB, w_id: &str) -> Result<Option<i32
 struct CreateProtectionRuleRequest {
     name: String,
     rules: Vec<ProtectionRuleKind>,
-    bypass_groups: Vec<String>,
-    bypass_users: Vec<String>,
+    bypass_groups: Option<Vec<String>>,
+    bypass_users: Option<Vec<String>>,
     #[serde(default)]
     fork_role_mapping: BTreeMap<String, String>,
+    bypassers: Option<Vec<Bypassers>>,
 }
 
 #[derive(Deserialize)]
@@ -13842,11 +13844,13 @@ struct UpdateProtectionRuleRequest {
     /// which is what a client that never sends the field gets.
     name: Option<String>,
     rules: Vec<ProtectionRuleKind>,
-    bypass_groups: Vec<String>,
-    bypass_users: Vec<String>,
+    bypass_groups: Option<Vec<String>>,
+    bypass_users: Option<Vec<String>>,
     /// Absent leaves the stored mapping alone, which is what a client that predates it gets.
     #[serde(default)]
     fork_role_mapping: Option<BTreeMap<String, String>>,
+    /// Absent leaves the stored rows limited to some kinds alone, like `fork_role_mapping`.
+    bypassers: Option<Vec<Bypassers>>,
 }
 
 #[derive(Serialize)]
@@ -13857,6 +13861,8 @@ struct ProtectionRulesetResponse {
     pub bypass_groups: Vec<String>,
     pub bypass_users: Vec<String>,
     pub fork_role_mapping: BTreeMap<String, String>,
+    /// Every bypasser, those of the two lists above included.
+    pub bypassers: Vec<Bypassers>,
 }
 
 impl From<ProtectionRuleset> for ProtectionRulesetResponse {
@@ -13873,6 +13879,11 @@ impl From<ProtectionRuleset> for ProtectionRulesetResponse {
             rules,
             workspace_id: value.workspace_id,
             name: value.name,
+            bypassers: list_bypassers(
+                value.bypass_groups.clone(),
+                value.bypass_users.clone(),
+                value.kind_bypassers.0,
+            ),
             bypass_groups: value.bypass_groups,
             bypass_users: value.bypass_users,
             fork_role_mapping: value.fork_role_mapping.0,
@@ -13970,7 +13981,8 @@ async fn upsert_protection_rule(
             ON CONFLICT (workspace_id, name)
             DO UPDATE SET rules = EXCLUDED.rules,
                           bypass_groups = EXCLUDED.bypass_groups,
-                          bypass_users = EXCLUDED.bypass_users
+                          bypass_users = EXCLUDED.bypass_users,
+                          kind_bypassers = EXCLUDED.kind_bypassers
         "#,
         w_id,
         name,
@@ -14319,6 +14331,8 @@ async fn create_protection_rule(
     require_admin(authed.is_admin, &authed.username)?;
     reject_reserved_rule_name(&req.name)?;
     validate_fork_role_mapping(&db, &w_id, &req.fork_role_mapping).await?;
+    let bypassers =
+        StoredBypassers::from_request(req.bypassers, req.bypass_groups, req.bypass_users)?;
     if !req.fork_role_mapping.is_empty() {
         windmill_common::feature_usage::log_feature_usage("fork_roles", "mapping_saved", "create");
     }
@@ -14345,15 +14359,16 @@ async fn create_protection_rule(
     // Insert the new rule
     sqlx::query!(
         r#"
-            INSERT INTO workspace_protection_rule (workspace_id, name, rules, bypass_groups, bypass_users, fork_role_mapping)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO workspace_protection_rule (workspace_id, name, rules, bypass_groups, bypass_users, fork_role_mapping, kind_bypassers)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
         "#,
         &w_id,
         &req.name,
         ProtectionRules::from(&req.rules).bits(),
-        &req.bypass_groups,
-        &req.bypass_users,
+        &bypassers.groups,
+        &bypassers.users,
         sqlx::types::Json(&req.fork_role_mapping) as _,
+        sqlx::types::Json(bypassers.by_kind.unwrap_or_default()) as _,
     )
     .execute(&mut *tx)
     .await?;
@@ -14419,6 +14434,8 @@ async fn update_protection_rule(
         }
         reject_reserved_rule_name(new_name)?;
     }
+    let bypassers =
+        StoredBypassers::from_request(req.bypassers, req.bypass_groups, req.bypass_users)?;
     if let Some(mapping) = &req.fork_role_mapping {
         validate_fork_role_mapping(&db, &w_id, mapping).await?;
         if !mapping.is_empty() {
@@ -14473,16 +14490,18 @@ async fn update_protection_rule(
         r#"
             UPDATE workspace_protection_rule
             SET name = $1, rules = $2, bypass_groups = $3, bypass_users = $4,
-                fork_role_mapping = COALESCE($7, fork_role_mapping)
+                fork_role_mapping = COALESCE($7, fork_role_mapping),
+                kind_bypassers = COALESCE($8, kind_bypassers)
             WHERE workspace_id = $5 AND name = $6
         "#,
         final_name,
         ProtectionRules::from(&req.rules).bits(),
-        &req.bypass_groups,
-        &req.bypass_users,
+        &bypassers.groups,
+        &bypassers.users,
         &w_id,
         &rule_name,
         req.fork_role_mapping.as_ref().map(sqlx::types::Json) as _,
+        bypassers.by_kind.as_ref().map(sqlx::types::Json) as _,
     )
     .execute(&mut *tx)
     .await?;

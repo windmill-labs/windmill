@@ -63,9 +63,30 @@ refusal reasons). Paths already saved keep working,
 and are not rechecked when the trigger or schedule is edited, even when the edit moves one between
 a trigger's fields (an error handler to the main script) or among a schedule's handlers; a handler
 cannot take the schedule's Hub target. The edit makes the editor its run-as identity unless they
-may keep the stored one (admins, `wm_deployers`), so a saved Hub path then runs as the editor, with
+may keep the stored one (admins, `wm_deployers`), or it changes only a schedule's timing or
+description (see "Run-as on a schedule edit" below), so a saved Hub path then runs as the editor, with
 the arguments they save: accepted so that rows set up by a member who could name the path stay editable, since the
 choice of which Hub code runs stays with that member.
+
+## Run-as on a schedule edit
+
+An editor who may not choose the run-as identity becomes it when they save, except where the edit
+changes only when the schedule runs or how it is described (`kept_permissioned_as`): changing a
+production cron must not move the job to the editor's permissions. The target, the args, the
+handlers, the retry, the tag and the skip condition all decide what runs, so changing any of them
+hands the run to the editor. An author whose runs are refused (disabled or removed, in the workspace
+or on the instance) is not kept either: saving again is how a schedule is taken over from them. Triggers have no such exception.
+
+## Deploy rules, per kind
+
+A row of a ruleset's `bypassers` exempts its groups and users from every rule, or, when it names
+`kinds` (`schedule`, `http`, `kafka`, ...), from the deploy rules for those kinds alone, so a
+workspace locked against direct deployment can leave its schedules to an operations group. Rows
+without `kinds` are stored in, and also read and written as, `bypass_groups` and `bypass_users`;
+those with `kinds` in `kind_bypassers`, which an older server or client ignores, so its members stay
+held. A misspelt or empty `kinds` is refused, since a row without it exempts from everything. A row
+with `kinds` lifts the two deploy rules only (`require_deploy_of_kind_allowed`): folder permissions, item permissions and the role gates
+above still apply. The AI chat and the MCP server ignore it and keep a locked workspace read-and-run.
 
 ## Drafts
 

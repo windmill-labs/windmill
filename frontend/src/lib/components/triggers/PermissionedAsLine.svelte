@@ -24,13 +24,16 @@
 		path?: string | undefined
 		/** Read-only editor: show the stored value, offer no choice and announce no change. */
 		disabled?: boolean
+		/** The save keeps the stored value for an editor who may not choose one. */
+		keepsOnSave?: boolean
 	}
 
 	let {
 		permissionedAs,
 		onPermissionedAsChange,
 		path = undefined,
-		disabled = false
+		disabled = false,
+		keepsOnSave = false
 	}: Props = $props()
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
@@ -141,7 +144,7 @@
 			{/if}
 		{:else if permissionedAs}
 			<strong class="text-secondary">{permissionedAs}</strong>
-			{#if willChange && !disabled}
+			{#if willChange && !disabled && !keepsOnSave}
 				<AlertTriangle class="w-3.5 h-3.5 text-yellow-500" />
 				<span class="text-yellow-600 dark:text-yellow-400"
 					>will change to <strong>{effectivePermissionedAs}</strong> on save</span

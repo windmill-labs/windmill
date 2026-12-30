@@ -50,6 +50,7 @@
 	import LocalDraftBanner from '$lib/components/LocalDraftBanner.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { twMerge } from 'tailwind-merge'
+	import { keepsRunAs } from './scheduleRunAs'
 	import PermissionedAsLine from '../PermissionedAsLine.svelte'
 	import { useActingUser } from '$lib/actingUser.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -105,6 +106,8 @@
 	let drawerLoading = $state(true)
 	let showLoading = $state(false)
 	let initialConfig = $state<Record<string, any> | undefined>(undefined)
+	// As the server returned it: `initialConfig` is the form's own spelling of it.
+	let storedSchedule = $state.raw<Record<string, any> | undefined>(undefined)
 	let extraPerms: Record<string, boolean> = $state({})
 	// Path the permissions above were loaded for — the verdict is about the schedule as
 	// stored, not about a rename being typed into the form. `undefined` until a config has
@@ -349,6 +352,7 @@
 	async function loadSchedule(
 		defaultCfg?: Record<string, any>
 	): Promise<{ overlay: Record<string, any> | undefined; noDeployed: boolean }> {
+		storedSchedule = undefined
 		if (defaultCfg) {
 			await loadScheduleCfg(defaultCfg)
 			return { overlay: undefined, noDeployed: false }
@@ -360,6 +364,7 @@
 				getDraft: true
 			})
 			const { draft: draftFromBackend, ...deployedSchedule } = s as any
+			storedSchedule = deployedSchedule
 			await loadScheduleCfg(deployedSchedule)
 			return {
 				overlay: draftFromBackend
@@ -603,6 +608,7 @@
 		<PermissionedAsLine
 			{permissionedAs}
 			disabled={!can_write}
+			keepsOnSave={keepsRunAs(scheduleCfg, storedSchedule)}
 			{path}
 			onPermissionedAsChange={(pa, preserve) => {
 				selectedPermissionedAs = pa

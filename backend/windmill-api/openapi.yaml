@@ -9150,8 +9150,6 @@ paths:
               required:
                 - name
                 - rules
-                - bypass_groups
-                - bypass_users
               properties:
                 name:
                   type: string
@@ -9165,6 +9163,8 @@ paths:
                   $ref: "#/components/schemas/RuleBypasserUsers"
                 fork_role_mapping:
                   $ref: "#/components/schemas/ForkRoleMapping"
+                bypassers:
+                  $ref: "#/components/schemas/RuleBypassers"
       responses:
         "200":
           description: protection rule created successfully
@@ -9229,8 +9229,6 @@ paths:
               type: object
               required:
                 - rules
-                - bypass_groups
-                - bypass_users
               properties:
                 name:
                   type: string
@@ -9246,6 +9244,8 @@ paths:
                   $ref: "#/components/schemas/RuleBypasserUsers"
                 fork_role_mapping:
                   $ref: "#/components/schemas/ForkRoleMapping"
+                bypassers:
+                  $ref: "#/components/schemas/RuleBypassers"
       responses:
         "200":
           description: protection rule updated successfully
@@ -44582,6 +44582,8 @@ components:
           $ref: "#/components/schemas/RuleBypasserUsers"
         fork_role_mapping:
           $ref: "#/components/schemas/ForkRoleMapping"
+        bypassers:
+          $ref: "#/components/schemas/RuleBypassers"
     ForkRoleMapping:
       type: object
       description: >-
@@ -44590,6 +44592,35 @@ components:
         name wins. On update, omitting it leaves the stored mapping unchanged.
       additionalProperties:
         type: string
+    RuleBypassers:
+      type: array
+      description: >-
+        Groups and users exempt from the ruleset. A row without `kinds` exempts from every rule, for
+        every kind of item, and is also what `bypass_groups` and `bypass_users` list: in a request,
+        state either those two or `bypassers`. A row with `kinds` exempts from
+        `DisableDirectDeployment` and `RestrictDeployToDeployers` only, for those kinds of item;
+        folder permissions and role rights still apply. On update, omitting `bypassers` leaves the
+        rows with `kinds` unchanged.
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          groups:
+            type: array
+            items:
+              type: string
+          users:
+            type: array
+            items:
+              type: string
+          kinds:
+            type: array
+            minItems: 1
+            description: >-
+              Among `schedule`, `http`, `websocket`, `postgres`, `kafka`, `nats`, `mqtt`, `amqp`,
+              `sqs`, `gcp`, `azure`, `email`, `nextcloud`, `google` and `github`.
+            items:
+              type: string
     ProtectionRules:
       type: array
       description: Configuration of protection restrictions

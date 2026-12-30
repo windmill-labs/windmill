@@ -11,7 +11,8 @@
 		fetchProtectionRulesForWorkspace,
 		getActiveRulesetsForKindInRulesets,
 		isRuleActiveInRulesets,
-		protectionRulesState
+		protectionRulesState,
+		type BypassKind
 	} from '$lib/workspaceProtectionRules.svelte'
 	import { findCanonicalDevWorkspace } from '$lib/utils/workspaceHierarchy'
 	import { devLabelKey, devLabelNoun } from '$lib/utils/devWorkspaceLabel'
@@ -28,6 +29,19 @@
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { roleCanAuthor } from '$lib/editRights'
+
+	let {
+		onUpdateCanEditStatus = (value) => {},
+		kind,
+		bypassKind
+	}: {
+		onUpdateCanEditStatus?: (value: boolean) => void
+		/** The item kind the host page creates. Its managers see the badge, and with it the bypass
+		 * toggle, even when their role builds no code, flows or apps, as an operator's may not. */
+		kind?: 'schedule' | 'trigger'
+		/** What a ruleset's bypassers call the kind of item the host page lists. */
+		bypassKind?: BypassKind
+	} = $props()
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const operatingUser = useOperatingUser()
@@ -52,6 +66,18 @@
 	let canBypass = $derived(
 		canUserBypassRuleKindInRulesets(rulesets, 'DisableDirectDeployment', operatingUser.current)
 	)
+	// Granted for this kind of item alone: a standing right rather than an override, so the page
+	// opens without the badge or its toggle.
+	let openForKind = $derived(
+		!!bypassKind &&
+			!canBypass &&
+			canUserBypassRuleKindInRulesets(
+				rulesets,
+				'DisableDirectDeployment',
+				operatingUser.current,
+				bypassKind
+			)
+	)
 	let canonicalDev = $derived(findCanonicalDevWorkspace($operatingWorkspace, $userWorkspaces))
 	// Forking may itself be blocked by DisableWorkspaceForking, so only suggest it
 	// when the user can actually fork this workspace.
@@ -73,18 +99,9 @@
 	let bypassActive = $derived(canBypass && !sessionReadOnly && overrideChecked)
 	let canEdit = $derived(
 		!sessionReadOnly &&
-			(!isRuleActiveInRulesets(rulesets, 'DisableDirectDeployment') || bypassActive)
+			(!isRuleActiveInRulesets(rulesets, 'DisableDirectDeployment') || bypassActive || openForKind)
 	)
 
-	let {
-		onUpdateCanEditStatus = (value) => {},
-		kind
-	}: {
-		onUpdateCanEditStatus?: (value: boolean) => void
-		/** The item kind the host page creates. Its managers see the badge, and with it the bypass
-		 * toggle, even when their role builds no code, flows or apps, as an operator's may not. */
-		kind?: 'schedule' | 'trigger'
-	} = $props()
 	let showsBadge = $derived(
 		kind
 			? roleCanAuthor(kind, $roleCaps)
@@ -115,7 +132,7 @@
 	)
 </script>
 
-{#if showsBadge && activeDeployRulesets.length > 0}
+{#if showsBadge && activeDeployRulesets.length > 0 && !openForKind}
 	<div class="my-2 flex flex-wrap items-center gap-3">
 		<Popover
 			placement="bottom-start"

@@ -67,9 +67,142 @@ pub struct ProtectionRuleset {
     /// Role a member of the workspace gets in a fork of it, keyed by the role it holds here.
     /// Unmapped roles carry over unchanged.
     pub fork_role_mapping: ForkRoleMapping,
+    /// Who else passes the ruleset's deploy rules, for some kinds of item only. Every row has
+    /// `kinds`; the bypassers of every kind are `bypass_groups` and `bypass_users`.
+    pub kind_bypassers: KindBypassers,
 }
 
 pub type ForkRoleMapping = sqlx::types::Json<std::collections::BTreeMap<String, String>>;
+
+pub type KindBypassers = sqlx::types::Json<Vec<Bypassers>>;
+
+/// Groups and users exempt from a ruleset, for every kind of item unless `kinds` names some
+/// ([`UserDraftItemKind::bypass_kind`](crate::user_drafts::UserDraftItemKind::bypass_kind)).
+/// A misspelt, blank or empty `kinds` is refused: read as absent, it would exempt from everything.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Bypassers {
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_kinds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kinds: Option<Vec<String>>,
+}
+
+fn present_kinds<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+/// A ruleset's bypassers as its columns hold them.
+#[derive(Debug, Default)]
+pub struct StoredBypassers {
+    pub groups: Vec<String>,
+    pub users: Vec<String>,
+    /// `None` when the request states only the two lists above, as a client that predates
+    /// `bypassers` does: the stored rows are then left alone.
+    pub by_kind: Option<Vec<Bypassers>>,
+}
+
+impl StoredBypassers {
+    /// From `bypassers`, or from the `bypass_groups` and `bypass_users` it supersedes. Stated
+    /// together they must agree, so that an edit of either is never dropped.
+    pub fn from_request(
+        bypassers: Option<Vec<Bypassers>>,
+        groups: Option<Vec<String>>,
+        users: Option<Vec<String>>,
+    ) -> Result<Self> {
+        let Some(rows) = bypassers else {
+            let (Some(groups), Some(users)) = (groups, users) else {
+                return Err(Error::BadRequest(
+                    "state `bypassers`, or both `bypass_groups` and `bypass_users`".to_string(),
+                ));
+            };
+            return Ok(Self { groups, users, by_kind: None });
+        };
+        let known = || {
+            crate::user_drafts::UserDraftItemKind::ALL
+                .iter()
+                .filter_map(|k| k.bypass_kind())
+        };
+        let (mut all_groups, mut all_users, mut by_kind) = (vec![], vec![], vec![]);
+        for row in rows {
+            let Some(kinds) = &row.kinds else {
+                all_groups.extend(row.groups);
+                all_users.extend(row.users);
+                continue;
+            };
+            if kinds.is_empty() {
+                return Err(Error::BadRequest(
+                    "bypassers: `kinds` is empty, omit it to bypass every kind".to_string(),
+                ));
+            }
+            if let Some(kind) = kinds.iter().find(|k| !known().any(|known| known == *k)) {
+                return Err(Error::BadRequest(format!(
+                    "bypassers: unknown kind `{kind}`, expected one of {}",
+                    known().collect::<Vec<_>>().join(", ")
+                )));
+            }
+            if !row.groups.is_empty() || !row.users.is_empty() {
+                by_kind.push(row);
+            }
+        }
+        let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        for (name, stated, all) in [
+            ("bypass_groups", groups, &all_groups),
+            ("bypass_users", users, &all_users),
+        ] {
+            if stated.is_some_and(|stated| set(&stated) != set(all)) {
+                return Err(Error::BadRequest(format!(
+                    "`{name}` and `bypassers` disagree: list who bypasses every kind in a \
+                     `bypassers` row without `kinds`, and omit `{name}`"
+                )));
+            }
+        }
+        Ok(Self { groups: all_groups, users: all_users, by_kind: Some(by_kind) })
+    }
+}
+
+/// The columns of a ruleset as one list, the inverse of [`StoredBypassers::from_request`].
+pub fn list_bypassers(
+    groups: Vec<String>,
+    users: Vec<String>,
+    by_kind: Vec<Bypassers>,
+) -> Vec<Bypassers> {
+    let all = Bypassers { groups, users, kinds: None };
+    std::iter::once(all)
+        .filter(|b| !b.groups.is_empty() || !b.users.is_empty())
+        .chain(by_kind)
+        .collect()
+}
+
+impl ProtectionRuleset {
+    /// Whether the caller is exempt from the ruleset: for every kind of item or, given `kind`,
+    /// for that one.
+    fn bypassed_by(
+        &self,
+        username: &str,
+        user_groups: &[String],
+        kind: Option<crate::user_drafts::UserDraftItemKind>,
+    ) -> bool {
+        let listed = |users: &[String], groups: &[String]| {
+            users.iter().any(|u| u == username) || groups.iter().any(|g| user_groups.contains(g))
+        };
+        listed(&self.bypass_users, &self.bypass_groups)
+            || kind.and_then(|k| k.bypass_kind()).is_some_and(|kind| {
+                self.kind_bypassers
+                    .iter()
+                    .filter(|b| b.kinds.iter().flatten().any(|k| k == kind))
+                    .any(|b| listed(&b.users, &b.groups))
+            })
+    }
+}
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1348,7 +1481,8 @@ pub async fn get_protection_rules(
                 rules as "rules: ProtectionRules",
                 bypass_groups,
                 bypass_users,
-                fork_role_mapping as "fork_role_mapping: ForkRoleMapping"
+                fork_role_mapping as "fork_role_mapping: ForkRoleMapping",
+                kind_bypassers as "kind_bypassers: KindBypassers"
             FROM workspace_protection_rule
             WHERE workspace_id = $1
             ORDER BY name
@@ -1617,6 +1751,27 @@ pub async fn check_user_against_rule(
     is_admin: bool,
     db: &DB,
 ) -> Result<RuleCheckResult> {
+    check_user_against_rule_for(
+        workspace_id,
+        rule,
+        username,
+        user_groups,
+        is_admin,
+        None,
+        db,
+    )
+    .await
+}
+
+async fn check_user_against_rule_for(
+    workspace_id: &str,
+    rule: &ProtectionRuleKind,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: Option<crate::user_drafts::UserDraftItemKind>,
+    db: &DB,
+) -> Result<RuleCheckResult> {
     if is_admin {
         return Ok(RuleCheckResult::Allowed);
     }
@@ -1633,12 +1788,7 @@ pub async fn check_user_against_rule(
 
     for ruleset in rulesets.iter() {
         if ruleset.rules.contains(rule.flag()) {
-            if ruleset.bypass_users.iter().any(|u| u == username)
-                || ruleset
-                    .bypass_groups
-                    .iter()
-                    .any(|g| user_groups.contains(g))
-            {
+            if ruleset.bypassed_by(username, user_groups, kind) {
                 continue;
             }
             return Ok(RuleCheckResult::Blocked(format!(
@@ -1792,12 +1942,31 @@ pub async fn check_deploy_rules(
     is_admin: bool,
     db: &DB,
 ) -> Result<RuleCheckResult> {
+    check_deploy_rules_for(workspace_id, username, user_groups, is_admin, None, db).await
+}
+
+async fn check_deploy_rules_for(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: Option<crate::user_drafts::UserDraftItemKind>,
+    db: &DB,
+) -> Result<RuleCheckResult> {
     for rule in [
         ProtectionRuleKind::DisableDirectDeployment,
         ProtectionRuleKind::RestrictDeployToDeployers,
     ] {
-        let res = check_user_against_rule(workspace_id, &rule, username, user_groups, is_admin, db)
-            .await?;
+        let res = check_user_against_rule_for(
+            workspace_id,
+            &rule,
+            username,
+            user_groups,
+            is_admin,
+            kind,
+            db,
+        )
+        .await?;
         if matches!(res, RuleCheckResult::Blocked(_)) {
             return Ok(res);
         }
@@ -1814,6 +1983,31 @@ pub async fn require_deploy_allowed(
     db: &DB,
 ) -> Result<()> {
     match check_deploy_rules(workspace_id, username, user_groups, is_admin, db).await? {
+        RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
+        RuleCheckResult::Allowed => Ok(()),
+    }
+}
+
+/// [`require_deploy_allowed`] for a write to an item of `kind`, which a ruleset's
+/// `kind_bypassers` may open to more callers.
+pub async fn require_deploy_of_kind_allowed(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: crate::user_drafts::UserDraftItemKind,
+    db: &DB,
+) -> Result<()> {
+    match check_deploy_rules_for(
+        workspace_id,
+        username,
+        user_groups,
+        is_admin,
+        Some(kind),
+        db,
+    )
+    .await?
+    {
         RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
         RuleCheckResult::Allowed => Ok(()),
     }

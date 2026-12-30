@@ -254,7 +254,11 @@
 				New&nbsp;{serviceConfig?.serviceDisplayName || serviceName} trigger
 			</Button>
 		</PageHeader>
-		<NoDirectDeployAlert kind="trigger" onUpdateCanEditStatus={(v) => (canDirectDeploy = v)} />
+		<NoDirectDeployAlert
+			kind="trigger"
+			bypassKind={serviceName}
+			onUpdateCanEditStatus={(v) => (canDirectDeploy = v)}
+		/>
 
 		{#if serviceAvailable === false}
 			<Alert

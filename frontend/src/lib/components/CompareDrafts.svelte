@@ -369,8 +369,7 @@
 			if (ws === currentWorkspaceId) workspaceDeployPerm = p
 		})
 	})
-	// A direct-deployment lock never reaches trigger or schedule drafts server-side, so it must
-	// not disable a selection made only of those. One refused kind still blocks the whole action.
+	// One refused kind blocks the whole action.
 	let deployPerm = $derived(
 		deployPermissionForKinds(
 			workspaceDeployPerm,
