@@ -6,7 +6,7 @@ import * as wmill from "../../../gen/services.gen.ts";
 import { readConfigFile } from "../../core/conf.ts";
 
 import { ProtectionRulesConverter } from "./converter.ts";
-import { ProtectionRulesFile } from "./types.ts";
+import { ProtectionRuleEntry, ProtectionRulesFile } from "./types.ts";
 import {
   PROTECTION_RULES_FILENAME,
   getProtectionRulesPath,
@@ -64,7 +64,9 @@ export async function pullProtectionRules(
 
   for (const ws of targets) {
     let wsId: string;
+    let current: ProtectionRuleEntry[];
     try {
+      current = ProtectionRulesConverter.normalizeList(file[ws]);
       wsId = await configureClientForWorkspace(opts, ws, resolver);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -91,7 +93,6 @@ export async function pullProtectionRules(
       fail(opts, { error: `Failed to fetch protection rules: ${msg}` });
     }
 
-    const current = ProtectionRulesConverter.normalizeList(file[ws]);
     // plan describes how the local file would change to match the backend
     const plan = ProtectionRulesConverter.computePlan(backend, current);
     if (ProtectionRulesConverter.planHasChanges(plan)) anyChange = true;

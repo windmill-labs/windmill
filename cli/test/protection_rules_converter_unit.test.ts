@@ -250,22 +250,56 @@ describe("fork_role_mapping", () => {
   });
 });
 
-describe("bypass_by_kind", () => {
-  test("a changed list is an update; order and kinds nobody bypasses are no change", () => {
-    const by = (bypass_by_kind: Record<string, { groups?: string[]; users?: string[] }>) => ({
-      ...rule("lock", []),
-      bypass_by_kind,
-    });
-    const plan = ProtectionRulesConverter.computePlan(
-      [by({ schedule: { groups: ["ops"] } })],
-      [rule("lock", [])],
-    );
+describe("bypassers", () => {
+  const by = (...bypassers: ProtectionRuleEntry["bypassers"] & object) => ({
+    name: "lock",
+    rules: [],
+    bypassers,
+  });
+
+  test("the file keeps bypass_groups and bypass_users until a row names kinds", () => {
+    expect(
+      ProtectionRulesConverter.normalizeEntry(by({ groups: ["b", "a"] })),
+    ).toEqual(rule("lock", [], ["a", "b"]));
+    expect(
+      ProtectionRulesConverter.normalizeEntry(
+        by({ groups: ["ops"], kinds: ["schedule"] }, { users: ["bob"] }),
+      ),
+    ).toEqual(by({ users: ["bob"] }, { groups: ["ops"], kinds: ["schedule"] }));
+  });
+
+  test("a row limited to a kind is an update; row order is no change", () => {
+    const ops = { groups: ["ops"], kinds: ["schedule", "http"] };
+    const plan = ProtectionRulesConverter.computePlan([by(ops)], [
+      rule("lock", []),
+    ]);
     expect(plan.toUpdate.map((e) => e.name)).toEqual(["lock"]);
     expect(
       ProtectionRulesConverter.entriesEqual(
-        by({ schedule: { groups: ["b", "a"] }, http: {} }),
-        by({ schedule: { groups: ["a", "b"], users: [] } }),
+        by({ groups: ["dev"] }, ops, { kinds: ["kafka"] }),
+        by({ ...ops, kinds: ["http", "schedule"], users: [] }, {
+          groups: ["dev"],
+        }),
       ),
     ).toBe(true);
+  });
+
+  test("a row that would silently exempt from everything is refused", () => {
+    for (
+      const row of [
+        { groups: ["ops"], kinds: [] },
+        { groups: ["ops"], kinds: null },
+        { groups: ["ops"], kind: "schedule" },
+      ]
+    ) {
+      expect(() => ProtectionRulesConverter.normalizeEntry(by(row as any)))
+        .toThrow("Protection rule 'lock'");
+    }
+    expect(() =>
+      ProtectionRulesConverter.normalizeEntry({
+        ...by({ groups: ["ops"], kinds: ["schedule"] }),
+        bypass_groups: ["dev"],
+      })
+    ).toThrow("disagree");
   });
 });

@@ -230,7 +230,10 @@ describe('workspace-level deploy permission', () => {
 		const ops = { ...member, groups: ['ops'] }
 		const lock = {
 			...ruleset('lock', ['DisableDirectDeployment']),
-			bypass_by_kind: { schedule: { groups: ['ops'] }, http: { users: [ops.username] } }
+			bypassers: [
+				{ groups: ['ops'], kinds: ['schedule'] },
+				{ users: [ops.username], kinds: ['http'] }
+			]
 		}
 		const perm = await permission(ops, [lock])
 		const ok = (p: DeployPermission, kind: string) => deployPermissionForKind(p, kind as any).ok

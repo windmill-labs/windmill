@@ -2,18 +2,27 @@ import { ProtectionRuleKind } from "../../../gen/types.gen.ts";
 
 export type { ProtectionRuleKind };
 
+// Groups and users exempt from a rule: for every kind of item or, given `kinds`
+// (`schedule`, `http`, ...), from its deploy rules for those kinds only.
+export interface BypassersEntry {
+  groups?: string[];
+  users?: string[];
+  kinds?: string[];
+}
+
 // A single workspace protection ruleset as stored in protection-rules.yaml.
 // Mirrors the backend ProtectionRuleset shape minus workspace_id (the workspace
 // is the map key).
 export interface ProtectionRuleEntry {
   name: string;
   rules: ProtectionRuleKind[];
-  bypass_groups: string[];
-  bypass_users: string[];
+  // Who bypasses the rule for every kind of item. Superseded by `bypassers`, which the
+  // file uses only when a row is limited to some kinds.
+  bypass_groups?: string[];
+  bypass_users?: string[];
+  bypassers?: BypassersEntry[];
   // Role a member gets in a fork of the workspace, keyed by the role it holds there.
   fork_role_mapping?: Record<string, string>;
-  // Who else bypasses the deploy rules, for one kind of item (`schedule`, `http`, ...) only.
-  bypass_by_kind?: Record<string, { groups?: string[]; users?: string[] }>;
 }
 
 // protection-rules.yaml is a flat map: workspace name -> its protection rules.

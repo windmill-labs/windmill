@@ -774,7 +774,7 @@ export type DeployPermission = {
 	ok: boolean
 	reason?: string
 	refusedBy?: DeployRefusal
-	/** Kinds the user may still deploy, through the rulesets' `bypass_by_kind`. */
+	/** Kinds the user may still deploy, through the rulesets' bypassers for some kinds. */
 	openKinds?: BypassKind[]
 }
 

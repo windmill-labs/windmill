@@ -39,7 +39,7 @@
 		/** The item kind the host page creates. Its managers see the badge, and with it the bypass
 		 * toggle, even when their role builds no code, flows or apps, as an operator's may not. */
 		kind?: 'schedule' | 'trigger'
-		/** What a ruleset's `bypass_by_kind` calls the kind of item the host page lists. */
+		/** What a ruleset's bypassers call the kind of item the host page lists. */
 		bypassKind?: BypassKind
 	} = $props()
 

@@ -1,4 +1,9 @@
-import { WorkspaceService, type ProtectionRuleset, type ProtectionRuleKind } from './gen'
+import {
+	WorkspaceService,
+	type ProtectionRuleset,
+	type ProtectionRuleKind,
+	type RuleBypassers
+} from './gen'
 import type { UserExt } from './stores'
 
 // The slice of the user identity the bypass checks read — structural, so
@@ -11,7 +16,7 @@ export type RuleBypassUser = Pick<UserExt, 'is_admin' | 'is_super_admin' | 'user
 // it, so the UI must not offer those two actions on it; its restrictions stay editable.
 export const DEV_WORKSPACE_LOCK_RULE_NAME = 'dev_workspace_lock'
 
-/** The kinds a ruleset's `bypass_by_kind` can name. Mirrors `UserDraftItemKind::bypass_kind`. */
+/** The kinds a row of a ruleset's `bypassers` can name. Mirrors `UserDraftItemKind::bypass_kind`. */
 export const BYPASS_KINDS = [
 	'schedule',
 	'http',
@@ -30,6 +35,12 @@ export const BYPASS_KINDS = [
 	'github'
 ] as const
 export type BypassKind = (typeof BYPASS_KINDS)[number]
+
+/** The rows of a ruleset's bypassers limited to some kinds of item. Those of every kind are its
+ * `bypass_groups` and `bypass_users`. */
+export function kindBypassers(ruleset: ProtectionRuleset): RuleBypassers {
+	return (ruleset.bypassers ?? []).filter((b) => b.kinds)
+}
 
 /** The name a ruleset gives an item kind. Drafts spell a trigger kind `trigger_http`,
  * comparisons `http_trigger`, the deploy drawer `routes` or `schedules`. */
@@ -161,11 +172,13 @@ export function canUserBypassRule(
 		return true
 	}
 
-	const ofKind = kind && ruleset.bypass_by_kind?.[kind]
 	return (
-		!!ofKind &&
-		(!!ofKind.users?.includes(userInfo.username) ||
-			!!ofKind.groups?.some((g) => userInfo.groups.includes(g)))
+		!!kind &&
+		kindBypassers(ruleset).some(
+			(b) =>
+				b.kinds?.includes(kind) &&
+				(b.users?.includes(userInfo.username) || b.groups?.some((g) => userInfo.groups.includes(g)))
+		)
 	)
 }
 
@@ -251,7 +264,7 @@ export function isRuleUnconditionallyActiveInRulesets(
 			ruleset.bypass_groups.length === 0 &&
 			// Kind bypassers pass the deploy rules only.
 			((ruleKind !== 'DisableDirectDeployment' && ruleKind !== 'RestrictDeployToDeployers') ||
-				Object.keys(ruleset.bypass_by_kind ?? {}).length === 0)
+				kindBypassers(ruleset).length === 0)
 	)
 }
 

@@ -1277,7 +1277,7 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
         assert_eq!(s, 403, "http trigger delete: {b}");
     }
 
-    // `bypass_by_kind` opens schedules alone, and has to hold in every ruleset with a deploy rule.
+    // A bypass limited to schedules opens them alone, and has to hold in every ruleset with a deploy rule.
     let set_bypass = |name: &'static str, body: serde_json::Value| {
         let req = authed(
             client().post(format!("{base}/workspaces/protection_rules/{name}")),
@@ -1290,18 +1290,40 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
             (resp.status().as_u16(), resp.text().await.unwrap())
         }
     };
-    let lock = |by_kind: serde_json::Value| {
+    let lock = |bypasser: serde_json::Value| {
         json!({"rules": ["DisableDirectDeployment", "RestrictDeployToDeployers"],
-               "bypass_users": [], "bypass_groups": [], "bypass_by_kind": by_kind})
+               "bypassers": [bypasser]})
     };
-    let (s, b) = set_bypass("lock", lock(json!({"script": {"users": ["test-user-2"]}}))).await;
-    assert_eq!(s, 400, "unknown kind: {b}");
+    // Each would exempt from every kind of item if its `kinds` were ignored.
+    for kinds in [
+        json!({"kinds": ["script"]}),
+        json!({"kinds": []}),
+        json!({"kinds": null}),
+        json!({"kind": "schedule"}),
+    ] {
+        let mut row = kinds.clone();
+        row["users"] = json!(["test-user-2"]);
+        let (s, b) = set_bypass("lock", lock(row)).await;
+        assert!(s == 400 || s == 422, "{kinds}: {s} {b}");
+    }
     let (s, b) = set_bypass(
         "lock",
-        lock(json!({"schedule": {"groups": ["schedulers"]}})),
+        lock(json!({"groups": ["schedulers"], "kinds": ["schedule"]})),
     )
     .await;
     assert_eq!(s, 200, "{b}");
+
+    // A client that predates `bypassers` states the two lists alone, and keeps the row.
+    let mut old_client = lock(json!({}));
+    old_client.as_object_mut().unwrap().remove("bypassers");
+    old_client["bypass_groups"] = json!([]);
+    old_client["bypass_users"] = json!([]);
+    let (s, b) = set_bypass("lock", old_client).await;
+    assert_eq!(s, 200, "{b}");
+    let mut disagreeing = lock(json!({"users": ["test-user-2"]}));
+    disagreeing["bypass_users"] = json!([]);
+    let (s, b) = set_bypass("lock", disagreeing).await;
+    assert_eq!(s, 400, "disagreeing lists: {b}");
 
     let (s, b) = set_enabled(true).await;
     assert_eq!(s, 200, "bypassed enable: {b}");
@@ -1327,7 +1349,11 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
         let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
         assert_eq!(s, 403, "http trigger under a schedule bypass: {b}");
 
-        let (s, b) = set_bypass("lock", lock(json!({"http": {"users": ["test-user-2"]}}))).await;
+        let (s, b) = set_bypass(
+            "lock",
+            lock(json!({"users": ["test-user-2"], "kinds": ["http"]})),
+        )
+        .await;
         assert_eq!(s, 200, "{b}");
         let body = route("u/test-user-2/new_route", "locked_route");
         let (s, b) = send(post.clone(), "http_triggers/create", Some(body)).await;
@@ -1336,7 +1362,7 @@ async fn test_deploy_rules_hold_schedules_and_triggers(db: Pool<Postgres>) -> an
         assert_eq!(s, 403, "schedule under an http bypass: {b}");
         let (s, b) = set_bypass(
             "lock",
-            lock(json!({"schedule": {"groups": ["schedulers"]}})),
+            lock(json!({"groups": ["schedulers"], "kinds": ["schedule"]})),
         )
         .await;
         assert_eq!(s, 200, "{b}");

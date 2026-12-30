@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                workspace_id,\n                name,\n                rules as \"rules: ProtectionRules\",\n                bypass_groups,\n                bypass_users,\n                fork_role_mapping as \"fork_role_mapping: ForkRoleMapping\",\n                bypass_by_kind as \"bypass_by_kind: BypassByKind\"\n            FROM workspace_protection_rule\n            WHERE workspace_id = $1\n            ORDER BY name\n        ",
+  "query": "\n            SELECT\n                workspace_id,\n                name,\n                rules as \"rules: ProtectionRules\",\n                bypass_groups,\n                bypass_users,\n                fork_role_mapping as \"fork_role_mapping: ForkRoleMapping\",\n                kind_bypassers as \"kind_bypassers: KindBypassers\"\n            FROM workspace_protection_rule\n            WHERE workspace_id = $1\n            ORDER BY name\n        ",
   "describe": {
     "columns": [
       {
@@ -35,7 +35,7 @@
       },
       {
         "ordinal": 6,
-        "name": "bypass_by_kind: BypassByKind",
+        "name": "kind_bypassers: KindBypassers",
         "type_info": "Jsonb"
       }
     ],
@@ -54,5 +54,5 @@
       false
     ]
   },
-  "hash": "d015930c15d98055631b5c37fc054607ecc1b0a1a3e20bb1e2b726c8f827d3dc"
+  "hash": "7882759f6cdd363ea91da59135f3b95ed164c08a5c8cf09b0bb6f94d56a12099"
 }

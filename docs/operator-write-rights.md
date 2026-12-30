@@ -79,10 +79,13 @@ or on the instance) is not kept either: saving again is how a schedule is taken 
 
 ## Deploy rules, per kind
 
-A ruleset's bypassers skip its deploy rules for every kind of item. `bypass_by_kind` names more
-groups and users for one kind (`schedule`, `http`, `kafka`, ...), so a workspace locked against
-direct deployment can leave its schedules to an operations group. It lifts the two deploy rules
-only (`require_deploy_of_kind_allowed`): folder permissions, item permissions and the role gates
+A row of a ruleset's `bypassers` exempts its groups and users from every rule, or, when it names
+`kinds` (`schedule`, `http`, `kafka`, ...), from the deploy rules for those kinds alone, so a
+workspace locked against direct deployment can leave its schedules to an operations group. Rows
+without `kinds` are stored in, and also read and written as, `bypass_groups` and `bypass_users`;
+those with `kinds` in `kind_bypassers`, which an older server or client ignores, so its members stay
+held. A misspelt or empty `kinds` is refused, since a row without it exempts from everything. A row
+with `kinds` lifts the two deploy rules only (`require_deploy_of_kind_allowed`): folder permissions, item permissions and the role gates
 above still apply. The AI chat and the MCP server ignore it and keep a locked workspace read-and-run.
 
 ## Drafts

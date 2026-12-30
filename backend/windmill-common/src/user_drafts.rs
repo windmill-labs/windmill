@@ -176,7 +176,7 @@ impl UserDraftItemKind {
         }
     }
 
-    /// The name a ruleset's `bypass_by_kind` gives this kind, for the kinds it can name:
+    /// The name a ruleset's `bypassers` give this kind, for the kinds it can name:
     /// schedules and each kind of trigger with rows of its own.
     pub fn bypass_kind(&self) -> Option<&'static str> {
         use UserDraftItemKind::*;

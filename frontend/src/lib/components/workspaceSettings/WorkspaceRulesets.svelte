@@ -13,6 +13,7 @@
 	import { WorkspaceService, type ProtectionRuleset } from '$lib/gen'
 	import {
 		DEV_WORKSPACE_LOCK_RULE_NAME,
+		kindBypassers,
 		type BypassKind
 	} from '$lib/workspaceProtectionRules.svelte'
 	import { triggerDisplayNamesMap } from '$lib/components/triggers/utils'
@@ -87,7 +88,7 @@
 	function getScopeSummary(rule: ProtectionRuleset): string {
 		const groupCount = rule.bypass_groups.length
 		const userCount = rule.bypass_users.length
-		const kinds = Object.keys(rule.bypass_by_kind ?? {}).map(
+		const kinds = [...new Set(kindBypassers(rule).flatMap((b) => b.kinds ?? []))].map(
 			(k) => triggerDisplayNamesMap[k as BypassKind]
 		)
 		const parts: string[] = []
