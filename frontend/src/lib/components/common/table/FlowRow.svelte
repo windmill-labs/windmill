@@ -54,6 +54,7 @@
 			/** Projected from the flow value by the listing; a chat-input flow opens
 			 * as a conversation and is badged as such. */
 			chat_input_enabled?: boolean
+			has_deploy_errors?: boolean
 		}
 		marked: string | undefined
 		shareModal: ShareModal
@@ -158,6 +159,9 @@
 	titleBadge={flow.chat_input_enabled ? chatBadge : undefined}
 >
 	{#snippet badges()}
+		{#if flow.has_deploy_errors}
+			<Badge color="red" baseClass="border border-red-200">Deployment failed</Badge>
+		{/if}
 		{#if flow.archived}
 			<Badge color="red" baseClass="border">archived</Badge>
 		{/if}

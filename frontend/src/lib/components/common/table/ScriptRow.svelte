@@ -72,6 +72,7 @@
 		script: Script & {
 			canWrite: boolean
 			use_codebase: boolean
+			has_deploy_errors?: boolean
 			is_draft?: boolean
 			draft_path?: string
 			draft_users?: { username?: string | null }[]
@@ -177,7 +178,7 @@
 	{rowSelection}
 >
 	{#snippet badges()}
-		{#if script.lock_error_logs}
+		{#if script.has_deploy_errors}
 			<Badge color="red" baseClass="border border-red-200">Deployment failed</Badge>
 		{/if}
 
