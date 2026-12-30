@@ -20,7 +20,7 @@ describe('retrying a failed deployment', () => {
 		expect(
 			flowHasUnlockedStep({ value: { modules: [step('a', 'x')], failure_module: step('failure') } })
 		).toBe(true)
-		expect(flowHasUnlockedStep({ value: { modules: [step('a', ' ')] } })).toBe(true)
+		expect(flowHasUnlockedStep({ value: { modules: [step('a', ' ', 'rlang')] } })).toBe(true)
 		expect(
 			flowHasUnlockedStep({ value: { modules: [step('a', 'x'), step('b', '', 'bash')] } })
 		).toBe(false)

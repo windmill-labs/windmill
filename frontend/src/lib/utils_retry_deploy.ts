@@ -17,17 +17,17 @@ export function retryKeepsRunAs(
 }
 
 // Their lock is never empty once generated, so an empty one is a missing one. The other
-// languages can be locked with an empty lock (`capture_dependency_job` in the worker).
+// languages can end up with an empty lock, PHP without packages for one (`capture_dependency_job` in the worker).
 const NEVER_LOCKED_EMPTY: RawScript['language'][] = [
 	'python3',
 	'bun',
 	'bunnative',
-	'deno',
 	'go',
 	'rust',
 	'csharp',
 	'java',
 	'ruby',
+	'rlang',
 	'ansible'
 ]
 
