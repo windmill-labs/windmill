@@ -107,7 +107,7 @@ function unverifiedPaths(res: TriggerCiTestsBatchResponse) {
     ...res.lock_failed.map((path) => ({
       path,
       error:
-        "its lock could not be generated, so tests run its previous version",
+        "its lock could not be generated, so passing tests do not vouch for its latest version",
     })),
     ...res.pending.map((path) => ({
       path,
@@ -258,7 +258,8 @@ async function waitForCiTests(
               log.error(`✗ CI test ${path} failed (job ${id}): ${error}`);
             }
           } catch (e: any) {
-            if ([400, 401, 403, 404].includes(e?.status)) {
+            // Not 400: the server answers it for a database hiccup too.
+            if ([401, 403, 404].includes(e?.status)) {
               const error = `its result cannot be read: ${errorMessage(e)}`;
               results.failed.push({
                 path: paths.get(id) ?? id,

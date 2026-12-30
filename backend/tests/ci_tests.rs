@@ -647,10 +647,21 @@ mod ci_tests {
         tokio::time::sleep(poll * 2).await;
         assert_eq!(ci_jobs().await?, Some(2));
 
-        // Running the script by path would run the version before the one that failed to lock.
-        sqlx::query!(
-            "UPDATE script SET lock_error_logs = 'failed' \
-             WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/batch_target'"
+        // A flow that shares the tested script's path and failed to lock is not what is tested.
+        sqlx::query(
+            "INSERT INTO flow (workspace_id, path, summary, description, value, edited_by, lock_error_logs) \
+             VALUES ('test-workspace', 'u/test-user/batch_target', '', '', '{\"modules\": []}', 'test-user', 'failed')",
+        )
+        .execute(&db)
+        .await?;
+        assert_eq!(
+            trigger_batch(false).await?["lock_failed"],
+            serde_json::json!([])
+        );
+        // Running the script by path would run the version before the one left without a lock.
+        sqlx::query(
+            "UPDATE script SET lock = NULL \
+             WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/batch_target'",
         )
         .execute(&db)
         .await?;

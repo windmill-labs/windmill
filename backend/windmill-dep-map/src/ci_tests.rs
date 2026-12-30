@@ -39,8 +39,8 @@ pub struct CiTestBatchOutcome {
     pub skipped: Vec<CiTestSkip>,
     /// The server queues the tests itself once nothing is pending: the caller is done.
     pub deferred: bool,
-    /// What the tests read whose latest version failed to lock: running it by path runs the
-    /// last version that did lock, so a test that passes says nothing about the latest.
+    /// What the tests read whose latest version has no valid lock. Running such a script by path
+    /// runs the last version that did lock, so a test that passes says nothing about the latest.
     pub lock_failed: Vec<String>,
     /// CI tests cover the batch, but this build runs none.
     pub unsupported: bool,
@@ -164,21 +164,25 @@ pub async fn trigger_ci_tests_for_batch(
     items: Vec<CiTestBatchItem>,
     ignore_pending: bool,
 ) -> error::Result<CiTestBatchOutcome> {
-    let ExpandedBatch { items, pending, watched } = expand_ci_test_batch(db, w_id, items).await?;
+    let ExpandedBatch { items, pending, scripts, flows } =
+        expand_ci_test_batch(db, w_id, items).await?;
     if !pending.is_empty() && !ignore_pending {
         return Ok(CiTestBatchOutcome { pending, ..Default::default() });
     }
+    // A cancelled lock job leaves a script with neither a lock nor an error.
     let lock_failed = sqlx::query_scalar!(
         "SELECT path AS \"path!\" FROM ( \
-             SELECT DISTINCT ON (path) path, lock_error_logs FROM script \
+             SELECT DISTINCT ON (path) path, lock, lock_error_logs FROM script \
              WHERE workspace_id = $1 AND path = ANY($2) AND NOT archived AND NOT deleted \
              ORDER BY path, created_at DESC \
-         ) s WHERE lock_error_logs IS NOT NULL \
+         ) s WHERE (lock IS NULL OR lock_error_logs IS NOT NULL) AND path <> ALL($4) \
          UNION \
-         SELECT path FROM flow WHERE workspace_id = $1 AND path = ANY($2) AND NOT archived \
-             AND lock_error_logs IS NOT NULL",
+         SELECT path FROM flow WHERE workspace_id = $1 AND path = ANY($3) AND NOT archived \
+             AND lock_error_logs IS NOT NULL AND path <> ALL($4)",
         w_id,
-        &watched
+        &scripts,
+        &flows,
+        &pending
     )
     .fetch_all(db)
     .await?;
@@ -236,9 +240,10 @@ pub async fn queue_ci_tests_once_locked(
 struct ExpandedBatch {
     /// The batch with the scripts its deploys relock.
     items: Vec<CiTestBatchItem>,
-    /// The paths its tests read.
-    watched: Vec<String>,
-    /// Those of them still being locked.
+    /// The scripts and flows its tests read.
+    scripts: Vec<String>,
+    flows: Vec<String>,
+    /// The paths of either still being locked.
     pending: Vec<String>,
 }
 
@@ -288,6 +293,7 @@ async fn expand_ci_test_batch(
     // What a test run reads: the tested item, the test script and everything either imports.
     // Any of them still being locked would have the test run on its previous lock.
     let mut watched: BTreeSet<String> = BTreeSet::new();
+    let mut flows: BTreeSet<String> = BTreeSet::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut to_visit: Vec<String> = vec![];
     for r in refs {
@@ -306,6 +312,9 @@ async fn expand_ci_test_batch(
         }
         for i in tested {
             watched.insert(i.path.clone());
+            if i.kind == "flow" {
+                flows.insert(i.path.clone());
+            }
             if i.kind == "script" && visited.insert(i.path.clone()) {
                 to_visit.push(i.path.clone());
             }
@@ -333,7 +342,8 @@ async fn expand_ci_test_batch(
             }
         }
     }
-    watched.extend(visited);
+    let scripts: Vec<String> = visited.into_iter().collect();
+    watched.extend(scripts.iter().cloned());
 
     let watched_paths: Vec<String> = watched.iter().cloned().collect();
     let mut pending = sqlx::query_scalar!(
@@ -385,7 +395,12 @@ async fn expand_ci_test_batch(
             pending.push(path);
         }
     }
-    Ok(ExpandedBatch { items: items.into_iter().collect(), watched: watched_paths, pending })
+    Ok(ExpandedBatch {
+        items: items.into_iter().collect(),
+        scripts,
+        flows: flows.into_iter().collect(),
+        pending,
+    })
 }
 
 /// Queue the CI tests a script's new lock affects, once its dependency job has committed it:

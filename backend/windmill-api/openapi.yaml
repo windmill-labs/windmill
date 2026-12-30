@@ -13406,8 +13406,8 @@ paths:
                     items:
                       type: string
                     description: |
-                      paths the tests read whose latest version failed to lock. Running one by
-                      path runs its last version that did lock
+                      paths the tests read whose latest version has no valid lock. Running such a
+                      script by path runs its last version that did lock
                   unsupported:
                     type: boolean
                     description: CI tests cover the items, but this server runs none
