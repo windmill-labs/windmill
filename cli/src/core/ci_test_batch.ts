@@ -2,7 +2,7 @@ import * as wmill from "../../gen/services.gen.ts";
 import type { TriggerCiTestsBatchResponse } from "../../gen/types.gen.ts";
 import * as log from "./log.ts";
 
-type CiTestedKind = "script" | "flow" | "resource";
+export type CiTestedKind = "script" | "flow" | "resource";
 
 // A test run between two deploys of a batch resolves its imports against a
 // half-deployed workspace, so while a batch is open every deploy asks the
@@ -28,20 +28,25 @@ export function ciTestBatchDeployed(kind: CiTestedKind, path: string) {
   batch?.set(`${kind}:${path}`, { kind, path });
 }
 
+/** What the open batch has deployed so far. */
+export function ciTestBatchItems() {
+  return [...(batch?.values() ?? [])];
+}
+
 function listPaths(paths: string[]): string {
   const more = paths.length > 5 ? ` and ${paths.length - 5} more` : "";
   return paths.slice(0, 5).join(", ") + more;
 }
 
-const POLL_MS = 2000;
+export const POLL_MS = 2000;
 const MAX_WAIT_MS = 10 * 60 * 1000;
-const STATUS_CONCURRENCY = 10;
+export const STATUS_CONCURRENCY = 10;
 // About a minute of an unreachable server, longer than a restart takes.
-const MAX_FAILED_POLLS = 30;
+export const MAX_FAILED_POLLS = 30;
 const SERVER_TOO_OLD = "this server is too old for its CI tests to be waited for";
 
 /** Not 400: the server answers it for a database hiccup too. */
-const isRefusal = (e: any) => [401, 403, 404].includes(e?.status);
+export const isRefusal = (e: any) => [401, 403, 404].includes(e?.status);
 
 type QueuedCiTests = {
   job_ids: string[];
@@ -140,12 +145,12 @@ function unverifiedPaths(res: TriggerCiTestsBatchResponse) {
 }
 
 function takeBatch() {
-  const items = [...(batch?.values() ?? [])];
+  const items = ciTestBatchItems();
   batch = undefined;
   return items;
 }
 
-function errorMessage(e: any): string {
+export function errorMessage(e: any): string {
   const body = e?.body ?? e?.message ?? e;
   return typeof body === "string" ? body : (JSON.stringify(body) ?? String(e));
 }

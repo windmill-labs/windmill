@@ -27,11 +27,13 @@ import {
 } from "../../core/synced_fields.ts";
 import {
   ciTestBatchDeployed,
+  ciTestBatchItems,
   ciTestBatchSkip,
   closeCiTestBatch,
   runCiTestBatch,
   openCiTestBatch,
 } from "../../core/ci_test_batch.ts";
+import { waitForLocks } from "../../core/deploy_locks.ts";
 import { RETIRED_SETTINGS, SETTINGS_MANAGED_ONLY_WHEN_PRESENT } from "../../core/settings.ts";
 import * as path from "node:path";
 import { sep as SEP } from "node:path";
@@ -5404,6 +5406,7 @@ export async function push(
       keepDeleted?: boolean;
       acceptOverridingPermissionedAsWithSelf?: boolean;
       waitCiTests?: boolean;
+      waitLocks?: boolean;
     },
 ) {
   if ((opts as any).jsonOutput) log.setSilent(true);
@@ -7364,6 +7367,12 @@ export async function push(
         `Failed to run new datatable migrations: ${e?.body ?? e?.message ?? e}`,
       );
     }
+    const pushedItems = ciTestBatchItems();
+    // The server waits for the same locks: hand the tests over before waiting here.
+    if (!opts.waitCiTests) await closeCiTestBatch(workspace.workspaceId);
+    const failedLocks = opts.waitLocks
+      ? await waitForLocks(workspace.workspaceId, pushedItems)
+      : undefined;
     const lockJobs = await checkServerLockJobs(
       workspace.workspaceId,
       pushStartedAt,
@@ -7372,9 +7381,10 @@ export async function push(
     const ciTests = opts.waitCiTests
       ? await runCiTestBatch(workspace.workspaceId)
       : undefined;
-    await closeCiTestBatch(workspace.workspaceId);
+    const locksFailed = (failedLocks?.length ?? 0) > 0;
     const ciTestsFailed = (ciTests?.failed.length ?? 0) > 0;
-    if (!opts.jsonOutput) {
+    // `--wait-locks` reports them itself, at the end.
+    if (!opts.jsonOutput && !failedLocks) {
       for (const f of lockJobs.failed) {
         log.warn(
           `⚠ server-side lock generation FAILED for ${f.path} — the deployed script is broken until it locks.` +
@@ -7394,8 +7404,10 @@ export async function push(
       changes.length - failedChanges.filter((f) => f.path !== "ui/").length;
     if (opts.jsonOutput) {
       const result = {
-        success: failedChanges.length === 0 && !ciTestsFailed,
+        success:
+          failedChanges.length === 0 && !ciTestsFailed && !locksFailed,
         lock_jobs: lockJobs,
+        ...(failedLocks ? { failed_locks: failedLocks } : {}),
         ...(ciTests ? { ci_tests: ciTests } : {}),
         ...(failedChanges.length > 0 ? { failed: failedChanges } : {}),
         message:
@@ -7461,6 +7473,18 @@ export async function push(
         ),
       );
     }
+    if (failedLocks && locksFailed) {
+      for (const f of failedLocks) {
+        // The cause is at the end of the job's logs.
+        const cause = f.error.trimEnd().split("\n").slice(-10).join("\n  ");
+        log.error(`✗ ${f.kind} ${f.path} is not locked:\n  ${cause}`);
+      }
+      log.error(
+        colors.bold.red(
+          `The changes are deployed, but ${failedLocks.length} script(s) or flow(s) could not be locked`,
+        ),
+      );
+    }
     if (ciTests && ciTestsFailed) {
       log.error(
         colors.bold.red(
@@ -7468,7 +7492,7 @@ export async function push(
         ),
       );
     }
-    if (failedChanges.length > 0 || ciTestsFailed) {
+    if (failedChanges.length > 0 || ciTestsFailed || locksFailed) {
       // Not process.exit: under Node a piped stdout write is async, so exiting
       // here would truncate the JSON result mid-object for CI consumers.
       process.exitCode = 1;
@@ -7673,6 +7697,10 @@ const command = new Command()
   .option(
     "--accept-overriding-permissioned-as-with-self",
     "Accept that items with a different permissioned_as will be updated with your own user",
+  )
+  .option(
+    "--wait-locks",
+    "Wait for the pushed scripts and flows to be locked, and exit with an error if one cannot be. The changes stay deployed",
   )
   .option(
     "--wait-ci-tests",
