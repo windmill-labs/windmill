@@ -11,6 +11,8 @@ permissions:
 jobs:
   publish_gallery:
     runs-on: ubuntu-latest
+    # Holds the publishing key and only accepts release tags.
+    environment: powershell-gallery
     steps:
       - uses: actions/checkout@v4.4.0
       - run: . ./powershell-client/publish.ps1
