@@ -1966,6 +1966,9 @@ pub fn resolve_env_refs(settings: &mut GlobalSettings) -> Result<(), String> {
             .try_for_each(resolve_env_json)?;
     }
 
+    // Untyped settings, e.g. cargo_registries
+    settings.extra.values_mut().try_for_each(resolve_env_json)?;
+
     if let Some(smtp) = &mut settings.smtp_settings {
         resolve_env_option(&mut smtp.smtp_password)?;
     }
@@ -3431,6 +3434,7 @@ mod tests {
 
         let mut gs: GlobalSettings = serde_json::from_value(serde_json::json!({
             "pip_index_url": {"envRef": "__WM_TEST_PIP_URL"},
+            "cargo_registries": {"envRef": "__WM_TEST_PIP_URL"},
             "workspace_registries": {
                 "ws": {
                     "pip_extra_index_url": {"envRef": "__WM_TEST_PIP_URL"},
@@ -3445,6 +3449,7 @@ mod tests {
             serde_json::to_value(&gs).unwrap(),
             serde_json::json!({
                 "pip_index_url": "https://u:p@pypi.test/simple",
+                "cargo_registries": "https://u:p@pypi.test/simple",
                 "workspace_registries": {
                     "ws": {
                         "pip_extra_index_url": "https://u:p@pypi.test/simple",
