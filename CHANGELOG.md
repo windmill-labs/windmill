@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.923.0](https://github.com/windmill-labs/windmill/compare/v1.922.2...v1.923.0) (2026-12-30)
+
+
+### Features
+
+* let protection rules open some trigger kinds to a group ([#13528](https://github.com/windmill-labs/windmill/issues/13528)) ([264ed48](https://github.com/windmill-labs/windmill/commit/264ed4835464fb1154b2084615123694bc18b3cf))
+
+
+### Bug Fixes
+
+* **cli:** only read a schedule's own handlers as empty handlers ([#13515](https://github.com/windmill-labs/windmill/issues/13515)) ([edd8278](https://github.com/windmill-labs/windmill/commit/edd82781f50de1672ec4d40ca72affb811c8787d))
+* **cli:** warn when a push leaves base_endpoint unapplied ([#13516](https://github.com/windmill-labs/windmill/issues/13516)) ([3df28b9](https://github.com/windmill-labs/windmill/commit/3df28b9ae75237545110d8119749e79e8625c74d))
+* dock the approval form to the flow editor canvas ([#13509](https://github.com/windmill-labs/windmill/issues/13509)) ([0c0a2ea](https://github.com/windmill-labs/windmill/commit/0c0a2ea6158581d9e9118e6459e776d5329bcf11))
+* mask Slack signing secret and app token in instance settings ([#13519](https://github.com/windmill-labs/windmill/issues/13519)) ([8f8b00a](https://github.com/windmill-labs/windmill/commit/8f8b00a51f97a9ce775b9d55a08622ca17210986))
+* match auto-invite banned domains exactly ([#13520](https://github.com/windmill-labs/windmill/issues/13520)) ([f69f2bd](https://github.com/windmill-labs/windmill/commit/f69f2bdc459d3baa1aae787c5a21b6a954573d14))
+* re-queue concurrency-limited jobs without reading ended keys ([#13514](https://github.com/windmill-labs/windmill/issues/13514)) ([c15e279](https://github.com/windmill-labs/windmill/commit/c15e2797928a8e9f088c72443f2b01a64f988208))
+* recover when Claude refuses replayed thinking ([#13518](https://github.com/windmill-labs/windmill/issues/13518)) ([9f98617](https://github.com/windmill-labs/windmill/commit/9f98617ae0f5183d76324947372680bf725343be))
+* register GitHub triggers at the GitHub webhook base URL ([#13517](https://github.com/windmill-labs/windmill/issues/13517)) ([8929775](https://github.com/windmill-labs/windmill/commit/8929775fb574dff948f4183e54d289ad45f31694))
+* show the exact version to workspace-bound tokens ([#13507](https://github.com/windmill-labs/windmill/issues/13507)) ([f569fac](https://github.com/windmill-labs/windmill/commit/f569faca07e4c22ed0ba2db5fbf508a5a489c3f5))
+
 ## [1.922.2](https://github.com/windmill-labs/windmill/compare/v1.922.1...v1.922.2) (2026-12-29)
 
 
