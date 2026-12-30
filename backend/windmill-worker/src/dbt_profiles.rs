@@ -411,6 +411,10 @@ impl DbtAdapter {
     pub fn pip_package(&self) -> String {
         match self.known {
             Some(k) => k.pip_package().to_string(),
+            // SAP names its package apart from its `type:`. Not a `KnownAdapter`: those
+            // install unasked, and this name is unclaimed on PyPI, so an admin must
+            // vouch for it through `DBT_EXTRA_ADAPTERS`.
+            None if self.name == "saphanacloud" => "dbt-sap-hana-cloud".to_string(),
             None => format!("dbt-{}", self.name),
         }
     }
@@ -1159,6 +1163,16 @@ mod tests {
         assert!(stated.known().is_none());
         // A block with no adapter cannot be rendered, and says which key is missing.
         assert!(DbtAdapter::stated_by_dbt_profile(&json!({"host": "h"})).is_err());
+    }
+
+    // Its package is not `dbt-<type>`, and it must stay unknown: a known adapter
+    // skips the install gate, and nobody owns this package name on PyPI.
+    #[test]
+    fn sap_hana_cloud_installs_its_own_package_name() {
+        let hana = DbtAdapter::from_dbt_type("saphanacloud").unwrap();
+        assert_eq!(hana.dbt_type(), "saphanacloud");
+        assert_eq!(hana.pip_requirement(), "dbt-sap-hana-cloud");
+        assert!(hana.known().is_none());
     }
 
     // A block whose CA is a path on the worker keeps it: Windmill only takes the
