@@ -14,6 +14,7 @@ const UNREADABLE = "00000000-0000-4000-8000-000000000004";
 
 let batchResponse: Record<string, unknown> = {};
 let batchRequests: any[] = [];
+let failNextBatch = false;
 
 const server = Bun.serve({
   port: 0,
@@ -21,6 +22,10 @@ const server = Bun.serve({
     const url = new URL(req.url);
     if (url.pathname.endsWith("/trigger_ci_tests_batch")) {
       batchRequests.push(await req.json());
+      if (failNextBatch) {
+        failNextBatch = false;
+        return new Response("pool timed out", { status: 400 });
+      }
       return Response.json(batchResponse);
     }
     const id = url.pathname.split("/").pop()!;
@@ -71,8 +76,9 @@ test("waiting reports the outcome of the run that replaced a queued one, and the
     ],
     lock_failed: [],
   });
+  failNextBatch = true;
   const res = await runCiTestBatch("w");
-  expect(batchRequests[0].defer).toBe(false);
+  expect(batchRequests.map((r) => r.defer)).toEqual([false, false]);
   expect(res.passed).toEqual([{ path: "f/tests/3", job_id: PASSING }]);
   expect(res.failed).toEqual([
     { path: "f/tests/s", error: "not run for script/f/a: no author" },

@@ -35,7 +35,13 @@ function listPaths(paths: string[]): string {
 
 const POLL_MS = 2000;
 const MAX_WAIT_MS = 10 * 60 * 1000;
+const STATUS_CONCURRENCY = 10;
+// About a minute of an unreachable server, longer than a restart takes.
+const MAX_FAILED_POLLS = 30;
 const SERVER_TOO_OLD = "this server is too old for its CI tests to be waited for";
+
+/** Not 400: the server answers it for a database hiccup too. */
+const isRefusal = (e: any) => [401, 403, 404].includes(e?.status);
 
 type QueuedCiTests = {
   job_ids: string[];
@@ -58,12 +64,22 @@ async function queueCiTests(
 ): Promise<QueuedCiTests> {
   const deadline = Date.now() + MAX_WAIT_MS;
   let announced = false;
+  let failedPolls = 0;
   while (true) {
     const ignorePending = Date.now() >= deadline;
-    const res = await wmill.triggerCiTestsBatch({
-      workspace,
-      requestBody: { items, ignore_pending: ignorePending, defer },
-    });
+    let res: TriggerCiTestsBatchResponse;
+    try {
+      res = await wmill.triggerCiTestsBatch({
+        workspace,
+        requestBody: { items, ignore_pending: ignorePending, defer },
+      });
+      failedPolls = 0;
+    } catch (e) {
+      // Pushing again would not queue the tests: nothing is left to push.
+      if (defer || isRefusal(e) || ++failedPolls >= MAX_FAILED_POLLS) throw e;
+      await new Promise((r) => setTimeout(r, POLL_MS));
+      continue;
+    }
     if (res.deferred) {
       log.info(
         `The server will queue the CI tests once the locks of ${listPaths(res.pending)} are generated`,
@@ -195,9 +211,6 @@ export async function runCiTestBatch(
   return results;
 }
 
-const STATUS_CONCURRENCY = 10;
-// About a minute of an unreachable server, longer than a restart takes.
-const MAX_FAILED_POLLS = 30;
 const PROGRESS_MS = 30_000;
 
 async function waitForCiTests(
@@ -258,8 +271,7 @@ async function waitForCiTests(
               log.error(`✗ CI test ${path} failed (job ${id}): ${error}`);
             }
           } catch (e: any) {
-            // Not 400: the server answers it for a database hiccup too.
-            if ([401, 403, 404].includes(e?.status)) {
+            if (isRefusal(e)) {
               const error = `its result cannot be read: ${errorMessage(e)}`;
               results.failed.push({
                 path: paths.get(id) ?? id,
