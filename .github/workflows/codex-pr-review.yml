@@ -36,7 +36,7 @@ permissions:
 
 jobs:
   codex-review:
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     # A non-fork PR (head.repo.fork == false) can only be opened by someone with push
     # access to this repo, so fork==false already enforces write access. Do NOT re-add
