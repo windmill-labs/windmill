@@ -69,7 +69,7 @@ base-OS finding count stays low.
 
 # Verifying image signatures, SBOMs and provenance
 
-Release images are signed and attested at publish time:
+Release and `main` images are signed and attested at publish time:
 
 - **cosign keyless signature** on the pushed manifest digest (index and
   per-arch manifests), via GitHub OIDC — no long-lived signing key exists
@@ -85,16 +85,17 @@ Release images are signed and attested at publish time:
 
 ## What is covered
 
-Only images published from a release tag (`v*`) are signed: `windmill`,
-`windmill-ee`, `windmill-ee-cuda`, `windmill-slim`, `windmill-ee-slim`,
-`windmill-full`, `windmill-ee-full` (`.github/workflows/docker-image.yml`),
-`windmill-cli` (`build_cli_image.yml`) and `windmill-extra`
-(`publish_extra.yml`). The `:latest` and `:main` tags are repointed on
-every `main` push as well as on releases, so they resolve to a signed
-digest only until the next `main` build lands — verify a version tag or a
-digest, not `:latest`. Development images (`:dev`, branch builds,
-`windmill-test`), the dispatch-only RHEL/rpi images and the `caddy-l4`
-image are not signed.
+- **Releases** (`v*` tags): `windmill`, `windmill-ee`, `windmill-ee-cuda`,
+  `windmill-slim`, `windmill-ee-slim`, `windmill-full`, `windmill-ee-full`
+  (`.github/workflows/docker-image.yml`), `windmill-cli`
+  (`build_cli_image.yml`) and `windmill-extra` (`publish_extra.yml`).
+  `:latest` is the newest release, so it verifies the same way.
+- **`main` builds**: the `:main` tag of `windmill`, `windmill-ee` and
+  `windmill-ee-slim`, and `caddy-l4`, signed with the `main` branch as
+  identity instead of a tag.
+
+Development images (`:dev` between `main` builds, branch builds,
+`windmill-test`) and the dispatch-only RHEL/rpi images are not signed.
 
 ## How to verify
 
@@ -107,6 +108,15 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github.com/windmill-labs/windmill/\.github/workflows/(docker-image|publish_extra|build_cli_image)\.yml@refs/tags/v' \
   ghcr.io/windmill-labs/windmill:<version>
+```
+
+For `:main` and `caddy-l4`, which are built from the `main` branch:
+
+```bash
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/windmill-labs/windmill/\.github/workflows/(docker-image|build-caddy-l4-image)\.yml@refs/(heads/main$|tags/v)' \
+  ghcr.io/windmill-labs/windmill:main
 ```
 
 Extract the embedded SBOM (per platform; verify the signature first — it

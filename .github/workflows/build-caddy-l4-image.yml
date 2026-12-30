@@ -30,6 +30,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4.4.0
       - uses: depot/setup-action@v1.7.2
@@ -95,6 +96,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push publicly
+        id: docker_build
         uses: depot/build-push-action@v1.19.0
         with:
           context: ./docker
@@ -105,3 +107,10 @@ jobs:
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
             ${{ steps.meta-ee-public.outputs.labels }}
+
+      - name: Sign and attest image
+        if: github.ref == 'refs/heads/main'
+        uses: $/.github/actions/sign-attest-image
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          digest: ${{ steps.docker_build.outputs.digest }}
