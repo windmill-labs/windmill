@@ -68,14 +68,14 @@ async fn linked_drafts(
     Json(req): Json<LinkedDraftsRequest>,
 ) -> Result<Json<Vec<crate::draft_overlay::LinkedDraft>>> {
     let mut overlay = crate::draft_overlay::DraftOverlay::new(&authed, &db, &user_db, &w_id);
-    // The same role gates as the previews that run them: a flow preview overlays only for a
-    // full flow builder, an app preview only for a role that may code.
+    // The same role gates as the previews that run them: a flow preview takes script drafts only
+    // for a full flow builder, an app preview only for a role that may code.
     let caps = windmill_common::roles::caller_capabilities(&db, &w_id, &authed).await?;
-    if let Some(mut flow) = req
-        .flow
-        .filter(|_| caps.level(BuilderKind::Flows) == AuthorLevel::Full)
-    {
-        overlay.overlay_flow(&mut flow.value).await?;
+    let flows_level = caps.level(BuilderKind::Flows);
+    if let Some(mut flow) = req.flow.filter(|_| flows_level != AuthorLevel::None) {
+        overlay
+            .overlay_flow(&mut flow.value, flows_level == AuthorLevel::Full)
+            .await?;
     }
     for path in req.scripts.iter().filter(|_| caps.code) {
         overlay.script_code(path).await?;

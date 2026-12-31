@@ -133,10 +133,14 @@ impl<'a> DraftOverlay<'a> {
     /// standalone step its draft would run as, then each unpinned workspace-script step with a
     /// draft becomes an inline step running it under the script's path. Agents go first, since a
     /// draft's tools can name scripts.
-    pub async fn overlay_flow(&mut self, flow: &mut FlowValue) -> Result<()> {
+    /// `scripts` is false for a builder who composes without code: it has no script drafts to
+    /// run, while an agent's draft is configuration the composition check still sees inline.
+    pub async fn overlay_flow(&mut self, flow: &mut FlowValue, scripts: bool) -> Result<()> {
         let mut value = serde_json::to_value(&*flow)?;
-        let changed =
-            self.overlay_agents(&mut value).await? | self.overlay_scripts(&mut value).await?;
+        let mut changed = self.overlay_agents(&mut value).await?;
+        if scripts {
+            changed |= self.overlay_scripts(&mut value).await?;
+        }
         if changed {
             *flow = serde_json::from_value(value)?;
         }

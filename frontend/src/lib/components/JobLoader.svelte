@@ -272,7 +272,8 @@
 		flow: OpenFlow & { tag?: string },
 		callbacks?: Callbacks,
 		path?: string,
-		onBehalfOf?: string
+		onBehalfOf?: string,
+		useDrafts?: boolean
 	): Promise<string> {
 		return abstractRun(
 			() =>
@@ -283,7 +284,8 @@
 						value: flow.value,
 						tag: flow.tag,
 						path,
-						on_behalf_of: onBehalfOf
+						on_behalf_of: onBehalfOf,
+						use_drafts: useDrafts
 					}
 				}),
 			callbacks

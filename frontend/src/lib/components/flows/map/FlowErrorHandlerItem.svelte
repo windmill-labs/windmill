@@ -1,13 +1,15 @@
 <script lang="ts">
+	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import type { FlowEditorContext } from '../types'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import { createEventDispatcher, getContext } from 'svelte'
-	import { Bug, X } from 'lucide-svelte'
+	import { Bug, Pencil, X } from 'lucide-svelte'
 	import InsertModulePopover from '$lib/components/flows/map/InsertModulePopover.svelte'
 	import { insertNewFailureModule } from '$lib/components/flows/flowStateUtils.svelte'
 	import type { RawScript, ScriptLang } from '$lib/gen'
 	import { twMerge } from 'tailwind-merge'
 	import Button from '$lib/components/common/button/Button.svelte'
+	import { draftableScriptPath, getLinkedDraftsContext } from '../linkedDrafts.svelte'
 
 	let {
 		disableAi,
@@ -54,9 +56,11 @@
 		// consequence of the delete — not a request to see the flow's settings.
 		selectionManager.selectId('settings-metadata', { openPanel: false })
 	}
+	const linkedDrafts = getLinkedDraftsContext()
 </script>
 
 {#if flowStore.val?.value?.failure_module}
+	{@const draftPath = draftableScriptPath(flowStore.val.value.failure_module)}
 	<!-- svelte-ignore a11y_click_events_have_key_events -->
 	<!-- svelte-ignore a11y_no_static_element_interactions -->
 	<div class="relative">
@@ -80,6 +84,12 @@
 							? `${flowStore.val.value.failure_module?.value.language}`
 							: 'TBD')}
 				</div>
+				{#if draftPath && linkedDrafts?.has('script', draftPath)}
+					<Tooltip class="shrink-0">
+						<Pencil size={12} class="text-indigo-500 dark:text-indigo-400" />
+						{#snippet text()}Test runs use your draft of {draftPath}{/snippet}
+					</Tooltip>
+				{/if}
 
 				<button
 					title="Delete failure script"
