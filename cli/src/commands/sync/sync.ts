@@ -6456,6 +6456,31 @@ export async function push(
       basePath.endsWith(`${SEP}folder`) || basePath === "folder";
     const folderMetaGroups = allGrouped.filter(isFolderMetaGroup);
     const groupedChangesArray = allGrouped.filter((g) => !isFolderMetaGroup(g));
+
+    // Each file of a removed flow or app folder asks for the item to be deleted,
+    // from groups that can run in parallel, and a second delete is a 404.
+    const deletedItems = new Set<string>();
+    // The folders of the items this push removes, which can outlive their files.
+    // A missing metadata file alone does not tell: `--json` leaves it out.
+    const removedFolders = new Set<string>();
+    for (const c of changes) {
+      const file = c.path.replaceAll(SEP, "/");
+      if (
+        c.name === "deleted" &&
+        (isFlowFolderMetadataFile(file) || isAppFolderMetadataFile(file))
+      ) {
+        removedFolders.add(file.slice(0, file.lastIndexOf("/") + 1));
+      }
+    }
+    const deleteOnce = async (kind: "flow" | "app", path: string) => {
+      const key = `${kind}:${path}`;
+      if (deletedItems.has(key)) return;
+      deletedItems.add(key);
+      const target = { workspace: workspace.workspaceId, path };
+      await (kind === "flow"
+        ? wmill.deleteFlowByPath(target)
+        : wmill.deleteApp(target));
+    };
     log.info(
       `found changes for ${
         allGrouped.length
@@ -6988,18 +7013,15 @@ export async function push(
                 case "flow":
                   if (isFlowFolderMetadataFile(target)) {
                     // Metadata file deleted — delete the entire flow
-                    await wmill.deleteFlowByPath({
-                      workspace: workspaceId,
-                      path: removeSuffix(
-                        target,
-                        getDeleteSuffix("flow", "json"),
-                      ),
-                    });
+                    await deleteOnce(
+                      "flow",
+                      removeSuffix(target, getDeleteSuffix("flow", "json")),
+                    );
                   } else {
                     // Inline script file deleted within flow folder
                     const flowFolder = extractFolderPath(target, "flow");
                     let flowFolderExists = false;
-                    if (flowFolder) {
+                    if (flowFolder && !removedFolders.has(flowFolder)) {
                       try {
                         await stat(flowFolder);
                         flowFolderExists = true;
@@ -7019,32 +7041,24 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // Flow folder doesn't exist locally — delete on server
+                      // Flow removed locally — delete on server
                       const remotePath = extractResourceName(target, "flow");
-                      if (remotePath) {
-                        await wmill.deleteFlowByPath({
-                          workspace: workspaceId,
-                          path: remotePath,
-                        });
-                      }
+                      if (remotePath) await deleteOnce("flow", remotePath);
                     }
                   }
                   break;
                 case "app":
                   if (isAppFolderMetadataFile(target)) {
                     // Metadata file deleted — delete the entire app
-                    await wmill.deleteApp({
-                      workspace: workspaceId,
-                      path: removeSuffix(
-                        target,
-                        getDeleteSuffix("app", "json"),
-                      ),
-                    });
+                    await deleteOnce(
+                      "app",
+                      removeSuffix(target, getDeleteSuffix("app", "json")),
+                    );
                   } else {
                     // Inline script file deleted within app folder
                     const appFolder = extractFolderPath(target, "app");
                     let appFolderExists = false;
-                    if (appFolder) {
+                    if (appFolder && !removedFolders.has(appFolder)) {
                       try {
                         await stat(appFolder);
                         appFolderExists = true;
@@ -7064,14 +7078,9 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // App folder doesn't exist locally — delete on server
+                      // App removed locally — delete on server
                       const remotePath = extractResourceName(target, "app");
-                      if (remotePath) {
-                        await wmill.deleteApp({
-                          workspace: workspaceId,
-                          path: remotePath,
-                        });
-                      }
+                      if (remotePath) await deleteOnce("app", remotePath);
                     }
                   }
                   break;
