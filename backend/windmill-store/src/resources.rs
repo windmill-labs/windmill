@@ -887,6 +887,14 @@ pub async fn get_resource_value_interpolated_internal<'a>(
     .await
 }
 
+fn secret_read_audit(budget: &InterpolationBudget) -> crate::variables::SecretReadAudit {
+    if budget.is_background_poll() {
+        crate::variables::SecretReadAudit::Periodic
+    } else {
+        crate::variables::SecretReadAudit::EveryRead
+    }
+}
+
 async fn interpolate_resource_value<'a>(
     db_with_opt_authed: &'a DbWithOptAuthed<'a, ApiAuthed>,
     workspace: &str,
@@ -1080,6 +1088,7 @@ pub async fn transform_json_value_tracked(
                 path,
                 false,
                 budget.refuses_secrets(),
+                secret_read_audit(budget),
             )
             .await?;
             budget.charge_variable(path, v.len())?;
@@ -1096,6 +1105,7 @@ pub async fn transform_json_value_tracked(
                 path,
                 false,
                 budget.refuses_secrets(),
+                secret_read_audit(budget),
             )
             .await?;
             budget.charge_variable(path, v.len())?;
@@ -4934,7 +4944,7 @@ async fn resolve_azure_devops_url(
     }
 
     let value =
-        get_resource_value_interpolated_internal(dba, w_id, resource_path, None, None, allow_cache)
+        get_git_sync_resource_value(dba, w_id, resource_path, allow_cache)
             .await
             .map_err(|e| {
                 Error::BadRequest(format!(
@@ -5220,6 +5230,23 @@ async fn mint_azure_devops_token(
     Ok(parsed.access_token)
 }
 
+/// A resource read by the git probes. Only the auto-pull poller passes `allow_cache`, and it
+/// re-reads the same credentials every tick, so its secret reads are audited periodically; an
+/// on-demand check is audited every time.
+async fn get_git_sync_resource_value(
+    dba: &DbWithOptAuthed<'_, ApiAuthed>,
+    w_id: &str,
+    resource_path: &str,
+    allow_cache: bool,
+) -> Result<Option<serde_json::Value>> {
+    let budget = if allow_cache {
+        InterpolationBudget::for_background_poll()
+    } else {
+        InterpolationBudget::new()
+    };
+    interpolate_resource_value(dba, w_id, resource_path, None, None, allow_cache, budget).await
+}
+
 /// System identity used by background git-sync polling. SECURITY: bypasses resource
 /// RLS — see [`resolve_git_repository_resource`] for the caller obligations.
 fn git_sync_system_dba(db: &DB) -> DbWithOptAuthed<'static, ApiAuthed> {
@@ -5308,7 +5335,7 @@ async fn get_repo_latest_commit_hash(
 /// have already authorized access to `w_id`, must use it only for git-sync
 /// `git_repository` resources, and must **not** return the resolved value to a
 /// client — derive and return only non-sensitive facts. Pass `allow_cache=true`
-/// for the poller (avoids re-decrypting/re-auditing a `$var:` secret every tick);
+/// only for the poller (its secret reads are audited periodically, not every tick);
 /// pass `false` for on-demand reads that must reflect the current resource.
 pub async fn resolve_git_repository_resource(
     db: &DB,
@@ -5320,15 +5347,7 @@ pub async fn resolve_git_repository_resource(
         .strip_prefix("$res:")
         .unwrap_or(git_repo_resource_path);
 
-    get_resource_value_interpolated_internal(
-        &git_sync_system_dba(db),
-        w_id,
-        resource_path,
-        None,
-        None,
-        allow_cache,
-    )
-    .await
+    get_git_sync_resource_value(&git_sync_system_dba(db), w_id, resource_path, allow_cache).await
 }
 
 /// Resolve a workspace git-sync repository and return its current head commit
@@ -5464,15 +5483,14 @@ pub async fn get_git_repo_fork_heads_for_autopull(
         .unwrap_or(git_repo_resource_path);
 
     let dba = git_sync_system_dba(db);
-    let value =
-        get_resource_value_interpolated_internal(&dba, w_id, resource_path, None, None, true)
-            .await?
-            .ok_or_else(|| {
-                Error::BadRequest(format!(
-                    "Git repository resource '{}' not found",
-                    resource_path
-                ))
-            })?;
+    let value = get_git_sync_resource_value(&dba, w_id, resource_path, true)
+        .await?
+        .ok_or_else(|| {
+            Error::BadRequest(format!(
+                "Git repository resource '{}' not found",
+                resource_path
+            ))
+        })?;
 
     if value
         .get("is_github_app")
