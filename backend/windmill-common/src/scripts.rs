@@ -311,7 +311,8 @@ async fn fetch_hub_script(
 ) -> crate::error::Result<HubScript> {
     let hub_base_url = (**HUB_BASE_URL.load()).clone();
 
-    let response = (|| async {
+    // The body is read inside the retry: the hub can send its headers and then stall.
+    (|| async {
         let response = http_get_from_hub(
             http_client,
             &format!("{hub_base_url}/raw2/{id}/script"),
@@ -322,8 +323,8 @@ async fn fetch_hub_script(
         .await
         .and_then(|r| r.error_for_status().map_err(|e| to_anyhow(e).into()));
 
-        match response {
-            Ok(response) => Ok(response),
+        let response = match response {
+            Ok(response) => response,
             Err(e) => {
                 if hub_base_url != DEFAULT_HUB_BASE_URL && id < PRIVATE_HUB_MIN_VERSION {
                     // TODO: should only fallback to default hub if status is 404 (hub returns 500 currently)
@@ -337,12 +338,18 @@ async fn fetch_hub_script(
                     )
                     .await?
                     .error_for_status()
-                    .map_err(|e| to_anyhow(e).into())
+                    .map_err(to_anyhow)?
                 } else {
-                    Err(e)
+                    return Err(e);
                 }
             }
-        }
+        };
+
+        response
+            .json::<HubScript>()
+            .await
+            .context(format!("Decoding hub response for script {id}"))
+            .map_err(crate::error::Error::from)
     })
     .retry(
         ConstantBuilder::default()
@@ -354,14 +361,7 @@ async fn fetch_hub_script(
         tracing::warn!("Could not get hub script {id}, retrying in {dur:#?}, err: {err:#?}");
     })
     .sleep(tokio::time::sleep)
-    .await?;
-
-    let script = response
-        .json::<HubScript>()
-        .await
-        .context(format!("Decoding hub response for script {id}"))?;
-
-    Ok(script)
+    .await
 }
 
 pub async fn fetch_script_for_update<'a>(
