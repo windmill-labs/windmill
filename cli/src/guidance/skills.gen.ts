@@ -10169,6 +10169,7 @@ sync local with a remote workspaces or the opposite (push or pull)
   - \`--locks-required\` - Fail if scripts or flow inline scripts that need locks have no locks
   - \`--auto-metadata\` - Automatically regenerate stale metadata (locks and schemas) before pushing
   - \`--accept-overriding-permissioned-as-with-self\` - Accept that items with a different permissioned_as will be updated with your own user
+  - \`--wait-locks\` - Wait for the pushed scripts and flows to be locked, and exit with an error if one of the folder's scripts or flows could not be. The changes stay deployed
   - \`--wait-ci-tests\` - Wait for the CI tests of the pushed changes to finish, and exit with an error if one fails or cannot run. The changes stay deployed
 
 ### token

@@ -372,23 +372,9 @@ export async function handleFile(
   codebases: SyncCodebase[],
   permissionedAsContext?: PermissionedAsContext
 ): Promise<boolean> {
-  // A file/fileset resource's content file can carry a script extension
-  // (.sql, .ts, …) but belongs to its parent resource, never to a
-  // standalone script.
-  if (isFileResource(path) || isFilesetResource(path)) {
-    return false;
-  }
   // Detect module entry point: e.g., my_script__mod/script.ts
   const moduleEntryPoint = isModuleEntryPoint(path);
-  if (
-    !isAppInlineScriptPath(path) &&
-    !isFlowInlineScriptPath(path) &&
-    // Raw-app files (frontend included) belong to the app bundle, never
-    // standalone scripts — pushed via pushRawApp, not here.
-    !isRawAppPath(path) &&
-    (!isScriptModulePath(path) || moduleEntryPoint) &&
-    hasScriptExt(path)
-  ) {
+  if (isStandaloneScriptFile(path)) {
     if (alreadySynced.includes(path)) {
       return true;
     }
@@ -1384,6 +1370,24 @@ export const exts = [
   "__dbt/" + DBT_DESCRIPTOR_NAME,
   // for related places search: ADD_NEW_LANG
 ];
+
+/** Whether a path is the content file of a script deployed on its own. */
+export function isStandaloneScriptFile(path: string): boolean {
+  return (
+    // A file/fileset resource's content file can carry a script extension
+    // (.sql, .ts, …) but belongs to its parent resource, never to a
+    // standalone script.
+    !isFileResource(path) &&
+    !isFilesetResource(path) &&
+    !isAppInlineScriptPath(path) &&
+    !isFlowInlineScriptPath(path) &&
+    // Raw-app files (frontend included) belong to the app bundle, never
+    // standalone scripts — pushed via pushRawApp, not here.
+    !isRawAppPath(path) &&
+    (!isScriptModulePath(path) || isModuleEntryPoint(path)) &&
+    hasScriptExt(path)
+  );
+}
 
 /**
  * Whether a path is a script's content file.
