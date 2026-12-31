@@ -1,24 +1,22 @@
 <script lang="ts">
 	import HighlightCode from './HighlightCode.svelte'
 	import InputTransformsViewer from './InputTransformsViewer.svelte'
-	import IconedPath from './IconedPath.svelte'
+	import FlowModuleIcon from './flows/FlowModuleIcon.svelte'
 	import type { FlowModule } from '$lib/gen'
-	import { Badge, Button, Drawer, DrawerContent } from './common'
+	import { Badge } from './common'
 	import { Link } from 'lucide-svelte'
 	import { Highlight } from 'svelte-highlight'
 	import ObjectViewer from './propertyPicker/ObjectViewer.svelte'
 	import typescript from 'svelte-highlight/languages/typescript'
 	import FlowPathViewer from './flows/content/FlowPathViewer.svelte'
 	import SchemaViewer from './SchemaViewer.svelte'
-	import { scriptPathToHref } from '$lib/scripts'
-	import { cleanExpr, copyToClipboard } from '$lib/utils'
+	import { flowPathToHref, scriptPathToHref } from '$lib/scripts'
+	import { cleanExpr } from '$lib/utils'
 	import { hubBaseUrlStore } from '$lib/stores'
 
-	import { twMerge } from 'tailwind-merge'
-	import FlowModuleScript from './flows/content/FlowModuleScript.svelte'
-	import { Copy, Expand } from 'lucide-svelte'
+	import FlowStepCode from './flows/content/FlowStepCode.svelte'
+	import { ChevronRight, ExternalLink } from 'lucide-svelte'
 	import HighlightTheme from './HighlightTheme.svelte'
-	import LanguageIcon from './common/languageIcons/LanguageIcon.svelte'
 	import FlowGraphViewerStepHeader from './FlowGraphViewerStepHeader.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
@@ -29,11 +27,16 @@
 		stepDetail?: FlowModule | string | undefined
 		jobScriptHash?: string | undefined
 		hideDefaultInputs?: boolean
+		/** The app editor has its own Inputs tab for configuring values. */
+		embedded?: boolean
 		// The workspace the viewed flow belongs to (differs from the nav workspace in fork/session
 		// editors); used to qualify resource links.
 		workspace?: string
 		/** Given, the step header starts with a back control that calls it. */
 		onBack?: () => void
+		/** For a step inside an inline-expanded subflow: path of each subflow crossed, outermost
+		 * first. */
+		subflowPathChain?: string[]
 	}
 
 	let {
@@ -41,80 +44,49 @@
 		stepDetail = undefined,
 		jobScriptHash = undefined,
 		hideDefaultInputs = false,
+		embedded = false,
 		workspace = undefined,
-		onBack = undefined
+		onBack = undefined,
+		subflowPathChain = undefined
 	}: Props = $props()
 	let ws = $derived(workspace ?? $operatingWorkspace)
-	let codeViewer: Drawer | undefined = $state()
+	function flowHref(path: string): string {
+		return path.startsWith('hub/')
+			? flowPathToHref(path)
+			: `/flows/get/${path}?workspace=${encodeURIComponent(ws ?? '')}`
+	}
 </script>
 
 <HighlightTheme />
 
-<Drawer bind:this={codeViewer} size="900px">
-	<DrawerContent title={'Expanded Code'} on:close={codeViewer?.closeDrawer}>
-		{#if stepDetail && typeof stepDetail != 'string'}
-			{#if stepDetail.value.type == 'script'}
-				<div class="mb-4">
-					<a
-						rel="noreferrer"
-						target="_blank"
-						href={scriptPathToHref(stepDetail?.value?.path ?? '', $hubBaseUrlStore)}
-						class=""
-					>
-						<IconedPath path={stepDetail?.value?.path ?? ''} />
-					</a>
-				</div>
-				<div class="text-xs mb-4 mt-2">
-					<h3 class="mb-1 text-xs font-semibold text-emphasis">Step inputs</h3>
+{#snippet pathLink(href: string, module: FlowModule, path: string)}
+	<a
+		rel="noreferrer"
+		target="_blank"
+		{href}
+		class="inline-flex min-w-0 items-center gap-1.5 text-xs text-accent hover:underline"
+	>
+		<FlowModuleIcon {module} size={14} />
+		<span class="truncate">{path}</span>
+		<ExternalLink size={12} class="shrink-0" />
+	</a>
+{/snippet}
 
-					<InputTransformsViewer inputTransforms={stepDetail?.value?.input_transforms ?? {}} />
-				</div>
-				<div class="mt-6">
-					<h3 class="mb-1 mt-6 text-xs font-semibold text-emphasis">Code</h3>
-					<FlowModuleScript path={stepDetail.value.path} hash={jobScriptHash} />
-				</div>
-			{:else if stepDetail.value.type == 'rawscript'}
-				<div class="text-2xs mb-4 mt-2">
-					<h3 class="mb-1 text-xs font-semibold text-emphasis">Step inputs</h3>
-					<InputTransformsViewer inputTransforms={stepDetail?.value?.input_transforms ?? {}} />
-				</div>
-
-				<div class="mb-1 mt-6 flex items-center gap-1">
-					<h3 class="text-xs font-semibold text-emphasis">Code</h3>
-					<LanguageIcon lang={stepDetail.value.language} size={14} />
-				</div>
-				<div class="!text-xs rounded-md p-2 border bg-surface-input">
-					<HighlightCode language={stepDetail.value.language} code={stepDetail.value.content} />
-				</div>
-				<h3 class="mt-8 mb-1 text-xs font-normal text-primary">Lockfile</h3>
-				<div>
-					{#if stepDetail.value.lock}
-						<pre class="bg-surface-secondary text-sm p-2 h-full overflow-auto w-full"
-							>{stepDetail.value.lock}</pre
-						>
-					{:else}
-						<p class="bg-surface-secondary text-sm p-2"> There is no lock file for this script </p>
-					{/if}
-				</div>
-			{/if}
+<div class="p-2 overflow-y-auto">
+	{#if stepDetail == undefined || stepDetail === 'Input'}
+		{@const selected = stepDetail === 'Input'}
+		{#if selected || onBack}
+			<FlowGraphViewerStepHeader stepDetail={embedded ? 'Flow schema' : 'Input'} {onBack} />
 		{/if}
-	</DrawerContent>
-</Drawer>
-
-<div class={twMerge('p-2 overflow-y-scroll')}>
-	{#if stepDetail == undefined}
-		<div>
-			<p class="text-secondary text-xs italic px-2 pt-2"> Click on a step to see its details </p>
-			{#if schema && !hideDefaultInputs}
+		{#if !selected}
+			<p class="text-secondary text-xs italic px-2 py-2">Click on a step to see its details</p>
+		{/if}
+		{#if schema && (selected || !hideDefaultInputs)}
+			{#if !selected && !onBack}
 				<h3 class="mb-2 font-semibold">Flow Inputs</h3>
-				<SchemaViewer {schema} />
 			{/if}
-		</div>
-	{:else if stepDetail == 'Input'}
-		<FlowGraphViewerStepHeader {stepDetail} {onBack} />
-		{#if schema}
-			<SchemaViewer {schema} />
-		{:else}
+			<SchemaViewer {schema} inputsLabel={embedded ? 'Fields' : 'Inputs'} />
+		{:else if selected}
 			<p class="font-medium text-secondary text-center pt-4 pb-8"> No input schema </p>
 		{/if}
 	{:else if stepDetail == 'Result'}
@@ -124,82 +96,58 @@
 		<!-- A direct child of the scrolling root: a sticky row can only hold within its parent's
 		     box, so wrapped with the path link below it would scroll away with that wrapper. -->
 		<FlowGraphViewerStepHeader {stepDetail} {onBack} />
-		<div class="">
-			{#if stepDetail.value.type == 'script'}
-				<div class="pb-2">
+		{#if subflowPathChain?.length}
+			<div class="flex flex-wrap items-center gap-1 pb-2 text-xs text-secondary">
+				<span>In</span>
+				{#each subflowPathChain as path, i (i)}
+					{#if i > 0}
+						<ChevronRight size={12} class="shrink-0" />
+					{/if}
 					<a
-						rel="noreferrer"
+						class="text-accent hover:underline"
+						href={flowHref(path)}
 						target="_blank"
-						href={scriptPathToHref(stepDetail?.value?.path ?? '', $hubBaseUrlStore)}
-						class=""
+						rel="noreferrer">{path}</a
 					>
-						<IconedPath path={stepDetail?.value?.path ?? ''} />
-					</a>
-				</div>
-			{/if}
-		</div>
+				{/each}
+			</div>
+		{/if}
 		{#if stepDetail.value.type == 'identity'}
 			<p class="font-medium text-secondary text-center pt-4 pb-8">
 				An identity step returns its inputs as outputs
 			</p>
-		{:else if stepDetail.value.type == 'rawscript'}
-			{#if stepDetail.id !== 'preprocessor'}
-				<div class="text-xs">
-					<h3 class="mb-1 font-semibold mt-2 text-xs text-emphasis">Step inputs</h3>
-					<InputTransformsViewer inputTransforms={stepDetail?.value?.input_transforms ?? {}} />
-				</div>
-			{/if}
-
-			<div>
-				<div class="mb-1 mt-6 flex justify-between items-center">
-					<div class="flex items-center gap-2">
-						<h3 class="font-semibold text-xs text-emphasis">Code</h3>
-						<LanguageIcon lang={stepDetail.value.language} width={14} height={14} />
+		{:else if stepDetail.value.type === 'rawscript' || stepDetail.value.type === 'script'}
+			{@const script = stepDetail.value}
+			{#snippet scriptPath()}
+				{#if script.type === 'script'}
+					<div class="pb-2">
+						{@render pathLink(
+							scriptPathToHref(script.path, $hubBaseUrlStore),
+							stepDetail,
+							script.path
+						)}
 					</div>
-					<Button
-						unifiedSize="sm"
-						variant="subtle"
-						onClick={codeViewer?.openDrawer}
-						startIcon={{ icon: Expand }}>Expand</Button
-					>
-				</div>
-				<div class="border p-2 rounded-md bg-surface-input">
-					<HighlightCode
-						language={stepDetail.value.language}
-						code={stepDetail.value.content}
-						className="whitespace-pre-wrap"
-					/>
-				</div>
-				<h3 class="mb-1 mt-6 text-xs font-semibold text-emphasis">Lockfile</h3>
-				<div>
-					{#if stepDetail.value.lock}
-						<pre class="bg-surface-input rounded-md border text-xs p-2 h-full overflow-auto w-full"
-							>{stepDetail.value.lock}</pre
-						>
-					{:else}
-						<p class="bg-surface-secondary text-xs italic p-2 rounded">
-							There is no lockfile for this inline script
-						</p>
-					{/if}
-				</div>
-			</div>
-		{:else if stepDetail.value.type == 'script'}
-			{#if stepDetail.id !== 'preprocessor'}
+				{/if}
+			{/snippet}
+			{#snippet stepInputs()}
 				<div class="text-xs">
 					<h3 class="mb-1 font-semibold mt-2 text-xs text-emphasis">Step inputs</h3>
-					<InputTransformsViewer inputTransforms={stepDetail?.value?.input_transforms ?? {}} />
+					<InputTransformsViewer inputTransforms={script.input_transforms ?? {}} />
 				</div>
+			{/snippet}
+
+			{@render scriptPath()}
+			{#if stepDetail.id !== 'preprocessor'}
+				{@render stepInputs()}
 			{/if}
-			<div class="mb-1 mt-6 flex justify-between items-center">
-				<h3 class="font-semibold text-xs text-emphasis">Code</h3>
-				<Button
-					unifiedSize="sm"
-					variant="subtle"
-					onClick={codeViewer?.openDrawer}
-					startIcon={{ icon: Expand }}>Expand</Button
-				>
+			<div class="mt-6">
+				<FlowStepCode {script} hash={jobScriptHash} collapseLockfile={embedded}>
+					{#snippet expandedHeader()}
+						{@render scriptPath()}
+						{@render stepInputs()}
+					{/snippet}
+				</FlowStepCode>
 			</div>
-			<FlowModuleScript path={stepDetail.value.path} hash={jobScriptHash} />
 		{:else if stepDetail.value.type == 'aiagent'}
 			<div class="text-xs">
 				{#if stepDetail.value.agent}
@@ -279,30 +227,27 @@
 					</div>
 				{/each}
 			</div>
+		{:else if stepDetail.value.type == 'trycatch'}
+			<p class="font-medium text-secondary text-center pt-4 pb-8">
+				{stepDetail.value.catch_if
+					? 'If a step in Try fails and the condition below is true, the steps in Catch run'
+					: 'If a step in Try fails, the steps in Catch run'}
+			</p>
+			{#if stepDetail.value.catch_if}
+				<div class="w-full border p-2">
+					<HighlightCode language="frontend" code={stepDetail.value.catch_if} />
+				</div>
+			{/if}
 		{:else if stepDetail.value.type == 'flow'}
-			<div class="text-sm mb-1 flex justify-between flex-row items-center">
-				<span class="text-xs font-normal text-secondary"
-					>Flow path: <span class="text-emphasis">{stepDetail.value.path}</span>
-				</span>
-				<Button
-					unifiedSize="sm"
-					startIcon={{ icon: Copy }}
-					variant="subtle"
-					on:click={() => {
-						if (typeof stepDetail !== 'string') {
-							const val = stepDetail?.value
-							if (val?.type == 'flow') {
-								copyToClipboard(val.path)
-							}
-						}
-					}}
-				>
-					Copy path
-				</Button>
+			<div class="pb-2">
+				{@render pathLink(flowHref(stepDetail.value.path), stepDetail, stepDetail.value.path)}
 			</div>
 			<FlowPathViewer noSide path={stepDetail.value.path} />
 		{/if}
 	{:else}
+		{#if onBack}
+			<FlowGraphViewerStepHeader {stepDetail} {onBack} />
+		{/if}
 		<p class="font-medium text-secondary text-center pt-4 pb-8">
 			Step {stepDetail} selected
 		</p>

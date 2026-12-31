@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE eval_dataset SET scorers = COALESCE((\n                SELECT jsonb_agg(\n                    CASE WHEN starts_with(elem->>'path', 'u/' || $2 || '/')\n                    THEN jsonb_set(elem, '{path}', to_jsonb(REGEXP_REPLACE(elem->>'path', 'u/' || $2 || '/(.*)', $1 || '/\\1')))\n                    ELSE elem END)\n                FROM jsonb_array_elements(scorers) elem), '[]'::jsonb)\n           WHERE workspace_id = $3\n             AND EXISTS (SELECT 1 FROM jsonb_array_elements(scorers) e WHERE starts_with(e->>'path', 'u/' || $2 || '/'))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2808635ca19ad9b6807ed0aabda3b1e5aa178a86f93ae11cd1b1769345a3b6ae"
+}

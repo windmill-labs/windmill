@@ -7,6 +7,7 @@
  */
 
 use crate::db::{ApiAuthed, DB};
+use crate::utils::check_scopes;
 use axum::{
     extract::{Extension, Json, Path},
     routing::{get, put},
@@ -63,6 +64,9 @@ async fn get_shared_ui(
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<SharedUi> {
+    // The route layer matches `apps:<action>:<paths>` too; this returns every file of the
+    // workspace-wide store, so a grant limited to some app paths does not cover it.
+    check_scopes(&authed, || "apps:read".to_string())?;
     let mut tx = user_db.begin(&authed).await?;
     let row = sqlx::query!(
         "SELECT files, version, edited_at, edited_by FROM workspace_shared_ui WHERE workspace_id = $1",
@@ -94,6 +98,7 @@ async fn list_shared_ui(
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<SharedUiListing> {
+    check_scopes(&authed, || "apps:read".to_string())?;
     let mut tx = user_db.begin(&authed).await?;
     let row = sqlx::query!(
         "SELECT files, version, edited_at, edited_by FROM workspace_shared_ui WHERE workspace_id = $1",
@@ -152,6 +157,9 @@ async fn update_shared_ui(
     Json(payload): Json<UpdateSharedUi>,
 ) -> Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    // The route layer matches `apps:write:<paths>` too; the store is workspace-wide, so
+    // only a grant spanning every app path may replace it.
+    check_scopes(&authed, || "apps:write".to_string())?;
 
     let files_json = serde_json::to_value(&payload.files)
         .map_err(|e| Error::internal_err(format!("serializing files: {e}")))?;

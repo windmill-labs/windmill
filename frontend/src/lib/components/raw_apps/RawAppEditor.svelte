@@ -1,8 +1,14 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { paneMinPercent } from '$lib/utils/splitpaneSizing'
-	import RawAppInlineScriptsPanel from './RawAppInlineScriptsPanel.svelte'
+	import RawAppInlineScriptsPanel, {
+		type RunnableTestState
+	} from './RawAppInlineScriptsPanel.svelte'
 	import type { JobById } from '../apps/types'
+	import { isRunnableByPath } from '../apps/inputType'
+	import type { AppIcon } from '../apps/appIcon'
 	import RawAppEditorHeader from './RawAppEditorHeader.svelte'
 	import RawAppYamlEditor, { type RawAppYamlUpdate } from './RawAppYamlEditor.svelte'
 	import type Drawer from '../common/drawer/Drawer.svelte'
@@ -28,30 +34,37 @@
 		type RawAppRunSummary,
 		type RawAppRunsProvider,
 		type RawAppScreenshotRequester,
+		type LayoutFlag,
+		RAW_APP_ALLOW,
 		RAW_APP_SANDBOX_FLAGS,
 		RAW_APP_PREVIEW_RELAY,
 		rawAppStorageKey,
+		rawAppCtx,
 		readRawAppStorage,
-		applyRawAppStorageOp
+		applyRawAppStorageOp,
+		uiBuilderFiles,
+		filesFromUiBuilder,
+		UNPARSED_CONFIG_NOTICE,
+		type EditorConfigMemory
 	} from './utils'
 	import { runDomQueryOnHtml, type RawAppDomQuery, type RawAppDomRequester } from './rawAppDom'
-	import InlineElementPrompt from './InlineElementPrompt.svelte'
+	import InlinePrompt from '../copilot/chat/InlinePrompt.svelte'
 	import DarkModeObserver from '../DarkModeObserver.svelte'
 	import { getAppliedDarkModeVariant, type DarkModeVariant } from '$lib/darkModeVariant'
 	import RawAppSidebar from './RawAppSidebar.svelte'
+	import RawAppRunnableDetails from './RawAppRunnableDetails.svelte'
+	import BackendFunctionIcon from './BackendFunctionIcon.svelte'
 	import type { Modules } from './RawAppModules.svelte'
-	import { isRunnableByName, isRunnableByPath } from '../apps/inputType'
-	import { aiChatManager, AIMode } from '../copilot/chat/AIChatManager.svelte'
-	import { onMount, onDestroy, untrack } from 'svelte'
-	import type {
-		AppDatatableMetadata,
-		LintResult,
-		InspectorElementInfo
-	} from '../copilot/chat/app/core'
-	import { createAppSelectedContext, type AppCodeSelectionElement } from '../copilot/chat/context'
-	import { captureScale, MAX_IMAGE_EDGE } from '../copilot/chat/imageUtils'
+	import { getContext, onMount, onDestroy, untrack } from 'svelte'
+	import { registerPendingEditor } from '../pendingEditorFlush'
+	import type { InspectorElementInfo } from '../copilot/chat/app/core'
+	import { createAppDomSelectorElement } from '../copilot/chat/context'
+	import { CAPTURE_FIT, MAX_IMAGE_EDGE } from '../copilot/chat/imageUtils'
 	import { rawAppLintStore } from './lintStore'
-	import { dbSchemas, userStore } from '$lib/stores'
+	import { userStore } from '$lib/stores'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
+	import { useActingUser } from '$lib/actingUser.svelte'
+	import { appPreviewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
 	import RawAppSdkConsent from './RawAppSdkConsent.svelte'
 	import {
 		hasStoredSdkConsent,
@@ -68,31 +81,30 @@
 		SquareArrowOutUpRight
 	} from 'lucide-svelte'
 	import DraggableTabs, { type TabItem } from '$lib/components/common/tabs/DraggableTabs.svelte'
-	import { runScriptAndPollResult } from '../jobs/utils'
-	import { writingJobOptions } from '../jobs/writingJob'
 	import { RawAppHistoryManager } from './RawAppHistoryManager.svelte'
 	import { sendUserToast } from '$lib/utils'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { UserDraft } from '$lib/userDraft.svelte'
+	import { assertDraftSaved } from '$lib/components/sessions/pageDrawerSession'
 	import { setOpenInSessionHandoff } from '$lib/components/sessions/openInSessionContext'
+	import { openSourceInSession } from '$lib/components/sessions/sessionSwitch.svelte'
 	import {
-		buildDataTableWhitelist,
 		parseDataTableRef,
 		formatDataTableRef,
-		isDatatableTableAllowed,
 		type RawAppData,
 		DEFAULT_DATA,
-		appDatatableRole
+		extractDataConfig
 	} from './dataTableRefUtils'
-	import { datatableReference } from '../dbTypes'
+	import { serveRawAppPageApi } from './rawAppPageApi'
 	import { randomSecret, randomUUID } from '$lib/utils/uuid'
 	import { editorFontSize } from '$lib/editorFontSize.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
-	import { useOperatorBuilderApps } from '$lib/operatorWriteRights'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { conformBuilderAppPolicy } from './builderAppPolicy'
+	import { parseInspectorElement } from './rawAppInspector'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const operatorBuilderApps = useOperatorBuilderApps()
+	const roleCaps = useRoleCapabilities()
 
 	interface Props {
 		files?: Record<string, string>
@@ -106,6 +118,8 @@
 		newPath?: string | undefined
 		/** Initial labels for the app, threaded from the loaded app data. */
 		labels?: string[]
+		/** Initial icon, threaded like `labels`. */
+		icon?: AppIcon
 		savedApp?:
 			| {
 					value: any
@@ -118,6 +132,7 @@
 					no_deployed?: boolean
 					custom_path?: string
 					labels?: string[]
+					icon?: AppIcon
 			  }
 			| undefined
 		diffDrawer?: DiffDrawer | undefined
@@ -132,14 +147,14 @@
 			headBy?: string
 			headAt?: string
 		}) => void
-		/** Initial collapsed state for the file/runnable sidebar. The user's
-		 * toggled preference is persisted under `sidebarStorageKey`; this prop
-		 * only seeds the very first open. */
-		defaultSidebarCollapsed?: boolean
-		/** localStorage key for the persisted sidebar state. Pass a different
-		 * key when the editor is rendered in a context that wants its own
-		 * preference. */
-		sidebarStorageKey?: string
+		/** Collapsed state of the file/runnable sidebar, for a context that keeps its
+		 * own preference; the editor follows it live when the caller swaps it and
+		 * never collapses it on a narrow open. Defaults to the full-page editor's
+		 * persisted preference. */
+		sidebarCollapsedState?: LayoutFlag
+		/** "Split with Preview" state, likewise owned by the caller and followed live.
+		 * Takes precedence over `defaultSplitWithPreview` and `compact`. */
+		splitWithPreviewState?: LayoutFlag
 		liveEditorDraftStoragePath?: string
 		/** Indicator-only overrides forwarded to RawAppEditorHeader so the
 		 *  sessions preview's AutosaveIndicator watches the session's
@@ -154,12 +169,22 @@
 		 * still toggle the mode after mount; this prop only seeds the
 		 * initial state. */
 		defaultSplitWithPreview?: boolean
+		/** Open on the preview alone, with the file sidebar and the build logs retracted,
+		 * whatever the width, as a narrow container does. The saved sidebar preference is
+		 * left as it is. */
+		compact?: boolean
 		/** User-typed path when it differs from `savedApp.path`. The route injects
 		 *  it as `draft_path` so the home row shows the friendly name, not `draft_{uuid}`. */
 		pendingDraftPath?: string | undefined
+		/** The labels and icon being edited, for the route's autosaved draft. */
+		pendingDraftSettings?: { labels: string[]; icon: AppIcon | null } | undefined
 		// Threaded to the AutosaveIndicator's "Reset to deployed" button.
 		/** `Exit & see details`: see RawAppEditorHeader. */
 		onDetails?: (e: { path: string }) => void
+		/** See RawAppEditorHeader. */
+		detailsHref?: (path: string) => string
+		/** See RawAppEditorHeader. */
+		onOpenFork?: (path: string) => void
 		onResetToDeployed?: () => void | Promise<void>
 		/** The app_version the draft forked from, for the deploy-time "new version
 		 *  deployed" guard: deploying is refused with a confirmation while it is not
@@ -195,7 +220,7 @@
 		// Restoring an older deployment from the history drawer. A callback prop
 		// (not `on:restore` forwarding): forwarding a `createEventDispatcher`
 		// event up through these runes-mode components silently drops it.
-		onRestore?: (restoredApp: any) => void
+		onRestore?: (restoredApp: any, version?: number) => void
 		// Deploy created the app at a new path; the page navigates to it. Callback
 		// prop for the same reason as `onRestore` — `on:savedNewAppPath` forwarding
 		// through these runes-mode components is dropped.
@@ -206,6 +231,13 @@
 		condensedHeader?: boolean
 		/** True for the route's own editor: its top bar becomes the page header. */
 		ownsPageHeader?: boolean
+		/** Previews in the opaque shell whatever the app's `policy.sandbox` says. */
+		forceSandbox?: boolean
+		/** The deployed app may turn isolation off (`sandbox_optional`). Otherwise the preview is
+		 * isolated whatever the policy or a draft of it says, as the deployed app will be. */
+		sandboxOptional?: boolean
+		/** Awaited before the preview starts a backend run as the editor's user. */
+		waitToRun?: () => Promise<void>
 	}
 
 	let {
@@ -213,23 +245,28 @@
 		runnables = $bindable({}),
 		data = $bindable(DEFAULT_DATA),
 		newApp,
-		policy,
+		policy = $bindable(),
 		summary = $bindable(''),
 		path,
 		newPath = undefined,
 		labels = undefined,
+		icon = undefined,
 		savedApp = $bindable(undefined),
 		diffDrawer = undefined,
 		onNavigate,
 		onDeploy = undefined,
-		defaultSidebarCollapsed = false,
-		sidebarStorageKey = 'raw-app-sidebar-collapsed',
+		sidebarCollapsedState = undefined,
+		splitWithPreviewState = undefined,
 		liveEditorDraftStoragePath = undefined,
 		autosaveWorkspace = undefined,
 		autosavePath = undefined,
 		defaultSplitWithPreview = true,
+		compact = false,
 		pendingDraftPath = $bindable(undefined),
+		pendingDraftSettings = $bindable(),
 		onDetails,
+		detailsHref,
+		onOpenFork,
 		onResetToDeployed,
 		loadedFromDraft = false,
 		othersDraftsCount = 0,
@@ -245,6 +282,9 @@
 		onScreenshotRequester = undefined,
 		onRestore,
 		onSavedNewAppPath,
+		forceSandbox = false,
+		sandboxOptional = false,
+		waitToRun,
 		condensedHeader = false,
 		ownsPageHeader = false,
 		version = undefined,
@@ -252,12 +292,17 @@
 		draftBaseVersion = undefined
 	}: Props = $props()
 
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
+
 	// Workspace this editor operates on: the session's acting workspace when
 	// embedded in a session preview (autosaveWorkspace), else the navigation
 	// workspace. Deploy/save/background-runner must target it, not the navigation one.
 	const opWorkspace = $derived(autosaveWorkspace ?? $operatingWorkspace)
 	// Everything under the editor acts on it too (see operatingWorkspace.svelte.ts).
 	setOperatingWorkspace(() => opWorkspace)
+	const operatingUser = useActingUser(() => opWorkspace)
+	let previewOnBehalfOf = $derived(appPreviewOnBehalfOf(operatingUser.current, policy))
 
 	// The path autosaves land on, which is what the session preview loads the app by.
 	const draftStoragePath = $derived(autosavePath ?? liveEditorDraftStoragePath)
@@ -268,14 +313,12 @@
 	// discardIf baseline, safe only when there is none.
 	async function persistDraftForSession(): Promise<void> {
 		if (!opWorkspace || draftStoragePath === undefined) return
-		await UserDraftDbSyncer.flush({
-			workspace: opWorkspace,
-			itemKind: 'raw_app',
-			path: draftStoragePath
-		})
+		const query = { workspace: opWorkspace, itemKind: 'raw_app' as const, path: draftStoragePath }
+		await UserDraftDbSyncer.flush(query)
 		if (newApp) {
 			await UserDraft.forcePersist('raw_app', draftStoragePath, { workspace: opWorkspace })
 		}
+		assertDraftSaved(query)
 	}
 
 	const sessionOpen = $derived(
@@ -301,87 +344,6 @@
 
 	// Convert to object format for child components
 	let dataTableRefsObjects = $derived(data.tables.map(parseDataTableRef))
-	let dataTableWhitelist = $derived(buildDataTableWhitelist(dataTableRefsObjects))
-
-	type DataTableTablesMetadata = {
-		datatable_name: string
-		schemas: Record<string, string[]>
-		error?: string
-	}
-
-	function countTables(schemas: Record<string, string[]>): number {
-		return Object.values(schemas).reduce((acc, tables) => acc + tables.length, 0)
-	}
-
-	function withTableCount(datatable: DataTableTablesMetadata): AppDatatableMetadata {
-		return {
-			datatable_name: datatable.datatable_name,
-			schemas: datatable.schemas,
-			tableCount: countTables(datatable.schemas),
-			...(datatable.error && { error: datatable.error })
-		}
-	}
-
-	function isDatatableTableWhitelisted(
-		datatableName: string,
-		schemaName: string,
-		tableName: string
-	): boolean {
-		return isDatatableTableAllowed(dataTableWhitelist, datatableName, schemaName, tableName)
-	}
-
-	function filterDatatableTables(allTables: DataTableTablesMetadata[]): AppDatatableMetadata[] {
-		if (dataTableWhitelist.datatables.size === 0) {
-			return allTables.map(withTableCount)
-		}
-
-		const results: AppDatatableMetadata[] = []
-		for (const datatable of allTables) {
-			if (!dataTableWhitelist.datatables.has(datatable.datatable_name)) {
-				continue
-			}
-
-			if (dataTableWhitelist.allTablesDatatables.has(datatable.datatable_name)) {
-				results.push(withTableCount(datatable))
-				continue
-			}
-
-			const allowedTables = dataTableWhitelist.tables.get(datatable.datatable_name)
-			if (!allowedTables) {
-				results.push(
-					withTableCount({
-						datatable_name: datatable.datatable_name,
-						schemas: {},
-						error: datatable.error
-					})
-				)
-				continue
-			}
-
-			const filteredSchemas: Record<string, string[]> = {}
-			for (const [schemaName, tableNames] of Object.entries(datatable.schemas)) {
-				const allowedTablesInSchema = allowedTables.get(schemaName)
-				if (!allowedTablesInSchema) continue
-
-				const filteredTables = tableNames.filter((tableName) =>
-					allowedTablesInSchema.has(tableName)
-				)
-				if (filteredTables.length > 0) {
-					filteredSchemas[schemaName] = filteredTables
-				}
-			}
-
-			results.push(
-				withTableCount({
-					datatable_name: datatable.datatable_name,
-					schemas: filteredSchemas,
-					error: datatable.error
-				})
-			)
-		}
-
-		return results
-	}
 
 	// Initialize history manager
 	const historyManager = new RawAppHistoryManager({
@@ -419,12 +381,14 @@
 	// The deploy panel cannot switch Viewer mode off, nor drop the identity an app another user
 	// deployed carries, so the editor conforms the policy as soon as it opens.
 	$effect(() => {
-		if ($operatorBuilderApps && policy) conformBuilderAppPolicy(policy, $userStore)
+		if ($roleCaps.apps === 'compose' && policy) conformBuilderAppPolicy(policy, $userStore)
 	})
 	// An app with sandbox isolation previews the way it runs once deployed: in the
 	// served, opaque-origin shell, framed with the deployed wrapper's flags. The nonce
-	// in its URL authenticates its `windmill:ready`, as in `RawAppPreview`.
-	const sandboxed = $derived(policy?.sandbox === true)
+	// in its URL only ties a `windmill:ready` to a document that knows that URL: app code
+	// in the frame can read it, so it does not tell the shell from the app.
+	const policyIsolated = $derived(!sandboxOptional || policy?.sandbox !== false)
+	const sandboxed = $derived(forceSandbox || policyIsolated)
 	const previewStorageKey = $derived(rawAppStorageKey(opWorkspace ?? '', path, true))
 	const handshakeNonce = randomSecret()
 	const sandboxedShellUrl = `${PREVIEW_SHELL_URL}?wm_hs=${handshakeNonce}`
@@ -460,7 +424,7 @@ addEventListener('message', function (e) {
     n.hidden = !e.data.text
   } else if (e.source === opener) frame.postMessage(e.data, '*')
 })
-<\/script></head><body><div id="n" hidden></div><iframe src="${window.location.origin}${sandboxedShellUrl}" sandbox="${RAW_APP_SANDBOX_FLAGS}" referrerpolicy="no-referrer"></iframe></body></html>`
+<\/script></head><body><div id="n" hidden></div><iframe src="${window.location.origin}${sandboxedShellUrl}" sandbox="${RAW_APP_SANDBOX_FLAGS}" allow="${RAW_APP_ALLOW}" referrerpolicy="no-referrer"></iframe></body></html>`
 				],
 				{ type: 'text/html' }
 			)
@@ -469,10 +433,24 @@ addEventListener('message', function (e) {
 	}
 	let previewIframe: HTMLIFrameElement | undefined = $state(undefined)
 	let previewIframeLoaded = $state(false)
-	// Sandboxed only: the handshake's port, the one channel to the preview that
-	// can't reach a document app code navigated the frame to.
+	// The shell answers every build with `inspectorClear`, and the UI Builder
+	// rebuilds unchanged code (twice on load). Only a changed build can move what a
+	// chip points at, so the clears of the others are skipped: they would drop a
+	// chip handed in from the editor before it is sent.
+	let previewShellBuild: { css: string; js: string } | undefined = undefined
+	let previewClearsToSkip = 0
+	// Sandboxed only: the handshake's port. A document the frame is navigated to does
+	// not inherit it, but one that sends a fresh `windmill:ready` with the nonce (which
+	// app code can read) replaces it, so it carries nothing the preview's app may not see.
 	let previewPort: MessagePort | undefined = undefined
 	let externalPreviewPort: MessagePort | undefined = undefined
+	// As in RawAppPreview: a `load` with no `windmill:ready` before it is not our shell.
+	let readyBeforeLoad = false
+	const stopPageApi: { inline?: () => void; popout?: () => void } = {}
+	onDestroy(() => {
+		stopPageApi.inline?.()
+		stopPageApi.popout?.()
+	})
 	let lastBuild: { css: string; js: string } | undefined = undefined
 	// Detached preview tab/window rendering the same app-preview bundle as the
 	// inline pane. Kept live-synced: every build is replayed into it until the
@@ -508,6 +486,8 @@ addEventListener('message', function (e) {
 		'The preview is waiting for the user to approve the permissions the app declares in policy.frontend_sdk_scopes, so the app code is not running and the page is empty. This is not a bug in the app: do not change the code. Ask the user to approve the permissions in the preview, then retry.'
 	const SDK_STARTING_TEXT =
 		'The preview is still loading the permissions the app declares in policy.frontend_sdk_scopes, so the app code has not started yet. Retry in a moment.'
+	const VIEWER_PENDING_TEXT =
+		'The preview is still looking up the viewer the app receives in window.ctx, so the app code has not started yet. This is not a bug in the app: do not change the code. Retry in a moment.'
 	const PREVIEW_SETTLE_MS = 1000
 	let editorDestroyed = false
 	// Latest uncaught runtime error thrown by the rendered app; cleared on next build.
@@ -532,7 +512,9 @@ addEventListener('message', function (e) {
 			call: "createRoot(document.getElementById('root')!).render(<App />)"
 		}
 	})
-	let logsCollapsed = $state(false)
+	// Folded when the editor opens on the preview alone, where the log matters only on a
+	// failed build (the Preview tab turns red then); shown beside the code in split view.
+	let logsCollapsed = $state(untrack(() => !defaultSplitWithPreview || compact))
 	let logsDiv: HTMLDivElement | undefined = $state(undefined)
 	$effect(() => {
 		if (logsDiv && logs && !logsCollapsed) {
@@ -557,10 +539,23 @@ addEventListener('message', function (e) {
 		pinned: 'right'
 	}
 	let tabs: TabItem[] = $state([previewTab])
+	// Test arguments belong to the open tab, never to the saved app or its history.
+	const runnableTests = $state<Record<string, RunnableTestState>>({})
+	let runnableDetails: RawAppRunnableDetails
 	let activeTabId: string = $state(PREVIEW_TAB_ID)
 	// Seed from the prop, then own the state locally so the user's toggle
 	// after mount sticks even if the prop reference changes.
-	let splitWithPreview: boolean = $state(untrack(() => defaultSplitWithPreview))
+	let ownSplitWithPreview: boolean = $state(untrack(() => defaultSplitWithPreview && !compact))
+	const ownSplitState: LayoutFlag = {
+		get val() {
+			return ownSplitWithPreview
+		},
+		set val(v) {
+			ownSplitWithPreview = v
+		}
+	}
+	const splitState = $derived(splitWithPreviewState ?? ownSplitState)
+	const splitWithPreview = $derived(splitState.val)
 	const activeTabKind = $derived<'file' | 'runnable' | 'preview'>(
 		activeTabId === PREVIEW_TAB_ID
 			? 'preview'
@@ -568,13 +563,22 @@ addEventListener('message', function (e) {
 				? 'file'
 				: 'runnable'
 	)
-	// Tint the Preview tab red so the error is visible when Preview isn't active.
-	function tintPreviewOnError(t: TabItem): TabItem {
+	function decorateTab(t: TabItem): TabItem {
+		if (t.id.startsWith(RUNNABLE_PREFIX)) {
+			const source = runnables[t.id.slice(RUNNABLE_PREFIX.length)]
+			const title = `backend.${t.label}`
+			return {
+				...t,
+				icon: BackendFunctionIcon,
+				iconProps: { runnable: source },
+				title: isRunnableByPath(source) ? `${title} · ${source.path}` : title
+			}
+		}
 		if (t.id !== PREVIEW_TAB_ID || !buildError) return t
 		const errClass = 'text-red-600 dark:text-red-400'
 		return { ...t, iconClass: errClass, labelClass: errClass }
 	}
-	const tintTabs = (ts: TabItem[]) => ts.map(tintPreviewOnError)
+	const tintTabs = (ts: TabItem[]) => ts.map(decorateTab)
 	// Single mode: both bars mirror the full list (the visible pane carries
 	// every tab). Split mode: left = files/runnables, right = Preview only.
 	const leftPaneTabs = $derived<TabItem[]>(
@@ -702,12 +706,51 @@ addEventListener('message', function (e) {
 		select(selectionOfTab(id), opts)
 	}
 
-	// Closing the tab moves the selection off the runnable in the same tick. The
-	// stale-tab effect would get there too, but a frame later — long enough for
-	// the pane to render "No runnable at id …".
+	function updateRunnableDetails(key: string, newId: string, name: string) {
+		const runnable = runnables[key]
+		if (!runnable || (newId !== key && newId in runnables)) return
+		runnable.name = name
+		if (key === newId) return
+		// Rebuilt rather than reassigned under the new key, which would move it to the end.
+		runnables = Object.fromEntries(
+			Object.entries(runnables).map(([k, r]) => [k === key ? newId : k, r])
+		)
+		const oldTab = runnableTabId(key)
+		const tab = tabs.find((t) => t.id === oldTab)
+		if (tab) {
+			tab.id = runnableTabId(newId)
+			tab.label = newId
+			runnableTests[tab.id] = runnableTests[oldTab]
+			delete runnableTests[oldTab]
+		}
+		if (selectedRunnable === key) select({ kind: 'runnable', key: newId })
+	}
+
 	function deleteRunnable(key: string) {
+		const removed = runnables[key]
+		if (!removed) return
+		const wasSelected = selectedRunnable === key
+		const tabId = runnableTabId(key)
+		const testState = runnableTests[tabId]
 		delete runnables[key]
-		closeTab(runnableTabId(key))
+		closeTab(tabId)
+		sendUserToast(`Removed backend.${key} from the app`, false, [
+			{
+				label: 'Undo',
+				callback: () => {
+					if (key in runnables) {
+						sendUserToast(`Cannot restore backend.${key} because that ID is in use`, true)
+						return
+					}
+					runnables[key] = removed
+					if (testState) {
+						ensureRunnableTab(key)
+						runnableTests[tabId] = testState
+					}
+					if (wasSelected) select({ kind: 'runnable', key })
+				}
+			}
+		])
 	}
 
 	// Ask the UI Builder iframe to open a document, taking the keyboard only when
@@ -718,10 +761,14 @@ addEventListener('message', function (e) {
 	// Documents outside `files` (wmill.ts, ui/, node_modules/) never go through it.
 	function openInIframe(path: string, focus = false) {
 		iframeDocument = path
-		const content = files?.[path]
+		const stored = files?.[path]
+		const content = stored === undefined ? undefined : editorFiles({ [path]: stored })[path]
 		if (iframeLoaded && (content === undefined || iframeFiles?.[path] === content)) {
 			iframeFocusPending = undefined
-			iframe?.contentWindow?.postMessage({ type: 'selectFile', path, focus }, '*')
+			iframe?.contentWindow?.postMessage(
+				{ type: 'selectFile', path, focus },
+				window.location.origin
+			)
 		} else {
 			iframeFocusPending = focus ? path : undefined
 		}
@@ -749,6 +796,7 @@ addEventListener('message', function (e) {
 	function ensureRunnableTab(key: string): string {
 		const id = runnableTabId(key)
 		if (!tabs.some((t) => t.id === id)) {
+			runnableTests[id] = { args: {}, selectedTab: 'source' }
 			const insertAt = tabs.findIndex((t) => t.pinned === 'right')
 			const newTab: TabItem = {
 				id,
@@ -769,6 +817,7 @@ addEventListener('message', function (e) {
 		const tab = tabs[idx]
 		if (!tab || tab.closable === false) return
 		const wasActive = activeTabId === id
+		if (id.startsWith(RUNNABLE_PREFIX)) delete runnableTests[id]
 		tabs = tabs.filter((t) => t.id !== id)
 		if (wasActive) {
 			// Fall back to the previous tab (force, in case it's Preview in split).
@@ -787,21 +836,38 @@ addEventListener('message', function (e) {
 	}
 
 	function toggleSplit() {
-		if (splitWithPreview) {
-			splitWithPreview = false
+		splitState.val = !splitWithPreview
+	}
+
+	// Entering split, whether toggled or by the caller swapping `splitWithPreviewState`:
+	// Preview leaves the left bar, so give the left pane the last file/runnable tab,
+	// or the default file when none is open (this also boots the UI Builder iframe).
+	// A swap to an unsplit state lands on Preview, the single-pane view's default; a
+	// manual unsplit keeps the tab the user is on.
+	let lastSplitState = untrack(() => splitState)
+	$effect(() => {
+		const state = splitState
+		const split = splitWithPreview
+		const swapped = state !== lastSplitState
+		lastSplitState = state
+		if (!split) {
+			if (swapped) untrack(() => select({ kind: 'preview' }, { force: true }))
 			return
 		}
-		// single → split: if Preview is active, move focus to the last
-		// file/runnable tab (it's leaving the left bar).
-		if (activeTabId === PREVIEW_TAB_ID) {
+		untrack(() => {
+			if (activeTabId !== PREVIEW_TAB_ID) return
 			const lastUserTab = tabs
 				.slice()
 				.reverse()
 				.find((t) => t.id !== PREVIEW_TAB_ID)
-			if (lastUserTab) activateTab(lastUserTab.id)
-		}
-		splitWithPreview = true
-	}
+			if (lastUserTab) {
+				activateTab(lastUserTab.id)
+				return
+			}
+			const def = pickDefaultFile(files)
+			if (def) select({ kind: 'file', path: def })
+		})
+	})
 	let yamlEditorDrawer: Drawer | undefined = $state(undefined)
 
 	// Sidebar: honor the user's `%` but never shrink below SIDEBAR_PX_MIN.
@@ -812,21 +878,15 @@ addEventListener('message', function (e) {
 	const sidebarMinPercent = $derived(paneMinPercent(splitContainerWidth, SIDEBAR_PX_MIN))
 	const sidebarPanelSize = $derived(Math.max(rawSidebarSize, sidebarMinPercent))
 
-	// Persisted across opens. Seeded with `defaultSidebarCollapsed` only when
-	// localStorage has no entry yet — callers (like the session preview pane)
-	// can default the initial state without overriding a user who has already
-	// expressed a preference.
-	const sidebarCollapsed = useLocalStorageValue(
-		sidebarStorageKey,
-		defaultSidebarCollapsed,
-		'boolean'
-	)
+	const ownSidebarCollapsed = useLocalStorageValue('raw-app-sidebar-collapsed', false, 'boolean')
+	const sidebarCollapsed = $derived(sidebarCollapsedState ?? ownSidebarCollapsed)
 
-	// Auto-compact when the editor opens in a narrow container (e.g. the session
-	// preview pane): drop to the merged single-pane view and retract the file
-	// sidebar. Applied once, on the first measured layout — later resizes are the
-	// user's call. The sidebar is set without persisting so a transient narrow
-	// open never overrides the user's saved expand/collapse preference.
+	// Auto-compact when the editor opens in a narrow container: drop to the merged
+	// single-pane view and retract the file sidebar. Applied once, on the first
+	// measured layout — later resizes are the user's call. The sidebar is set without
+	// persisting so a transient narrow open never overrides the saved preference.
+	// Caller-owned layout state is left alone: its owner already picks a default
+	// for the context it renders in.
 	let rootWidth = $state(0)
 	const NARROW_PX = 900
 	let appliedNarrowDefault = false
@@ -834,9 +894,9 @@ addEventListener('message', function (e) {
 		const w = rootWidth
 		if (appliedNarrowDefault || w <= 0) return
 		appliedNarrowDefault = true
-		if (w < NARROW_PX) {
-			splitWithPreview = false
-			sidebarCollapsed.setWithoutPersist(true)
+		if (compact || w < NARROW_PX) {
+			if (!splitWithPreviewState) ownSplitWithPreview = false
+			if (!sidebarCollapsedState) ownSidebarCollapsed.setWithoutPersist(true)
 		}
 	})
 
@@ -857,86 +917,52 @@ addEventListener('message', function (e) {
 		historyManager.manualSnapshot(files ?? {}, runnables, summary, data, true)
 	}
 
-	/** Replaces `data` from outside the editor (history, YAML). The policy sync writes the policy
-	 * into `data`, so the policy takes the new values first or it puts the old ones straight back. */
-	function replaceData(next: RawAppData) {
-		data = next
-		aiChatManager.datatableCreationPolicy = {
-			...aiChatManager.datatableCreationPolicy,
-			// As on load: data that names no data table leaves nothing to create tables in.
-			enabled: next.datatable !== undefined,
-			datatable: next.datatable,
-			schema: next.schema,
-			roles: next.roles
-		}
+	/** Replaces `data` from outside the editor (history, YAML). */
+	function replaceData(replacement: RawAppData) {
+		data = extractDataConfig({ data: replacement }) ?? { ...DEFAULT_DATA }
 	}
 
 	let jobs: string[] = $state([])
 	let jobsById: Record<string, JobById> = $state({})
-
-	// Helper function to convert internal Runnable to BackendRunnable format
-	function convertToBackendRunnable(key: string, runnable: Runnable): any | undefined {
-		if (!runnable) return undefined
-
-		const backendRunnable: any = {
-			name: runnable.name ?? key
-		}
-
-		if (isRunnableByName(runnable)) {
-			backendRunnable.type = 'inline'
-			if (runnable.inlineScript) {
-				// Map frontend language to backend API language
-				let language = runnable.inlineScript.language
-				// Backend API only supports 'bun' and 'python3' for inline scripts
-				// Map TypeScript variants to 'bun'
-				if (language === 'nativets' || language === 'deno') {
-					language = 'bun'
-				}
-				backendRunnable.inlineScript = {
-					language: language as 'bun' | 'python3',
-					content: runnable.inlineScript.content ?? ''
-				}
-			}
-		} else if (isRunnableByPath(runnable)) {
-			// Determine type based on runType
-			if (runnable.runType === 'flow') {
-				backendRunnable.type = 'flow'
-			} else if (runnable.runType === 'hubscript') {
-				backendRunnable.type = 'hubscript'
-			} else {
-				backendRunnable.type = 'script'
-			}
-			backendRunnable.path = runnable.path
-		}
-
-		// Extract static inputs from fields
-		if (runnable.fields) {
-			const staticInputs: Record<string, any> = {}
-			Object.entries(runnable.fields).forEach(([fieldKey, field]) => {
-				if (field.type === 'static') {
-					staticInputs[fieldKey] = field.value
-				}
-			})
-			if (Object.keys(staticInputs).length > 0) {
-				backendRunnable.staticInputs = staticInputs
-			}
-		}
-
-		return backendRunnable
-	}
 
 	let iframeLoaded = $state(false) // @hmr:keep
 	// The files the iframe holds: last posted to it, or last reported by it. Explicit
 	// replacements (history, YAML) clear it so they are always sent: the iframe can
 	// hold edits it hasn't reported yet, which a skip would leave in place.
 	let iframeFiles: Record<string, string> | undefined
+	// The builder announces on start that its language service runs no TS server plugins;
+	// until then a config that does not parse stays out of it.
+	let iframeReadsUnparsedConfigs = false
+	const editorConfigs: EditorConfigMemory = {}
+	const editorNotices = new Set<string>()
+	// The builder may announce after the first files are sent. Until it has posted
+	// anything, an unparsed-config notice waits: an announcing builder then receives
+	// the config, and any other first message logs the notice.
+	let uiBuilderSpoke = false
+	let heldUnparsedNotices: string[] = []
+	function logEditorNotice(line: string) {
+		if (editorNotices.has(line)) return
+		editorNotices.add(line)
+		logs += `\n[editor] ${line}\n`
+	}
+	function editorFiles(newFiles: Record<string, string>) {
+		return uiBuilderFiles(newFiles, {
+			held: iframeFiles,
+			unparsedConfigs: iframeReadsUnparsedConfigs,
+			configs: editorConfigs,
+			notice: (path, message) => {
+				const line = `${path}: ${message}`
+				if (message === UNPARSED_CONFIG_NOTICE && !uiBuilderSpoke) {
+					if (!heldUnparsedNotices.includes(line)) heldUnparsedNotices.push(line)
+				} else logEditorNotice(line)
+			}
+		})
+	}
 	// The document the user picked that `openInIframe` left for `populateFiles` to
 	// open. It takes the keyboard only if it is still the document being opened.
 	let iframeFocusPending: string | undefined
-	// Last keystroke or click in the editor, or edit reported by the iframe. AI
-	// edits only move the editor to their file once the user has paused this long.
+	// Last keystroke or click in the editor, or edit reported by the iframe.
 	let lastUserInputAt = 0
-	const USER_IDLE_MS = 3000
 	// Briefly drops the `setActiveDocument` echo VS Code fires while we're
 	// pushing the initial file set — the iframe auto-opens a default editor
 	// during boot which we don't want to treat as a user-driven activation.
@@ -971,7 +997,7 @@ addEventListener('message', function (e) {
 				files: filesSnap,
 				version: sharedUiVersion
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -987,7 +1013,7 @@ addEventListener('message', function (e) {
 			// `files` is reassigned with unchanged content (the session draft sync, history
 			// restores, the iframe's own reports). Re-sending it makes the iframe reopen its
 			// document and rewrite the files under the user's cursor.
-			if (deepEqual(files, iframeFiles)) return
+			if (iframeFiles && deepEqual(editorFiles(files), iframeFiles)) return
 			suppressSetActiveDocument = true
 			if (suppressTimer !== undefined) clearTimeout(suppressTimer)
 			suppressTimer = setTimeout(() => {
@@ -1008,18 +1034,16 @@ addEventListener('message', function (e) {
 	function setFilesInIframe(newFiles: Record<string, string>) {
 		const target = iframe?.contentWindow
 		if (!target) return
-		iframeFiles = { ...newFiles }
+		const files = editorFiles(newFiles)
+		iframeFiles = files
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = Object.fromEntries(
-			Object.entries(newFiles).filter(([path, _]) => !path.endsWith('/'))
-		)
 		target.postMessage(
 			{
 				type: 'setFiles',
 				files: files
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -1027,13 +1051,11 @@ addEventListener('message', function (e) {
 		iframeDocument = pathToSelect
 		const target = iframe?.contentWindow
 		if (!target) return
-		iframeFiles = { ...newFiles }
+		const files = editorFiles(newFiles)
+		iframeFiles = files
 		const focus = iframeFocusPending === pathToSelect
 		iframeFocusPending = undefined
 		buildTracker.start()
-		const files = Object.fromEntries(
-			Object.entries(newFiles).filter(([path, _]) => !path.endsWith('/'))
-		)
 		target.postMessage(
 			{
 				type: 'setFilesAndSelect',
@@ -1041,7 +1063,7 @@ addEventListener('message', function (e) {
 				pathToSelect: pathToSelect,
 				focus
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
@@ -1051,23 +1073,13 @@ addEventListener('message', function (e) {
 				type: 'setRunnables',
 				dts: genWmillTs(runnables)
 			},
-			'*'
+			window.location.origin
 		)
 	}
 
 	onMount(() => {
-		aiChatManager.saveAndClear()
-		aiChatManager.changeMode(AIMode.APP)
 		rawAppLintStore.enable()
 		loadSharedUi()
-
-		// Initialize aiChatManager.datatableCreationPolicy from stored data
-		aiChatManager.datatableCreationPolicy = {
-			enabled: data.datatable !== undefined,
-			datatable: data.datatable,
-			schema: data.schema,
-			roles: data.roles
-		}
 
 		// Start auto-snapshot
 		historyManager.startAutoSnapshot(() => ({
@@ -1083,329 +1095,6 @@ addEventListener('message', function (e) {
 		}
 	})
 
-	// Sync data with aiChatManager.datatableCreationPolicy (bidirectional)
-	$effect(() => {
-		// Read the current policy from aiChatManager
-		const policy = aiChatManager.datatableCreationPolicy
-		// Only update if different to avoid infinite loops
-		if (
-			data.datatable !== policy.datatable ||
-			data.schema !== policy.schema ||
-			// By value: the policy holds its own proxy of the same map.
-			JSON.stringify(data.roles) !== JSON.stringify(policy.roles)
-		) {
-			data.datatable = policy.datatable
-			data.schema = policy.schema
-			data.roles = policy.roles
-		}
-	})
-
-	$effect(() => {
-		function lint(): LintResult {
-			const snapshot = rawAppLintStore.getSnapshot()
-
-			// Convert MonacoLintError[] to string[] for each runnable
-			const backendErrors: Record<string, string[]> = {}
-			const backendWarnings: Record<string, string[]> = {}
-
-			for (const [key, errors] of Object.entries(snapshot.errors)) {
-				backendErrors[key] = errors.map((e) => `Line ${e.startLineNumber}: ${e.message}`)
-			}
-
-			for (const [key, warnings] of Object.entries(snapshot.warnings)) {
-				backendWarnings[key] = warnings.map((w) => `Line ${w.startLineNumber}: ${w.message}`)
-			}
-
-			// Count total errors and warnings
-			const errorCount = Object.values(snapshot.errors).reduce((acc, arr) => acc + arr.length, 0)
-			const warningCount = Object.values(snapshot.warnings).reduce(
-				(acc, arr) => acc + arr.length,
-				0
-			)
-
-			return {
-				errors: {
-					frontend: {},
-					backend: backendErrors
-				},
-				warnings: {
-					frontend: {},
-					backend: backendWarnings
-				},
-				errorCount,
-				warningCount
-			}
-		}
-		return aiChatManager.setAppHelpers({
-			lint,
-			listFrontendFiles: () => {
-				return [...Object.keys(files ?? {}), '/wmill.d.ts']
-			},
-			getFrontendFile: (path) => {
-				if (path === '/wmill.d.ts') {
-					return genWmillTs(runnables)
-				}
-				return $state.snapshot((files ?? {})[path])
-			},
-			getFrontendFiles: () => {
-				const frontendFiles = {
-					...$state.snapshot(files ?? {}),
-					'/wmill.d.ts': genWmillTs(runnables)
-				}
-				return frontendFiles
-			},
-			setFrontendFile: (path, content): LintResult => {
-				console.log('setting frontend file', path, `${content.length} chars`)
-				if (!files) {
-					files = {}
-				}
-				files[path] = content
-				// Follow the AI to the file it edits, but never pull a user who is editing
-				// off their file. The files effect sends the content.
-				if (Date.now() - lastUserInputAt < USER_IDLE_MS) ensureFileTab(path)
-				else select({ kind: 'file', path })
-				return lint()
-			},
-			deleteFrontendFile: (path) => {
-				if (!files) {
-					files = {}
-				}
-				delete files[path]
-			},
-			listBackendRunnables: () => {
-				return Object.entries(runnables).map(([key, runnable]) => ({
-					key,
-					name: runnable?.name ?? key
-				}))
-			},
-			getBackendRunnable: (key) => {
-				return convertToBackendRunnable(key, runnables[key])
-			},
-			getBackendRunnables: () => {
-				const backendRunnables: Record<string, any> = {}
-				Object.entries(runnables).forEach(([key, runnable]) => {
-					const converted = convertToBackendRunnable(key, runnable)
-					if (converted) {
-						backendRunnables[key] = converted
-					}
-				})
-				return backendRunnables
-			},
-			setBackendRunnable: async (key, runnable): Promise<LintResult> => {
-				if (runnable.type === 'inline' && runnable.inlineScript) {
-					runnables[key] = {
-						name: runnable.name,
-						type: 'inline',
-						inlineScript: {
-							content: runnable.inlineScript.content,
-							language: runnable.inlineScript.language
-						},
-						fields: runnable.staticInputs
-							? Object.fromEntries(
-									Object.entries(runnable.staticInputs).map(([k, v]) => [
-										k,
-										{ type: 'static', value: v, fieldType: 'object' }
-									])
-								)
-							: {}
-					}
-				} else if (runnable.path) {
-					runnables[key] = {
-						name: runnable.name,
-						type: 'path',
-						runType: runnable.type as 'script' | 'flow' | 'hubscript',
-						path: runnable.path,
-						fields: runnable.staticInputs
-							? Object.fromEntries(
-									Object.entries(runnable.staticInputs).map(([k, v]) => [
-										k,
-										{ type: 'static', value: v, fieldType: 'object' }
-									])
-								)
-							: {},
-						schema: {}
-					}
-				}
-				populateRunnables()
-
-				// Switch UI to show this runnable so Monaco can analyze it
-				select({ kind: 'runnable', key })
-
-				// Wait 2 seconds for Monaco to analyze the code
-				await new Promise((resolve) => setTimeout(resolve, 1000))
-
-				return lint()
-			},
-			deleteBackendRunnable: (key) => {
-				delete runnables[key]
-				rawAppLintStore.clearDiagnostics(key)
-				populateRunnables()
-			},
-			getFiles: () => {
-				return {
-					frontend: $state.snapshot(files ?? {}),
-					backend: aiChatManager.appAiChatHelpers?.getBackendRunnables() ?? {}
-				}
-			},
-			getSelectedContext: () => {
-				return createAppSelectedContext({
-					inspectorElement: inspectorElement,
-					clearInspector: clearInspectorSelection,
-					codeSelection: codeSelection,
-					clearCodeSelection: () => {
-						codeSelection = undefined
-					}
-				})
-			},
-			snapshot: () => {
-				// Force create snapshot for AI - it needs a restore point
-				return (
-					historyManager.manualSnapshot(files ?? {}, runnables, summary, data, true)?.id ??
-					historyManager.getId()
-				)
-			},
-			revertToSnapshot: (id: number) => {
-				console.log('reverting to snapshot', id)
-				handleHistorySelect(id)
-			},
-			listDatatableTables: async (): Promise<AppDatatableMetadata[]> => {
-				if (!opWorkspace) {
-					return []
-				}
-
-				// A data table the app uses through a role is listed as that role, so the AI sees
-				// what the app's own queries reach.
-				const workspace = opWorkspace
-				const tables = await WorkspaceService.listDataTableTables({ workspace })
-				// Only data tables that still exist: `data.roles` can outlive a removed or renamed one,
-				// and the server answers a `role_for` naming nothing with a 404.
-				const roled = Object.entries(data.roles ?? {}).filter(([dt]) =>
-					tables.some((t) => t.datatable_name === dt)
-				)
-				const roledTables = await Promise.all(
-					roled.map(([roleFor, role]) =>
-						WorkspaceService.listDataTableTables({
-							workspace,
-							datatableName: roleFor,
-							roleFor,
-							role
-						})
-					)
-				)
-				const merged = tables.map((entry) => {
-					const i = roled.findIndex(([dt]) => dt === entry.datatable_name)
-					return i === -1
-						? entry
-						: (roledTables[i].find((t) => t.datatable_name === entry.datatable_name) ?? entry)
-				})
-				return filterDatatableTables(merged)
-			},
-			getDatatableTableSchema: async (
-				datatableName: string,
-				schemaName: string,
-				tableName: string
-			): Promise<Record<string, string>> => {
-				if (!opWorkspace) {
-					return {}
-				}
-
-				if (!isDatatableTableWhitelisted(datatableName, schemaName, tableName)) {
-					const tableRef = formatDataTableRef({
-						datatable: datatableName,
-						schema: schemaName === 'public' ? undefined : schemaName,
-						table: tableName
-					})
-					throw new Error(`Table '${tableRef}' is not configured in this app`)
-				}
-
-				const schema = await WorkspaceService.getDataTableTableSchema({
-					workspace: opWorkspace,
-					datatableName,
-					schemaName,
-					tableName,
-					role: appDatatableRole(data.roles, datatableName)
-				})
-				return schema.columns
-			},
-			getAvailableDatatableNames: (): string[] => {
-				// Get unique datatable names from dataTableRefs
-				return [...dataTableWhitelist.datatables]
-			},
-			execDatatableSql: async (
-				datatableName: string,
-				sql: string,
-				newTable?: { schema: string; name: string }
-			): Promise<{ success: boolean; result?: Record<string, any>[]; error?: string }> => {
-				if (!opWorkspace) {
-					return { success: false, error: 'Workspace not available' }
-				}
-
-				try {
-					// The same role the app's runnables use, so a table the AI creates belongs to it.
-					const role = appDatatableRole(data.roles, datatableName)
-					const result = await runScriptAndPollResult(
-						{
-							workspace: opWorkspace,
-							requestBody: {
-								language: 'postgresql',
-								content: sql,
-								args: { database: datatableReference(datatableName, role) }
-							}
-						},
-						writingJobOptions
-					)
-
-					// If newTable was specified and the query succeeded, add it to data.tables
-					if (newTable) {
-						const newRef = formatDataTableRef({
-							datatable: datatableName,
-							schema: newTable.schema === 'public' ? undefined : newTable.schema,
-							table: newTable.name
-						})
-						// Only add if not already present
-						if (!data.tables.includes(newRef)) {
-							data.tables = [...data.tables, newRef]
-							// Clear the cached schema so it gets refreshed with the new table
-							const resourcePath = `datatable://${datatableName}`
-							delete $dbSchemas[resourcePath]
-							delete $dbSchemas[`${opWorkspace}:${resourcePath}`]
-							// The DB manager keys its cache by the role it connected as too.
-							for (const key of Object.keys($dbSchemas)) {
-								if (key.startsWith(`${opWorkspace}:${resourcePath}?role=`)) {
-									delete $dbSchemas[key]
-								}
-							}
-						}
-					}
-
-					void aiChatManager.refreshDatatables()
-
-					// Check if result is an array (SELECT) or something else
-					if (Array.isArray(result)) {
-						return { success: true, result }
-					} else {
-						return { success: true, result: [] }
-					}
-				} catch (e) {
-					const errorMsg = e instanceof Error ? e.message : String(e)
-					return { success: false, error: errorMsg }
-				}
-			},
-			addTableToWhitelist: (datatableName: string, schemaName: string, tableName: string) => {
-				// Format the table reference
-				const newRef = formatDataTableRef({
-					datatable: datatableName,
-					schema: schemaName === 'public' ? undefined : schemaName,
-					table: tableName
-				})
-				// Only add if not already present
-				if (!data.tables.includes(newRef)) {
-					data.tables = [...data.tables, newRef]
-					void aiChatManager.refreshDatatables()
-				}
-			}
-		})
-	})
 	// Write these through `select` only.
 	let selectedRunnable: string | undefined = $state(undefined)
 	let selectedDocument: string | undefined = $state(undefined)
@@ -1414,7 +1103,6 @@ addEventListener('message', function (e) {
 	// reload reopens what the user was editing.
 	let iframeDocument: string | undefined = $state(undefined)
 	let inspectorElement: InspectorElementInfo | undefined = $state(undefined)
-	let codeSelection: AppCodeSelectionElement | undefined = $state(undefined)
 
 	let modules = $state({}) as Modules
 
@@ -1452,14 +1140,27 @@ addEventListener('message', function (e) {
 		if (data?.type === 'windmill:ready') {
 			const port = e.ports?.[0]
 			if (!sandboxed || !port || data.nonce !== handshakeNonce) return
+			stopPageApi[relayed ? 'popout' : 'inline']?.()
 			if (e.source === previewIframe?.contentWindow) {
 				previewPort = port
+				readyBeforeLoad = true
 				onPreviewShellReady()
 			} else if (relayed) {
 				externalPreviewPort = port
 				externalPreviewReady = true
 				feedExternalPreview()
 			}
+			return
+		}
+		// A sandboxed app's file pickers and notifications. A popped-out one's pickers are refused:
+		// the click they need happened in the other window.
+		if (data?.type === 'windmill:pageApi') {
+			const port = e.ports?.[0]
+			if (!sandboxed || !port || data.nonce !== handshakeNonce) return
+			if (!relayed && e.source !== previewIframe?.contentWindow) return
+			const frame = relayed ? 'popout' : 'inline'
+			stopPageApi[frame]?.()
+			stopPageApi[frame] = serveRawAppPageApi(port, path)
 			return
 		}
 		// A sandboxed app's localStorage write, inline or popped out.
@@ -1479,6 +1180,13 @@ addEventListener('message', function (e) {
 		const fromUiBuilder = e.source === iframe?.contentWindow
 		const fromPreview = e.source === previewIframe?.contentWindow
 		if (!fromUiBuilder && !fromPreview) return
+
+		if (fromUiBuilder && !uiBuilderSpoke) {
+			uiBuilderSpoke = true
+			const held = heldUnparsedNotices
+			heldUnparsedNotices = []
+			if (e.data.type !== 'editorCapabilities') held.forEach(logEditorNotice)
+		}
 
 		// Build output: UI Builder finished bundling. Cache it and forward to
 		// the preview iframe so it renders the new app.
@@ -1525,7 +1233,7 @@ addEventListener('message', function (e) {
 		// Escape inside the preview exits inspect mode, and also dismisses a lingering
 		// green "selected" overlay after a pick (which auto-disables hover).
 		if (fromPreview && e.data.type === 'previewEscape') {
-			if (inspectorEnabled || inspectorElement || selectedDomSelectors.length > 0) {
+			if (inspectorEnabled || inspectorElement || previewSelectors.length > 0) {
 				disableInspector()
 			}
 			return
@@ -1555,22 +1263,44 @@ addEventListener('message', function (e) {
 
 		// Inspector events come exclusively from the preview iframe.
 		if (fromPreview && e.data.type === 'inspectorSelect') {
-			inspectorElement = e.data.element as InspectorElementInfo
+			// Only a pick the user is making: the preview runs the app's code, which can post
+			// this on its own.
+			if (!inspectorEnabled) return
+			const element = parseInspectorElement(e.data.element)
+			if (!element) {
+				console.warn(
+					'The preview reported a picked element of an unexpected shape or size; it was not attached.'
+				)
+				return
+			}
+			inspectorElement = element
 			// Session preview: forward the pick so it can be attached to the chat as a
-			// selector context chip (the app-mode SelectedContext path is separate).
-			// App mode picks one element then exits; the session stays on to keep
-			// picking (the chip list, not the harness, holds the selection). Shift
-			// held → add to the selection; a plain click replaces it.
+			// selector context chip, and stay on to keep picking (the chip list, not the
+			// harness, holds the selection). Shift held → add to the selection; a plain
+			// click replaces it. Outside a session, one pick turns the inspector off.
 			if (onInspectorSelect) onInspectorSelect(inspectorElement, !!e.data.additive)
-			else inspectorEnabled = false
+			else {
+				inspectorEnabled = false
+				// The preview keeps picking until told to stop.
+				postToPreview({ type: 'inspectorDisable' })
+			}
 			return
 		}
 		if (fromPreview && e.data.type === 'inspectorDeselect') {
 			// User clicked × on a selected overlay in the preview — drop that chip.
 			if (typeof e.data.selector === 'string') onInspectorDeselect?.(e.data.selector)
+			if (!onInspectorSelect && e.data.selector === inspectorElement?.path) {
+				inspectorElement = undefined
+			}
 			return
 		}
 		if (fromPreview && e.data.type === 'inspectorClear') {
+			if (previewClearsToSkip > 0) {
+				previewClearsToSkip--
+				// The shell dropped its outlines along with the old DOM.
+				postToPreview({ type: 'inspectorSetSelection', selectors: [...previewSelectors] })
+				return
+			}
 			inspectorElement = undefined
 			// A rebuild invalidates the selection — clear all session chips.
 			onInspectorClearAll?.()
@@ -1580,13 +1310,17 @@ addEventListener('message', function (e) {
 		// Everything below this point is editor metadata from the UI Builder.
 		if (!fromUiBuilder) return
 
-		if (e.data.type === 'setFiles') {
+		if (e.data.type === 'editorCapabilities') {
+			iframeReadsUnparsedConfigs = e.data.tsServerPlugins === false
+			if (iframeFiles) populateFiles()
+		} else if (e.data.type === 'setFiles') {
 			// Normalize Windows-style path separators to Linux-style
 			const normalizedFiles = normalizeFilePaths(e.data.files)
+			const nextFiles = filesFromUiBuilder(normalizedFiles, iframeFiles, files, editorConfigs)
 			iframeFiles = { ...normalizedFiles }
 			// Only mark pending changes if files actually changed (ignore echo from setFilesInIframe)
-			if (!deepEqual(files, normalizedFiles)) {
-				files = normalizedFiles
+			if (!deepEqual(files, nextFiles)) {
+				files = nextFiles
 				lastUserInputAt = Date.now()
 				historyManager.markPendingChanges()
 			}
@@ -1624,27 +1358,6 @@ addEventListener('message', function (e) {
 				select({ kind: 'file', path: activePath }, { notifyIframe: false })
 			} else {
 				ensureFileTab(activePath)
-			}
-		} else if (e.data.type === 'editorSelection') {
-			// Handle code selection from the iframe editor
-			const selection = e.data.selection
-			if (selection === null) {
-				// Selection cleared
-				codeSelection = undefined
-			} else {
-				// Normalize path
-				const normalizedPath = selection.path?.replace(/\\/g, '/')
-				codeSelection = {
-					type: 'app_code_selection',
-					source: normalizedPath,
-					sourceType: 'frontend',
-					title: `${normalizedPath}:L${selection.range.startLine}-L${selection.range.endLine}`,
-					content: selection.content,
-					startLine: selection.range.startLine,
-					endLine: selection.range.endLine,
-					startColumn: selection.range.startColumn,
-					endColumn: selection.range.endColumn
-				}
 			}
 		}
 	}
@@ -1729,7 +1442,7 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Frontend SDK access is sandbox-only, so isolation off gets no credential
 		// here either, however the policy's scope list reads.
-		const scopes = sandboxed ? (policy?.frontend_sdk_scopes ?? []) : []
+		const scopes = policyIsolated ? (policy?.frontend_sdk_scopes ?? []) : []
 		const ws = opWorkspace
 		// `sandboxed` too: toggling it swaps the shell, which is a new realm.
 		const key = `${sandboxed}|${ws ?? ''}|${scopes.join(',')}`
@@ -1809,14 +1522,16 @@ addEventListener('message', function (e) {
 	}
 
 	function syncExternalPreview() {
-		if (previewSdkPending || !externalPreviewReady) return
+		if (previewSdkPending || previewUserPending || !externalPreviewReady) return
 		if (lastBuild) {
 			postToExternalPreview({
 				type: 'preview',
 				css: lastBuild.css,
 				js: lastBuild.js,
+				ctx: previewCtx(),
 				sdk: previewSdk,
-				storage: previewStorage()
+				storage: previewStorage(),
+				notificationPermission: globalThis.Notification?.permission
 			})
 		}
 	}
@@ -1828,17 +1543,50 @@ addEventListener('message', function (e) {
 		// Between dropping a credential and settling its replacement the shell stays
 		// blank; whichever settles last — the mint or the shell's own `load` — starts
 		// the app. Same for a shell still reloading: it replays once ready.
-		if (previewSdkPending || !previewIframeLoaded) return
+		if (previewSdkPending || previewUserPending || !previewIframeLoaded) return
 		runtimeError = undefined
 		emptyRender = false
+		if (
+			!previewShellBuild ||
+			(previewShellBuild.css === build.css && previewShellBuild.js === build.js)
+		) {
+			previewClearsToSkip++
+		}
+		previewShellBuild = build
 		postToPreview({
 			type: 'preview',
 			css: build.css,
 			js: build.js,
+			ctx: previewCtx(),
 			sdk: previewSdk,
-			storage: previewStorage()
+			storage: previewStorage(),
+			notificationPermission: globalThis.Notification?.permission
 		})
 	}
+
+	// In a session pane the page's query is the session's (`?session=…`), not the app's.
+	const inSessionPane = !!getContext('aiChatManager')
+
+	// The deployed app's `window.ctx`: the viewer's membership in the app's workspace.
+	function previewCtx() {
+		return rawAppCtx(
+			$state.snapshot(operatingUser.current),
+			opWorkspace,
+			path,
+			inSessionPane ? '' : window.location.search
+		)
+	}
+
+	// A build fed before the viewer is known keeps that viewer until the next one. A failed
+	// lookup also settles this: the app then runs with no viewer, as we don't know who it is.
+	const previewUserPending = $derived(!!opWorkspace && !operatingUser.resolved(opWorkspace))
+	$effect(() => {
+		if (previewUserPending) return
+		untrack(() => {
+			if (lastBuild) feedPreviewIframe(lastBuild)
+			syncExternalPreview()
+		})
+	})
 
 	// The shell seeds a fresh document's storage shim from this; unsandboxed
 	// previews use real storage and get none.
@@ -1914,7 +1662,7 @@ addEventListener('message', function (e) {
 				{
 					type: 'getBundle'
 				},
-				'*'
+				window.location.origin
 			)
 		})
 	}
@@ -2001,6 +1749,7 @@ addEventListener('message', function (e) {
 		if (buildTracker.pending) return { text: BUILD_PENDING_TEXT }
 		if (sdkPrompt) return { text: SDK_CONSENT_PENDING_TEXT }
 		if (previewSdkPending) return { text: SDK_STARTING_TEXT }
+		if (previewUserPending) return { text: VIEWER_PENDING_TEXT }
 		const res = await readPreviewDom(query)
 		return res && buildError !== undefined
 			? { text: `${buildFailedText(buildError)}\n\n${res.text}` }
@@ -2062,18 +1811,52 @@ addEventListener('message', function (e) {
 		return { text }
 	}
 
-	// ---- Inline "prompt this element" mini-composer (session preview only) ----
+	// What the preview outlines as selected: the session's chips when a session
+	// drives the inspector, else this editor's single pick.
+	const previewSelectors = $derived.by(() =>
+		onInspectorSelect ? selectedDomSelectors : inspectorElement ? [inspectorElement.path] : []
+	)
+
+	// ---- Inline "prompt this element" mini-composer ----
 	// Anchored over the most-recently selected element in the live preview. It's a
 	// host overlay (position: fixed in the top document) computed from the element's
 	// rect inside the preview iframe, repositioned as the preview scrolls.
 	let inlinePromptDismissed = $state(false)
 	let inlinePromptPos = $state<{ x: number; y: number } | undefined>(undefined)
 	let inlinePromptLabel = $state('')
+	// Outside a session there is no chat to take the pick: the prompt opens a new session
+	// instead, carrying the element as its chip.
+	const inlinePrompt: ((selector: string, prompt: string) => void | Promise<boolean>) | undefined =
+		$derived(
+			onInlinePrompt ?? (!onInspectorSelect && sessionOpen ? sendPickToNewSession : undefined)
+		)
 	const inlinePromptSelector = $derived(
-		onInlinePrompt && selectedDomSelectors.length > 0
-			? selectedDomSelectors[selectedDomSelectors.length - 1]
+		inlinePrompt && previewSelectors.length > 0
+			? previewSelectors[previewSelectors.length - 1]
 			: undefined
 	)
+
+	async function sendPickToNewSession(selector: string, prompt: string) {
+		const el = inspectorElement
+		if (!sessionOpen || !el) return false
+		try {
+			await openSourceInSession(sessionOpen, {
+				seedPrompt: prompt,
+				autoSend: true,
+				seedPick: createAppDomSelectorElement({
+					selector,
+					appPath: sessionOpen.target.path,
+					tagName: el.tagName,
+					id: el.id,
+					className: el.className
+				})
+			})
+			return true
+		} catch (e) {
+			sendUserToast(e instanceof Error ? e.message : String(e), true)
+			return false
+		}
+	}
 
 	function shortElementLabel(el: { tagName: string; id: string; className: string }): string {
 		const tag = el.tagName.toLowerCase()
@@ -2137,7 +1920,7 @@ addEventListener('message', function (e) {
 		// overlay pinned as the host scrolls/resizes. The preview's own scrolls arrive
 		// as `previewScroll` messages.
 		inlinePromptSelector
-		selectedDomSelectors
+		previewSelectors
 		previewIframeLoaded
 		inlinePromptDismissed
 		updateInlinePromptPos()
@@ -2173,43 +1956,52 @@ addEventListener('message', function (e) {
 	// modern-screenshot: there is no native element-screenshot API, so it
 	// reconstructs the DOM into an SVG foreignObject, and a WebGL canvas is only
 	// captured when its context was created with preserveDrawingBuffer.
-	const captureScreenshot: RawAppScreenshotRequester = async () => {
+	const captureScreenshot: RawAppScreenshotRequester = async (target) => {
 		await buildTracker.wait()
 		if (editorDestroyed) throw new Error('The app preview was closed')
 		if (buildTracker.pending) throw new Error(BUILD_PENDING_TEXT)
 		if (sdkPrompt) throw new Error(SDK_CONSENT_PENDING_TEXT)
 		if (previewSdkPending) throw new Error(SDK_STARTING_TEXT)
+		if (previewUserPending) throw new Error(VIEWER_PENDING_TEXT)
 		if (buildError !== undefined) throw new Error(buildFailedText(buildError))
-		const body = await requestFromPreview('elementRect', { selector: 'body' })
-		if (!body?.rect) throw new Error('App preview is not ready')
-		const { width, height } = body.rect
+		const root = await requestFromPreview('elementRect', { selector: 'html' })
+		if (!root?.rect) throw new Error('App preview is not ready')
 		// Collapsing the preview leaves the iframe mounted and populated at zero
 		// width, which then fails inside the rasteriser as an opaque decode error.
-		// Name the cause so the agent can act on it.
-		if (!width || !height) {
+		// Name the cause so the agent can act on it. Height can be 0 on a live app
+		// whose content is all fixed or absolute.
+		if (!root.rect.width) {
 			throw new Error(
 				'The app preview is collapsed, so there is nothing to capture. Ask the user to expand the preview panel, then try again.'
 			)
 		}
-		// Above CSS resolution for small previews (a 1× capture of a ~900px preview
-		// reads blurry next to the live render), sub-1× for oversized bodies — see
-		// captureScale. maximumCanvasSize is the belt over that math: the rasterised
-		// box can exceed the body's size, and an unbounded canvas on a tall scrolling
-		// app can freeze the tab before normalize ever bounds the pixels.
+		// The shell scales the captured rect by CAPTURE_FIT. maximumCanvasSize is the
+		// belt over that math: an unbounded canvas can freeze the tab.
 		const res = await requestFromPreview(
 			'screenshot',
 			{
-				options: {
-					backgroundColor: '#ffffff',
-					scale: captureScale(Math.max(width, height)),
-					maximumCanvasSize: MAX_IMAGE_EDGE
-				}
+				target,
+				fit: CAPTURE_FIT,
+				options: { backgroundColor: '#ffffff', maximumCanvasSize: MAX_IMAGE_EDGE }
 			},
 			SCREENSHOT_TIMEOUT_MS
 		)
 		if (!res) throw new Error('The app preview did not return a screenshot')
 		if (typeof res.error === 'string') throw new Error(res.error)
-		return res.dataUrl
+		if (typeof res.dataUrl !== 'string') throw new Error('The app preview returned no image')
+		// A shell older than targeting ignores `target` and reports no rect.
+		if (!res.rect && (target?.selector || target?.region || target?.fullPage)) {
+			throw new Error(
+				'This app preview cannot capture a selector, region or full page yet. Call take_screenshot without them.'
+			)
+		}
+		return {
+			dataUrl: res.dataUrl,
+			rect: res.rect,
+			page: res.page,
+			scale: res.scale,
+			matchCount: res.matchCount
+		}
 	}
 
 	onMount(() => {
@@ -2254,6 +2046,8 @@ addEventListener('message', function (e) {
 	})
 	function onPreviewShellReady() {
 		previewIframeLoaded = true
+		previewShellBuild = undefined
+		previewClearsToSkip = 0
 		// Replay the last build so the preview repopulates without
 		// waiting for the user to trigger another bundle.
 		if (lastBuild) {
@@ -2271,6 +2065,8 @@ addEventListener('message', function (e) {
 		// A sandboxed shell is ready on its handshake, not on `load`.
 		el.addEventListener('load', () => {
 			if (!sandboxed) onPreviewShellReady()
+			if (!readyBeforeLoad) stopPageApi.inline?.()
+			readyBeforeLoad = false
 		})
 	})
 	$effect(() => {
@@ -2279,7 +2075,7 @@ addEventListener('message', function (e) {
 		if (iframe && iframeLoaded) {
 			iframe.contentWindow?.postMessage(
 				{ type: 'setDarkMode', dark: darkMode, variant: darkVariant },
-				'*'
+				window.location.origin
 			)
 		}
 		if (previewIframeLoaded) {
@@ -2290,14 +2086,17 @@ addEventListener('message', function (e) {
 	$effect(() => {
 		// Match VS Code's editor font size to Windmill's text-xs.
 		if (iframe && iframeLoaded) {
-			iframe.contentWindow?.postMessage({ type: 'setFontSize', px: editorFontSize.regular }, '*')
+			iframe.contentWindow?.postMessage(
+				{ type: 'setFontSize', px: editorFontSize.regular },
+				window.location.origin
+			)
 		}
 	})
 	$effect(() => {
 		// Push the chat's DOM-selector chips into the preview (source of truth):
 		// the harness renders one highlight per selector. Re-posts on every
 		// selection change and on preview (re)load.
-		const selectors = selectedDomSelectors
+		const selectors = previewSelectors
 		if (previewIframeLoaded) {
 			postToPreview({ type: 'inspectorSetSelection', selectors: [...selectors] })
 		}
@@ -2348,20 +2147,6 @@ addEventListener('message', function (e) {
 			}
 			prevSelectedRunnable = selectedRunnable
 			prevSelectedDocument = selectedDocument
-		}
-	})
-
-	// Open a default file on mount (boots the iframe in split mode and gives
-	// the user something to edit on the left). When the caller seeded
-	// `defaultSplitWithPreview=false` we instead want the Preview tab as the
-	// only-visible / active surface, so skip the file-tab activation — the
-	// iframe still boots via `populateFiles`/`setFilesInIframe` even without
-	// a selected document.
-	onMount(() => {
-		if (!splitWithPreview) return
-		if (tabs.length === 1) {
-			const def = pickDefaultFile(files)
-			if (def) select({ kind: 'file', path: def })
 		}
 	})
 
@@ -2446,7 +2231,7 @@ addEventListener('message', function (e) {
 		// selection (highlights + the inline prompt), so a chip-only selection
 		// (picking already toggled off) must still be dismissable. Bail only
 		// when there is genuinely nothing to dismiss.
-		if (!inspectorEnabled && !inspectorElement && selectedDomSelectors.length === 0) return
+		if (!inspectorEnabled && !inspectorElement && previewSelectors.length === 0) return
 		inspectorEnabled = false
 		// `inspectorDisable` only stops hover/click; the green "selected"
 		// overlay from a prior pick persists until we explicitly clear it.
@@ -2465,11 +2250,13 @@ addEventListener('message', function (e) {
 	// Escape exits inspect mode. We listen in the capture phase because a global
 	// handler swallows Escape before it bubbles to <svelte:window>. The preview
 	// iframe (separate document) is covered by its own listener on load.
+	const hostActive = overlayHostActive()
 	$effect(() => {
 		const onEscapeCapture = (e: KeyboardEvent) => {
 			if (
+				hostActive() &&
 				e.key === 'Escape' &&
-				(inspectorEnabled || inspectorElement || selectedDomSelectors.length > 0)
+				(inspectorEnabled || inspectorElement || previewSelectors.length > 0)
 			) {
 				disableInspector()
 				e.stopImmediatePropagation()
@@ -2501,6 +2288,7 @@ addEventListener('message', function (e) {
 		win.addEventListener(
 			'keydown',
 			(e: KeyboardEvent) => {
+				lastUserInputAt = Date.now()
 				if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 's' || e.key === 'S')) {
 					flushDraft()
 				}
@@ -2509,11 +2297,28 @@ addEventListener('message', function (e) {
 		)
 	}
 
+	// The UI Builder has no flush message: it reports the end of a typing burst up to 500ms after
+	// the last keystroke, so a caller about to close this editor waits out that report.
+	const UI_BUILDER_QUIET_MS = 700
+	onDestroy(
+		registerPendingEditor({
+			flushPendingChanges: () => {},
+			settle: async () => {
+				let wait = lastUserInputAt + UI_BUILDER_QUIET_MS - Date.now()
+				while (iframe && wait > 0) {
+					await new Promise((r) => setTimeout(r, wait))
+					wait = lastUserInputAt + UI_BUILDER_QUIET_MS - Date.now()
+				}
+			}
+		})
+	)
+
 	// Monaco swallows Ctrl/Cmd+S in inline editors; Editor/SimpleEditor
 	// re-broadcast it as `wm-monaco-save-shortcut` (untyped, hence manual listener).
 	$effect(() => {
-		window.addEventListener('wm-monaco-save-shortcut', flushDraft)
-		return () => window.removeEventListener('wm-monaco-save-shortcut', flushDraft)
+		const onSaveShortcut = () => hostActive() && flushDraft()
+		window.addEventListener('wm-monaco-save-shortcut', onSaveShortcut)
+		return () => window.removeEventListener('wm-monaco-save-shortcut', onSaveShortcut)
 	})
 
 	function handleKeydown(e: KeyboardEvent) {
@@ -2549,7 +2354,9 @@ addEventListener('message', function (e) {
 	}
 </script>
 
-<svelte:window onmessage={listener} onkeydown={handleKeydown} onpagehide={closeExternalPreview} />
+<svelte:window onmessage={listener} onpagehide={closeExternalPreview} />
+<HostWindow onkeydown={handleKeydown} />
+<RawAppRunnableDetails bind:this={runnableDetails} {runnables} onSave={updateRunnableDetails} />
 <DarkModeObserver
 	bind:darkMode
 	on:change={() => {
@@ -2565,8 +2372,10 @@ addEventListener('message', function (e) {
 	bind:jobsById
 	{runnables}
 	{path}
+	{previewOnBehalfOf}
 	gateJobIds={sandboxed}
 	extraSourceWindow={() => externalPreviewWindow}
+	{waitToRun}
 />
 <div
 	bind:clientWidth={rootWidth}
@@ -2581,6 +2390,7 @@ addEventListener('message', function (e) {
 		bind:savedApp
 		bind:summary
 		bind:pendingDraftPath
+		bind:pendingDraftSettings
 		{version}
 		{onTakeLatest}
 		{draftBaseVersion}
@@ -2591,11 +2401,12 @@ addEventListener('message', function (e) {
 			}
 			onSavedNewAppPath?.(newAppPath)
 		}}
-		{policy}
+		bind:policy
 		{diffDrawer}
 		{newApp}
 		{newPath}
 		{labels}
+		{icon}
 		appPath={path}
 		{sessionOpen}
 		{liveEditorDraftStoragePath}
@@ -2608,6 +2419,8 @@ addEventListener('message', function (e) {
 		{onNavigate}
 		{onDeploy}
 		{onDetails}
+		{detailsHref}
+		{onOpenFork}
 		{onResetToDeployed}
 		{loadedFromDraft}
 		{othersDraftsCount}
@@ -2644,6 +2457,7 @@ addEventListener('message', function (e) {
 						bind:files
 						onSelectPath={handleSelectPath}
 						onSelectRunnable={(key) => select({ kind: 'runnable', key })}
+						onEditRunnable={(id) => runnableDetails.open(id)}
 						onDeleteRunnable={deleteRunnable}
 						{selectedRunnable}
 						{selectedDocument}
@@ -2656,12 +2470,6 @@ addEventListener('message', function (e) {
 						onDefaultChange={(datatable, schema) => {
 							data.datatable = datatable
 							data.schema = schema
-							// Also sync to aiChatManager
-							aiChatManager.datatableCreationPolicy = {
-								...aiChatManager.datatableCreationPolicy,
-								datatable,
-								schema
-							}
 						}}
 						datatableRoles={data.roles}
 						onDatatableRolesChange={(roles, roleChanged) => {
@@ -2671,13 +2479,8 @@ addEventListener('message', function (e) {
 							const schemaStale = dt !== undefined && roleChanged.has(dt)
 							data.roles = roles
 							if (schemaStale) data.schema = undefined
-							aiChatManager.datatableCreationPolicy = {
-								...aiChatManager.datatableCreationPolicy,
-								roles,
-								...(schemaStale && { schema: undefined })
-							}
 						}}
-						{runnables}
+						bind:runnables
 						{modules}
 						{historyManager}
 						historySelectedId={historyManager.selectedEntryId}
@@ -2706,13 +2509,8 @@ addEventListener('message', function (e) {
 				keeps every tab accessible, fixing the bug where activating
 				Preview previously hid every tab.
 			-->
-				<div
-					bind:clientWidth={editorAreaWidth}
-					class="h-full w-full min-h-0 {splitWithPreview && activeTabKind !== 'preview'
-						? 'tabs-content-split'
-						: 'tabs-content-single'}"
-				>
-					<Splitpanes>
+				<div bind:clientWidth={editorAreaWidth} class="h-full w-full min-h-0">
+					<Splitpanes class={splitWithPreview && activeTabKind !== 'preview' ? '' : 'splitter-off'}>
 						<Pane bind:size={() => paneALeftSize, (v) => rememberPaneDrag(v)} minSize={0}>
 							<div class="flex flex-col h-full w-full min-h-0">
 								<DraggableTabs
@@ -2740,7 +2538,7 @@ addEventListener('message', function (e) {
 										</div>
 									{/snippet}
 								</DraggableTabs>
-								<div class="flex-1 min-h-0 relative">
+								<div class="flex-1 min-h-0 relative overflow-clip">
 									<!--
 									Keep the UI Builder iframe mounted at a real (non-zero) size even
 									when it isn't the active tab: a hidden 0×0 mount crashes the VS
@@ -2772,25 +2570,12 @@ addEventListener('message', function (e) {
 											{#if selectedRunnable !== undefined}
 												<RawAppInlineScriptsPanel
 													appPath={path}
+													{previewOnBehalfOf}
 													{selectedRunnable}
+													bind:testState={runnableTests[runnableTabId(selectedRunnable)]}
+													onEdit={(id) => runnableDetails.open(id)}
+													onDelete={deleteRunnable}
 													bind:runnables
-													onSelectionChange={(selection) => {
-														if (selection === null) {
-															codeSelection = undefined
-														} else if (selectedRunnable) {
-															codeSelection = {
-																type: 'app_code_selection',
-																source: selectedRunnable,
-																sourceType: 'backend',
-																title: `${selectedRunnable}:L${selection.startLine}-L${selection.endLine}`,
-																content: selection.content,
-																startLine: selection.startLine,
-																endLine: selection.endLine,
-																startColumn: selection.startColumn,
-																endColumn: selection.endColumn
-															}
-														}
-													}}
 												/>
 											{/if}
 										</div>
@@ -2819,35 +2604,37 @@ addEventListener('message', function (e) {
 														bundlerType = next
 														iframe?.contentWindow?.postMessage(
 															{ type: 'setBundlerType', bundlerType: next },
-															'*'
+															window.location.origin
 														)
 													}}
 												>
 													{bundlerType}
 												</Button>
 											{/if}
-											<Button
-												variant="subtle"
-												unifiedSize="sm"
-												iconOnly
-												startIcon={{ icon: MousePointerSquareDashed }}
-												selected={inspectorEnabled}
-												title={inspectorEnabled
-													? 'Click to disable element inspector'
-													: 'Click to enable element inspector'}
-												aria-label="Toggle element inspector"
-												aria-pressed={inspectorEnabled}
-												onClick={() => {
-													if (inspectorEnabled) {
-														// Turning off is a full exit: stop picking and clear the
-														// selection + inline prompt (mirrors Escape).
-														disableInspector()
-													} else {
-														inspectorEnabled = true
-														postToPreview({ type: 'inspectorEnable' })
-													}
-												}}
-											/>
+											{#if aiInfo && !aiInfo.workspaceDisabled}
+												<Button
+													variant="subtle"
+													unifiedSize="sm"
+													iconOnly
+													startIcon={{ icon: MousePointerSquareDashed }}
+													selected={inspectorEnabled}
+													title={inspectorEnabled
+														? 'Click to disable element inspector'
+														: 'Click to enable element inspector'}
+													aria-label="Toggle element inspector"
+													aria-pressed={inspectorEnabled}
+													onClick={() => {
+														if (inspectorEnabled) {
+															// Turning off is a full exit: stop picking and clear the
+															// selection + inline prompt (mirrors Escape).
+															disableInspector()
+														} else {
+															inspectorEnabled = true
+															postToPreview({ type: 'inspectorEnable' })
+														}
+													}}
+												/>
+											{/if}
 											<Button
 												variant="subtle"
 												unifiedSize="sm"
@@ -2856,6 +2643,8 @@ addEventListener('message', function (e) {
 												title="Replay the last build into the preview"
 												aria-label="Rebuild"
 												onClick={() => {
+													// Retries a viewer lookup that failed; the hold replays the build once it answers.
+													operatingUser.forgetFailures()
 													if (lastBuild) {
 														feedPreviewIframe(lastBuild)
 													}
@@ -2897,6 +2686,7 @@ addEventListener('message', function (e) {
 											title="App preview"
 											src={previewShellUrl}
 											sandbox={sandboxed ? RAW_APP_SANDBOX_FLAGS : undefined}
+											allow={RAW_APP_ALLOW}
 											referrerpolicy={sandboxed ? 'no-referrer' : undefined}
 											class="w-full flex-1 block"
 										></iframe>
@@ -3004,17 +2794,17 @@ addEventListener('message', function (e) {
 	</div>
 </div>
 
-{#if inlinePromptPos && inlinePromptSelector && onInlinePrompt}
+{#if inlinePromptPos && inlinePromptSelector && inlinePrompt}
 	<!-- Key on the selector so selecting a different element remounts the input
 	     (fresh value + autofocus); repositioning on scroll keeps the same key so
 	     it never steals focus mid-scroll. -->
 	{#key inlinePromptSelector}
-		<InlineElementPrompt
-			x={inlinePromptPos.x}
-			y={inlinePromptPos.y}
-			label={inlinePromptLabel}
-			onSend={(prompt) => {
-				onInlinePrompt?.(inlinePromptSelector!, prompt)
+		<InlinePrompt
+			position={inlinePromptPos}
+			ariaLabel="Prompt about the selected element"
+			label={onInlinePrompt ? inlinePromptLabel : undefined}
+			onSend={async (prompt) => {
+				if ((await inlinePrompt?.(inlinePromptSelector!, prompt)) === false) return false
 				inlinePromptDismissed = true
 			}}
 			onClose={() => (inlinePromptDismissed = true)}
@@ -3023,17 +2813,6 @@ addEventListener('message', function (e) {
 {/if}
 
 <style>
-	/* Remove the splitter from the inner content-area Splitpanes when we're
-	   not actually in split-with-preview mode (one pane is at 0%). The user
-	   uses the explicit Split toggle in the tab bar to flip modes; a
-	   visible-but-non-functional drag handle would be confusing. We use
-	   `display: none` rather than `width: 0` because svelte-splitpanes' own
-	   splitter-width rule otherwise wins and leaves a 1px sliver beside the
-	   preview content. */
-	:global(.tabs-content-single .splitpanes__splitter) {
-		display: none;
-	}
-
 	/* Logs overlay scrollbar — small, themed, matching the previous in-iframe
 	   panel's look. */
 	.logs-scroll::-webkit-scrollbar {

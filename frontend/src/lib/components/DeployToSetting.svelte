@@ -13,6 +13,7 @@
 	import Alert from './common/alert/Alert.svelte'
 	import SettingsFooter from './workspaceSettings/SettingsFooter.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
+	import { settingCardProps } from './workspaceSettings/workspaceSettings'
 
 	type DeployUITypeMap = {
 		scripts: boolean
@@ -128,18 +129,14 @@
 	}
 </script>
 
-<SettingCard label="Workspace this one deploys into" class="mt-6">
+<SettingCard {...settingCardProps('deploy_target')} class="mt-6">
 	<TextInput value={parentWorkspaceId ?? ''} inputProps={{ disabled: true }} />
 	<div class="text-xs text-secondary mt-2">
 		This workspace is the {isDevWorkspace ? 'dev workspace' : 'fork'} of <b>{parentWorkspaceId}</b> and
 		deploys there. Pairing is managed by the workspace lineage, not by this page.
 	</div>
 </SettingCard>
-<SettingCard
-	label="Deployable items"
-	description="You can filter which items can be deployed to the production workspace. By default everything is deployable."
-	class="mt-6"
->
+<SettingCard {...settingCardProps('deployable_items')} class="mt-6">
 	<div class="flex flex-wrap gap-6 mt-2">
 		<div class="max-w-md w-full">
 			{#if Array.isArray(deployUiSettings?.include_path)}

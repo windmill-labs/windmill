@@ -17,10 +17,16 @@ use sql_builder::{prelude::Bind, SqlBuilder};
 use sqlx::{Postgres, Transaction};
 use std::str::FromStr;
 use windmill_api_auth::{
-    build_scope_path_predicate, check_scopes, maybe_refresh_folders, require_super_admin, ApiAuthed,
+    build_scope_path_predicate, check_run_scopes, check_scopes,
+    composed::{
+        authorize_new_runnables, check_builder_can_name_hub, check_new_hub_paths,
+        resolve_hub_naming,
+    },
+    maybe_refresh_folders, require_super_admin, ApiAuthed,
 };
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
+use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::DB;
 use windmill_common::{
     can_preserve_on_behalf_of,
@@ -38,6 +44,7 @@ use windmill_common::{
         escape_ilike_pattern, not_found_if_none, paginate, Pagination, ScheduleType, StripPath,
     },
     worker::to_raw_value,
+    workspaces::require_deploy_of_kind_allowed,
 };
 use windmill_git_sync::{handle_deployment_metadata, DeployedObject};
 use windmill_queue::schedule::push_scheduled_job;
@@ -82,6 +89,79 @@ async fn resolve_permissioned_as_for_create(
     Ok(windmill_common::users::username_to_permissioned_as(
         &authed.username,
     ))
+}
+
+/// The identity an edit leaves the schedule running as when its editor may not choose one: the
+/// stored one, as long as the edit changes only when the schedule runs or how it is described.
+/// Anything that decides what runs, or with what input, must hand the run to the editor, or a
+/// writer of the row would run it as someone else. An identity whose runs are refused is not
+/// kept, so saving the schedule again takes it over.
+///
+/// `before` must have been read under a row lock held until the update.
+async fn kept_permissioned_as(
+    tx: &mut sqlx::PgConnection,
+    w_id: &str,
+    es: &EditSchedule,
+    before: &serde_json::Value,
+) -> Result<Option<String>> {
+    let Some(stored) = before.get("permissioned_as").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    if !runs_the_same(es, before) {
+        return Ok(None);
+    }
+    // The resolver a run goes through, so an identity is kept exactly when its runs can start.
+    // A bare principal is a superadmin's email, which it accepts for any address.
+    let bare = !stored.contains('/');
+    match windmill_common::auth::fetch_authed_from_permissioned_as(
+        stored,
+        if bare { stored } else { "" },
+        w_id,
+        &mut *tx,
+    )
+    .await
+    {
+        Ok(run_as) if !bare || run_as.is_admin => Ok(Some(stored.to_string())),
+        Ok(_) | Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `es` keeps everything but the timing and description of `before`, a stored row. The
+/// target is the caller's to compare. The editor fills in the settings of handlers that are not
+/// set, so those are compared only for a handler that is.
+/// `keepsRunAs` in the frontend's `scheduleRunAs.ts` tells the editor the same: change both.
+fn runs_the_same(es: &EditSchedule, before: &serde_json::Value) -> bool {
+    use serde_json::{json, Value};
+    let set = |v: Value| match &v {
+        Value::Bool(false) => Value::Null,
+        Value::String(s) if s.is_empty() => Value::Null,
+        Value::Object(o) if o.is_empty() => Value::Null,
+        _ => v,
+    };
+    let stored = |field: &str| set(before.get(field).cloned().unwrap_or_default());
+    let same = |field: &str, new: Value| stored(field) == set(new);
+    let same_times = |field: &str, new: Option<i32>| {
+        stored(field).as_i64().unwrap_or(1) == new.unwrap_or(1) as i64
+    };
+
+    same("args", json!(es.args))
+        && same("ws_error_handler_muted", json!(es.ws_error_handler_muted))
+        && same("retry", json!(es.retry))
+        && same("tag", json!(es.tag))
+        && same("dynamic_skip", json!(es.dynamic_skip))
+        && same("on_failure", json!(es.on_failure))
+        && same("on_recovery", json!(es.on_recovery))
+        && same("on_success", json!(es.on_success))
+        && (stored("on_failure").is_null()
+            || same_times("on_failure_times", es.on_failure_times)
+                && same("on_failure_exact", json!(es.on_failure_exact))
+                && same("on_failure_extra_args", json!(es.on_failure_extra_args)))
+        && (stored("on_recovery").is_null()
+            || same_times("on_recovery_times", es.on_recovery_times)
+                && same("on_recovery_extra_args", json!(es.on_recovery_extra_args)))
+        && (stored("on_success").is_null()
+            || same("on_success_extra_args", json!(es.on_success_extra_args)))
 }
 
 fn resolve_edited_by(authed: &ApiAuthed) -> String {
@@ -133,6 +213,7 @@ pub fn workspaced_service() -> Router {
         .route("/delete/{*path}", delete(delete_schedule))
         .route("/setenabled/{*path}", post(set_enabled))
         .route("/setdefaulthandler", post(set_default_error_handler))
+        .route("/default_handlers", get(get_default_handlers))
     // .route("/catchup/*path", post(do_catchup).get(list_catchup))
 }
 
@@ -234,6 +315,15 @@ fn reject_reserved_schedule_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+/// A retry the runs cannot parse would otherwise be saved and then fail every tick.
+fn validate_retry(retry: &Option<serde_json::Value>) -> Result<()> {
+    if let Some(retry) = retry {
+        serde_json::from_value::<windmill_common::flows::Retry>(retry.clone())
+            .map_err(|e| Error::BadRequest(format!("Invalid retry: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Validate that a dynamic skip handler (script or flow) exists
 async fn validate_dynamic_skip<'c>(
     tx: &mut Transaction<'c, Postgres>,
@@ -263,15 +353,57 @@ async fn validate_dynamic_skip<'c>(
     }
 }
 
+fn dynamic_skip_runnable(path: Option<&str>) -> Option<RunnableRef> {
+    RunnableRef::from_path(path?, false).ok()
+}
+
+/// A handler that does not parse is left out: it never runs, as a fire parses it the same way.
+fn handler_runnables(handlers: [Option<&str>; 3]) -> Vec<RunnableRef> {
+    handlers
+        .into_iter()
+        .flatten()
+        .filter_map(|h| RunnableRef::from_prefixed(h).ok())
+        .collect()
+}
+
+/// A handler kept from `old` is not checked again.
+async fn authorize_new_handlers(
+    db: &DB,
+    tx: &mut Transaction<'_, Postgres>,
+    authed: &ApiAuthed,
+    w_id: &str,
+    new: &[RunnableRef],
+    old: &[RunnableRef],
+) -> Result<()> {
+    authorize_new_runnables(db, tx, authed, w_id, new, old, "Schedule handler: ").await
+}
+
 async fn create_schedule(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
-    Json(ns): Json<NewSchedule>,
+    Json(mut ns): Json<NewSchedule>,
 ) -> Result<String> {
     check_scopes(&authed, || format!("schedules:write:{}", ns.path))?;
     reject_reserved_schedule_path(&ns.path)?;
+    require_deploy_of_kind_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        UserDraftItemKind::TriggerSchedule,
+        &db,
+    )
+    .await?;
+    // Stored as parsed: the next-run check, the monitor's re-arm, the run history and renames
+    // all match the stored target exactly against job paths, which never start with `/`.
+    let target = (!ns.script_path.is_empty())
+        .then(|| RunnableRef::from_path(&ns.script_path, ns.is_flow))
+        .transpose()?;
+    if let Some(target) = &target {
+        ns.script_path = target.path().to_string();
+    }
 
     let authed = maybe_refresh_folders(&ns.path, &w_id, authed, &db).await;
 
@@ -346,10 +478,39 @@ async fn create_schedule(
         Some(&resolved_email),
     )?;
 
+    let mut new_runnables = handler_runnables([
+        ns.on_failure.as_deref(),
+        ns.on_recovery.as_deref(),
+        ns.on_success.as_deref(),
+    ]);
+    new_runnables.extend(target);
+    check_builder_can_name_hub(&new_runnables, &authed, &db, &w_id).await?;
+    check_run_scopes(
+        &authed,
+        new_runnables
+            .iter()
+            .chain(&dynamic_skip_runnable(ns.dynamic_skip.as_deref())),
+    )?;
+
     let mut tx: Transaction<'_, Postgres> = user_db.begin(&authed).await?;
 
+    authorize_new_handlers(
+        &db,
+        &mut tx,
+        &authed,
+        &w_id,
+        &handler_runnables([
+            ns.on_failure.as_deref(),
+            ns.on_recovery.as_deref(),
+            ns.on_success.as_deref(),
+        ]),
+        &[],
+    )
+    .await?;
     check_path_conflict(&mut tx, &w_id, &ns.path).await?;
     check_flow_conflict(&mut tx, &w_id, &ns.path, ns.is_flow, &ns.script_path).await?;
+
+    validate_retry(&ns.retry)?;
 
     // Validate dynamic_skip if provided
     if let Some(handler_path) = &ns.dynamic_skip {
@@ -544,6 +705,15 @@ async fn edit_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    require_deploy_of_kind_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        UserDraftItemKind::TriggerSchedule,
+        &db,
+    )
+    .await?;
 
     let authed = maybe_refresh_folders(&path, &w_id, authed, &db).await;
 
@@ -582,7 +752,23 @@ async fn edit_schedule(
         Some(&resolved_email),
     )?;
 
+    let new_handlers = handler_runnables([
+        es.on_failure.as_deref(),
+        es.on_recovery.as_deref(),
+        es.on_success.as_deref(),
+    ]);
+    let stated_target = es
+        .script_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .zip(es.is_flow)
+        .map(|(p, is_flow)| RunnableRef::from_path(p, is_flow))
+        .transpose()?;
+    let named: Vec<_> = new_handlers.iter().chain(&stated_target).cloned().collect();
+    let hub = resolve_hub_naming(&named, &authed, &db, &w_id).await?;
     let mut tx = user_db.begin(&authed).await?;
+
+    validate_retry(&es.retry)?;
 
     // Validate dynamic_skip if provided
     if let Some(handler_path) = &es.dynamic_skip {
@@ -590,6 +776,48 @@ async fn edit_schedule(
     }
 
     let before = trigger_history::snapshot_row(&mut *tx, "schedule", &w_id, path).await?;
+    let old_handlers = handler_runnables(
+        ["on_failure", "on_recovery", "on_success"]
+            .map(|f| before.as_ref().and_then(|b| b.get(f)?.as_str())),
+    );
+    let stored_target = before.as_ref().and_then(|b| {
+        RunnableRef::from_path(
+            b.get("script_path")?.as_str()?,
+            b.get("is_flow")?.as_bool()?,
+        )
+        .ok()
+    });
+    let old_named: Vec<_> = old_handlers.iter().chain(&stored_target).cloned().collect();
+    check_new_hub_paths(&hub, &named, &old_named)?;
+    authorize_new_handlers(&db, &mut tx, &authed, &w_id, &new_handlers, &old_handlers).await?;
+    let new_target = stated_target.filter(|t| Some(t) != stored_target.as_ref());
+    if let Some(t) = &new_target {
+        check_flow_conflict(&mut tx, &w_id, path, t.is_flow(), t.path()).await?;
+    }
+    let (resolved_permissioned_as, resolved_email) = match &before {
+        Some(before) if new_target.is_none() && !can_preserve_on_behalf_of(&authed) => {
+            match kept_permissioned_as(&mut tx, &w_id, &es, before).await? {
+                Some(kept) => {
+                    let email = windmill_common::users::get_email_from_permissioned_as_uncached(
+                        &kept, &w_id, &mut *tx,
+                    )
+                    .await?;
+                    (kept, email)
+                }
+                None => (resolved_permissioned_as, resolved_email),
+            }
+        }
+        _ => (resolved_permissioned_as, resolved_email),
+    };
+    // The edit sets the target's args, so its run scope is checked as on create.
+    let target = new_target.as_ref().or(stored_target.as_ref());
+    check_run_scopes(
+        &authed,
+        new_handlers
+            .iter()
+            .chain(target)
+            .chain(&dynamic_skip_runnable(es.dynamic_skip.as_deref())),
+    )?;
 
     let schedule = sqlx::query_as!(
         Schedule,
@@ -623,6 +851,8 @@ async fn edit_schedule(
             edited_at               = now(),
             permissioned_as         = $26,
             labels                  = COALESCE($27, labels),
+            script_path             = COALESCE($28, script_path),
+            is_flow                 = COALESCE($29, is_flow),
             late_run_streak            = 0,
             missed_occurrences     = 0,
             last_missed_at              = NULL
@@ -693,11 +923,14 @@ async fn edit_schedule(
         resolved_email,
         resolved_edited_by,
         resolved_permissioned_as,
-        es.labels.as_deref() as Option<&[String]>
+        es.labels.as_deref() as Option<&[String]>,
+        new_target.as_ref().map(|t| t.path()),
+        new_target.as_ref().map(|t| t.is_flow())
     )
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| Error::internal_err(format!("updating schedule in {w_id}: {e:#}")))?;
+    let schedule = not_found_if_none(schedule, "Schedule", path)?;
 
     // clear_schedule must come AFTER UPDATE schedule to maintain consistent lock ordering
     // (schedule row first, then v2_job_queue) and avoid deadlocks with concurrent operations
@@ -894,17 +1127,18 @@ async fn list_schedule(
     }
     if let Some(broad_filter) = &lsq.broad_filter {
         let pat = format!("%{}%", escape_ilike_pattern(broad_filter));
+        // `binds` fills every `?` in one pass; chained `bind`s would re-scan a `?` in the bound value
         sqlb.and_where(
             "(path ILIKE ? OR script_path ILIKE ? OR description ILIKE ? OR summary ILIKE ? OR schedule ILIKE ?)"
-                .bind(&pat).bind(&pat).bind(&pat).bind(&pat).bind(&pat)
+                .binds(&[&pat]),
         );
     }
     if let Some(label) = &lsq.label {
         for l in label.split(',') {
+            // `binds` fills every `?` in one pass; chained `bind`s would re-scan a `?` in the bound value
             sqlb.and_where(
                 "(labels @> ARRAY[?] OR folder_labels(workspace_id, path) @> ARRAY[?])"
-                    .bind(&l.trim())
-                    .bind(&l.trim()),
+                    .binds(&[&l.trim()]),
             );
         }
     }
@@ -916,7 +1150,6 @@ async fn list_schedule(
 
     // Append the authed user's draft-only schedules; see scripts.rs.
     if lsq.include_draft_only.unwrap_or(false)
-        && !authed.is_operator
         && offset == 0
         && lsq.path.is_none()
         && lsq.is_flow.is_none()
@@ -927,6 +1160,13 @@ async fn list_schedule(
         && lsq.summary.is_none()
         && lsq.broad_filter.is_none()
         && lsq.label.is_none()
+        && windmill_common::workspaces::operator_can_draft(
+            &db,
+            &w_id,
+            &authed,
+            UserDraftItemKind::TriggerSchedule,
+        )
+        .await?
     {
         let draft_only_rows = fetch_draft_only_list_rows(
             &db,
@@ -1096,9 +1336,11 @@ async fn get_schedule(
 }
 
 async fn exists_schedule(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<bool> {
+    check_scopes(&authed, || format!("schedules:read:{}", path.to_path()))?;
     let mut tx = db.begin().await?;
     let res = windmill_queue::schedule::exists_schedule(&mut tx, w_id, path).await?;
     tx.commit().await?;
@@ -1118,8 +1360,7 @@ pub async fn preview_schedule(
     let schedule =
         ScheduleType::from_str(&payload.schedule, payload.cron_version.as_deref(), true)?;
 
-    let tz =
-        chrono_tz::Tz::from_str(&payload.timezone).map_err(|e| Error::BadRequest(e.to_string()))?;
+    let tz = windmill_common::tz::Tz::from_str(&payload.timezone).map_err(Error::BadRequest)?;
 
     let upcoming: Vec<DateTime<Utc>> = schedule.upcoming(tz, 5)?;
 
@@ -1133,10 +1374,22 @@ pub async fn set_enabled(
     Path((w_id, path)): Path<(String, StripPath)>,
     Json(payload): Json<SetEnabled>,
 ) -> Result<String> {
-    let mut tx = user_db.begin(&authed).await?;
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
+    if payload.enabled {
+        require_deploy_of_kind_allowed(
+            &w_id,
+            &authed.username,
+            &authed.groups,
+            authed.is_admin,
+            UserDraftItemKind::TriggerSchedule,
+            &db,
+        )
+        .await?;
+    }
+    let mut tx = user_db.begin(&authed).await?;
 
     // Block enabling a schedule in a fork when an ancestor has the same path
     // (regardless of its enabled flag), unless force=true. Two enabled crons
@@ -1322,6 +1575,15 @@ async fn delete_schedule(
     let path = path.to_path();
     check_scopes(&authed, || format!("schedules:write:{}", path))?;
     reject_reserved_schedule_path(path)?;
+    require_deploy_of_kind_allowed(
+        &w_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        UserDraftItemKind::TriggerSchedule,
+        &db,
+    )
+    .await?;
     let mut tx = user_db.begin(&authed).await?;
 
     clear_schedule(&mut tx, path, &w_id).await?;
@@ -1435,6 +1697,34 @@ async fn delete_schedule(
     .await?;
 
     Ok(format!("schedule {} deleted", path))
+}
+
+#[derive(Serialize)]
+struct DefaultHandlers {
+    error: Option<serde_json::Value>,
+    recovery: Option<serde_json::Value>,
+    success: Option<serde_json::Value>,
+}
+
+/// The handlers a new schedule of this workspace starts with. Their extra args can hold secrets,
+/// so members read them here and the settings routes serve them to superadmins only.
+async fn get_default_handlers(
+    authed: ApiAuthed,
+    Extension(db): Extension<DB>,
+    Path(w_id): Path<String>,
+) -> JsonResult<DefaultHandlers> {
+    check_scopes(&authed, || "schedules:read".to_string())?;
+    let handlers = sqlx::query_as!(
+        DefaultHandlers,
+        "SELECT
+            (SELECT value FROM global_settings WHERE name = 'default_error_handler_' || $1) AS error,
+            (SELECT value FROM global_settings WHERE name = 'default_recovery_handler_' || $1) AS recovery,
+            (SELECT value FROM global_settings WHERE name = 'default_success_handler_' || $1) AS success",
+        w_id
+    )
+    .fetch_one(&db)
+    .await?;
+    Ok(Json(handlers))
 }
 
 async fn set_default_error_handler(
@@ -1672,6 +1962,9 @@ async fn check_flow_conflict<'c>(
 pub struct EditSchedule {
     pub schedule: String,
     pub timezone: String,
+    /// The target changes only when both are stated: one alone could name a flow as a script.
+    pub script_path: Option<String>,
+    pub is_flow: Option<bool>,
     pub args: Option<serde_json::Value>,
     pub summary: Option<String>,
     pub description: Option<String>,

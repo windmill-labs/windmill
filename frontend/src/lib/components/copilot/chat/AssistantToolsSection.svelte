@@ -22,7 +22,7 @@ they follow the mode, the connected servers and the workspace's AI settings.
 		providerTools,
 		active,
 		blocksClose = $bindable(),
-		description = "What the assistant can call in this session: the built-in tools, whatever the connected MCP servers expose, and what the model's provider runs itself."
+		description = "What the assistant can call in this session: the built-in tools, whatever the enabled MCP connections expose, and what the model's provider runs itself."
 	}: {
 		tools: ToolSummary[]
 		providerTools: ProviderToolSummary[]

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import '@xyflow/svelte/dist/base.css'
 	import { randomUUID } from '$lib/utils/uuid'
 	import { onMount } from 'svelte'
@@ -26,6 +27,7 @@
 	import InitialFitView from './InitialFitView.svelte'
 	import {
 		layoutAssetGraph,
+		wrapWideLayers,
 		PIPELINE_NODE_EXTRA_ROW,
 		PIPELINE_NODE_HEADER,
 		PIPELINE_NODE_HEADER_CARD_PAD
@@ -73,10 +75,7 @@
 		selection?: AssetGraphSelection | undefined
 		/** `open` marks a selection asked to be shown (a script's open button), as
 		 * opposed to a click on a node, which only selects it. */
-		onselect?: (
-			selection: AssetGraphSelection | undefined,
-			opts?: { open?: boolean }
-		) => void
+		onselect?: (selection: AssetGraphSelection | undefined, opts?: { open?: boolean }) => void
 		// Called when the user clicks the per-asset + button (consumer-script
 		// entry). Kept optional so the canvas stays usable outside the
 		// pipeline editor.
@@ -85,15 +84,11 @@
 			language: import('$lib/gen').ScriptLang,
 			scriptPath: string,
 			outputKind: import('./pipelineTemplates').PipelineOutputKind,
-			aiPrompt?: string,
 			options?: import('./PipelineInsertMenu.svelte').PipelineInsertOptions
 		) => void
 		// Pipeline-wide + node shown at the top of the graph. Picking any
 		// kind from the menu invokes this one callback with the chosen
 		// trigger source — the page uses it to seed the draft's annotation.
-		// `aiPrompt` is set when the user filled the optional prompt field
-		// on the path stage; the page is expected to bootstrap the body via
-		// AI instead of using the seeded template.
 		onAddPipelineScript?: (
 			language: import('$lib/gen').ScriptLang,
 			path: string,
@@ -102,7 +97,6 @@
 				path: string | undefined
 			},
 			outputKind: import('./pipelineTemplates').PipelineOutputKind,
-			aiPrompt?: string,
 			options?: import('./PipelineInsertMenu.svelte').PipelineInsertOptions
 		) => void
 		// Folder-scoped prefix shown as a read-only chip in the insert menu
@@ -238,6 +232,8 @@
 		/** The pipeline's `<workspace>/<folder>`, when the toggle's state should be
 		 * remembered for it. */
 		assetsOnlyFolder?: string
+		/** Wrap a layer wider than this many nodes onto extra rows, for a narrow canvas. */
+		maxNodesPerRow?: number
 		/** Deletes what produces an asset in the assets-only view: its script, and its
 		 * trigger when set. The canvas only offers what no other asset shares. */
 		onDeleteAssetUpstream?: (target: AssetUpstreamDelete) => void
@@ -293,6 +289,7 @@
 		scrollZoom = true,
 		assetsOnlyToggle = false,
 		assetsOnlyFolder,
+		maxNodesPerRow,
 		onDeleteAssetUpstream,
 		nodeFixes,
 		assetDeleteVerb = 'Delete',
@@ -334,7 +331,9 @@
 			flowEl.querySelectorAll('.svelte-flow__panel, .svelte-flow__controls, .svelte-flow__minimap')
 		).some((el) => within(el, x, y))
 	const readsAsset = (assetId: string, scriptId: string) =>
-		model.edges.some((x) => x.kind === 'lineage-read' && x.source === assetId && x.target === scriptId)
+		model.edges.some(
+			(x) => x.kind === 'lineage-read' && x.source === assetId && x.target === scriptId
+		)
 	const assetOf = (assetId: string) => {
 		const a = model.nodes.find((n) => n.id === assetId)?.data
 		return a ? { kind: a.asset_kind as AssetKind, path: a.path as string } : undefined
@@ -482,7 +481,11 @@
 	// assets-only view, the scripts building the asset.
 	function dragScripts(n: { id: string; type: string; data: any }): string[] {
 		const ids =
-			n.type === 'runnable' ? [n.id] : n.type === 'asset' ? ((n.data.foldedIds ?? []) as string[]) : []
+			n.type === 'runnable'
+				? [n.id]
+				: n.type === 'asset'
+					? ((n.data.foldedIds ?? []) as string[])
+					: []
 		return ids.filter((id) => {
 			const d = model.nodes.find((x) => x.id === id)?.data
 			return d?.runnable_kind === 'script' && d.in_pipeline
@@ -1136,6 +1139,7 @@
 				draft: boolean
 				schedule?: string
 				timezone?: string
+				cron_version?: string
 				summary?: string
 				// First target script (drives the per-script create/edit flows).
 				runnable_path?: string
@@ -1156,6 +1160,7 @@
 			runnable_path?: string,
 			schedule?: string,
 			timezone?: string,
+			cron_version?: string,
 			summary?: string
 		) {
 			const prev = triggerSourceNodes.get(id)
@@ -1168,6 +1173,7 @@
 					draft,
 					schedule,
 					timezone,
+					cron_version,
 					summary,
 					runnable_path,
 					runnable_paths: runnable_path ? [runnable_path] : []
@@ -1227,6 +1233,7 @@
 				t.runnable_path,
 				t.schedule,
 				t.timezone,
+				t.cron_version,
 				t.summary
 			)
 			edges.push({
@@ -1258,6 +1265,7 @@
 					draft: info.draft,
 					schedule: info.schedule,
 					timezone: info.timezone,
+					cron_version: info.cron_version,
 					summary: info.summary,
 					runnable_path: info.runnable_path,
 					runnable_paths: info.runnable_paths,
@@ -1337,7 +1345,8 @@
 		const style = TRIGGER_NODE_STYLE[kind]
 		const label =
 			t.kind === 'schedule' && t.data?.schedule
-				? (describeSchedule(t.data.schedule, t.data.timezone) ?? `Schedule (${t.data.schedule})`)
+				? (describeSchedule(t.data.schedule, t.data.cron_version, t.data.timezone) ??
+						`Schedule (${t.data.schedule})`)
 				: (style?.label ?? t.kind)
 		const rowless = kind === 'webhook' || kind === 'data_upload'
 		const missing = !!t.data?.missing && !rowless
@@ -1564,10 +1573,7 @@
 		for (const id of v.noAssetNodeIds) {
 			const u = v.upstream.get(id)
 			const scriptId = u && !u.multiple ? u.runnableId : u?.runnableIds[0]
-			const data = fold(
-				{ noAsset: true, noAssetName: scriptId?.split('/').pop() ?? 'script' },
-				u
-			)
+			const data = fold({ noAsset: true, noAssetName: scriptId?.split('/').pop() ?? 'script' }, u)
 			// Run only by writes to what it reads, the edges into it already say how
 			// it starts: the script's banner alone. Another trigger, or an error to
 			// fix, needs the card's chip row.
@@ -1749,13 +1755,14 @@
 						: 1
 			)
 	})
+	let extraRowHeight = $derived(
+		assetsOnly ? PIPELINE_NODE_EXTRA_ROW + PIPELINE_NODE_HEADER + PIPELINE_NODE_HEADER_CARD_PAD : 0
+	)
 	let layoutPositions = $derived(
-		layoutAssetGraph(
-			layoutInput,
-			ADD_NODE_ID,
-			assetsOnly
-				? PIPELINE_NODE_EXTRA_ROW + PIPELINE_NODE_HEADER + PIPELINE_NODE_HEADER_CARD_PAD
-				: 0
+		wrapWideLayers(
+			layoutAssetGraph(layoutInput, ADD_NODE_ID, extraRowHeight),
+			maxNodesPerRow,
+			extraRowHeight
 		)
 	)
 
@@ -2310,6 +2317,8 @@
 		if (paneMenu && !(e.target as HTMLElement | null)?.closest('[data-pane-menu]'))
 			paneMenu = undefined
 	}}
+/>
+<HostWindow
 	onkeydown={(e) => {
 		if (e.key === 'Escape') paneMenu = undefined
 	}}

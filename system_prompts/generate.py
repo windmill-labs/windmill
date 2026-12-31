@@ -1683,6 +1683,12 @@ TOPICS: dict[str, dict] = {
         'chat_helper': 'getResourcePrompt',
         'parts': ['resources.md'],
     },
+    'agent': {
+        'skill': 'agents',
+        'description': 'MUST use when creating or changing an AI agent, the reusable `ai_agent` resource the Agents page lists.',
+        'chat_helper': 'getAgentPrompt',
+        'parts': ['agent.md'],
+    },
     'workflow_as_code': {
         'skill': 'write-workflow-as-code',
         'description': 'MUST use when writing or modifying Windmill Workflow-as-Code scripts using workflow, task, step, sleep, approvals, taskScript, taskFlow, task_script, or task_flow.',
@@ -1702,6 +1708,26 @@ TOPICS: dict[str, dict] = {
         'chat_helper': 'getDatatablePrompt',
         'parts': ['datatable.md'],
     },
+    'workspace_settings': {
+        'skill': 'workspace-settings',
+        'description': 'MUST use when reading or changing workspace settings, or the settings.yaml file `wmill sync` keeps.',
+        'chat_helper': 'getWorkspaceSettingsPrompt',
+        'parts': ['workspace-settings.md'],
+    },
+    'code_mode': {
+        'skill': 'code-mode',
+        'description': 'MUST use when the user asks for something done against the systems the workspace connects to (an API lookup, moving data, checking a status) rather than for building a script, flow or app.',
+        'chat_helper': 'getCodeModePrompt',
+        'parts': ['code-mode.md'],
+    },
+    'display': {
+        'skill': 'rich-results',
+        'description': 'MUST use when a script or flow should return a table, chart, markdown, image, file or map instead of plain JSON.',
+        'chat_helper': 'getDisplayPrompt',
+        # display-catalog.gen.md is generated from the frontend's zod catalog by
+        # `npm run gen:display-catalog`; the chat validates charts against the same schema.
+        'parts': ['display-results.md', 'display-catalog.gen.md'],
+    },
     'cli_commands': {
         'skill': 'cli-commands',
         'description': 'MUST use when using the CLI, including debugging job failures and inspecting run history via `wmill job`.',
@@ -1719,11 +1745,15 @@ CHAT_CONSTANTS = {
     'script-base.md': 'SCRIPT_BASE',
     'flow-base.md': 'FLOW_BASE',
     'resources.md': 'RESOURCES_BASE',
+    'agent.md': 'AGENT_BASE',
     'raw-app.md': 'RAW_APP_BASE',
     'pipeline-base.md': 'PIPELINE_BASE',
     'datatable.md': 'DATATABLE_BASE',
+    'workspace-settings.md': 'WORKSPACE_SETTINGS_BASE',
     'workflow-as-code.md': 'WORKFLOW_AS_CODE_BASE',
-    'flow-chat-special-modules.md': 'FLOW_CHAT_SPECIAL_MODULES',
+    'display-results.md': 'DISPLAY_RESULTS_BASE',
+    'display-catalog.gen.md': 'DISPLAY_CATALOG',
+    'code-mode.md': 'CODE_MODE_BASE',
 }
 
 
@@ -2467,7 +2497,7 @@ def main():
     (OUTPUT_SDKS_DIR / "python.md").write_text(py_sdk_md)
     print(f"  Found {len(py_functions)} functions, {len(py_classes)} classes")
 
-    # Extract datatable-specific SDK docs (for app mode system prompt)
+    # Extract datatable-specific SDK docs (for getDatatableSdkReference)
     print("Extracting datatable SDK docs...")
     datatable_ts_md = extract_datatable_ts_sdk()
     datatable_py_md = extract_datatable_py_sdk(py_content)
@@ -2562,7 +2592,7 @@ def main():
         'WAC_SDK_TYPESCRIPT': wac_ts_md,
         'WAC_SDK_PYTHON': wac_py_md,
 
-        # Datatable-specific SDK docs (for app mode)
+        # Datatable-specific SDK docs (for getDatatableSdkReference)
         'DATATABLE_SDK_TYPESCRIPT': datatable_ts_md,
         'DATATABLE_SDK_PYTHON': datatable_py_md,
 
@@ -2640,6 +2670,11 @@ export function getResourcePrompt(): string {
   __RETURN_resources__
 }
 
+// Helper for AI agent authoring
+export function getAgentPrompt(): string {
+  __RETURN_agent__
+}
+
 // Helper for raw app authoring (chat consumers). Inline backend runnables are
 // ordinary Windmill jobs, so the reference has to carry the SDK the runnable
 // calls — without it an agent invents client functions and hand-rolls HTTP.
@@ -2657,9 +2692,24 @@ export function getPipelinePrompt(): string {
   __RETURN_pipeline__
 }
 
+// Helper for rich results: tables, charts and the other shapes a return value renders as
+export function getDisplayPrompt(): string {
+  __RETURN_display__
+}
+
+// Helper for answering a task with code run as a preview, then saved and reused
+export function getCodeModePrompt(): string {
+  __RETURN_code_mode__
+}
+
 // Helper for data table schema changes, migrations and permissions (chat consumers)
 export function getDatatablePrompt(): string {
   __RETURN_datatable__
+}
+
+// Helper for the workspace settings document (chat consumers)
+export function getWorkspaceSettingsPrompt(): string {
+  __RETURN_workspace_settings__
 }
 
 // Helper to get the datatable SQL SDK reference (wmill.datatable()).
@@ -2721,9 +2771,13 @@ export function getWorkflowAsCodePrompt(language?: string): string {
 export declare function getScriptPrompt(language: string): string;
 export declare function getFlowPrompt(): string;
 export declare function getResourcePrompt(): string;
+export declare function getAgentPrompt(): string;
 export declare function getRawAppPrompt(language?: string): string;
 export declare function getPipelinePrompt(): string;
+export declare function getDisplayPrompt(): string;
+export declare function getCodeModePrompt(): string;
 export declare function getDatatablePrompt(): string;
+export declare function getWorkspaceSettingsPrompt(): string;
 export declare function getDatatableSdkReference(language?: string): string;
 export declare function getWorkflowAsCodePrompt(language?: string): string;
 """

@@ -4,6 +4,7 @@ import type { ChatCompletionMessageParam } from 'openai/resources/chat/completio
 import {
 	closeInterruptedToolBatch,
 	runChatLoop,
+	sendsWebSearch,
 	truncateToToolPairedPrefix,
 	type ChatLoopConfig
 } from './chatLoop'
@@ -13,7 +14,7 @@ import { OutputTokenLimitError } from './outputTokenLimit'
 const mocks = vi.hoisted(() => ({
 	getCompletion: vi.fn(),
 	parseOpenAICompletion: vi.fn(),
-	providerSupportsWebSearch: vi.fn(),
+	modelSupportsWebSearch: vi.fn(),
 	getOpenAIResponsesCompletion: vi.fn(),
 	parseOpenAIResponsesCompletion: vi.fn(),
 	buildPromptCacheKey: vi.fn(),
@@ -26,10 +27,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../lib', () => ({
 	getCompletion: mocks.getCompletion,
 	parseOpenAICompletion: mocks.parseOpenAICompletion,
-	providerSupportsWebSearch: mocks.providerSupportsWebSearch
+	modelSupportsWebSearch: mocks.modelSupportsWebSearch
 }))
 
-vi.mock('../reasoningRegistry', () => ({
+vi.mock('../reasoningRegistry', async (importOriginal) => ({
+	usesOpenAIResponsesApi: (await importOriginal<typeof import('../reasoningRegistry')>())
+		.usesOpenAIResponsesApi,
 	resolveRequestReasoning: mocks.resolveRequestReasoning,
 	resolveEffectiveReasoning: mocks.resolveEffectiveReasoning
 }))
@@ -40,7 +43,8 @@ vi.mock('./openai-responses', () => ({
 	buildPromptCacheKey: mocks.buildPromptCacheKey
 }))
 
-vi.mock('./anthropic', () => ({
+vi.mock('./anthropic', async (importOriginal) => ({
+	...(await importOriginal<typeof import('./anthropic')>()),
 	getAnthropicCompletion: mocks.getAnthropicCompletion,
 	parseAnthropicCompletion: mocks.parseAnthropicCompletion
 }))
@@ -93,8 +97,11 @@ function createConfig({
 describe('runChatLoop web search fallback', () => {
 	beforeEach(() => {
 		vi.resetAllMocks()
-		mocks.providerSupportsWebSearch.mockImplementation(
-			(provider) => provider === 'openai' || provider === 'anthropic'
+		mocks.modelSupportsWebSearch.mockImplementation(
+			(provider, model) =>
+				provider === 'openai' ||
+				provider === 'anthropic' ||
+				(provider === 'deepseek' && model === 'deepseek-v4-pro')
 		)
 		mocks.resolveRequestReasoning.mockReturnValue(undefined)
 		mocks.parseOpenAICompletion.mockResolvedValue({
@@ -281,6 +288,177 @@ describe('runChatLoop web search fallback', () => {
 		expect(callbacks.setToolStatus).not.toHaveBeenCalled()
 	})
 
+	it('sends the workspace search tools on the retry once the provider refuses its own', async () => {
+		const workspace = `workspace-${randomUUID()}`
+		const modelProvider: ReasoningProviderModel = {
+			provider: 'anthropic',
+			model: 'claude-3-5-sonnet-latest'
+		}
+		const searchWeb = {
+			def: { type: 'function', function: { name: 'search_web', parameters: {} } },
+			fn: vi.fn()
+		} as unknown as ChatLoopConfig['tools'][number]
+		const config = createConfig({ workspace, modelProvider })
+		Object.defineProperty(config, 'tools', {
+			get: () => (sendsWebSearch(workspace, modelProvider, true) ? [] : [searchWeb])
+		})
+
+		mocks.getAnthropicCompletion
+			.mockRejectedValueOnce(
+				Object.assign(new Error('Your organization must enable web search in the Claude Console'), {
+					status: 400,
+					error: { type: 'invalid_request_error' }
+				})
+			)
+			.mockResolvedValue({})
+
+		await runChatLoop(config)
+
+		const toolNames = (call: unknown[]) =>
+			(call[2] as { function: { name: string } }[]).map((t) => t.function.name)
+		expect(toolNames(mocks.getAnthropicCompletion.mock.calls[0])).toEqual([])
+		expect(toolNames(mocks.getAnthropicCompletion.mock.calls[1])).toEqual(['search_web'])
+	})
+
+	it('sends the workspace search tools when OpenAI falls back to Completions', async () => {
+		const workspace = `workspace-${randomUUID()}`
+		const searchWeb = {
+			def: { type: 'function', function: { name: 'search_web', parameters: {} } },
+			fn: vi.fn()
+		} as unknown as ChatLoopConfig['tools'][number]
+		let skipResponsesApi = false
+		const config = createConfig({ workspace })
+		config.onSkipResponsesApi = () => {
+			skipResponsesApi = true
+		}
+		Object.defineProperty(config, 'tools', {
+			get: () => (skipResponsesApi ? [searchWeb] : [])
+		})
+
+		mocks.getOpenAIResponsesCompletion.mockRejectedValueOnce(
+			new Error('Responses API is not enabled for this deployment')
+		)
+		mocks.getCompletion.mockResolvedValue({})
+
+		await runChatLoop(config)
+
+		const toolNames = (call: unknown[]) =>
+			(call[2] as { function: { name: string } }[]).map((t) => t.function.name)
+		expect(toolNames(mocks.getOpenAIResponsesCompletion.mock.calls[0])).toEqual([])
+		expect(toolNames(mocks.getCompletion.mock.calls[0])).toEqual(['search_web'])
+	})
+
+	it("sends DeepSeek's own search on its Responses API, and keeps the rest on Completions", async () => {
+		const workspace = `workspace-${randomUUID()}`
+		const pro = { provider: 'deepseek', model: 'deepseek-v4-pro' } as const
+		mocks.getOpenAIResponsesCompletion.mockResolvedValue({})
+		mocks.getCompletion.mockResolvedValue({})
+
+		await runChatLoop(createConfig({ workspace, modelProvider: pro }))
+		expect(mocks.getOpenAIResponsesCompletion).toHaveBeenCalledTimes(1)
+		expect(mocks.getOpenAIResponsesCompletion.mock.calls[0][3]).toEqual(
+			expect.objectContaining({ webSearch: true })
+		)
+
+		// A skip recorded for an OpenAI deployment does not hold for DeepSeek's endpoint.
+		const afterOpenAISkip = createConfig({ workspace, modelProvider: pro })
+		afterOpenAISkip.skipResponsesApi = true
+		await runChatLoop(afterOpenAISkip)
+		expect(mocks.getOpenAIResponsesCompletion).toHaveBeenCalledTimes(2)
+
+		const searchOff = createConfig({ workspace, modelProvider: pro })
+		searchOff.webSearch = false
+		await runChatLoop(searchOff)
+		await runChatLoop(
+			createConfig({ workspace, modelProvider: { provider: 'deepseek', model: 'deepseek-flash' } })
+		)
+		expect(mocks.getOpenAIResponsesCompletion).toHaveBeenCalledTimes(2)
+		expect(mocks.getCompletion).toHaveBeenCalledTimes(2)
+	})
+
+	it('drops DeepSeek search for an endpoint that cannot serve its Responses request', async () => {
+		const workspace = `workspace-${randomUUID()}`
+		const pro = { provider: 'deepseek', model: 'deepseek-v4-pro' } as const
+		const searchWeb = {
+			def: { type: 'function', function: { name: 'search_web', parameters: {} } },
+			fn: vi.fn()
+		} as unknown as ChatLoopConfig['tools'][number]
+		const config = createConfig({ workspace, modelProvider: pro })
+		Object.defineProperty(config, 'tools', {
+			get: () => (sendsWebSearch(workspace, pro, true) ? [] : [searchWeb])
+		})
+		mocks.getOpenAIResponsesCompletion.mockRejectedValueOnce(
+			Object.assign(new Error('404 Not Found'), { status: 404 })
+		)
+		mocks.getCompletion.mockResolvedValue({})
+
+		await runChatLoop(config)
+
+		const toolNames = (call: unknown[]) =>
+			(call[2] as { function: { name: string } }[]).map((t) => t.function.name)
+		expect(toolNames(mocks.getCompletion.mock.calls[0])).toEqual(['search_web'])
+		expect(sendsWebSearch(workspace, pro, true)).toBe(false)
+	})
+
+	const stale = () =>
+		Object.assign(
+			new Error(
+				'400 messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block.'
+			),
+			{ status: 400 }
+		)
+
+	it('drops the thinking Bedrock replays with tool calls when it is stale', async () => {
+		const config = createConfig({
+			workspace: `workspace-${randomUUID()}`,
+			modelProvider: { provider: 'aws_bedrock', model: 'global.anthropic.claude-opus-5-6' }
+		})
+		const call = {
+			id: 't1',
+			type: 'function',
+			function: { name: 'list', arguments: '{}' },
+			extra_content: { bedrock: { signature: 's' }, google: { thought_signature: 'g' } }
+		} as any
+		config.messages.push(
+			{ role: 'assistant', tool_calls: [call] },
+			{ role: 'tool', tool_call_id: 't1', content: 'ok' }
+		)
+
+		mocks.getCompletion.mockRejectedValueOnce(stale()).mockResolvedValue({})
+		mocks.parseOpenAICompletion.mockResolvedValue({ shouldContinue: false, tokenUsage })
+		await runChatLoop(config)
+
+		expect(mocks.getCompletion).toHaveBeenCalledTimes(2)
+		expect(call.extra_content).toEqual({ google: { thought_signature: 'g' } })
+	})
+
+	it('drops replayed thinking for good when the API says it is stale, and retries once', async () => {
+		const toolUse = { type: 'tool_use', id: 't1', name: 'list', input: {} }
+		const config = createConfig({
+			workspace: `workspace-${randomUUID()}`,
+			modelProvider: { provider: 'anthropic', model: 'claude-opus-5-6' }
+		})
+		const turn = {
+			role: 'assistant',
+			tool_calls: [{ id: 't1', type: 'function', function: { name: 'list', arguments: '{}' } }],
+			_anthropicContent: [{ type: 'thinking', thinking: 'x', signature: 's' }, toolUse]
+		} as any
+		config.messages.push(turn, { role: 'tool', tool_call_id: 't1', content: 'ok' })
+
+		mocks.getAnthropicCompletion.mockRejectedValueOnce(stale()).mockResolvedValue({})
+		await runChatLoop(config)
+
+		expect(mocks.getAnthropicCompletion).toHaveBeenCalledTimes(2)
+		expect(mocks.getAnthropicCompletion.mock.calls[1][0][2]._anthropicContent).toEqual([toolUse])
+		// The stored message is repaired, so the next turn does not fail again.
+		expect(turn._anthropicContent).toEqual([toolUse])
+
+		// Nothing left to drop: the error surfaces instead of looping.
+		const again = stale()
+		mocks.getAnthropicCompletion.mockRejectedValueOnce(again)
+		await expect(runChatLoop(config)).rejects.toBe(again)
+	})
+
 	it('does not retry Anthropic request errors that only mention web search input', async () => {
 		const callbacks = createCallbacks()
 		const workspace = `workspace-${randomUUID()}`
@@ -307,7 +485,7 @@ describe('runChatLoop web search fallback', () => {
 describe('runChatLoop reasoning summary fallback', () => {
 	beforeEach(() => {
 		vi.resetAllMocks()
-		mocks.providerSupportsWebSearch.mockReturnValue(false)
+		mocks.modelSupportsWebSearch.mockReturnValue(false)
 		mocks.resolveRequestReasoning.mockReturnValue('high')
 		mocks.resolveEffectiveReasoning.mockReturnValue('high')
 		mocks.parseOpenAIResponsesCompletion.mockResolvedValue({
@@ -363,7 +541,7 @@ describe('runChatLoop reasoning summary fallback', () => {
 	})
 
 	it('composes with the web-search fallback when the errors arrive web-search first', async () => {
-		mocks.providerSupportsWebSearch.mockReturnValue(true)
+		mocks.modelSupportsWebSearch.mockReturnValue(true)
 		const onReasoningSummaryUnavailable = vi.fn()
 		const onWebSearchUnavailable = vi.fn()
 		const workspace = `workspace-${randomUUID()}`
@@ -434,7 +612,7 @@ describe('runChatLoop reasoning summary fallback', () => {
 describe('runChatLoop prompt cache key fallback', () => {
 	beforeEach(() => {
 		vi.resetAllMocks()
-		mocks.providerSupportsWebSearch.mockReturnValue(false)
+		mocks.modelSupportsWebSearch.mockReturnValue(false)
 		mocks.resolveRequestReasoning.mockReturnValue(undefined)
 		mocks.resolveEffectiveReasoning.mockReturnValue(undefined)
 		mocks.parseOpenAIResponsesCompletion.mockResolvedValue({
@@ -675,7 +853,7 @@ describe('truncateToToolPairedPrefix', () => {
 describe('runChatLoop history sanitization', () => {
 	beforeEach(() => {
 		vi.resetAllMocks()
-		mocks.providerSupportsWebSearch.mockReturnValue(false)
+		mocks.modelSupportsWebSearch.mockReturnValue(false)
 		mocks.resolveRequestReasoning.mockReturnValue(undefined)
 		mocks.getOpenAIResponsesCompletion.mockResolvedValue({})
 		mocks.parseOpenAIResponsesCompletion.mockResolvedValue({
@@ -711,10 +889,48 @@ describe('runChatLoop history sanitization', () => {
 	})
 })
 
+describe('runChatLoop mid-turn messages', () => {
+	beforeEach(() => {
+		vi.resetAllMocks()
+		mocks.modelSupportsWebSearch.mockReturnValue(false)
+		mocks.resolveRequestReasoning.mockReturnValue(undefined)
+	})
+
+	// Ahead of a batch's tool results, the providers reject the request for an unanswered
+	// tool call; kept out of the history, the next request would no longer show it.
+	it('adds the message after the tool results, for the next request and the history', async () => {
+		const config = createConfig({
+			workspace: `workspace-${randomUUID()}`,
+			modelProvider: { provider: 'groq', model: 'llama-3.3-70b-versatile' }
+		})
+		config.maxIterations = 2
+		const midTurn = user('use Postgres instead')
+		config.takeMidTurnMessage = vi.fn().mockReturnValueOnce(midTurn)
+		mocks.getCompletion.mockResolvedValue({})
+		mocks.parseOpenAICompletion
+			.mockImplementationOnce(async (_completion, _callbacks, messages, addedMessages) => {
+				messages.push(assistantTools('call_1'), tool('call_1'))
+				addedMessages.push(assistantTools('call_1'), tool('call_1'))
+				return { shouldContinue: true, tokenUsage }
+			})
+			.mockResolvedValueOnce({ shouldContinue: false, tokenUsage })
+
+		const result = await runChatLoop(config)
+
+		expect(config.takeMidTurnMessage).toHaveBeenCalledTimes(1)
+		expect(mocks.getCompletion.mock.calls[1][0].slice(-3)).toEqual([
+			assistantTools('call_1'),
+			tool('call_1'),
+			midTurn
+		])
+		expect(result.addedMessages).toEqual([assistantTools('call_1'), tool('call_1'), midTurn])
+	})
+})
+
 describe('runChatLoop per-iteration vision gating', () => {
 	beforeEach(() => {
 		vi.resetAllMocks()
-		mocks.providerSupportsWebSearch.mockReturnValue(false)
+		mocks.modelSupportsWebSearch.mockReturnValue(false)
 		mocks.resolveRequestReasoning.mockReturnValue(undefined)
 	})
 

@@ -1,14 +1,11 @@
 <script lang="ts">
 	import type { FlowEditorContext } from '../types'
-	import type { FlowDiffManager } from '../flowDiffManager.svelte'
 	import { getContext } from 'svelte'
 	import { Badge } from '$lib/components/common'
 	import { DollarSign, Settings, StickyNote } from 'lucide-svelte'
 	import FlowErrorHandlerItem from './FlowErrorHandlerItem.svelte'
-	import AIButton from '$lib/components/copilot/chat/AIButton.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
-	import { AIBtnClasses } from '$lib/components/copilot/chat/AIButtonStyle'
 	import OpenInSessionButton, {
 		type OpenInSessionSource
 	} from '$lib/components/sessions/OpenInSessionButton.svelte'
@@ -17,14 +14,11 @@
 		disableSettings?: boolean
 		disableStaticInputs?: boolean
 		smallErrorHandler: boolean
-		aiChatOpen?: boolean
 		showFlowAiButton?: boolean
-		toggleAiChat?: () => void
 		sessionOpen?: OpenInSessionSource
 		noteMode?: boolean
 		toggleNoteMode?: () => void
 		disableAi?: boolean
-		diffManager?: FlowDiffManager
 		compact?: boolean
 	}
 
@@ -32,14 +26,11 @@
 		disableSettings,
 		disableStaticInputs,
 		smallErrorHandler,
-		aiChatOpen,
 		showFlowAiButton,
-		toggleAiChat,
 		sessionOpen,
 		noteMode,
 		toggleNoteMode,
 		disableAi,
-		diffManager,
 		compact = false
 	}: Props = $props()
 
@@ -73,13 +64,7 @@
 		</Popover>
 	{/if}
 	<Popover>
-		<FlowErrorHandlerItem
-			{disableAi}
-			small={smallErrorHandler}
-			{compact}
-			{diffManager}
-			on:generateStep
-		/>
+		<FlowErrorHandlerItem {disableAi} small={smallErrorHandler} {compact} on:generateStep />
 		{#snippet text()}
 			Error Handler
 		{/snippet}
@@ -101,17 +86,7 @@
 		</Popover>
 	{/if}
 	{#if showFlowAiButton}
-		<OpenInSessionButton source={sessionOpen}>
-			{#snippet fallback()}
-				<AIButton
-					label="Open AI chat"
-					togglePanel={() => {
-						toggleAiChat?.()
-					}}
-					btnClasses={AIBtnClasses(aiChatOpen ? 'selected' : 'default')}
-				/>
-			{/snippet}
-		</OpenInSessionButton>
+		<OpenInSessionButton source={sessionOpen} deferToHeader />
 	{/if}
 	<Popover>
 		<Button

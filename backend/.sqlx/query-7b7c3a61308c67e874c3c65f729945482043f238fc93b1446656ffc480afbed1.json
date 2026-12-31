@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT CASE WHEN slack_connection_kind IN ('own', 'instance')\n                    THEN slack_connection_kind = 'own'\n                    ELSE slack_oauth_client_id IS NOT NULL END AS \"own_app!\",\n                slack_signing_secret\n         FROM workspace_settings WHERE workspace_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "own_app!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "slack_signing_secret",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      true
+    ]
+  },
+  "hash": "7b7c3a61308c67e874c3c65f729945482043f238fc93b1446656ffc480afbed1"
+}

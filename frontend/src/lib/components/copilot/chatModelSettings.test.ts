@@ -28,7 +28,7 @@ function display(
 		onSelect: () => {},
 		...reasoning
 	} as ChatModelSettingsReasoning
-	const capability = getReasoningCapability(full.provider, full.model)
+	const capability = getReasoningCapability(full.provider, full.model, full.customAi)
 	// Composed exactly as the component composes it, so the test exercises the real pair.
 	const effective = resolveEffectiveReasoning({
 		provider: full.provider,
@@ -43,6 +43,16 @@ describe('reasoningDisplay', () => {
 		const shown = display({ provider: 'openai', model: 'gpt-4o' })
 		expect(shown.label).toBeUndefined()
 		expect(shown.stops).toEqual([])
+	})
+
+	// One declared stop alone draws no slider; unset is the other end, so off stays clickable.
+	it('pairs a lone stop with default so it can be picked', () => {
+		const offOnly = { provider: 'customai', model: 'glm', offToken: REASONING_OFF }
+		const shown = display({ ...offOnly, customAi: { '*': ['none'] } })
+		expect(shown.stops).toEqual([REASONING_OFF, ''])
+		expect(shown.currentStop).toBe('')
+		const highOnly = display({ ...offOnly, customAi: { '*': ['high'] } })
+		expect(highOnly.stops).toEqual(['', 'high'])
 	})
 
 	// The session chat's own sentinel: what it stores is already the word the reader sees.
@@ -120,7 +130,7 @@ describe('reasoningDisplay', () => {
 	// The run sends an explicitly set effort whatever the model, so a token typed against a
 	// provider we have no rules for has to reach the trigger — silence would hide it.
 	it('names a set effort even where it can offer no ladder', () => {
-		const shown = display({ provider: 'customai', model: 'deepseek-r1', value: 'high' })
+		const shown = display({ provider: 'groq', model: 'qwen3-32b', value: 'high' })
 		expect(shown.label).toBe('high')
 		expect(shown.stops).toEqual([])
 	})
@@ -149,8 +159,16 @@ describe('carriedReasoning', () => {
 	// goes out whatever the model.
 	it('drops the effort where it has no rules for the provider', () => {
 		expect(
-			carriedReasoning('high', REASONING_OFF, getReasoningCapability('customai', 'deepseek-r1'))
+			carriedReasoning('high', REASONING_OFF, getReasoningCapability('groq', 'qwen3-32b'))
 		).toBeUndefined()
+	})
+
+	it('drops the effort onto a Custom AI model whose levels are only guessed', () => {
+		const guessed = getReasoningCapability('customai', 'qwen')
+		expect(carriedReasoning('high', REASONING_OFF, guessed)).toBeUndefined()
+		expect(carriedReasoning(REASONING_OFF, REASONING_OFF, guessed)).toBeUndefined()
+		const declared = getReasoningCapability('customai', 'qwen', { qwen: ['high', 'none'] })
+		expect(carriedReasoning('high', REASONING_OFF, declared)).toBe('high')
 	})
 
 	it('has nothing to carry when no effort is set', () => {
@@ -201,8 +219,8 @@ describe('reasoningControlState', () => {
 	it('offers no typed token to a chat that does not take one', () => {
 		expect(
 			reasoningControlState(
-				asReasoning({ provider: 'customai', model: 'deepseek-r1', typedWhenUnknown: false }),
-				getReasoningCapability('customai', 'deepseek-r1')
+				asReasoning({ provider: 'groq', model: 'qwen3-32b', typedWhenUnknown: false }),
+				getReasoningCapability('groq', 'qwen3-32b')
 			)
 		).toBe('unsupported')
 	})

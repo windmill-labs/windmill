@@ -7,9 +7,40 @@ import {
 	formatRuntimeLogsForChat,
 	genWmillTs,
 	normalizeRawAppRuntimeLogs,
+	rawAppCtx,
+	rawAppPreviewModules,
 	stripRawAppDiffNoise,
+	uiBuilderFiles,
+	filesFromUiBuilder,
+	type EditorConfigMemory,
 	type Runnable
 } from './utils'
+
+describe('rawAppPreviewModules', () => {
+	const inline = (language: 'bun' | 'python3', content: string) =>
+		({ type: 'inline', inlineScript: { language, content } }) as unknown as Runnable
+
+	it('ships only the same-language runnables reached through imports', () => {
+		const runnables = {
+			get: inline('bun', "import { a } from './a'\nimport { p } from './py'"),
+			a: inline('bun', 'import { b } from "./b.ts"'),
+			b: inline('bun', "import { g } from './get'\nexport const b = 1"),
+			unused: inline('bun', 'export const u = 1'),
+			main: inline('bun', 'export const m = 1'),
+			py: inline('python3', 'from .helpers import x')
+		}
+		// `get` itself ships too once the cycle through `b` reaches it, as deploy does.
+		expect(Object.keys(rawAppPreviewModules(runnables, 'get') ?? {}).sort()).toEqual([
+			'a.ts',
+			'b.ts',
+			'get.ts'
+		])
+		expect(rawAppPreviewModules(runnables, 'unused')).toBeUndefined()
+		expect(
+			rawAppPreviewModules({ ...runnables, helpers: inline('python3', 'x = 1') }, 'py')
+		).toEqual({ 'helpers.py': { language: 'python3', content: 'x = 1' } })
+	})
+})
 
 const flowSchema = {
 	$schema: 'https://json-schema.org/draft/2020-12/schema',
@@ -25,6 +56,16 @@ const flowSchema = {
 		}
 	}
 } as const
+
+describe('rawAppCtx', () => {
+	it("carries the page's query without Windmill's own parameters", () => {
+		expect(rawAppCtx(undefined, 'ws', 'u/me/app', '?customer=42&wm_coep=1&tab=b').query).toEqual({
+			customer: '42',
+			tab: 'b'
+		})
+		expect(rawAppCtx(undefined, 'ws', 'u/me/app', '').query).toEqual({})
+	})
+})
 
 describe('genWmillTs', () => {
 	it('generates the correct flow args type for path runnables', () => {
@@ -47,7 +88,9 @@ describe('genWmillTs', () => {
 
 		const dts = genWmillTs(runnables)
 
-		expect(dts).toContain('myflow: (args: { string_input: string }) => Promise<any>;')
+		expect(dts).toContain(
+			'myflow: (args: { string_input: string }, opts?: { memoryId?: string }) => Promise<any>;'
+		)
 	})
 
 	it('leaves ctx fields out of the args type, the server fills them', () => {
@@ -64,7 +107,9 @@ describe('genWmillTs', () => {
 			}
 		}
 
-		expect(genWmillTs(runnables)).toContain('myflow: (args: { count?: number }) => Promise<any>;')
+		expect(genWmillTs(runnables)).toContain(
+			'myflow: (args: { count?: number }, opts?: { memoryId?: string }) => Promise<any>;'
+		)
 	})
 
 	it('quotes flow input names that are not valid identifiers', () => {
@@ -85,7 +130,7 @@ describe('genWmillTs', () => {
 
 		// `user-name: string` is unparseable, so the whole generated d.ts is
 		// rejected and every backend call in the editor loses its types.
-		expect(genWmillTs(runnables)).toContain('myflow: (args: { "user-name": string })')
+		expect(genWmillTs(runnables)).toContain('myflow: (args: { "user-name": string }, ')
 	})
 })
 
@@ -250,5 +295,153 @@ describe('canonicalRawAppDiffValue', () => {
 		expect(a).not.toEqual(b)
 		expect(a.summary).toBe('app')
 		expect(b.summary).toBe('app EDITED')
+	})
+})
+
+describe('uiBuilderFiles', () => {
+	it('keeps app sources and drops directory entries and node_modules files', () => {
+		expect(
+			uiBuilderFiles({
+				'/index.tsx': 'a',
+				'/src/node_modules_helper.ts': 'b',
+				'/src/': '',
+				'/node_modules/tailwindcss/dist/lib.mjs': 'x',
+				'node_modules/pkg/index.js': 'x',
+				'./node_modules/pkg/index.js': 'x',
+				'/src/vendor/node_modules/pkg/index.js': 'x',
+				'\\node_modules\\pkg\\index.js': 'x'
+			})
+		).toEqual({ '/index.tsx': 'a', '/src/node_modules_helper.ts': 'b' })
+	})
+})
+
+describe('uiBuilderFiles editor configs', () => {
+	const nested = `{
+	// paths for the sub project
+	"compilerOptions": {
+		"jsx": "react-jsx",
+		"plugins": [{ "name": "https://example.test/plugin" }],
+		"paths": { "@/*": ["./*"] },
+	},
+}`
+
+	it('removes compilerOptions.plugins, keeps the rest of the text and says so', () => {
+		const notices: string[] = []
+		const out = uiBuilderFiles(
+			{ '/src/sub/tsconfig.json': nested },
+			{ notice: (path, message) => notices.push(`${path}: ${message}`) }
+		)['/src/sub/tsconfig.json']
+		expect(out).not.toContain('plugins')
+		expect(out).toContain('// paths for the sub project')
+		expect(out).toContain('"jsx": "react-jsx"')
+		expect(out).toContain('"paths": { "@/*": ["./*"] }')
+		expect(notices).toEqual([
+			expect.stringMatching(/^\/src\/sub\/tsconfig.json: compilerOptions.plugins/)
+		])
+	})
+
+	it('removes plugins from any JSON a config can extend, and from repeated keys', () => {
+		const out = uiBuilderFiles({
+			'/src/base.json': '{"compilerOptions":{"plugins":[{"name":"a"}]}}',
+			'/jsconfig.app.json':
+				'{"compilerOptions":{"plugins":[]},"compilerOptions":{"plugins":[{"name":"b"}]}}'
+		})
+		expect(out['/src/base.json']).toBe('{"compilerOptions":{}}')
+		expect(out['/jsconfig.app.json'] ?? '').not.toContain('plugins')
+	})
+
+	it('leaves every other config option and file byte for byte', () => {
+		const files = {
+			'/tsconfig.json': `{
+	"extends": "./tsconfig.base.json",
+	"compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["src/*"] }, "jsx": "preserve", "types": ["vite/client"] },
+	"include": ["src"],
+	"references": [{ "path": "./tsconfig.node.json" }]
+}`,
+			'/tsconfig.base.json': '{ "compilerOptions": { "strict": true } }\n',
+			'/package.json': '{"name":"app","plugins":["x"]}',
+			'/.eslintrc.json': '{"plugins":["svelte"]}',
+			'/data.json': '{ "not": valid',
+			'/.vscodeignore': 'src',
+			'/src/vscode/settings.ts': 'a',
+			'/src/index.ts': 'export const plugins = { compilerOptions: 1 }'
+		}
+		expect(uiBuilderFiles(files)).toEqual(files)
+	})
+
+	it('keeps unparseable configs and .vscode files out, saying why', () => {
+		const notices: string[] = []
+		expect(
+			uiBuilderFiles(
+				{
+					'/src/sub/tsconfig.json': '{ "compilerOptions": ',
+					'/src/sub/jsconfig.json': '[]',
+					'/.vscode/settings.json': '{}',
+					'/src/.vscode/tasks.json': '{}',
+					'/src/index.ts': 'a'
+				},
+				{ notice: (path) => notices.push(path) }
+			)
+		).toEqual({ '/src/index.ts': 'a' })
+		expect(notices.sort()).toEqual([
+			'/.vscode/settings.json',
+			'/src/.vscode/tasks.json',
+			'/src/sub/jsconfig.json',
+			'/src/sub/tsconfig.json'
+		])
+	})
+
+	it('opens an unparseable config in a builder that runs no TS server plugins', () => {
+		const broken = '{ "compilerOptions": { "plugins": [{ "name": "p" }] '
+		expect(uiBuilderFiles({ '/tsconfig.json': broken }, { unparsedConfigs: true })).toEqual({
+			'/tsconfig.json': broken
+		})
+	})
+
+	it('passes a file the editor already holds with the same text', () => {
+		const typing = '{ "compilerOptions": '
+		expect(
+			uiBuilderFiles({ '/tsconfig.json': typing }, { held: { '/tsconfig.json': typing } })
+		).toEqual({ '/tsconfig.json': typing })
+	})
+})
+
+describe('filesFromUiBuilder', () => {
+	it('keeps the stored text of files the editor did not change', () => {
+		const stored = {
+			'/src/sub/tsconfig.json': '{"compilerOptions":{"plugins":[{"name":"p"}],"strict":true}}',
+			'/src/sub/.vscode/settings.json': '{}',
+			'/src/index.ts': 'a'
+		}
+		const sent = uiBuilderFiles(stored)
+		const received = { ...sent, '/src/index.ts': 'b', '/src/new.ts': 'c' }
+		const merged = filesFromUiBuilder(received, sent, stored)
+		expect(merged).toEqual({ ...stored, '/src/index.ts': 'b', '/src/new.ts': 'c' })
+		expect(uiBuilderFiles(merged, { held: received })).toEqual(received)
+	})
+
+	it('puts the plugins back into a config edited in the editor, and sends the edit back unchanged', () => {
+		const stored = {
+			'/tsconfig.json':
+				'{\n  "compilerOptions": {\n    "plugins": [{ "name": "next" }],\n    "strict": true\n  }\n}'
+		}
+		const configs: EditorConfigMemory = {}
+		const sent = uiBuilderFiles(stored, { configs })
+		expect(sent['/tsconfig.json']).toBe('{\n  "compilerOptions": {\n    "strict": true\n  }\n}')
+		const edited = sent['/tsconfig.json'].replace('"strict": true', '"strict": false')
+		const merged = filesFromUiBuilder({ '/tsconfig.json': edited }, sent, stored, configs)
+		expect(merged['/tsconfig.json']).toBe(
+			'{\n  "compilerOptions": {\n    "strict": false,\n    "plugins": [{ "name": "next" }]\n  }\n}'
+		)
+		expect(uiBuilderFiles(merged, { configs })).toEqual({ '/tsconfig.json': edited })
+	})
+
+	it('takes the editor version of a config that no longer parses and drops deleted files', () => {
+		const stored = { '/tsconfig.json': '{"compilerOptions":{"plugins":[]}}', '/a.ts': 'a' }
+		const configs: EditorConfigMemory = {}
+		const sent = uiBuilderFiles(stored, { configs })
+		expect(filesFromUiBuilder({ '/tsconfig.json': '{ ' }, sent, stored, configs)).toEqual({
+			'/tsconfig.json': '{ '
+		})
 	})
 })

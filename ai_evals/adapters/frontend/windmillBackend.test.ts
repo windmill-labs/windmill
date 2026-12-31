@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { WindmillBackendSettings } from "../../core/windmillBackendSettings";
-import {
-  WindmillBackendClient,
-  assertWindmillBackendReachable,
-} from "./windmillBackend";
+import { assertWindmillBackendReachable } from "./windmillBackend";
 
 const ORIGINAL_FETCH = globalThis.fetch;
 
@@ -40,35 +37,6 @@ describe("assertWindmillBackendReachable", () => {
     ).rejects.toThrow(
       "Start a Windmill backend at that URL, or set WMILL_AI_EVAL_BACKEND_URL=<url>.",
     );
-  });
-});
-
-describe("WindmillBackendClient", () => {
-  it("creates or reuses the specified backend workspace without deleting it", async () => {
-    const requests: Array<{ url: string; init?: RequestInit }> = [];
-    globalThis.fetch = mockFetch(
-      requests,
-      textResponse(200, "token"),
-      textResponse(200, "false"),
-      textResponse(200, ""),
-    );
-
-    const client = new WindmillBackendClient(
-      buildSettings({
-        baseUrl: "http://backend.test/shared-workspace",
-        workspaceOverride: "shared-evals",
-      }),
-    );
-
-    await expect(
-      client.withWorkspace("case-a", 1, async (workspaceId) => workspaceId),
-    ).resolves.toBe("shared-evals");
-
-    expect(requests.map((entry) => entry.url)).toEqual([
-      "http://backend.test/shared-workspace/api/auth/login",
-      "http://backend.test/shared-workspace/api/workspaces/exists",
-      "http://backend.test/shared-workspace/api/workspaces/create",
-    ]);
   });
 });
 

@@ -13,7 +13,7 @@
 </span>
 
 {#if trigger.type === 'default_email' || trigger.type === 'webhook' || trigger.type === 'cli'}
-	<Badge color="gray">Default</Badge>
+	<Badge color="gray">Built-in</Badge>
 {/if}
 
 {#if trigger.isPrimary}

@@ -1,15 +1,22 @@
 <script lang="ts">
-	import { composerBoxClass, COMPOSER_FIELD_RESET } from './composerBox'
+	import {
+		CHAT_INPUT_PADDING,
+		composerBoxClass,
+		COMPOSER_FIELD_RESET,
+		HERO_BOX_CLASS,
+		type ComposerSelection
+	} from './composerBox'
+	import { smoothHeight } from './starter/smoothHeight'
+	import { MessagesSquare } from 'lucide-svelte'
 	import autosize from '$lib/autosize'
 	import { tick, type Snippet } from 'svelte'
 	import type { ContextElement } from './context'
-	import { AIMode } from './AIChatManager.svelte'
 	import ChatCommandPicker from './ChatCommandPicker.svelte'
 	import ChatContextPicker from './ChatContextPicker.svelte'
 	import Portal from '$lib/components/Portal.svelte'
 	import { zIndexes } from '$lib/zIndexes'
 	import { twMerge } from 'tailwind-merge'
-	import { CHAT_INPUT_PADDING, getAiChatManager } from './aiChatManagerContext'
+	import { getAiChatManager } from './aiChatManagerContext'
 	import {
 		MENTION_RE,
 		mentionTitle,
@@ -32,11 +39,11 @@
 	interface Props {
 		value: string
 		pastes?: PasteAttachment[]
-		availableContext: ContextElement[]
 		selectedContext: ContextElement[]
 		placeholder: string
 		disabled: boolean
-		onSendRequest: () => void
+		/** `withModifier`: sent with Ctrl or ⌘ held. */
+		onSendRequest: (options: { withModifier: boolean }) => void
 		onAddContext: (contextElement: ContextElement) => void
 		/** Called when the user deletes a previously-inserted `@title` mention
 		 * from the textarea. The host should drop the matching entry from
@@ -50,12 +57,19 @@
 		onKeyDown?: (e: KeyboardEvent) => void
 		/** Rendered inside the input box, above the textarea (e.g. context chips). */
 		leading?: Snippet
+		/** Rendered inside the input box, below the textarea (the composer's controls). */
+		trailing?: Snippet
+		/** The taller box that opens a session, matching Home's composer. */
+		hero?: boolean
+		/** One row: the field and `trailing` side by side, for Home's composer at rest. */
+		oneLine?: boolean
+		/** The assistant's chat mark before the field. */
+		chatIcon?: boolean
 	}
 
 	let {
 		value = $bindable(''),
 		pastes = $bindable(),
-		availableContext,
 		selectedContext,
 		placeholder,
 		disabled,
@@ -66,7 +80,11 @@
 		onTextFiles,
 		className = '',
 		onKeyDown = undefined,
-		leading
+		leading,
+		trailing,
+		hero = false,
+		oneLine = false,
+		chatIcon = false
 	}: Props = $props()
 
 	const aiChatManager = getAiChatManager()
@@ -88,11 +106,7 @@
 	let chatCommandPicker: ChatCommandPicker | undefined = $state()
 	let commandSkillsRefreshInFlight = false
 
-	const commandSkills = $derived(
-		aiChatManager.mode === AIMode.GLOBAL && aiChatManager.isSessionChat
-			? aiChatManager.sessionCommands
-			: []
-	)
+	const commandSkills = $derived(aiChatManager.isSessionChat ? aiChatManager.sessionCommands : [])
 	const activeTooltipWord = $derived(showContextTooltip ? contextTooltipWord : commandTooltipWord)
 
 	// Virtual reference anchored at the trigger that opened the picker (not the
@@ -275,7 +289,6 @@
 			}
 			const title = unescapeHtml(mentionTitle(match))
 			const inContext =
-				availableContext.find((c) => c.title === title) ||
 				selectedContext.find((c) => c.title === title) ||
 				// Attached-file mentions (`@filename`) highlight just like context.
 				aiChatManager.attachedFiles.get(title)
@@ -318,8 +331,8 @@
 		// Only when the clipboard carries no text: spreadsheet and browser copies put a
 		// bitmap alongside the text, and pasting a cell range must paste the cells, not
 		// a picture of them. An OS screenshot carries the image alone, so it still lands
-		// here. `onImageFiles` is unset outside GLOBAL, where attaching is unsupported —
-		// the paste must then fall through to text rather than be swallowed.
+		// here. `onImageFiles` is unset where the host takes no attachments — the paste
+		// must then fall through to text rather than be swallowed.
 		if (!text.trim() && (onImageFiles || onTextFiles)) {
 			const pastedFiles = Array.from(e.clipboardData?.files ?? [])
 			const imageFiles = pastedFiles.filter((f) => f.type.startsWith('image/'))
@@ -552,22 +565,12 @@
 		return false
 	}
 
-	function addContextToSelection(contextElement: ContextElement) {
-		onAddContext(contextElement)
-	}
-
 	function updateInstructionsWithContext(contextElement: ContextElement) {
 		const index = value.lastIndexOf('@')
 		if (index !== -1) {
 			const newInstructions = value.substring(0, index) + `@${contextElement.title}`
 			value = newInstructions
 		}
-	}
-
-	function handleContextSelection(contextElement: ContextElement) {
-		addContextToSelection(contextElement)
-		updateInstructionsWithContext(contextElement)
-		showContextTooltip = false
 	}
 
 	export async function insertMention(title: string) {
@@ -596,7 +599,7 @@
 	}
 
 	function getCommandFilter(text: string): string | undefined {
-		if (aiChatManager.mode !== AIMode.GLOBAL || !aiChatManager.isSessionChat) return undefined
+		if (!aiChatManager.isSessionChat) return undefined
 		// Same character set the submit path expands, so a name the picker can insert
 		// does not close the picker as soon as it is typed. Paths reach here too, via
 		// the row inserted for an ambiguous name.
@@ -652,11 +655,7 @@
 		const words = value.split(/\s+/)
 		const lastWord = words[words.length - 1]
 
-		if (
-			lastWord.startsWith('@') &&
-			(!availableContext.find((c) => c.title === lastWord.slice(1)) ||
-				!selectedContext.find((c) => c.title === lastWord.slice(1)))
-		) {
+		if (lastWord.startsWith('@')) {
 			showContextTooltip = true
 			contextTooltipWord = lastWord
 		} else {
@@ -734,7 +733,11 @@
 
 		if (e.key === 'Enter' && !e.shiftKey) {
 			e.preventDefault()
-			onSendRequest()
+			const withModifier = e.ctrlKey || e.metaKey
+			// Pages bind their own Ctrl/⌘+Enter on the window (the script editor runs its test),
+			// and would act on this press too.
+			if (withModifier) e.stopPropagation()
+			onSendRequest({ withModifier })
 		}
 	}
 
@@ -761,8 +764,17 @@
 		prevMentionedTitles = cur
 	})
 
-	export function focus() {
+	export function focus(selection?: ComposerSelection) {
 		textarea?.focus()
+		if (selection) {
+			textarea?.setSelectionRange(selection.start, selection.end)
+		}
+	}
+
+	/** Whether the `@` or `/` picker is open. It closes itself on an Escape reaching
+	 * `document` unprevented. */
+	export function hasOpenPicker(): boolean {
+		return showContextTooltip || showCommandTooltip
 	}
 
 	// Wipe after dispatching a send: pre-zero `prevMentionedTitles` so the effect
@@ -789,11 +801,36 @@
 	}
 </script>
 
-<div class={composerBoxClass(disabled)}>
-	<!-- Context chips live inside the input box, above the textarea. The snippet
+<!-- The box that opens a session grows and shrinks between its one-line and full shapes. -->
+<div
+	data-composer-box
+	class={twMerge(composerBoxClass(disabled), hero && HERO_BOX_CLASS)}
+	use:smoothHeight={{ enabled: hero, key: oneLine }}
+>
+	<div class={oneLine ? 'flex flex-row items-center' : ''}>
+		<!-- Context chips live inside the input box, above the textarea. The snippet
 	     self-guards (renders nothing when empty) so no blank row appears. -->
-	{@render leading?.()}
-	<div class="relative w-full">
+		{@render leading?.()}
+		{#if chatIcon}
+			<!-- The same mark as the "open in chat" buttons, centred on the field's first text line in
+			     both shapes: the slot is that line (1px border + 12px padding down, 20px tall), so it
+			     relies on the field's `!py-3`/`!pt-3` and the `leading-5` set alongside `chatIcon`.
+			     Centring on the field box instead follows its autosized height, which varies. -->
+			<div class="flex items-start {oneLine ? 'flex-1 min-w-0' : ''}">
+				<span class="flex items-center h-5 mt-[13px] ml-4 shrink-0">
+					<MessagesSquare size={16} class="text-ai" />
+				</span>
+				{@render field()}
+			</div>
+		{:else}
+			{@render field()}
+		{/if}
+		{@render trailing?.()}
+	</div>
+</div>
+
+{#snippet field()}
+	<div class="relative w-full {oneLine ? 'flex-1 min-w-0' : ''}">
 		<div
 			class={twMerge(
 				'textarea-input absolute inset-0 overflow-hidden pointer-events-none',
@@ -811,7 +848,7 @@
 			bind:this={textarea}
 			onkeydown={handleKeyDown}
 			bind:value
-			use:autosize={{ maxHeight: '40vh' }}
+			use:autosize={hero && !oneLine ? { maxHeight: 160, minHeight: 80 } : { maxHeight: '40vh' }}
 			rows={1}
 			oninput={handleInput}
 			onpaste={handlePaste}
@@ -837,7 +874,9 @@
 			}}
 			{placeholder}
 			class={twMerge(
-				'textarea-input resize-none caret-black dark:caret-white overflow-clip',
+				// `no-default-style`: the global input rule paints `surface-input` with `!important`
+				// and outranks `!bg-transparent`, so the field showed as a band on a hero box.
+				'textarea-input no-default-style block resize-none caret-black dark:caret-white overflow-clip',
 				COMPOSER_FIELD_RESET,
 				CHAT_INPUT_PADDING,
 				className
@@ -846,7 +885,7 @@
 			{disabled}
 		></textarea>
 	</div>
-</div>
+{/snippet}
 
 {#if showContextTooltip || showCommandTooltip}
 	<Portal target="body">
@@ -870,11 +909,6 @@
 			{:else}
 				<ChatContextPicker
 					bind:this={chatContextPicker}
-					{availableContext}
-					{selectedContext}
-					onSelect={(element) => {
-						handleContextSelection(element)
-					}}
 					onSelectWorkspaceItem={(element) => {
 						onAddContext(element)
 						updateInstructionsWithContext(element)

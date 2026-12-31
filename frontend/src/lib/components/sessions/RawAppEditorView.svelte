@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte'
+	import { untrack } from 'svelte'
 	import { goto } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
 	import { UserDraft } from '$lib/userDraft.svelte'
+	import { sameAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import RawAppTemplatePicker, {
 		type RawAppBuildMode,
@@ -23,7 +24,7 @@
 	import SessionEditorTarget from './SessionEditorTarget.svelte'
 	import { runResetToDeployed } from '$lib/userDraftToast'
 	import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
-	import { operatorBuilderAppsIn } from '$lib/operatorWriteRights'
+	import { capabilitiesInWorkspace } from '$lib/operatorWriteRights'
 	import type {
 		RawAppRuntimeLogRequester,
 		RawAppRunsProvider,
@@ -31,24 +32,22 @@
 	} from '$lib/components/raw_apps/utils'
 	import type { RawAppDomRequester } from '$lib/components/raw_apps/rawAppDom'
 	import type { InspectorElementInfo } from '$lib/components/copilot/chat/app/core'
+	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
 
 	let {
 		runtime,
 		path,
 		workspaceId,
 		onNavigate,
-		onSeeDetails,
 		isActiveSession = true,
 		active = true,
-		newRawApp = false
+		newRawApp = false,
+		fullscreen = false
 	}: {
 		runtime: SessionRuntime
 		path: string
 		workspaceId: string
 		onNavigate?: (item: WorkspaceItem) => void
-		/** `Exit & see details` — flips this tab to the item's deployed view rather than
-		 * navigating out of the session. */
-		onSeeDetails?: (e: { path: string }) => void
 		/** Forwarded to SessionEditorTarget — only the visible session claims the
 		 * workspace's single live-editor slot. */
 		isActiveSession?: boolean
@@ -56,7 +55,33 @@
 		active?: boolean
 		/** The tab was opened on an app the new-app builder just started. */
 		newRawApp?: boolean
+		/** Preview panel is in full screen. */
+		fullscreen?: boolean
 	} = $props()
+
+	// The side panel leaves little room for the file sidebar, full screen leaves plenty:
+	// each keeps its own sidebar and split preferences, the sidebar open by default only
+	// in full screen.
+	const panelSidebarCollapsed = useLocalStorageValue(
+		'raw-app-sidebar-collapsed-preview',
+		true,
+		'boolean'
+	)
+	const fullscreenSidebarCollapsed = useLocalStorageValue(
+		'raw-app-sidebar-collapsed-preview-fullscreen',
+		false,
+		'boolean'
+	)
+	const panelSplitWithPreview = useLocalStorageValue(
+		'raw-app-split-with-preview-preview',
+		false,
+		'boolean'
+	)
+	const fullscreenSplitWithPreview = useLocalStorageValue(
+		'raw-app-split-with-preview-preview-fullscreen',
+		false,
+		'boolean'
+	)
 
 	// This tab's own raw-app cell; each open app editor binds its own store.
 	const cell = $derived(runtime.rawAppCell(path))
@@ -84,6 +109,8 @@
 	const awaitingSetup = $derived(
 		newRawApp &&
 			!setupSettled &&
+			// Held until the first send, it was set up before this view remounted.
+			!runtime.holdsDraft(workspaceId, 'raw_app', path) &&
 			isActiveSession &&
 			active &&
 			cell.slot.loadedPath === path &&
@@ -100,32 +127,40 @@
 			files: { ...result.files },
 			runnables: {
 				...result.runnables,
-				...(operatorBuilderAppsIn(workspaceId) ? {} : structuredClone(STARTER_RUNNABLES))
+				...(capabilitiesInWorkspace(workspaceId).apps === 'compose'
+					? {}
+					: structuredClone(STARTER_RUNNABLES))
 			},
 			data: result.data,
 			policy: result.policy
 		}
-		cell.store.val = setUp
-		// Saved now rather than on the autosave debounce: both ways out read it back by path.
+		if (mode === 'ai') {
+			// The session's first send saves it; until then it lives in this tab only.
+			runtime.holdDraftUntilSend(workspaceId, 'raw_app', path)
+			cell.store.val = setUp
+			// Written now rather than on the autosave debounce: the reload below reads it back.
+			UserDraft.save('raw_app', path, runtimeRawAppToDraft(setUp), { workspace: workspaceId })
+			// Remounts the editor so the preview builds the picked template.
+			await runtime.loadRawApp(workspaceId, path, true)
+			return
+		}
+		// Saved directly: the editor page reads it back by path. Through this tab's store it would
+		// reach the editor mounted under the picker, which resets `data` to its own data table policy.
 		const key = { workspace: workspaceId, itemKind: 'raw_app' as const, path }
-		UserDraft.save('raw_app', path, runtimeRawAppToDraft(setUp), { workspace: workspaceId })
-		await tick()
-		await UserDraftDbSyncer.flush(key)
-		await UserDraft.forcePersist('raw_app', path, { workspace: workspaceId })
+		await UserDraftDbSyncer.save({ ...key, value: runtimeRawAppToDraft(setUp), immediate: true })
 		const saved = UserDraftDbSyncer.getState(key)
 		if (saved.state === 'failed') {
 			sendUserToast(`Could not save the app: ${saved.failureMessage ?? 'unknown error'}`, true)
+			// Left parked, the syncer would retry this setup on unmount or page close, after the
+			// user may have dismissed the reopened picker or chosen to build with AI instead.
+			UserDraftDbSyncer.dropPending(key)
+			setupSettled = false
 			return
 		}
-		if (mode === 'code') {
-			// The session was opened for this app alone; with nothing said in it, it goes.
-			const unused = runtime.manager.displayMessages.length === 0
-			await goto(withWorkspaceParam(`/apps_raw/edit/${path}`, workspaceId))
-			if (unused) removeSession(runtime.sessionId)
-			return
-		}
-		// Remounts the editor so the preview builds the picked template.
-		await runtime.loadRawApp(workspaceId, path, true)
+		// The session was opened for this app alone; with nothing said in it, it goes.
+		const unused = runtime.manager.displayMessages.length === 0
+		await goto(withWorkspaceParam(`/apps_raw/edit/${path}`, workspaceId))
+		if (unused) removeSession(runtime.sessionId)
 	}
 
 	// Path typed in the editor header, surfaced when it differs from the stored
@@ -148,11 +183,26 @@
 			if (dp !== undefined) {
 				surfacedDraftPath = true
 				if (val.draft_path !== dp) val.draft_path = dp
-			} else if (surfacedDraftPath && val.draft_path !== undefined) {
+			} else if (
+				surfacedDraftPath &&
+				val.draft_path !== undefined &&
+				// Equal to the saved path, it is not stale: a deploy just moved the app
+				// there. Clearing it would schedule a save of this cell at the old path
+				// that lands after the deploy discarded it, and the moved draft row
+				// would come back on the new path.
+				val.draft_path !== cell.saved.val?.path
+			) {
 				val.draft_path = undefined
 			}
 		})
 	})
+
+	function openFork(forkPath: string) {
+		runtime.previewTabs.open({
+			type: 'item',
+			item: { kind: 'app', raw_app: true, path: forkPath, summary: '' }
+		})
+	}
 
 	async function reloadDeployed() {
 		await runtime.loadRawApp(workspaceId, path, true, true)
@@ -268,32 +318,17 @@
 		runtime.manager.contextManager.clearSelectedDomElements(path)
 	}
 
-	// The inline mini-composer over a selected element sends a chat turn; the
-	// element is already an app_dom_selector chip, so it rides along as context.
-	// Mirror the composer: while another send holds the chat — streaming, in
-	// preflight, or waiting for the transcript to be restored — queue it (a second
-	// concurrent sendRequest would race the shared abortController / streaming
-	// buffers) — it auto-sends when the current turn completes.
+	// The inline mini-composer sits over ONE element: with several selected, the model could not
+	// tell which one the prompt is about. Match appPath too, as selectors are generated per app
+	// and collide across them.
 	function onInlinePrompt(selector: string, prompt: string) {
-		// Snapshot the selection synchronously at submit time so a re-selection
-		// during the async send preflight (immediate path) or before the queue
-		// flushes (loading path) can't swap the context. Scope the DOM chips to the
-		// anchored element: the inline prompt sits over ONE element, so with several
-		// selected, drop the others (a multi-select would otherwise send every
-		// selector and the model couldn't tell which one the prompt is about).
-		// Match appPath too — selectors are generated per app and collide across
-		// them, and a restored draft can legitimately hold chips from several apps.
-		// Non-DOM context is kept.
-		const snapshot = runtime.manager.contextManager
+		const { contextManager } = runtime.manager
+		const picks = contextManager
 			.getSelectedContext()
-			.filter(
-				(c) => c.type !== 'app_dom_selector' || (c.selector === selector && c.appPath === path)
-			)
-		if (runtime.manager.loading || runtime.manager.sendInFlight || runtime.manager.sendPending) {
-			runtime.manager.queueMessage(prompt, [], snapshot)
-		} else {
-			void runtime.manager.sendRequest({ instructions: prompt, contextOverride: snapshot })
-		}
+			.filter((c) => c.type === 'app_dom_selector')
+			.filter((c) => c.selector === selector && c.appPath === path)
+		contextManager.removeSelectedDomElement(selector, path)
+		runtime.manager.sendOrQueue(prompt, picks)
 	}
 
 	// The preview host keeps every opened tab mounted, so registering on mount would
@@ -313,7 +348,7 @@
 </script>
 
 {#if cell.saved.val}
-	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} />
+	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} aiChat={runtime.manager} />
 {/if}
 <SessionEditorTarget
 	{runtime}
@@ -358,11 +393,23 @@
 				bind:data={cell.store.val.data}
 				bind:summary={cell.store.val.summary}
 				bind:pendingDraftPath
+				bind:pendingDraftSettings={
+					() => undefined,
+					(s: { labels: string[]; icon: AppIcon | null } | undefined) => {
+						// The header reports its settings on mount too: only a change reaches the draft.
+						const v = cell.store.val
+						if (!s || !v) return
+						if ((v.labels ?? []).join('\n') !== s.labels.join('\n')) v.labels = s.labels
+						if (!sameAppIcon(v.icon ?? undefined, s.icon ?? undefined)) v.icon = s.icon
+					}
+				}
+				labels={cell.store.val.labels}
+				icon={cell.store.val.icon ?? undefined}
 				newPath={cell.store.val.draft_path ?? cell.store.val.path}
 				{path}
 				autosaveWorkspace={workspaceId}
 				autosavePath={path}
-				policy={cell.store.val.policy}
+				bind:policy={cell.store.val.policy}
 				bind:savedApp={cell.saved.val}
 				version={cell.store.val?.parent_version ?? cell.saved.val?.deployed_version}
 				draftBaseVersion={cell.store.val?.parent_version != null
@@ -371,12 +418,13 @@
 				newApp={!cell.saved.val || cell.saved.val.no_deployed === true}
 				{diffDrawer}
 				{onNavigate}
-				onDetails={onSeeDetails}
+				onOpenFork={openFork}
 				condensedHeader={true}
 				onResetToDeployed={reloadDeployed}
 				onDeploy={(e) => runtime.itemDeployed(workspaceId, 'raw_app', path, e.path)}
-				defaultSidebarCollapsed
-				sidebarStorageKey="raw-app-sidebar-collapsed-preview"
+				sidebarCollapsedState={fullscreen ? fullscreenSidebarCollapsed : panelSidebarCollapsed}
+				splitWithPreviewState={fullscreen ? fullscreenSplitWithPreview : panelSplitWithPreview}
+				forceSandbox
 				defaultSplitWithPreview={false}
 				onRuntimeLogRequester={registerRuntimeLogRequester}
 				onRunsProvider={registerRunsProvider}

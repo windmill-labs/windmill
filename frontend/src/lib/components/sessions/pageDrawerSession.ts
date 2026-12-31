@@ -50,6 +50,12 @@ async function flushOrRefuse(query: Parameters<typeof UserDraftDbSyncer.flush>[0
 		throw new Error('This page has changes that are not valid JSON. Fix them first.')
 	}
 	await UserDraftDbSyncer.flush(query)
+	assertDraftSaved(query)
+}
+
+/** Throws when the last save of this draft did not land: a save reports a failed or conflicting
+ * POST through its state. */
+export function assertDraftSaved(query: Parameters<typeof UserDraftDbSyncer.flush>[0]): void {
 	if (UserDraftDbSyncer.getConflict(query).conflict) {
 		throw new Error(
 			'This draft has a newer conflicting version on the server. Resolve it here before opening a session.'
@@ -127,11 +133,19 @@ export function pageDrawerSessionSource(
 		// Text that does not parse never reaches the draft, so routing is refused instead.
 		beforeOpen:
 			itemKind && workspaceId
-				? async () => {
-						flushAllPendingEditorChanges()
-						await tick()
-						await flushOrRefuse({ workspace: workspaceId, itemKind, path: itemPath })
-					}
+				? () => persistDraftForSession(workspaceId, itemKind, itemPath)
 				: undefined
 	}
+}
+
+/** Save the draft of the item on screen before a session opens it, or throw saying why it cannot
+ *  be: the preview reads the draft back through the server, from a document of its own. */
+export async function persistDraftForSession(
+	workspace: string,
+	itemKind: UserDraftItemKind,
+	path: string
+): Promise<void> {
+	flushAllPendingEditorChanges()
+	await tick()
+	await flushOrRefuse({ workspace, itemKind, path })
 }

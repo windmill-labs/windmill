@@ -227,6 +227,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bun_install_min_release_age: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bun_production_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uv_exclude_newer: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_size_limit_mb: Option<i64>,
@@ -259,9 +261,15 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_route_workspaced_route: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub static_websites_on_instance_origin: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub no_default_maven: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_tags_per_workspace: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_workspace_isolation: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_workspace_isolation_skip_non_dev_forks: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_tags_override: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,6 +280,8 @@ pub struct GlobalSettings {
     pub auto_build_binary_on_deploy: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_sessions_instance_storage_fallback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_cloudflare: Option<bool>,
 
     // String settings
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,11 +289,19 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependency_job_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_workspace_tag_suffix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ws_base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_app_webhook_base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_base_url_applies_to: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_proxies: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip_header: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +343,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ruby_repos: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub cran_repo_url: Option<StringOrSecretRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub powershell_repo_url: Option<StringOrSecretRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub powershell_repo_pat: Option<StringOrSecretRef>,
@@ -362,6 +382,8 @@ pub struct GlobalSettings {
     pub custom_instance_pg_databases: Option<CustomInstancePgDatabases>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_instance_pg: Option<ExternalInstancePg>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_workload_identity_issuers: Option<Vec<AgentWorkloadIdentityIssuer>>,
 
     // Opaque settings (EE-private structs or no clear schema)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,10 +602,16 @@ pub struct OAuthClient {
     pub login_config: Option<OAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub share_with_workspaces: Option<bool>,
+    /// Entra tenant ids a Microsoft login admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_tenants: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant_types: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkce: Option<bool>,
+    /// The provider's `end_session_endpoint`, for OIDC RP-initiated logout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logout_url: Option<String>,
 
     /// Catch-all for provider-specific fields (e.g. Keycloak `org`, Okta `domain`/`custom`).
     #[serde(flatten)]
@@ -637,6 +665,21 @@ pub struct OtelSettings {
     pub metrics_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logs_enabled: Option<bool>,
+    /// Leave audit events out of the logs export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs_exclude_audit: Option<bool>,
+    /// A second logs exporter that receives audit events only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_logs_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_logs_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_logs_headers: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_logs_protocol: Option<String>,
+    /// Restrict the audit export to these workspaces; instance-level entries are always kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_logs_workspaces: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tracing_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -730,6 +773,42 @@ pub struct TeamsChannel {
     pub team_name: String,
     pub channel_id: String,
     pub channel_name: String,
+}
+
+// ---------------------------------------------------------------------------
+// Agent worker workload identity
+// ---------------------------------------------------------------------------
+
+/// An issuer whose workload identity tokens (Kubernetes projected service account tokens,
+/// SPIFFE JWT-SVIDs, ...) an agent worker may authenticate with instead of an agent token.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
+pub struct AgentWorkloadIdentityIssuer {
+    /// Must equal the token's `iss` exactly.
+    pub issuer: String,
+    /// Where the signing keys are published. Defaults to the `jwks_uri` of the issuer's OIDC
+    /// discovery document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
+    /// The JWKS document itself, as JSON text, for an issuer this instance cannot reach.
+    /// Takes precedence over `jwks_uri`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks: Option<String>,
+    /// Must be one of the token's `aud`.
+    pub audience: String,
+    /// Tried in order; the first whose claims all match decides the worker group and tags.
+    #[serde(default)]
+    pub rules: Vec<AgentWorkloadIdentityRule>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
+pub struct AgentWorkloadIdentityRule {
+    /// Claim path (dot separated, a key that itself contains dots such as `kubernetes.io`
+    /// is matched whole) to the exact value it must hold.
+    pub claims: BTreeMap<String, String>,
+    pub worker_group: String,
+    pub tags: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -920,6 +999,8 @@ pub struct AutoscalingConfig {
 ///
 /// The `type` field selects the backend: `"script"`, `"dryrun"`, or `"kubernetes"`.
 /// For `"script"`, `path` is required and `tag` is optional.
+/// For `"kubernetes"`, `namespace` and `deployment` are optional and default to the server's
+/// own namespace and `windmill-workers-<worker group>`.
 #[derive(Deserialize, Serialize, Clone, Debug, Default)]
 #[cfg_attr(feature = "instance_config_schema", derive(schemars::JsonSchema))]
 pub struct AutoscalingIntegration {
@@ -929,6 +1010,10 @@ pub struct AutoscalingIntegration {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1047,8 @@ pub struct WorkerGroupConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_vars_allowlist: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_job_proxy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub min_alive_workers_alert_threshold: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autoscaling: Option<AutoscalingConfig>,
@@ -970,6 +1057,13 @@ pub struct WorkerGroupConfig {
     /// Workers of the group pull no new job while this is set; queued jobs wait.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// The group listens to its tags suffixed with the dev workspace tag suffix, and only to them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serves_dev_workspaces: Option<bool>,
+    /// Workers of the group pull only while workspace fairness caps a workspace, and only jobs
+    /// of the workspaces it does not cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fairness_reserve: Option<bool>,
     /// Object store this group's dependency cache uses instead of the instance one. Same shape
     /// as the instance `object_store_cache_config`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1066,6 +1160,10 @@ pub const PROTECTED_SETTINGS: &[&str] = &[
     "instance_python_version",
     // Deleting it would let a worker sign OIDC tokens with a local key again.
     "oidc_external_signer",
+    // Recreated as now() when missing, which would read older-cipher AI session backups again.
+    "ai_session_backup_cipher_since",
+    // Recreated as a new secret when missing, which every existing AI session backup is lost to.
+    "ai_session_backup_secret",
 ];
 
 /// Secrets the server signs with or generated for itself. `jwt_secret` signs API and job
@@ -1079,6 +1177,8 @@ pub const SERVER_SECRET_SETTINGS: &[&str] = &[
     "rsa_keys",
     "custom_instance_replication_pwd",
     "external_instance_pg_state",
+    // With the workspace key and the bucket, enough to write an AI session backup a user restores.
+    "ai_session_backup_secret",
 ];
 
 /// Whether superadmin API reads (settings list, single-setting read, config export) return
@@ -1107,6 +1207,8 @@ pub const HIDDEN_SETTINGS: &[&str] = &[
     "min_keep_alive_version",
     "automate_username_creation",
     "_restart_coordination",
+    // When the instance first sealed AI session backups with the derived cipher (`ai_sessions.rs`).
+    "ai_session_backup_cipher_since",
     // Legacy ghost: worker configs live in the `config` table with a
     // `worker__` prefix, not as a single blob in `global_settings`. Older
     // Windmill versions stored them here and the row would be resurrected on
@@ -1140,9 +1242,15 @@ const SENSITIVE_SETTINGS: &[&str] = &[
     "npmrc",
     "maven_repos",
     "ruby_repos",
+    "cran_repo_url",
     "powershell_repo_pat",
     "workspace_registries",
     "sandbox_registry_auth",
+    "nuget_config",
+    "maven_settings_xml",
+    "cargo_registries",
+    // A webhook URL is commonly its own credential.
+    "instance_events_webhook",
 ];
 
 /// Object-valued settings that contain sensitive sub-fields.
@@ -1151,7 +1259,14 @@ const NESTED_SENSITIVE_FIELDS: &[(&str, &[&str])] = &[
     ("smtp_settings", &["smtp_password"]),
     (
         "secret_backend",
-        &["token", "client_secret", "secret_access_key"],
+        &[
+            "token",
+            "approle_secret_id",
+            "client_secret",
+            "secret_access_key",
+            "auth",
+            "extra_headers",
+        ],
     ),
     (
         "object_store_cache_config",
@@ -1160,7 +1275,54 @@ const NESTED_SENSITIVE_FIELDS: &[(&str, &[&str])] = &[
     ("custom_instance_pg_databases", &["user_pwd"]),
     ("external_instance_pg", &["password"]),
     ("github_enterprise_app", &["private_key"]),
+    (
+        "otel",
+        &["otel_exporter_otlp_headers", "audit_logs_headers"],
+    ),
 ];
+
+/// Settings that are maps-of-objects where each child has sensitive sub-fields.
+const NESTED_MAP_SENSITIVE: &[(&str, &[&str])] = &[
+    ("oauths", &["secret", "signing_secret", "app_token"]),
+    ("external_secrets", &["token", "approle_secret_id"]),
+];
+
+/// Calls `f` on every part of setting `key`'s value that holds a secret, as listed in
+/// [`SENSITIVE_SETTINGS`], [`NESTED_SENSITIVE_FIELDS`] and [`NESTED_MAP_SENSITIVE`]. Logs
+/// and API reads both redact through it, so a new secret is listed once, there.
+fn visit_secrets(
+    key: &str,
+    value: &mut serde_json::Value,
+    f: &mut dyn FnMut(&mut serde_json::Value),
+) {
+    if SENSITIVE_SETTINGS.contains(&key) {
+        f(value);
+        return;
+    }
+    if let Some((_, fields)) = NESTED_SENSITIVE_FIELDS.iter().find(|(k, _)| *k == key) {
+        if let Some(obj) = value.as_object_mut() {
+            for field in *fields {
+                if let Some(v) = obj.get_mut(*field) {
+                    f(v);
+                }
+            }
+        }
+        return;
+    }
+    if let Some((_, fields)) = NESTED_MAP_SENSITIVE.iter().find(|(k, _)| *k == key) {
+        if let Some(entries) = value.as_object_mut() {
+            for entry in entries.values_mut() {
+                if let Some(obj) = entry.as_object_mut() {
+                    for field in *fields {
+                        if let Some(v) = obj.get_mut(*field) {
+                            f(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
@@ -1170,37 +1332,89 @@ fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
 }
 
 fn mask_nested_sensitive(key: &str, value: &serde_json::Value) -> serde_json::Value {
-    for &(parent_key, sub_fields) in NESTED_SENSITIVE_FIELDS {
-        if key == parent_key {
-            if let serde_json::Value::Object(map) = value {
-                let mut masked = map.clone();
-                for &field in sub_fields {
-                    if let Some(v) = masked.get(field) {
-                        masked.insert(field.to_string(), redact_json_value(v));
-                    }
-                }
-                return serde_json::Value::Object(masked);
-            }
+    let mut masked = value.clone();
+    visit_secrets(key, &mut masked, &mut |v| *v = redact_json_value(v));
+    masked
+}
+
+/// What the settings read endpoints return in place of a stored secret unless the caller
+/// passes `dangerously_reveal_secrets=true`. A write carrying it back keeps the stored value
+/// at that spot ([`restore_redacted_secrets`]), so a redacted read round-trips through a write.
+pub const REDACTED_SECRET: &str =
+    "__REDACTED__ (read it with dangerously_reveal_secrets=true; send this back unchanged to keep the stored value)";
+
+/// Replaces every secret in setting `key`'s value with [`REDACTED_SECRET`]. Only non-empty
+/// strings are replaced, recursing into objects and arrays, so the value keeps the shape its
+/// typed config field parses, and an unset secret still reads as unset.
+pub fn redact_setting_secrets(key: &str, value: &mut serde_json::Value) {
+    fn redact_leaves(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) if !s.is_empty() => *s = REDACTED_SECRET.to_string(),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(redact_leaves),
+            serde_json::Value::Object(obj) => obj.values_mut().for_each(redact_leaves),
+            _ => {}
         }
     }
-    // Settings that are maps-of-objects where each child has a sensitive sub-field.
-    const NESTED_MAP_SENSITIVE: &[(&str, &str)] = &[("oauths", "secret")];
-    for &(parent_key, child_field) in NESTED_MAP_SENSITIVE {
-        if key == parent_key {
-            if let serde_json::Value::Object(entries) = value {
-                let mut masked = entries.clone();
-                for (_entry_key, entry_val) in masked.iter_mut() {
-                    if let serde_json::Value::Object(ref mut obj) = entry_val {
-                        if let Some(v) = obj.get(child_field) {
-                            obj.insert(child_field.to_string(), redact_json_value(v));
-                        }
-                    }
+    visit_secrets(key, value, &mut redact_leaves);
+}
+
+pub fn contains_redacted_secret(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s == REDACTED_SECRET,
+        serde_json::Value::Array(items) => items.iter().any(contains_redacted_secret),
+        serde_json::Value::Object(obj) => obj.values().any(contains_redacted_secret),
+        _ => false,
+    }
+}
+
+/// Puts the stored value back wherever `desired` carries [`REDACTED_SECRET`], matched by JSON
+/// path against `current`. Fails rather than store the placeholder when nothing is stored there.
+pub fn restore_redacted_secrets(
+    key: &str,
+    desired: &mut serde_json::Value,
+    current: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    fn walk(
+        path: &mut String,
+        desired: &mut serde_json::Value,
+        current: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        match desired {
+            serde_json::Value::String(s) if s == REDACTED_SECRET => match current {
+                Some(c) if !c.is_null() => {
+                    *desired = c.clone();
+                    Ok(())
                 }
-                return serde_json::Value::Object(masked);
+                _ => Err(format!(
+                    "{path} is the redacted placeholder, but no value is stored there to keep"
+                )),
+            },
+            serde_json::Value::Object(obj) => {
+                for (k, v) in obj.iter_mut() {
+                    let len = path.len();
+                    path.push('.');
+                    path.push_str(k);
+                    walk(path, v, current.and_then(|c| c.get(k.as_str())))?;
+                    path.truncate(len);
+                }
+                Ok(())
             }
+            serde_json::Value::Array(items) => {
+                for (i, v) in items.iter_mut().enumerate() {
+                    let len = path.len();
+                    path.push_str(&format!("[{i}]"));
+                    walk(path, v, current.and_then(|c| c.get(i)))?;
+                    path.truncate(len);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
-    value.clone()
+    if !contains_redacted_secret(desired) {
+        return Ok(());
+    }
+    walk(&mut key.to_string(), desired, current)
 }
 
 fn redact_string(s: &str) -> String {
@@ -1421,7 +1635,7 @@ pub fn diff_worker_configs(
 }
 
 /// Declaratively replace the global settings, rejecting a
-/// `github_app_webhook_base_url`, `api_base_url` or
+/// `github_app_webhook_base_url`, `api_base_url`, `api_base_url_applies_to` or
 /// `http_route_default_allowed_origins` the API would reject.
 ///
 /// Every declarative writer (the `sync-config` CLI, the Kubernetes operator's
@@ -1449,6 +1663,15 @@ pub async fn sync_global_settings_declarative(
     desired: &BTreeMap<String, serde_json::Value>,
     observer: &impl ConfigWriteObserver,
 ) -> anyhow::Result<()> {
+    let mut restored = None;
+    if desired.values().any(contains_redacted_secret) {
+        let mut copy = desired.clone();
+        for (key, value) in copy.iter_mut() {
+            restore_redacted_secrets(key, value, current.get(key)).map_err(anyhow::Error::msg)?;
+        }
+        restored = Some(copy);
+    }
+    let desired = restored.as_ref().unwrap_or(desired);
     for url_key in [
         crate::global_settings::GITHUB_APP_WEBHOOK_BASE_URL_SETTING,
         crate::global_settings::API_BASE_URL_SETTING,
@@ -1481,6 +1704,13 @@ pub async fn sync_global_settings_declarative(
         }
     }
 
+    let applies_to_key = crate::global_settings::API_BASE_URL_APPLIES_TO_SETTING;
+    match desired.get(applies_to_key) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(v) => crate::global_settings::validate_api_base_url_applies_to(v)
+            .map_err(|e| anyhow::anyhow!("{applies_to_key}: {e}"))?,
+    }
+
     let banner_key = crate::global_settings::INSTANCE_BANNER_SETTING;
     match desired.get(banner_key) {
         None | Some(serde_json::Value::Null) => {}
@@ -1499,6 +1729,21 @@ pub async fn sync_global_settings_declarative(
             .map_err(|e| anyhow::anyhow!("{accent_key}: {e}"))?,
     }
 
+    let issuers_key = crate::global_settings::AGENT_WORKLOAD_IDENTITY_ISSUERS_SETTING;
+    match desired.get(issuers_key) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(issuers) => crate::agent_workload_identity::validate_issuers_value(issuers)
+            .map_err(|e| anyhow::anyhow!("{issuers_key}: {e}"))?,
+    }
+
+    let suffix_key = crate::global_settings::DEV_WORKSPACE_TAG_SUFFIX_SETTING;
+    match desired.get(suffix_key) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => {}
+        Some(suffix) => crate::global_settings::validate_dev_workspace_tag_suffix(suffix)
+            .map_err(|e| anyhow::anyhow!("{suffix_key}: {e}"))?,
+    }
+
     // An origin list that cannot be parsed is dropped at boot, leaving the
     // empty default — which is no restriction at all. Rejecting it here is what
     // keeps a typo in a ConfigMap from silently widening CORS instance-wide.
@@ -1510,10 +1755,57 @@ pub async fn sync_global_settings_declarative(
     crate::global_settings::parse_max_token_expiration_days(desired.get(max_expiration_key))
         .map_err(|e| anyhow::anyhow!("{max_expiration_key}: {e}"))?;
 
+    let versions_key = crate::global_settings::RAW_APP_VERSIONS_TO_KEEP_SETTING;
+    crate::global_settings::parse_raw_app_versions_to_keep(desired.get(versions_key))
+        .map_err(|e| anyhow::anyhow!("{versions_key}: {e}"))?;
+
+    let idp_key = crate::global_settings::MCP_EXTERNAL_IDP_SETTING;
+    crate::global_settings::parse_mcp_external_idp(desired.get(idp_key))
+        .map_err(|e| anyhow::anyhow!("{idp_key}: {e}"))?;
+
+    let oauth_key = crate::global_settings::OAUTH_SETTING;
+    if let Some(serde_json::Value::Object(entries)) = desired.get(oauth_key) {
+        let stored = current.get(oauth_key);
+        for (name, entry) in entries {
+            let previous = stored.and_then(|s| s.get(name));
+            if previous == Some(entry) {
+                continue;
+            }
+            if let Some(e) = crate::oauth2::entra_login_entry_problem(name, entry, previous) {
+                return Err(anyhow::anyhow!("{oauth_key}.{name}: {e}"));
+            }
+            if let Some(e) = crate::oauth2::slack_app_token_problem(name, entry, previous) {
+                return Err(anyhow::anyhow!("{oauth_key}.{name}: {e}"));
+            }
+        }
+    }
+
     let mut diff = diff_global_settings(current, desired, ApplyMode::Replace);
+    let roles_key = crate::global_settings::WORKSPACE_ROLES_SETTING;
+    let roles_written = diff.upserts.iter().any(|(k, _)| k == roles_key)
+        || diff.deletes.iter().any(|k| k == roles_key);
+    if roles_written {
+        crate::roles::validate_instance_roles_write(db, desired.get(roles_key))
+            .await
+            .map_err(|e| anyhow::anyhow!("{roles_key}: {e}"))?;
+    }
+    // No request here to check a lockout against: a list written from config is the
+    // operator's to keep reachable.
+    let ip_allowlist_written = crate::instance_ip_allowlist::take_concerned(&mut diff);
+    crate::instance_ip_allowlist::write_checked(db, &ip_allowlist_written, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    for (key, value) in &ip_allowlist_written {
+        observer.setting_written(key, value.as_ref()).await?;
+    }
     crate::external_instance_pg::write_external_instance_pg_from_diff(db, &mut diff, observer)
         .await?;
     apply_settings_diff(db, &diff, observer).await?;
+    if roles_written {
+        crate::roles::after_instance_roles_write(db)
+            .await
+            .map_err(|e| anyhow::anyhow!("{roles_key}: {e}"))?;
+    }
 
     Ok(())
 }
@@ -1628,6 +1920,24 @@ fn resolve_env_option(field: &mut Option<StringOrSecretRef>) -> Result<(), Strin
     Ok(())
 }
 
+/// Resolve every `{ "envRef": "VAR_NAME" }` object in an untyped setting, at any depth.
+fn resolve_env_json(value: &mut serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(var_name) = map.get("envRef").and_then(|v| v.as_str()) {
+                    let resolved = std::env::var(var_name).map_err(|_| var_name.to_string())?;
+                    *value = serde_json::Value::String(resolved);
+                    return Ok(());
+                }
+            }
+            map.values_mut().try_for_each(resolve_env_json)
+        }
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(resolve_env_json),
+        _ => Ok(()),
+    }
+}
+
 /// Resolve all `EnvRef` fields in `GlobalSettings` by reading the
 /// corresponding environment variables. Each resolved `EnvRef` is replaced
 /// with a `Literal`. Returns `Err(var_name)` if a referenced env var is not set.
@@ -1635,6 +1945,29 @@ pub fn resolve_env_refs(settings: &mut GlobalSettings) -> Result<(), String> {
     resolve_env_option(&mut settings.license_key)?;
     resolve_env_option(&mut settings.hub_api_secret)?;
     resolve_env_option(&mut settings.scim_token)?;
+
+    // Package registry credentials
+    resolve_env_option(&mut settings.pip_index_url)?;
+    resolve_env_option(&mut settings.pip_extra_index_url)?;
+    resolve_env_option(&mut settings.npm_config_registry)?;
+    resolve_env_option(&mut settings.bunfig_install_scopes)?;
+    resolve_env_option(&mut settings.npmrc)?;
+    resolve_env_option(&mut settings.nuget_config)?;
+    resolve_env_option(&mut settings.maven_repos)?;
+    resolve_env_option(&mut settings.ruby_repos)?;
+    resolve_env_option(&mut settings.cran_repo_url)?;
+    resolve_env_option(&mut settings.powershell_repo_url)?;
+    resolve_env_option(&mut settings.powershell_repo_pat)?;
+
+    if let Some(registries) = &mut settings.workspace_registries {
+        registries
+            .values_mut()
+            .flat_map(|ws| ws.values_mut())
+            .try_for_each(resolve_env_json)?;
+    }
+
+    // Untyped settings, e.g. cargo_registries
+    settings.extra.values_mut().try_for_each(resolve_env_json)?;
 
     if let Some(smtp) = &mut settings.smtp_settings {
         resolve_env_option(&mut smtp.smtp_password)?;
@@ -1674,20 +2007,24 @@ pub fn resolve_env_refs(settings: &mut GlobalSettings) -> Result<(), String> {
 impl InstanceConfig {
     /// Read the full instance configuration from the database.
     pub async fn from_db(db: &sqlx::Pool<sqlx::Postgres>) -> anyhow::Result<Self> {
-        Self::read_from_db(db, true).await
+        Self::read_from_db(db, true, true).await
     }
 
     /// The instance configuration as an API response may carry it: `from_db` without
-    /// `SERVER_SECRET_SETTINGS` unless `server_secrets_exported()`. It holds admin-entered
-    /// credentials (`license_key`, `scim_token`, SMTP and OAuth secrets), so callers must
-    /// have checked superadmin.
-    pub async fn from_db_for_api(db: &sqlx::Pool<sqlx::Postgres>) -> anyhow::Result<Self> {
-        Self::read_from_db(db, server_secrets_exported()).await
+    /// `SERVER_SECRET_SETTINGS` unless `server_secrets_exported()`, and with every secret
+    /// replaced by [`REDACTED_SECRET`] unless `reveal_secrets`. Callers must have checked
+    /// superadmin.
+    pub async fn from_db_for_api(
+        db: &sqlx::Pool<sqlx::Postgres>,
+        reveal_secrets: bool,
+    ) -> anyhow::Result<Self> {
+        Self::read_from_db(db, server_secrets_exported(), reveal_secrets).await
     }
 
     async fn read_from_db(
         db: &sqlx::Pool<sqlx::Postgres>,
         include_server_secrets: bool,
+        reveal_secrets: bool,
     ) -> anyhow::Result<Self> {
         // Read global_settings table → flat map → deserialize into GlobalSettings
         let rows: Vec<(String, serde_json::Value)> =
@@ -1699,6 +2036,12 @@ impl InstanceConfig {
             .filter(|(name, _)| !HIDDEN_SETTINGS.contains(&name.as_str()))
             .filter(|(name, _)| {
                 include_server_secrets || !SERVER_SECRET_SETTINGS.contains(&name.as_str())
+            })
+            .map(|(name, mut value)| {
+                if !reveal_secrets {
+                    redact_setting_secrets(&name, &mut value);
+                }
+                (name, value)
             })
             .collect();
         let global_settings: GlobalSettings =
@@ -2724,6 +3067,49 @@ mod tests {
     }
 
     #[test]
+    fn redacted_settings_parse_and_restore_on_write() {
+        let stored = serde_json::json!({
+            "custom_instance_pg_databases": {
+                "user_pwd": "pg-secret",
+                "databases": { "mydb": { "success": true, "tag": "t" } }
+            },
+            "custom_instance_replication_pwd": "repl-secret",
+            "workspace_registries": { "ws": { "npm": { "token": "reg-secret" } } },
+            "oauths": { "google": { "id": "client-id", "secret": "oauth-secret" } },
+            "nuget_config": "<add key=\"ClearTextPassword\" value=\"nuget-secret\" />",
+            "otel": { "otel_exporter_otlp_endpoint": "https://otel", "otel_exporter_otlp_headers": "authorization=otel-secret" },
+            "base_url": "https://example.com",
+        });
+        let mut read = stored.clone();
+        for (key, value) in read.as_object_mut().unwrap().iter_mut() {
+            redact_setting_secrets(key, value);
+        }
+        let text = read.to_string();
+        for secret in [
+            "pg-secret",
+            "repl-secret",
+            "reg-secret",
+            "oauth-secret",
+            "nuget-secret",
+            "otel-secret",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert_eq!(read["oauths"]["google"]["id"], "client-id");
+        assert_eq!(read["base_url"], "https://example.com");
+        // The redacted read still parses into the typed config the API returns.
+        serde_json::from_value::<GlobalSettings>(read.clone()).unwrap();
+
+        for (key, value) in read.as_object_mut().unwrap().iter_mut() {
+            restore_redacted_secrets(key, value, stored.get(key)).unwrap();
+        }
+        assert_eq!(read, stored);
+
+        let mut orphan = serde_json::json!({ "smtp_password": REDACTED_SECRET });
+        assert!(restore_redacted_secrets("smtp_settings", &mut orphan, None).is_err());
+    }
+
+    #[test]
     fn db_oversize_alert_defaults() {
         let alert: DbOversizeAlert = serde_json::from_str("{}").unwrap();
         assert!(!alert.enabled);
@@ -2837,12 +3223,27 @@ mod tests {
     #[test]
     fn format_setting_value_redacts_oauth_secrets() {
         let val = serde_json::json!({
-            "google": {"id": "client-id", "secret": "my-super-secret-12345"}
+            "google": {"id": "client-id", "secret": "my-super-secret-12345"},
+            "slack": {"id": "s", "secret": "s", "signing_secret": "slack-signing-secret-678"}
         });
         let formatted = format_setting_value("oauths", &val);
         assert!(!formatted.contains("my-super-secret-12345"));
+        assert!(!formatted.contains("slack-signing-secret-678"));
         assert!(formatted.contains("client-id"));
         assert!(formatted.contains("****"));
+    }
+
+    #[test]
+    fn format_setting_value_redacts_otel_headers() {
+        let val = serde_json::json!({
+            "otel_exporter_otlp_endpoint": "http://collector:4317",
+            "otel_exporter_otlp_headers": "Authorization=Bearer main-token-12345",
+            "audit_logs_headers": "Authorization=Bearer audit-token-67890"
+        });
+        let formatted = format_setting_value("otel", &val);
+        assert!(!formatted.contains("main-token-12345"));
+        assert!(!formatted.contains("audit-token-67890"));
+        assert!(formatted.contains("http://collector:4317"));
     }
 
     #[test]
@@ -2863,6 +3264,20 @@ mod tests {
         });
         let formatted = format_setting_value("github_enterprise_app", &val);
         assert!(!formatted.contains("MIIEsecretbody"));
+    }
+
+    #[test]
+    fn format_setting_value_redacts_http_store_credentials() {
+        let val = serde_json::json!({
+            "type": "HttpStore",
+            "base_url": "https://store.example",
+            "auth": {"type": "StaticHeader", "header_name": "X-Key", "header_value": "store-api-key-12345"},
+            "extra_headers": {"X-Tenant-Key": "tenant-key-67890"}
+        });
+        let formatted = format_setting_value("secret_backend", &val);
+        assert!(!formatted.contains("store-api-key-12345"));
+        assert!(!formatted.contains("tenant-key-67890"));
+        assert!(formatted.contains("store.example"));
     }
 
     #[test]
@@ -3014,6 +3429,40 @@ mod tests {
     }
 
     #[test]
+    fn resolve_env_refs_handles_registries() {
+        unsafe { std::env::set_var("__WM_TEST_PIP_URL", "https://u:p@pypi.test/simple") };
+
+        let mut gs: GlobalSettings = serde_json::from_value(serde_json::json!({
+            "pip_index_url": {"envRef": "__WM_TEST_PIP_URL"},
+            "cargo_registries": {"envRef": "__WM_TEST_PIP_URL"},
+            "workspace_registries": {
+                "ws": {
+                    "pip_extra_index_url": {"envRef": "__WM_TEST_PIP_URL"},
+                    "npmrc": "literal"
+                }
+            }
+        }))
+        .unwrap();
+        resolve_env_refs(&mut gs).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&gs).unwrap(),
+            serde_json::json!({
+                "pip_index_url": "https://u:p@pypi.test/simple",
+                "cargo_registries": "https://u:p@pypi.test/simple",
+                "workspace_registries": {
+                    "ws": {
+                        "pip_extra_index_url": "https://u:p@pypi.test/simple",
+                        "npmrc": "literal"
+                    }
+                }
+            })
+        );
+
+        unsafe { std::env::remove_var("__WM_TEST_PIP_URL") };
+    }
+
+    #[test]
     fn resolve_env_refs_handles_smtp_and_oauth() {
         unsafe {
             std::env::set_var("__WM_TEST_SMTP_PWD", "smtp-secret");
@@ -3041,8 +3490,10 @@ mod tests {
                         connect_config: None,
                         login_config: None,
                         tenant: None,
-                        share_with_workspaces: None,
+                        allowed_tenants: None,
                         grant_types: vec![],
+                        pkce: None,
+                        logout_url: None,
                         extra: BTreeMap::new(),
                     }),
                 );

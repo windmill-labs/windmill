@@ -40,8 +40,18 @@ import {
 import { getCurrentGitBranch } from "../../utils/git.ts";
 import { requireLogin } from "../../core/auth.ts";
 import { validatePath, resolveWorkspace } from "../../core/context.ts";
+import {
+  isUpToDate,
+  modernizeTrigger,
+  type SyncedKind,
+  withResets,
+} from "../../core/synced_fields.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
-import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
+import {
+  buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
+  warnIgnoredPermissionedAs,
+} from "../../core/permissioned_as.ts";
 import { readEffectiveSyncBehavior } from "../../core/conf.ts";
 
 type Trigger = {
@@ -179,6 +189,9 @@ export async function pushTrigger<K extends TriggerType>(
 
   // Strip CLI-only boolean marker before sending to API
   delete (localTrigger as any).has_permissioned_as;
+  dropIgnoredPermissionedAs(localTrigger);
+  modernizeTrigger(localTrigger);
+  const kind = `${triggerType}_trigger` as SyncedKind;
 
   const preserveFields: { permissioned_as?: string; preserve_permissioned_as?: boolean } = {};
   if (permissionedAsContext?.userIsAdminOrDeployer) {
@@ -192,17 +205,18 @@ export async function pushTrigger<K extends TriggerType>(
   }
 
   if (trigger) {
-    if (isSuperset(localTrigger, trigger)) {
+    if (isUpToDate(kind, localTrigger, trigger)) {
       log.debug(`${triggerType} trigger ${path} is up to date`);
       return;
     }
     log.debug(`${triggerType} trigger ${path} is not up-to-date, updating...`);
     try {
       await updateTrigger(triggerType, workspace, path, {
-        ...localTrigger,
+        ...withResets(kind, localTrigger, trigger),
         ...preserveFields,
         path,
-      } as Trigger[K]);
+        apply_mode: true,
+      } as unknown as Trigger[K]);
     } catch (e) {
       console.error((e as any).body);
       throw e;
@@ -213,7 +227,7 @@ export async function pushTrigger<K extends TriggerType>(
     );
     try {
       await createTrigger(triggerType, workspace, path, {
-        ...localTrigger,
+        ...withResets(kind, localTrigger),
         ...preserveFields,
         path,
       } as Trigger[K]);
@@ -281,6 +295,8 @@ export async function pushNativeTrigger(
     is_flow: localTrigger.is_flow,
     service_config: localTrigger.service_config,
     summary: localTrigger.summary,
+    // Used on create only; an update keeps the connection the webhook was registered under.
+    connection_path: localTrigger.connection_path,
   };
 
   if (remoteTrigger) {
@@ -289,13 +305,13 @@ export async function pushNativeTrigger(
       script_path: localTrigger.script_path,
       is_flow: localTrigger.is_flow,
       service_config: localTrigger.service_config,
-      summary: localTrigger.summary,
+      summary: localTrigger.summary ?? "",
     };
     const remoteCompare = {
       script_path: remoteTrigger.script_path,
       is_flow: remoteTrigger.is_flow,
       service_config: remoteTrigger.service_config,
-      summary: remoteTrigger.summary,
+      summary: remoteTrigger.summary ?? "",
     };
 
     if (isSuperset(localCompare, remoteCompare)) {
@@ -336,14 +352,14 @@ export async function pushNativeTrigger(
   }
 }
 
-const triggerTemplates: Record<TriggerType, Record<string, any>> = {
+// Scaffold only fields the backend reads: `mode` supersedes the deprecated `enabled`, and
+// `request_type` the deprecated `is_async`.
+export const triggerTemplates: Record<TriggerType, Record<string, any>> = {
   http: {
     script_path: "",
     is_flow: false,
     route_path: "",
     http_method: "get",
-    is_async: false,
-    requires_auth: true,
     request_type: "sync",
     authentication_method: "none",
     is_static_website: false,
@@ -358,7 +374,7 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     filters: [],
     can_return_message: false,
     can_return_error_result: false,
-    enabled: false,
+    mode: "disabled",
   },
   kafka: {
     script_path: "",
@@ -367,7 +383,7 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     group_id: "",
     topics: [],
     filters: [],
-    enabled: false,
+    mode: "disabled",
   },
   nats: {
     script_path: "",
@@ -375,7 +391,7 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     nats_resource_path: "",
     subjects: [],
     use_jetstream: false,
-    enabled: false,
+    mode: "disabled",
   },
   postgres: {
     script_path: "",
@@ -383,21 +399,21 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     postgres_resource_path: "",
     publication_name: "",
     replication_slot_name: "",
-    enabled: false,
+    mode: "disabled",
   },
   mqtt: {
     script_path: "",
     is_flow: false,
     mqtt_resource_path: "",
     subscribe_topics: [],
-    enabled: false,
+    mode: "disabled",
   },
   amqp: {
     script_path: "",
     is_flow: false,
     amqp_resource_path: "",
     queue_name: "",
-    enabled: false,
+    mode: "disabled",
   },
   sqs: {
     script_path: "",
@@ -405,7 +421,7 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     queue_url: "",
     aws_resource_path: "",
     aws_auth_resource_type: "credentials",
-    enabled: false,
+    mode: "disabled",
   },
   gcp: {
     script_path: "",
@@ -415,7 +431,7 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     subscription_id: "",
     delivery_type: "pull",
     subscription_mode: "create_update",
-    enabled: false,
+    mode: "disabled",
   },
   azure: {
     script_path: "",
@@ -424,13 +440,13 @@ const triggerTemplates: Record<TriggerType, Record<string, any>> = {
     azure_mode: "namespace_pull",
     scope_resource_id: "",
     subscription_name: "",
-    enabled: false,
+    mode: "disabled",
   },
   email: {
     script_path: "",
     is_flow: false,
     local_part: "",
-    enabled: false,
+    mode: "disabled",
   },
 };
 
@@ -648,12 +664,14 @@ async function push(opts: GlobalOptions, filePath: string, remotePath: string) {
   if (!checkIfValidTrigger(triggerKind)) {
     throw new Error("Invalid trigger kind: " + triggerKind);
   }
+  const localTrigger = parseFromFile(filePath);
+  if (dropIgnoredPermissionedAs(localTrigger)) warnIgnoredPermissionedAs([filePath]);
   await pushTrigger(
     triggerKind,
     workspace.workspaceId,
     remotePath,
     undefined,
-    parseFromFile(filePath),
+    localTrigger,
     await buildPermissionedAsContext(workspace.workspaceId, syncBehavior)
   );
   console.log(colors.bold.underline.green("Trigger pushed"));

@@ -1,6 +1,7 @@
 import type { AiAgent, FlowModule, InputTransform, OpenFlow } from '$lib/gen'
 import { AGENT_FLOW_LOCAL_KEYS } from '../agentResourceUtils'
 import { agentMemoryMode, keepsManagedMemory } from '../agentFormFields'
+import { mcpInputExpr, mcpPassedInputs, withMcpInputs } from '../mcpPassedInputs'
 
 /**
  * What an agent's chat runs, and files its conversations, under. Conversations are keyed by path
@@ -13,9 +14,34 @@ export function agentChatPath(agentPath: string): string {
 	return `${agentPath}.chat`
 }
 
+/** The agent a conversation's path files it under, or undefined for a flow's own chat. */
+export function agentOfChatPath(chatPath: string): string | undefined {
+	return chatPath.endsWith('.chat') ? chatPath.slice(0, -'.chat'.length) : undefined
+}
+
 /** The id of the one step a saved agent's run is made of, as the server names it too: job-read
  *  scoping and the run's agent detection match on it, so it is only ever relabeled for display. */
 export const AGENT_STEP_ID = '__wm_agent_root'
+
+/**
+ * Where a run's path links when the run is an agent's, which is a flow preview filed under no flow:
+ * a test run (`.chat`) to the agent's editor, a run of the deployed agent to its page. Undefined
+ * for any other run.
+ */
+export function agentRunHref(
+	job: { job_kind?: string; script_path?: string; raw_flow?: { modules?: { id: string }[] } },
+	workspace: string | undefined
+): string | undefined {
+	const path = job.script_path
+	if (job.job_kind !== 'flowpreview' || !path) return undefined
+	const query = workspace ? `?workspace=${workspace}` : ''
+	if (path.endsWith('.chat')) return `/agents/edit/${path.slice(0, -'.chat'.length)}${query}`
+	const modules = job.raw_flow?.modules
+	if (modules?.length === 1 && modules[0].id === AGENT_STEP_ID) {
+		return `/agents/get/${path}${query}`
+	}
+	return undefined
+}
 
 /** What a run shows for that step: the agent it ran, read off the run's path. */
 export function agentStepLabel(runPath: string | undefined): string {
@@ -48,6 +74,7 @@ export const AGENT_CHAT_SCHEMA = {
  */
 export function agentChatFlow(agent: FlowModule): OpenFlow {
 	const value = agent.value as AiAgent
+	const mcpInputs = mcpPassedInputs(value.tools)
 	const brain = Object.fromEntries(
 		Object.entries(value.input_transforms ?? {}).filter(
 			([key]) => !(AGENT_FLOW_LOCAL_KEYS as readonly string[]).includes(key)
@@ -65,13 +92,16 @@ export function agentChatFlow(agent: FlowModule): OpenFlow {
 						input_transforms: {
 							...brain,
 							user_message: { type: 'javascript', expr: 'flow_input.user_message' },
-							user_attachments: { type: 'javascript', expr: 'flow_input.user_attachments' }
+							user_attachments: { type: 'javascript', expr: 'flow_input.user_attachments' },
+							...Object.fromEntries(
+								mcpInputs.map((i) => [i, { type: 'javascript', expr: mcpInputExpr(i) }])
+							)
 						} as AiAgent['input_transforms']
 					}
 				}
 			]
 		},
-		schema: AGENT_CHAT_SCHEMA
+		schema: withMcpInputs(AGENT_CHAT_SCHEMA, mcpInputs)
 	}
 }
 

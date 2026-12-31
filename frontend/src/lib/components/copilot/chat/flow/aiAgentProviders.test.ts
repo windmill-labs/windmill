@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-	collectAiAgentProviderRefs,
 	sanitizeModelListing,
 	selectAiAgentProviderCandidates,
 	formatAiAgentProvidersPrompt,
@@ -22,6 +21,10 @@ const COMPLETE: AiAgentProviderCatalog = { options: [ANTHROPIC], resourcesAreCom
 
 function agentStep(provider: unknown) {
 	return [{ id: 'agent', value: { type: 'aiagent', input_transforms: { provider } } }]
+}
+
+function decisionStep(provider: unknown) {
+	return [{ id: 'd', value: { type: 'aidecision', input_transforms: { provider } } }]
 }
 
 function staticProvider(value: unknown) {
@@ -123,20 +126,29 @@ describe('validateAiAgentProviders', () => {
 			type: 'static',
 			value: { kind: 'anthropic', resource: '$res:u/admin/anthropic', model: 'claude-sonnet-5' }
 		}
-		const decision = (provider: unknown) => [
-			{ id: 'd', value: { type: 'aidecision', input_transforms: { provider } } }
-		]
 
-		expect(() => validateAiAgentProviders(decision(anthropic), undefined)).toThrow(
-			/Step "d".*must be "typesafe", "cloudflare" or "openai"/
+		expect(() => validateAiAgentProviders(decisionStep(anthropic), undefined)).toThrow(
+			/Step "d".*must be "typesafe", "cloudflare", "openai" or "googleai"/
 		)
 		// OpenAI runs both: its resource serves the decision model next to the chat ones.
 		const openai = (model: string) => ({
 			type: 'static',
 			value: { kind: 'openai', resource: '$res:u/admin/openai', model }
 		})
-		expect(() => validateAiAgentProviders(decision(openai('gpt-6-luna')), undefined)).not.toThrow()
+		expect(() =>
+			validateAiAgentProviders(decisionStep(openai('gpt-6-luna')), undefined)
+		).not.toThrow()
 		expect(() => validateAiAgentProviders(agentStep(openai('gpt-5')), undefined)).not.toThrow()
+		const googleai = (model: string) => ({
+			type: 'static',
+			value: { kind: 'googleai', resource: '$res:u/admin/gemini', model }
+		})
+		expect(() =>
+			validateAiAgentProviders(decisionStep(googleai('gemini-decision-1')), undefined)
+		).not.toThrow()
+		expect(() =>
+			validateAiAgentProviders(agentStep(googleai('gemini-3.6-flash')), undefined)
+		).not.toThrow()
 		expect(() => validateAiAgentProviders(agentStep(typesafe), undefined)).toThrow(
 			/Step "agent".*use an "aidecision" step/
 		)
@@ -144,7 +156,7 @@ describe('validateAiAgentProviders', () => {
 			type: 'static',
 			value: { kind: 'cloudflare', resource: '$res:u/admin/cloudflare', model: 'clef' }
 		}
-		expect(() => validateAiAgentProviders(decision(cloudflare), undefined)).not.toThrow()
+		expect(() => validateAiAgentProviders(decisionStep(cloudflare), undefined)).not.toThrow()
 		expect(() => validateAiAgentProviders(agentStep(cloudflare), undefined)).toThrow(
 			/Step "agent".*use an "aidecision" step/
 		)
@@ -177,21 +189,56 @@ describe('formatAiAgentProvidersPrompt', () => {
 	})
 })
 
-describe('collectAiAgentProviderRefs', () => {
-	it('needs the catalog only for a step that states its own static provider', () => {
-		expect(collectAiAgentProviderRefs(anthropicProvider('claude-sonnet-5'))).toEqual({
-			needsCatalog: true,
-			resourceRefs: ['$res:u/admin/anthropic']
-		})
-		expect(
-			collectAiAgentProviderRefs([{ id: 'a', value: { type: 'aiagent', agent: 'u/admin/saved' } }])
-		).toEqual({ needsCatalog: false, resourceRefs: [] })
-		expect(
-			collectAiAgentProviderRefs(agentStep({ type: 'javascript', expr: 'flow_input.provider' }))
-		).toEqual({ needsCatalog: false, resourceRefs: [] })
-		expect(
-			collectAiAgentProviderRefs([{ id: 'a', value: { type: 'rawscript', content: '' } }])
-		).toEqual({ needsCatalog: false, resourceRefs: [] })
+describe('workspace models', () => {
+	const WITH_SETTINGS: AiAgentProviderCatalog = {
+		...COMPLETE,
+		workspaceModels: [
+			{ kind: 'anthropic', model: 'claude-sonnet-5' },
+			{ kind: 'googleai', model: 'gemini-3-pro' }
+		],
+		workspaceDefault: { kind: 'anthropic', model: 'claude-sonnet-5' }
+	}
+	const onSettings = (kind: string, model: string) =>
+		staticProvider({ kind, resource: '$ai_settings', model })
+
+	it('accepts only a model the workspace AI settings enable, on a kind the path serves', () => {
+		expect(() =>
+			validateAiAgentProviders(onSettings('anthropic', 'claude-sonnet-5'), WITH_SETTINGS)
+		).not.toThrow()
+		expect(() =>
+			validateAiAgentProviders(onSettings('anthropic', 'claude-opus-5'), WITH_SETTINGS)
+		).toThrow(/not enabled in the AI settings/)
+		expect(() =>
+			validateAiAgentProviders(onSettings('googleai', 'gemini-3-pro'), WITH_SETTINGS)
+		).toThrow(/cannot run on the workspace models/)
+		// A workspace that turned workspace models off for flows and agents refuses even an enabled model.
+		expect(() =>
+			validateAiAgentProviders(onSettings('anthropic', 'claude-sonnet-5'), {
+				...WITH_SETTINGS,
+				workspaceModelsDisabled: true
+			})
+		).toThrow(/turned off for flows and agents/)
+	})
+
+	it("runs a decision on OpenAI only, and warns it off OpenAI's chat models", () => {
+		const settings: AiAgentProviderCatalog = {
+			...WITH_SETTINGS,
+			workspaceModels: [
+				...WITH_SETTINGS.workspaceModels!,
+				{ kind: 'openai', model: 'gpt-6-luna' },
+				{ kind: 'openai', model: 'gpt-6' }
+			]
+		}
+		const decision = (kind: string, model: string) =>
+			decisionStep({ type: 'static', value: { kind, resource: '$ai_settings', model } })
+		expect(() => validateAiAgentProviders(decision('typesafe', 'jev-latest'), settings)).toThrow(
+			/runs on kind "openai" only/
+		)
+		const warnings: string[] = []
+		validateAiAgentProviders(decision('openai', 'gpt-6-luna'), settings, warnings)
+		expect(warnings).toEqual([])
+		validateAiAgentProviders(decision('openai', 'gpt-6'), settings, warnings)
+		expect(warnings).toHaveLength(1)
 	})
 })
 

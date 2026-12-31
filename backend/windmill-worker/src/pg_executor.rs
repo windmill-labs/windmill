@@ -19,7 +19,6 @@ use tokio_postgres::{
     Column,
 };
 use uuid::Uuid;
-use windmill_common::azure_workload_identity::WORKLOAD_IDENTITY_PASSWORD;
 use windmill_common::error::to_anyhow;
 use windmill_common::error::{self, Error};
 use windmill_common::worker::{
@@ -27,8 +26,9 @@ use windmill_common::worker::{
 };
 use windmill_common::workspaces::{
     get_datatable_resource_from_db, parse_datatable_ref, parse_datatable_ref_for, DatatableAccess,
+    DatatableConnectAs,
 };
-use windmill_common::{PgDatabase, PrepareQueryColumnInfo, PrepareQueryResult, DB};
+use windmill_common::{PgAuthMode, PgDatabase, PrepareQueryColumnInfo, PrepareQueryResult, DB};
 use windmill_parser::{Arg, Typ};
 use windmill_parser_sql::{
     parse_db_resource, parse_pg_statement_arg_positions, parse_pgsql_sig_with_typed_schema,
@@ -38,8 +38,9 @@ use windmill_queue::{CanceledBy, MiniPulledJob};
 
 use crate::agent_workers::get_datatable_resource_from_agent_http;
 use crate::common::{
-    build_args_values, get_reserved_variables, s3_mode_args_to_worker_data,
-    s3_stream_and_upload_with_logs, sizeof_val, OccupancyMetrics, S3ModeWorkerData,
+    build_args_values, build_literal_args_values, get_reserved_variables, narrow_sql_int,
+    parse_datetime_arg, s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs, sizeof_val,
+    OccupancyMetrics, S3ModeWorkerData,
 };
 use crate::handle_child::run_future_with_polling_update_job_poller;
 use crate::sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args;
@@ -502,95 +503,11 @@ pub async fn clear_pg_cache() {
     close_idle_pg_connections();
 }
 
-/// How the connection authenticates, which also keys the connection cache: a
-/// connection established under one mode must never be handed to a request asking
-/// for another.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum PgAuthMode {
-    Password,
-    /// AWS RDS IAM.
-    Iam,
-    /// Azure Entra ID, via the worker's federated identity.
-    WorkloadIdentity,
-}
-
-impl PgAuthMode {
-    fn of(database: &PgDatabase) -> error::Result<Self> {
-        let workload_identity =
-            database.password.as_deref().map(str::trim) == Some(WORKLOAD_IDENTITY_PASSWORD);
-        match (database.use_iam_auth == Some(true), workload_identity) {
-            (true, true) => Err(Error::BadRequest(
-                "IAM RDS authentication cannot use the Azure workload identity password"
-                    .to_string(),
-            )),
-            (true, false) => Ok(PgAuthMode::Iam),
-            (false, true) => Ok(PgAuthMode::WorkloadIdentity),
-            (false, false) => Ok(PgAuthMode::Password),
-        }
-    }
-
-    /// What to announce in the job log. Password auth is the default and stays silent.
-    /// The token modes name the login they present, which is the one thing the token
-    /// itself does not carry.
-    fn log_name(&self, database: &PgDatabase) -> Option<String> {
-        match self {
-            PgAuthMode::Password => None,
-            PgAuthMode::Iam => Some(format!(
-                "IAM RDS authentication (login {})",
-                database.login_name()
-            )),
-            PgAuthMode::WorkloadIdentity => Some(match database.entra_login() {
-                Ok(login) => format!("Azure Workload Identity (login {login})"),
-                // Connecting rejects a missing login; do not invent one here.
-                Err(_) => "Azure Workload Identity".to_string(),
-            }),
-        }
-    }
-
-    fn cache_key_segment(&self) -> &'static str {
-        match self {
-            // Workload identity needs no segment of its own: to_uri() carries the raw
-            // password and the mode is a pure function of it, so two modes can never
-            // share a key even though the mode is selected on the trimmed value.
-            PgAuthMode::Password | PgAuthMode::WorkloadIdentity => "",
-            PgAuthMode::Iam => "&iam=true",
-        }
-    }
-}
-
 async fn new_pg_connection(
     database: &PgDatabase,
-    auth_mode: PgAuthMode,
     main_db: Option<&DB>,
 ) -> error::Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
-    let (client, connection) = match auth_mode {
-        PgAuthMode::Iam => {
-            #[cfg(all(feature = "enterprise", feature = "private"))]
-            {
-                database.connect_with_iam().await?
-            }
-            #[cfg(not(all(feature = "enterprise", feature = "private")))]
-            {
-                return Err(Error::ExecutionErr(
-                    "IAM RDS authentication requires Windmill Enterprise Edition".to_string(),
-                ));
-            }
-        }
-        PgAuthMode::WorkloadIdentity => {
-            #[cfg(feature = "enterprise")]
-            {
-                database.connect_with_workload_identity().await?
-            }
-            #[cfg(not(feature = "enterprise"))]
-            {
-                return Err(Error::ExecutionErr(
-                    "Azure workload identity authentication requires Windmill Enterprise Edition"
-                        .to_string(),
-                ));
-            }
-        }
-        PgAuthMode::Password => database.connect(main_db).await?,
-    };
+    let (client, connection) = database.connect_for_job(main_db).await?;
     let handle = tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::error!("connection error: {}", e);
@@ -930,7 +847,7 @@ fn do_postgresql_inner<'a>(
     // (binding, type) pair that the encoder can actually serialize. If both
     // hold for every arg, we send the query as an unnamed prepared statement
     // (query_typed_raw) — see the dispatch comment below. Otherwise we fall
-    // back to prepare + query_raw and let the server resolve the parameter
+    // back to describe_typed + query_typed_raw and let the server resolve the parameter
     // types from the SQL context.
     let mut all_types_resolved = true;
 
@@ -1016,15 +933,14 @@ fn do_postgresql_inner<'a>(
     let result_f = async move {
         let mut res: Vec<Box<serde_json::value::RawValue>> = vec![];
 
-        // Always prefer query_typed_raw (unnamed prepared statement). It and its
+        // Always run query_typed_raw (unnamed prepared statement). It and its
         // describe are each a self-contained round-trip ending in Sync, so they
         // survive transaction-mode connection poolers (PgBouncer/Supabase
         // pooler/RDS Proxy) where named
         // statements ("s0", "s1", ...) can be reported missing because the prepare
-        // and the execute land on different backend connections. Fall back to
-        // prepare + query_raw only when an arg has a type unsupported by
-        // otyp_to_pg_type (e.g. custom enum, geometry, …) — in that case we lose
-        // pooler safety, but the query at least runs against a direct connection.
+        // and the execute land on different backend connections. When an arg has a
+        // type otyp_to_pg_type cannot name (custom enum, geometry, …), the server's
+        // inferred types come from an unnamed describe instead.
         let rows = if all_types_resolved {
             // query_typed_raw looks up result column types this connection has not seen
             // (enums, domains, extension types) while the rows already stream, and on a
@@ -1046,13 +962,23 @@ fn do_postgresql_inner<'a>(
                 }
             }
         } else {
-            let query_params = query_params
+            let statement = client
+                .describe_typed(&query, &[])
+                .await
+                .map_err(to_anyhow)?;
+            if statement.params().len() != query_params.len() {
+                return Err(Error::ExecutionErr(format!(
+                    "expected {} parameters but got {}",
+                    statement.params().len(),
+                    query_params.len()
+                )));
+            }
+            let typed_params = query_params
                 .iter()
-                .map(|p| &**p as &(dyn ToSql + Sync))
-                .collect_vec();
-            let statement = client.prepare(&query).await.map_err(to_anyhow)?;
+                .zip(statement.params().iter())
+                .map(|(p, t)| (&**p as &(dyn ToSql + Sync), t.clone()));
             client
-                .query_raw(&statement, query_params)
+                .query_typed_raw(&query, typed_params)
                 .await
                 .map_err(to_anyhow)?
         };
@@ -1184,7 +1110,12 @@ pub async fn do_postgresql(
     parent_runnable_path: Option<String>,
     run_inline: bool,
 ) -> error::Result<Box<RawValue>> {
-    let mut pg_args = build_args_values(job, client, conn).await?;
+    let annotations = windmill_common::worker::SqlAnnotations::parse(query);
+    let mut pg_args = if annotations.literal_args {
+        build_literal_args_values(job)
+    } else {
+        build_args_values(job, client, conn).await?
+    };
 
     let inline_db_res_path = parse_db_resource(&query);
 
@@ -1229,7 +1160,10 @@ pub async fn do_postgresql(
                             DatatableAccess::PermissionedAs {
                                 permissioned_as: &job.permissioned_as,
                                 email: &job.permissioned_as_email,
-                                end_user_email: job.permissioned_as_end_user_email.as_deref(),
+                                connect_as: DatatableConnectAs::from_job_perms(
+                                    job.viewer_data_access.unwrap_or(false),
+                                    job.permissioned_as_end_user_email.as_deref(),
+                                ),
                             },
                         )
                         .await?
@@ -1266,7 +1200,6 @@ pub async fn do_postgresql(
         .await;
     }
 
-    let annotations = windmill_common::worker::SqlAnnotations::parse(query);
     let collection_strategy = if annotations.raw_output || annotations.return_last_result {
         // raw_output emits a single envelope from the last statement, so the
         // multi-statement collection modes don't apply.
@@ -1373,20 +1306,19 @@ pub async fn do_postgresql(
         }
     }
     if lease.conn.is_none() {
-        let (client, connection_task) =
-            match new_pg_connection(&database, auth_mode, conn.as_sql()).await {
-                Ok(connected) => connected,
-                // A server or pooler can also refuse outright past a per-login or
-                // total connection cap, which pool scopes do not capture. Free the
-                // idle connections of every scope and try once more.
-                Err(e) => {
-                    if !is_connection_cap_refusal(&e) || close_idle_pg_connections() == 0 {
-                        return Err(e);
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    new_pg_connection(&database, auth_mode, conn.as_sql()).await?
+        let (client, connection_task) = match new_pg_connection(&database, conn.as_sql()).await {
+            Ok(connected) => connected,
+            // A server or pooler can also refuse outright past a per-login or
+            // total connection cap, which pool scopes do not capture. Free the
+            // idle connections of every scope and try once more.
+            Err(e) => {
+                if !is_connection_cap_refusal(&e) || close_idle_pg_connections() == 0 {
+                    return Err(e);
                 }
-            };
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                new_pg_connection(&database, conn.as_sql()).await?
+            }
+        };
         lease.conn = Some(PgConnection {
             key: database_string.clone(),
             scope: lease.scope.clone(),
@@ -1464,10 +1396,11 @@ pub async fn do_postgresql(
                 let query = remove_comments(query);
                 // Used by the data table typechecker to set default schemas
                 if query.starts_with("SET search_path") || query.starts_with("RESET search_path") {
-                    let _ = client.execute(&query.to_string(), &[]).await;
+                    // Extended protocol: refuses a second command smuggled into the string.
+                    let _ = client.execute_typed(&query, &[]).await;
                     continue;
                 }
-                let prepared = client.prepare(&query).await;
+                let prepared = client.describe_typed(&query, &[]).await;
                 let prepared = match prepared {
                     Ok(prepared) => {
                         let columns: Option<Vec<PrepareQueryColumnInfo>> = Some(
@@ -1714,6 +1647,7 @@ fn parse_naive_date(s: &str) -> Result<chrono::NaiveDate, chrono::ParseError> {
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ"))
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ"))
         .or_else(|_| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.date()).ok_or(e))
 }
 
 /// Parse a time string in formats produced by chrono's Display or JS frontends.
@@ -1728,6 +1662,7 @@ fn parse_naive_time(s: &str) -> Result<chrono::NaiveTime, chrono::ParseError> {
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ"))
                 .map(|dt| dt.time())
         })
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.time()).ok_or(e))
 }
 
 /// Parse a naive datetime string in formats produced by chrono's Display or JS frontends.
@@ -1737,6 +1672,7 @@ fn parse_naive_datetime(s: &str) -> Result<chrono::NaiveDateTime, chrono::ParseE
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ"))
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f"))
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ"))
+        .or_else(|e| parse_datetime_arg(s).ok_or(e))
 }
 
 /// Parse a timestamptz string in formats produced by chrono's Display or JS frontends.
@@ -1760,28 +1696,36 @@ fn parse_datetime_utc(s: &str) -> Result<chrono::DateTime<Utc>, chrono::ParseErr
                 .or_else(|_| chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%SZ"))
                 .map(|ndt| ndt.and_utc())
         })
+        .or_else(|e| parse_datetime_arg(s).map(|d| d.and_utc()).ok_or(e))
 }
 
 fn map_as_single_type<T>(
     vec: Option<&Vec<Value>>,
     f: impl Fn(&Value) -> Option<T>,
 ) -> anyhow::Result<Option<Vec<Option<T>>>> {
+    try_map_as_single_type(vec, |v| Ok(f(v)))
+}
+
+/// Like `map_as_single_type`, but `f` can reject an element of the right type
+/// (e.g. an out-of-range integer) with its own error.
+fn try_map_as_single_type<T>(
+    vec: Option<&Vec<Value>>,
+    f: impl Fn(&Value) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Option<Vec<Option<T>>>> {
     if let Some(vec) = vec {
-        Ok(Some(
-            vec.into_iter()
-                .map(|v| {
-                    // first option is if the value is of the right type (if none, will stop the collection and throw error)
-                    // second option is if the value is null
-                    // allow nulls in arrays
-                    if matches!(v, Value::Null) {
-                        Some(None)
-                    } else {
-                        f(v).map(Some)
-                    }
-                })
-                .collect::<Option<Vec<Option<T>>>>()
-                .ok_or_else(|| anyhow::anyhow!("Mixed types in array"))?,
-        ))
+        let mut out = Vec::with_capacity(vec.len());
+        for v in vec {
+            // allow nulls in arrays
+            if matches!(v, Value::Null) {
+                out.push(None);
+            } else {
+                match f(v)? {
+                    Some(x) => out.push(Some(x)),
+                    None => return Err(anyhow::anyhow!("Mixed types in array")),
+                }
+            }
+        }
+        Ok(Some(out))
     } else {
         Ok(None)
     }
@@ -1816,26 +1760,23 @@ fn convert_vec_val(
             Type::BOOL_ARRAY,
         )),
         "char" | "character" => Ok((
-            Box::new(map_as_single_type(vec, |v| {
-                v.as_i64()
-                    .map(|x| x as i8)
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i8>().ok()))
+            Box::new(try_map_as_single_type(vec, |v| match v.as_i64() {
+                Some(x) => narrow_sql_int::<i8, _>(x, "\"char\"").map(Some),
+                None => Ok(v.as_str().and_then(|s| s.parse::<i8>().ok())),
             })?),
             Type::CHAR_ARRAY,
         )),
         "smallint" | "smallserial" | "int2" | "serial2" => Ok((
-            Box::new(map_as_single_type(vec, |v| {
-                v.as_i64()
-                    .map(|x| x as i16)
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i16>().ok()))
+            Box::new(try_map_as_single_type(vec, |v| match v.as_i64() {
+                Some(x) => narrow_sql_int::<i16, _>(x, "smallint").map(Some),
+                None => Ok(v.as_str().and_then(|s| s.parse::<i16>().ok())),
             })?),
             Type::INT2_ARRAY,
         )),
         "int" | "integer" | "int4" | "serial" => Ok((
-            Box::new(map_as_single_type(vec, |v| {
-                v.as_i64()
-                    .map(|x| x as i32)
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i32>().ok()))
+            Box::new(try_map_as_single_type(vec, |v| match v.as_i64() {
+                Some(x) => narrow_sql_int::<i32, _>(x, "integer").map(Some),
+                None => Ok(v.as_str().and_then(|s| s.parse::<i32>().ok())),
             })?),
             Type::INT4_ARRAY,
         )),
@@ -1856,18 +1797,18 @@ fn convert_vec_val(
             Type::NUMERIC_ARRAY,
         )),
         "oid" => Ok((
-            Box::new(map_as_single_type(vec, |v| {
-                v.as_u64()
-                    .map(|x| x as u32)
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
+            Box::new(try_map_as_single_type(vec, |v| match v.as_u64() {
+                Some(x) => narrow_sql_int::<u32, _>(x, "oid").map(Some),
+                None => Ok(v.as_str().and_then(|s| s.parse::<u32>().ok())),
             })?),
             Type::OID_ARRAY,
         )),
         "bigint" | "bigserial" | "int8" | "serial8" => Ok((
-            Box::new(map_as_single_type(vec, |v| {
-                v.as_i64()
-                    .or_else(|| v.as_u64().map(|x| x as i64))
-                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            Box::new(try_map_as_single_type(vec, |v| match v.as_u64() {
+                Some(x) => narrow_sql_int::<i64, _>(x, "bigint").map(Some),
+                None => Ok(v
+                    .as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))),
             })?),
             Type::INT8_ARRAY,
         )),
@@ -2014,7 +1955,7 @@ fn convert_val(
             "varchar" | "character varying" => Ok((Box::new(None::<String>), Type::VARCHAR)),
             "text" => Ok((Box::new(None::<String>), Type::TEXT)),
             // Unrecognised arg_t — bind as TEXT NULL. The dispatch will fall
-            // back to prepare + query_raw, where the server resolves the
+            // back to describe_typed + query_typed_raw, where the server resolves the
             // actual column type and `Option<String>`'s ToSql will accept the
             // resolved Type for any text-like base; for enum/domain kinds
             // None is encoded as the literal NULL message body, so the
@@ -2071,7 +2012,8 @@ fn convert_val(
             Ok((Box::new(n.to_string()), t))
         }
         Value::Number(n) if arg_t == "char" && n.is_i64() => {
-            Ok((Box::new(n.as_i64().unwrap() as i8), Type::CHAR))
+            let n = narrow_sql_int::<i8, _>(n.as_i64().unwrap(), "\"char\"")?;
+            Ok((Box::new(n), Type::CHAR))
         }
         Value::Number(n)
             if (arg_t == "smallint"
@@ -2080,13 +2022,15 @@ fn convert_val(
                 || arg_t == "serial2")
                 && n.is_i64() =>
         {
-            Ok((Box::new(n.as_i64().unwrap() as i16), Type::INT2))
+            let n = narrow_sql_int::<i16, _>(n.as_i64().unwrap(), "smallint")?;
+            Ok((Box::new(n), Type::INT2))
         }
         Value::Number(n)
             if (arg_t == "int" || arg_t == "integer" || arg_t == "int4" || arg_t == "serial")
                 && n.is_i64() =>
         {
-            Ok((Box::new(n.as_i64().unwrap() as i32), Type::INT4))
+            let n = narrow_sql_int::<i32, _>(n.as_i64().unwrap(), "integer")?;
+            Ok((Box::new(n), Type::INT4))
         }
         Value::Number(n) if (arg_t == "real" || arg_t == "float4") && n.as_f64().is_some() => {
             Ok((Box::new(n.as_f64().unwrap() as f32), Type::FLOAT4))
@@ -2106,7 +2050,8 @@ fn convert_val(
             Type::NUMERIC,
         )),
         Value::Number(n) if arg_t == "oid" && n.is_u64() => {
-            Ok((Box::new(n.as_u64().unwrap() as u32), Type::OID))
+            let n = narrow_sql_int::<u32, _>(n.as_u64().unwrap(), "oid")?;
+            Ok((Box::new(n), Type::OID))
         }
         Value::Number(n)
             if (arg_t == "bigint"
@@ -2115,7 +2060,8 @@ fn convert_val(
                 || arg_t == "serial8")
                 && n.is_u64() =>
         {
-            Ok((Box::new(n.as_u64().unwrap() as i64), Type::INT8))
+            let n = narrow_sql_int::<i64, _>(n.as_u64().unwrap(), "bigint")?;
+            Ok((Box::new(n), Type::INT8))
         }
         Value::Number(n) if n.is_i64() => Ok((Box::new(n.as_i64().unwrap()), Type::INT8)),
         Value::Number(n) => Ok((Box::new(n.as_f64().unwrap()), Type::FLOAT8)),
@@ -2726,59 +2672,6 @@ impl FromSql<'_> for StringCollector {
 mod tests {
     use super::*;
 
-    /// The sentinel password is the whole opt-in: nothing else marks the resource, so a
-    /// resource carrying it must not fall through to password auth.
-    #[test]
-    fn test_workload_identity_password_selects_the_auth_mode() {
-        let db = |password: &str| {
-            PgDatabase::parse_uri(&format!("postgres://someuser:{password}@host:5432/db")).unwrap()
-        };
-        assert_eq!(
-            PgAuthMode::of(&db(WORKLOAD_IDENTITY_PASSWORD)).unwrap(),
-            PgAuthMode::WorkloadIdentity
-        );
-        assert_eq!(
-            PgAuthMode::of(&db("hunter2")).unwrap(),
-            PgAuthMode::Password
-        );
-        // A pasted sentinel keeps its surrounding whitespace, and an unrecognized one is
-        // forwarded to the server as a real password instead of selecting the mode.
-        assert_eq!(
-            PgAuthMode::of(&db("%20ms_entraid%0A")).unwrap(),
-            PgAuthMode::WorkloadIdentity
-        );
-    }
-
-    /// The job log is the only place the presented login is visible, and the two token
-    /// modes differ on whether a missing one has a default at all.
-    #[test]
-    fn test_log_name_reports_the_presented_login() {
-        let db = |user: &str| {
-            PgDatabase::parse_uri(&format!("postgres://{user}:pw@host:5432/db")).unwrap()
-        };
-
-        assert_eq!(PgAuthMode::Password.log_name(&db("someuser")), None);
-        assert_eq!(
-            PgAuthMode::Iam.log_name(&db("someuser")).unwrap(),
-            "IAM RDS authentication (login someuser)"
-        );
-        assert_eq!(
-            PgAuthMode::Iam.log_name(&db("")).unwrap(),
-            "IAM RDS authentication (login postgres)"
-        );
-        assert_eq!(
-            PgAuthMode::WorkloadIdentity
-                .log_name(&db("someuser"))
-                .unwrap(),
-            "Azure Workload Identity (login someuser)"
-        );
-        // Entra has no default login, so none is named rather than implying `postgres`.
-        assert_eq!(
-            PgAuthMode::WorkloadIdentity.log_name(&db("")).unwrap(),
-            "Azure Workload Identity"
-        );
-    }
-
     #[test]
     fn test_map_s3object_jsonb_overflow() {
         let pg_err = Error::ExecutionErr(
@@ -3113,7 +3006,7 @@ mod tests {
             ("varchar", Type::VARCHAR),
             ("character varying", Type::VARCHAR),
             // Unknown / custom type: convert_val falls back to TEXT NULL — the
-            // dispatch then takes the prepare + query_raw path so the server
+            // dispatch then takes the describe_typed + query_typed_raw path so the server
             // resolves the actual column type.
             ("my_custom_enum", Type::TEXT),
         ];
@@ -3311,6 +3204,47 @@ mod tests {
     }
 
     #[test]
+    fn convert_val_rejects_out_of_range_integers() {
+        let convert = |value: Value, arg_t: &str| {
+            convert_val(&value, &arg_t.to_string(), &typ_for(arg_t), false)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        for (value, arg_t, sql_type) in [
+            (json!(200), "char", "\"char\""),
+            (json!(70000), "smallint", "smallint"),
+            (json!(-40000), "int2", "smallint"),
+            (json!(4294967297u64), "int4", "integer"),
+            (json!(4294967296u64), "oid", "oid"),
+            (json!(u64::MAX), "bigint", "bigint"),
+            (json!([1, 70000]), "smallint[]", "smallint"),
+            (json!([u64::MAX]), "int8[]", "bigint"),
+        ] {
+            let err = convert(value.clone(), arg_t).expect_err(&format!("{value}/{arg_t}"));
+            let n = value.as_array().map_or(&value, |a| a.last().unwrap());
+            assert!(
+                err.contains(&format!(
+                    "value \"{n}\" is out of range for type {sql_type}"
+                )),
+                "{value}/{arg_t}: {err}"
+            );
+        }
+        for (value, arg_t) in [
+            (json!(127), "char"),
+            (json!(-128), "char"),
+            (json!(32767), "smallint"),
+            (json!(-32768), "smallint"),
+            (json!(2147483647), "int"),
+            (json!(-2147483648i64), "int"),
+            (json!(4294967295u64), "oid"),
+            (json!(i64::MAX), "bigint"),
+            (json!([null, -32768, 32767]), "smallint[]"),
+        ] {
+            convert(value.clone(), arg_t).unwrap_or_else(|e| panic!("{value}/{arg_t}: {e}"));
+        }
+    }
+
+    #[test]
     fn convert_val_float_number_against_every_arg_t() {
         let cases: &[(&str, Type)] = &[
             ("real", Type::FLOAT4),
@@ -3487,7 +3421,7 @@ mod tests {
         );
         // Unknown arg_t parses to Typ::Str (parser's catch-all), so the
         // text-coercion arm picks it up — Box<String> + TEXT. The dispatch
-        // then takes the prepare + query_raw path because otyp_to_pg_type
+        // then takes the describe_typed + query_typed_raw path because otyp_to_pg_type
         // returns Err for the unknown name, letting the server resolve the
         // actual column type (e.g. a custom enum that accepts JSON via cast).
         assert_convert_val_consistent(

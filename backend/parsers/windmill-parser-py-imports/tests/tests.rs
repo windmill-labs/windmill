@@ -29,6 +29,7 @@ def main():
             &mut None,
             &None,
             &None,
+            None,
         )
         .await?;
         // println!("{}", serde_json::to_string(&r)?);
@@ -71,6 +72,7 @@ def main():
             &mut None,
             &None,
             &None,
+            None,
         )
         .await?;
         println!("{}", serde_json::to_string(&r)?);
@@ -103,6 +105,7 @@ def main():
             &mut None,
             &None,
             &None,
+            None,
         )
         .await?;
         println!("{}", serde_json::to_string(&r)?);
@@ -150,6 +153,24 @@ def main():
                 auto("requests"),
                 NImport::Relative("f/shared".to_string()),
             ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_recent_stdlib_modules_not_inferred() -> anyhow::Result<()> {
+        let code = "
+import tomllib
+import annotationlib
+from compression import zstd
+import requests
+
+def main():
+    return tomllib.loads(\"a = 1\")
+";
+        assert_eq!(
+            parse_code_for_imports(code, "f/foo/bar")?,
+            vec![auto("requests")]
         );
         Ok(())
     }

@@ -17,18 +17,14 @@ vi.mock('./localDraftHints.svelte', () => ({
 	setLocalDraftHint: vi.fn(),
 	getLocalDraftHint: () => hints.value
 }))
-// `stripNewDraftFlag` rewrites the URL through SvelteKit's `replaceState` and
-// refreshes the session-switch's remembered nav route. Mock those so the strip
-// is observable via `window.location.href` (mirroring jsdom) and the remembered
-// route can be asserted.
-const rememberNavRoute = vi.hoisted(() => vi.fn())
+// `stripNewDraftFlag` rewrites the URL through SvelteKit's `replaceState`. Mock it
+// so the strip is observable via `window.location.href` (mirroring jsdom).
 vi.mock('$app/navigation', () => ({
 	replaceState: (url: URL | string, _state: unknown) => {
 		window.location.href = new URL(url, window.location.href).toString()
 	}
 }))
 vi.mock('$app/state', () => ({ page: { state: {} } }))
-vi.mock('$lib/components/sessions/sessionSwitch.svelte', () => ({ rememberNavRoute }))
 
 import { UserDraftDbSyncer } from './userDraftDbSyncer.svelte'
 import { stripNewDraftFlagOnSave, shouldSeedNewDraft } from './newDraftFlag'
@@ -58,7 +54,11 @@ afterEach(() => {
 })
 
 describe('shouldSeedNewDraft', () => {
-	const q = { workspace: 'w', itemKind: 'script' as const, path: 'u/me/draft_a' }
+	const q = {
+		workspace: 'w',
+		itemKind: 'script' as const,
+		path: 'u/me/draft_0f1e2d3c_4b5a_4978_8695_a4b3c2d1e0f9'
+	}
 
 	it('is false without the flag', () => {
 		expect(shouldSeedNewDraft(new URLSearchParams(''), q.workspace, q.itemKind, q.path)).toBe(false)
@@ -69,6 +69,13 @@ describe('shouldSeedNewDraft', () => {
 		expect(
 			shouldSeedNewDraft(new URLSearchParams('new_draft=true'), q.workspace, q.itemKind, q.path)
 		).toBe(true)
+	})
+
+	it('is false on a path /add does not mint', () => {
+		hints.value = undefined
+		expect(
+			shouldSeedNewDraft(new URLSearchParams('new_draft=true'), q.workspace, q.itemKind, 'u/me/a')
+		).toBe(false)
 	})
 
 	it('is false once the draft is persisted this session (stale flag → load, not re-seed)', () => {
@@ -120,9 +127,6 @@ describe('stripNewDraftFlagOnSave', () => {
 		expect(window.location.href).not.toContain('new_draft')
 		// Sibling seeding params are preserved.
 		expect(window.location.href).toContain('template=foo')
-		// The remembered nav route is refreshed to the stripped URL so exiting an
-		// AI session returns here without re-adding ?new_draft.
-		expect(rememberNavRoute).toHaveBeenCalledWith('/scripts/edit/u/me/draft_d?template=foo')
 	})
 
 	it('does not strip on a delete save', async () => {

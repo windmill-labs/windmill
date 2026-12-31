@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT path AS \"path!\" FROM ( SELECT DISTINCT ON (path) path, lock, lock_error_logs FROM script WHERE workspace_id = $1 AND path = ANY($2) AND NOT archived AND NOT deleted ORDER BY path, created_at DESC ) s WHERE (lock IS NULL OR lock_error_logs IS NOT NULL) AND path <> ALL($4) UNION SELECT path FROM flow WHERE workspace_id = $1 AND path = ANY($3) AND NOT archived AND lock_error_logs IS NOT NULL AND path <> ALL($4)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "path!",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c722d5230c1f1ec81a888488a77271458c655dfca45eb2a86044c606fc816e7e"
+}

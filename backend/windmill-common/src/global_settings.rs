@@ -10,6 +10,10 @@ pub const FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING: &str =
     "fork_workspace_tag_append_fork_suffix";
 pub const PREVIEW_TAGS_OVERRIDE_SETTING: &str = "preview_tags_override";
 pub const DEPENDENCY_JOB_TAG_SETTING: &str = "dependency_job_tag";
+pub const DEV_WORKSPACE_ISOLATION_SETTING: &str = "dev_workspace_isolation";
+pub const DEV_WORKSPACE_TAG_SUFFIX_SETTING: &str = "dev_workspace_tag_suffix";
+pub const DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING: &str =
+    "dev_workspace_isolation_skip_non_dev_forks";
 pub const BASE_URL_SETTING: &str = "base_url";
 pub const WS_BASE_URL_SETTING: &str = "ws_base_url";
 pub const OAUTH_SETTING: &str = "oauths";
@@ -43,6 +47,7 @@ pub const MAVEN_REPOS_SETTING: &str = "maven_repos";
 pub const MAVEN_SETTINGS_XML_SETTING: &str = "maven_settings_xml";
 pub const NO_DEFAULT_MAVEN_SETTING: &str = "no_default_maven";
 pub const RUBY_REPOS_SETTING: &str = "ruby_repos";
+pub const CRAN_REPO_URL_SETTING: &str = "cran_repo_url";
 pub const CARGO_REGISTRIES_SETTING: &str = "cargo_registries";
 
 pub const EXTRA_PIP_INDEX_URL_SETTING: &str = "pip_extra_index_url";
@@ -51,6 +56,7 @@ pub const UV_INDEX_STRATEGY_SETTING: &str = "uv_index_strategy";
 pub const UV_EXCLUDE_NEWER_SETTING: &str = "uv_exclude_newer";
 pub const UV_PYTHON_INSTALL_MIRROR_SETTING: &str = "uv_python_install_mirror";
 pub const BUN_INSTALL_MIN_RELEASE_AGE_SETTING: &str = "bun_install_min_release_age";
+pub const BUN_PRODUCTION_MODE_SETTING: &str = "bun_production_mode";
 pub const INSTANCE_PYTHON_VERSION_SETTING: &str = "instance_python_version";
 pub const RUFF_CONFIG_SETTING: &str = "ruff_config";
 pub const SCIM_TOKEN_SETTING: &str = "scim_token";
@@ -64,6 +70,7 @@ pub const EXTERNAL_INSTANCE_PG_SETTING: &str = "external_instance_pg";
 pub const INSTANCE_PG_DISABLED_SETTING: &str = "instance_pg_disabled";
 pub const EXTERNAL_INSTANCE_PG_STATE_SETTING: &str = "external_instance_pg_state";
 pub const TIMEOUT_WAIT_RESULT_SETTING: &str = "timeout_wait_result";
+pub const AGENT_WORKLOAD_IDENTITY_ISSUERS_SETTING: &str = "agent_workload_identity_issuers";
 
 pub const UNIQUE_ID_SETTING: &str = "uid";
 pub const DISABLE_STATS_SETTING: &str = "disable_stats";
@@ -71,10 +78,6 @@ pub const EXPOSE_METRICS_SETTING: &str = "expose_metrics";
 pub const EXPOSE_DEBUG_METRICS_SETTING: &str = "expose_debug_metrics";
 pub const KEEP_JOB_DIR_SETTING: &str = "keep_job_dir";
 pub const REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING: &str = "require_preexisting_user_for_oauth";
-/// Superadmin switch over guest sessions for the whole instance, above the per-workspace
-/// one. Read from the table, uncached, by the same gates that read the workspace switch;
-/// the superadmin Guests list writes it through `/settings/global/{key}` by this name.
-pub const GUEST_ACCESS_DISABLED_SETTING: &str = "guest_access_disabled";
 pub const JOB_ISOLATION_SETTING: &str = "job_isolation";
 pub const NSJAIL_TMPFS_SIZE_MB_SETTING: &str = "nsjail_tmpfs_size_mb";
 pub const NSJAIL_TMP_BACKING_SETTING: &str = "nsjail_tmp_backing";
@@ -108,10 +111,15 @@ pub const HUB_API_SECRET_SETTING: &str = "hub_api_secret";
 pub const AUTOMATE_USERNAME_CREATION_SETTING: &str = "automate_username_creation";
 pub const DISABLE_WORKSPACE_INVITE_EMAILS_SETTING: &str = "disable_workspace_invite_emails";
 pub const DISABLE_PASSWORD_LOGIN_SETTING: &str = "disable_password_login";
+pub const REQUIRE_TOTP_SETTING: &str = "require_totp";
 /// Refuse `?token=` on the MCP endpoints, leaving the `Authorization` header as the only way
 /// in. A URL-borne credential ends up in browser history, proxy logs and referrers, so an
 /// instance that cares sends MCP clients through the OAuth flow instead.
 pub const MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING: &str = "mcp_disable_token_query_param";
+/// An external OIDC issuer whose access tokens the MCP endpoints accept, and the OAuth clients
+/// of that issuer they serve. Read and validated by [`parse_mcp_external_idp`].
+pub const MCP_EXTERNAL_IDP_SETTING: &str = "mcp_external_idp";
+pub const INSTANCE_IP_ALLOWLIST_SETTING: &str = "instance_ip_allowlist";
 /// Ceiling, in days, on how far ahead a token minted through `POST /users/tokens/create` or
 /// `POST /users/tokens/impersonate` may expire; a request asking for more, or for no
 /// expiration at all, is shortened to it rather than refused. On those routes only: server-side
@@ -135,7 +143,32 @@ pub const MAX_TOKEN_EXPIRATION_DAYS_BOUND: i64 = 1_000_000;
 pub fn parse_max_token_expiration_days(
     value: Option<&serde_json::Value>,
 ) -> Result<Option<i64>, String> {
-    let days = match value {
+    parse_optional_count(value, MAX_TOKEN_EXPIRATION_DAYS_BOUND).map_err(|()| {
+        format!(
+            "must be a whole number of days from 1 to {MAX_TOKEN_EXPIRATION_DAYS_BOUND}, or empty for no limit"
+        )
+    })
+}
+/// How many versions of each raw app to keep. Unset keeps them all.
+pub const RAW_APP_VERSIONS_TO_KEEP_SETTING: &str = "raw_app_versions_to_keep";
+pub const RAW_APP_VERSIONS_TO_KEEP_BOUND: i64 = 1_000_000;
+
+/// Reads a stored `raw_app_versions_to_keep`, `Ok(None)` when unset or cleared. Zero is an
+/// error rather than "keep all" or "keep none": the deployed version always has to stay.
+pub fn parse_raw_app_versions_to_keep(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<i64>, String> {
+    parse_optional_count(value, RAW_APP_VERSIONS_TO_KEEP_BOUND).map_err(|()| {
+        format!(
+            "must be a whole number of versions from 1 to {RAW_APP_VERSIONS_TO_KEEP_BOUND}, or empty to keep them all"
+        )
+    })
+}
+
+/// A whole number within `1..=max` stored as an integer, an integral float or a string of
+/// digits, or `None` when null or empty.
+fn parse_optional_count(value: Option<&serde_json::Value>, max: i64) -> Result<Option<i64>, ()> {
+    let count = match value {
         None | Some(serde_json::Value::Null) => return Ok(None),
         Some(serde_json::Value::String(s)) if s.trim().is_empty() => return Ok(None),
         Some(serde_json::Value::Number(n)) => n
@@ -144,17 +177,22 @@ pub fn parse_max_token_expiration_days(
         Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
         Some(_) => None,
     };
-    match days {
-        Some(days) if (1..=MAX_TOKEN_EXPIRATION_DAYS_BOUND).contains(&days) => Ok(Some(days)),
-        _ => Err(format!(
-            "must be a whole number of days from 1 to {MAX_TOKEN_EXPIRATION_DAYS_BOUND}, or empty for no limit"
-        )),
+    match count {
+        Some(count) if (1..=max).contains(&count) => Ok(Some(count)),
+        _ => Err(()),
     }
 }
+
 pub const AUTO_LOGIN_PROVIDER_SETTING: &str = "auto_login_provider";
 /// Name of the SAML attribute or OIDC userinfo claim carrying the user's IdP groups. Unset or
 /// empty leaves instance-group membership entirely to SCIM.
 pub const SSO_GROUPS_CLAIM_SETTING: &str = "sso_groups_claim";
+/// OIDC userinfo claim or SAML attribute holding the user's email. Unset, or absent from a
+/// login, keeps the protocol's default (OIDC `email`, SAML NameID).
+pub const SSO_EMAIL_CLAIM_SETTING: &str = "sso_email_claim";
+/// OIDC userinfo claim or SAML attribute (`NameID` for the subject's NameID) holding the
+/// username given to an account created at login. Unset, or absent, keeps the default.
+pub const SSO_USERNAME_CLAIM_SETTING: &str = "sso_username_claim";
 pub const HUB_BASE_URL_SETTING: &str = "hub_base_url";
 pub const HUB_ACCESSIBLE_URL_SETTING: &str = "hub_accessible_url";
 pub const DISABLE_HUB_SETTING: &str = "disable_hub";
@@ -175,19 +213,31 @@ pub const OTEL_TRACES_RETENTION_SECS_SETTING: &str = "otel_traces_retention_secs
 pub const APP_WORKSPACED_ROUTE_SETTING: &str = "app_workspaced_route";
 pub const HTTP_ROUTE_WORKSPACED_ROUTE_SETTING: &str = "http_route_workspaced_route";
 pub const HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING: &str = "http_route_default_allowed_origins";
+/// Whether a route flagged as a static website is served as a page of the instance's own
+/// origin. Unset means no: the site is then served under the same sandbox policy as a
+/// single-file static asset.
+pub const STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING: &str = "static_websites_on_instance_origin";
 pub const SECRET_BACKEND_SETTING: &str = "secret_backend";
+pub const EXTERNAL_SECRETS_SETTING: &str = "external_secrets";
 pub const MIN_KEEP_ALIVE_VERSION_SETTING: &str = "min_keep_alive_version";
 pub const GITHUB_ENTERPRISE_APP_SETTING: &str = "github_enterprise_app";
-/// Base URL GitHub delivers git-sync repository webhooks to. Falls back to
+/// Base URL GitHub delivers git-sync and GitHub trigger webhooks to. Falls back to
 /// `base_url` when unset; set it when the browser-facing URL is not reachable
 /// from GitHub and a separate ingress fronts the API for inbound webhooks.
 pub const GITHUB_APP_WEBHOOK_BASE_URL_SETTING: &str = "github_app_webhook_base_url";
 /// Base URL the UI shows for the endpoints external clients call (webhooks, HTTP
-/// routes, push trigger endpoints, the CLI), instead of the origin the UI is browsed on.
-/// For deployments that serve the API on a separate domain or behind a gateway.
+/// routes, push trigger endpoints, the CLI, the MCP server), instead of the origin the UI is
+/// browsed on. For deployments that serve the API on a separate domain or behind a gateway.
+/// The server reads it too, for the MCP gateway's OAuth metadata ([`mcp_base_url`]) and for the
+/// push subscriptions it registers ([`push_triggers_base_url`]).
 /// EE only. Readable by any authenticated user, like [`INSTANCE_BANNER_SETTING`]:
 /// every user is shown URLs built from it.
 pub const API_BASE_URL_SETTING: &str = "api_base_url";
+/// Which of [`API_BASE_URL_SURFACES`] [`API_BASE_URL_SETTING`] applies to; unset means all,
+/// so a surface added later follows the API base url until an admin narrows the list.
+/// Lets an instance expose a single surface (say, only MCP) on a public host.
+pub const API_BASE_URL_APPLIES_TO_SETTING: &str = "api_base_url_applies_to";
+pub const API_BASE_URL_SURFACES: [&str; 4] = ["webhooks", "push_triggers", "cli", "mcp"];
 /// Instance-wide announcement rendered above every page of the app (maintenance
 /// windows, incidents). Readable by any authenticated user, unlike most settings:
 /// the banner exists to be shown to everyone, so it must never hold anything the
@@ -315,12 +365,30 @@ pub fn validate_accent_color(value: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate a non-empty [`DEV_WORKSPACE_TAG_SUFFIX_SETTING`] value. Every writer must call
+/// it: a suffix that fails it is ignored at load, so the workers would listen on a suffix
+/// the setting does not show.
+pub fn validate_dev_workspace_tag_suffix(value: &serde_json::Value) -> Result<(), String> {
+    let s = value
+        .as_str()
+        .ok_or_else(|| "must be a string".to_string())?;
+    if !crate::worker::is_valid_dev_workspace_tag_suffix(s.trim()) {
+        return Err(
+            "may only contain letters, digits, '-', '_' and '.', up to 32 characters".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// The settings every signed-in browser reads on each full page load.
 #[derive(serde::Serialize, Clone, Debug, Default, PartialEq)]
 pub struct InstanceUi {
     pub instance_banner: Option<serde_json::Value>,
     pub accent_color: Option<serde_json::Value>,
     pub api_base_url: Option<serde_json::Value>,
+    pub api_base_url_applies_to: Option<serde_json::Value>,
+    /// Where links to anonymous apps and open HTTP routes point (`anonymous_app_domain`).
+    pub public_app_domain: Option<String>,
 }
 
 pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
@@ -329,21 +397,47 @@ pub async fn get_instance_ui(db: &Pool<Postgres>) -> error::Result<InstanceUi> {
         &[
             INSTANCE_BANNER_SETTING,
             ACCENT_COLOR_SETTING,
-            API_BASE_URL_SETTING
+            API_BASE_URL_SETTING,
+            API_BASE_URL_APPLIES_TO_SETTING
         ] as &[&str]
     )
     .fetch_all(db)
     .await?;
-    let mut ui = InstanceUi::default();
+    let mut ui = InstanceUi {
+        public_app_domain: crate::apps::anonymous_app_domain().map(str::to_string),
+        ..Default::default()
+    };
     for row in rows {
         match row.name.as_str() {
             INSTANCE_BANNER_SETTING => ui.instance_banner = Some(row.value),
             ACCENT_COLOR_SETTING => ui.accent_color = Some(row.value),
             API_BASE_URL_SETTING => ui.api_base_url = Some(row.value),
+            API_BASE_URL_APPLIES_TO_SETTING => ui.api_base_url_applies_to = Some(row.value),
             _ => {}
         }
     }
     Ok(ui)
+}
+
+/// Validate an [`API_BASE_URL_APPLIES_TO_SETTING`] value: a list of
+/// [`API_BASE_URL_SURFACES`]. An unknown name is refused rather than ignored, since a
+/// misspelt `mcp` would silently leave the MCP server on `base_url`.
+pub fn validate_api_base_url_applies_to(value: &serde_json::Value) -> Result<(), String> {
+    let serde_json::Value::Array(items) = value else {
+        return Err("must be a list of surfaces".to_string());
+    };
+    for item in items {
+        match item.as_str() {
+            Some(s) if API_BASE_URL_SURFACES.contains(&s) => {}
+            _ => {
+                return Err(format!(
+                    "must only list surfaces among {}",
+                    API_BASE_URL_SURFACES.join(", ")
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 const SHELL_ACTIVE_CHARS: [char; 16] = [
@@ -412,7 +506,10 @@ pub const WORKSPACE_REGISTRIES_SETTING: &str = "workspace_registries";
 pub const RESTART_COORDINATION_SETTING: &str = "_restart_coordination";
 pub const ALERT_CONFIG_SETTING: &str = "alert_job_queue_waiting";
 
-// Workspace fairness: cloud-only mechanism that caps any single workspace at
+/// The instance's workspace roles (EE), a list of `crate::roles::RoleDefinition`.
+pub const WORKSPACE_ROLES_SETTING: &str = "workspace_roles";
+
+// Workspace fairness (Enterprise): caps any single workspace at
 // `workspace_fairness_max_percent`% of the shared worker pool once it has been
 // occupying it for more than `workspace_fairness_duration_secs` seconds. See
 // `windmill-queue/src/workspace_fairness.rs`.
@@ -425,6 +522,10 @@ pub const WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING: &str = "workspace_fairness_min_t
 // concurrency key. `0` disables the cap. See `windmill-queue/src/jobs.rs`,
 // `check_concurrency_key_queue_cap`.
 pub const CONCURRENCY_KEY_MAX_QUEUED_SETTING: &str = "concurrency_key_max_queued_jobs";
+
+// Admit the jobs waiting behind a concurrency key in the order they became due.
+// See `windmill-queue/src/jobs.rs`, `oldest_waiting_concurrency_job`.
+pub const CONCURRENCY_LIMIT_IN_ORDER_SETTING: &str = "concurrency_limit_in_order";
 
 // Cloud-only ceiling on how many jobs a single workspace may have queued in
 // total, across every key and script. Applies even to premium workspaces. `0`
@@ -464,6 +565,7 @@ pub const AGENT_WORKER_BLOCKED_SETTINGS: &[&str] = &[
     SCIM_TOKEN_SETTING,
     SAML_METADATA_SETTING,
     SECRET_BACKEND_SETTING,
+    EXTERNAL_SECRETS_SETTING,
     GITHUB_ENTERPRISE_APP_SETTING,
     OBJECT_STORE_CONFIG_SETTING,
     AI_CONFIG_SETTING,
@@ -486,21 +588,217 @@ pub const AGENT_WORKER_BLOCKED_SETTINGS: &[&str] = &[
 ];
 
 /// Whether an agent worker may read the given global setting over HTTP.
-/// Deny-by-exception: everything is readable except [`AGENT_WORKER_BLOCKED_SETTINGS`].
+/// Deny-by-exception: everything is readable except [`AGENT_WORKER_BLOCKED_SETTINGS`] and the
+/// per-workspace default schedule handlers, whose extra args can hold secrets.
 pub fn is_setting_readable_by_agent_worker(name: &str) -> bool {
     !AGENT_WORKER_BLOCKED_SETTINGS.contains(&name)
+        && !name.starts_with("default_error_handler_")
+        && !name.starts_with("default_recovery_handler_")
+        && !name.starts_with("default_success_handler_")
 }
 
 use std::sync::atomic::AtomicBool;
 
 lazy_static::lazy_static! {
     pub static ref HTTP_ROUTE_WORKSPACED_ROUTE: AtomicBool = AtomicBool::new(false);
+    pub static ref STATIC_WEBSITES_ON_INSTANCE_ORIGIN: AtomicBool = AtomicBool::new(false);
     pub static ref DISABLE_PASSWORD_LOGIN: AtomicBool = AtomicBool::new(false);
+    pub static ref REQUIRE_TOTP: AtomicBool = AtomicBool::new(false);
     pub static ref MCP_DISABLE_TOKEN_QUERY_PARAM: AtomicBool = AtomicBool::new(false);
+    /// `None` when [`MCP_EXTERNAL_IDP_SETTING`] is unset or has no issuer.
+    pub static ref MCP_EXTERNAL_IDP: arc_swap::ArcSwapOption<McpExternalIdp> =
+        arc_swap::ArcSwapOption::empty();
+    /// Empty means unset. See [`API_BASE_URL_SETTING`].
+    pub static ref API_BASE_URL: arc_swap::ArcSwap<String> =
+        arc_swap::ArcSwap::from_pointee(String::new());
+    /// `None` means every surface. See [`API_BASE_URL_APPLIES_TO_SETTING`].
+    pub static ref API_BASE_URL_APPLIES_TO: arc_swap::ArcSwapOption<Vec<String>> =
+        arc_swap::ArcSwapOption::empty();
     /// Origins HTTP routes allow cross-origin when they configure none of their
     /// own. Empty means unset, which keeps the historical `*`.
     pub static ref HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS: arc_swap::ArcSwap<Vec<String>> =
         arc_swap::ArcSwap::from_pointee(vec![]);
+}
+
+/// [`MCP_EXTERNAL_IDP_SETTING`]: the MCP endpoints accept an access token signed by `issuer`
+/// when its `client_claim` names one of `clients`, acting as the Windmill user whose email is
+/// in `email_claim`, limited to that client's selection in that client's workspace.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct McpExternalIdp {
+    pub issuer: String,
+    /// When set, the token must carry it in `aud`. Many issuers stamp an audience the
+    /// resource server cannot choose, so it is optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    #[serde(default = "default_mcp_client_claim")]
+    pub client_claim: String,
+    #[serde(default = "default_mcp_email_claim")]
+    pub email_claim: String,
+    #[serde(default)]
+    pub clients: Vec<McpExternalClient>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct McpExternalClient {
+    pub client_id: String,
+    pub workspace_id: String,
+    /// Selection scopes, as a token scoped to runnables-as-tools carries them.
+    pub scopes: Vec<String>,
+}
+
+fn default_mcp_client_claim() -> String {
+    "azp".to_string()
+}
+
+fn default_mcp_email_claim() -> String {
+    "email".to_string()
+}
+
+impl McpExternalIdp {
+    pub fn client(&self, client_id: &str) -> Option<&McpExternalClient> {
+        self.clients.iter().find(|c| c.client_id == client_id)
+    }
+}
+
+/// Reads [`MCP_EXTERNAL_IDP_SETTING`]; `None` when unset. A client may only be given
+/// individual tools: `mcp:all` would hand it the whole session toolset and endpoint scopes
+/// the raw API, neither of which the user's own grant to the client is meant to cover.
+pub fn parse_mcp_external_idp(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<McpExternalIdp>, String> {
+    let value = match value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    let mut idp: McpExternalIdp =
+        serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    // A blank audience means none: kept, it would refuse every token.
+    idp.audience = idp.audience.filter(|a| !a.trim().is_empty());
+    if idp.issuer.trim().is_empty() {
+        return if idp.clients.is_empty() {
+            Ok(None)
+        } else {
+            Err("clients need an issuer".to_string())
+        };
+    }
+    // Its keys are fetched from it: over plain http anyone on the path could forge tokens.
+    let url = url::Url::parse(&idp.issuer).map_err(|e| format!("issuer: {e}"))?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    if !(url.scheme() == "https" || url.scheme() == "http" && local) {
+        return Err("issuer must be an https URL".to_string());
+    }
+    if idp.client_claim.trim().is_empty() || idp.email_claim.trim().is_empty() {
+        return Err("claim names must not be empty".to_string());
+    }
+    for (i, client) in idp.clients.iter().enumerate() {
+        if client.client_id.trim().is_empty() || client.workspace_id.trim().is_empty() {
+            return Err("every client needs a client id and a workspace".to_string());
+        }
+        // Recorded on every run it starts, in a VARCHAR(255) column.
+        if client.client_id.len() > 255 {
+            return Err(format!("client id {} is too long", client.client_id));
+        }
+        if idp.clients[..i]
+            .iter()
+            .any(|c| c.client_id == client.client_id)
+        {
+            return Err(format!("client {} is listed twice", client.client_id));
+        }
+        client_access(&client.scopes).map_err(|e| format!("client {}: {e}", client.client_id))?;
+    }
+    Ok(Some(idp))
+}
+
+/// Whether an external MCP client's scopes give the AI session's toolset (`mcp:all`, alone or
+/// narrowed by `mcp:read_only` / `mcp:read_run`) rather than a selection of scripts, flows and
+/// hub scripts. Endpoint scopes, path-narrowed `mcp:all` and `mcp:workspaces:` are refused:
+/// a client reaches its one workspace, and only through these two shapes.
+pub fn client_access(scopes: &[String]) -> Result<bool, String> {
+    // Markers the token form adds; they grant nothing.
+    let scopes: Vec<&str> = scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !["mcp:runnables_as_tools", "mcp:session"].contains(s))
+        .collect();
+    if scopes.contains(&"mcp:all") {
+        let narrowed: Vec<&str> = scopes.iter().copied().filter(|s| *s != "mcp:all").collect();
+        return match narrowed.as_slice() {
+            [] | ["mcp:read_only"] | ["mcp:read_run"] => Ok(true),
+            other => Err(format!(
+                "mcp:all takes at most one of mcp:read_only and mcp:read_run, not {}",
+                other.join(" ")
+            )),
+        };
+    }
+    if scopes.is_empty() {
+        return Err("selects no tools".to_string());
+    }
+    if let Some(scope) = scopes.iter().find(|s| {
+        !(**s == "mcp:favorites"
+            || ["mcp:scripts:", "mcp:flows:", "mcp:hub:"]
+                .iter()
+                .any(|p| s.strip_prefix(p).is_some_and(|rest| !rest.is_empty())))
+    }) {
+        return Err(format!(
+            "{scope} is not an access level nor a selection of scripts, flows or hub scripts"
+        ));
+    }
+    Ok(false)
+}
+
+/// [`API_BASE_URL_SETTING`] when it applies to MCP, else `base_url`. The MCP gateway builds every URL it hands a
+/// client to call from it: its resource identifier, the authorization server it names, and
+/// that server's issuer, token and registration endpoints. Not the authorization endpoint:
+/// the user's browser opens it, and the consent page it redirects to is served on `base_url`.
+///
+/// Enterprise only, like the UI that shows the MCP URL: an MCP client rejects metadata
+/// naming a host other than the URL it was given, so the two must agree.
+pub fn mcp_base_url() -> String {
+    surface_base_url("mcp")
+}
+
+/// Where a new GCP or Azure push subscription delivers when the request names no
+/// `base_endpoint`, as a synced trigger file does not.
+pub fn push_triggers_base_url() -> String {
+    surface_base_url("push_triggers")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// [`GITHUB_APP_WEBHOOK_BASE_URL_SETTING`] when set, else `base_url`. A read failure is an error
+/// rather than "not set": the hook would be registered at an address GitHub cannot reach.
+pub async fn github_webhook_base_url(_db: &Pool<Postgres>) -> error::Result<String> {
+    #[cfg(feature = "enterprise")]
+    {
+        let configured =
+            load_value_from_global_settings(_db, GITHUB_APP_WEBHOOK_BASE_URL_SETTING).await?;
+        if let Some(url) = configured
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(url.to_string());
+        }
+    }
+    Ok(crate::BASE_URL.load().to_string())
+}
+
+/// [`API_BASE_URL_SETTING`] when it applies to `surface`, one of [`API_BASE_URL_SURFACES`],
+/// else `base_url`.
+fn surface_base_url(_surface: &str) -> String {
+    #[cfg(feature = "enterprise")]
+    {
+        let configured = API_BASE_URL.load();
+        let applies = API_BASE_URL_APPLIES_TO
+            .load()
+            .as_ref()
+            .is_none_or(|surfaces| surfaces.iter().any(|s| s == _surface));
+        if !configured.is_empty() && applies {
+            return configured.to_string();
+        }
+    }
+    crate::BASE_URL.load().to_string()
 }
 
 /// Whether an allowlist places no restriction at all.
@@ -620,6 +918,7 @@ pub fn parse_allowed_origins_setting(
 
 pub const ENV_SETTINGS: &[&str] = &[
     "DISABLE_NSJAIL",
+    "DISABLE_BUN_INSTALL_SANDBOX",
     "MODE",
     "NUM_WORKERS",
     "METRICS_ADDR",
@@ -684,6 +983,9 @@ pub const ENV_SETTINGS: &[&str] = &[
     "WORKER_GROUP",
     "SAML_METADATA",
     "INSTANCE_IS_DEV",
+    "TRUSTED_PROXIES",
+    "TRUST_CLOUDFLARE",
+    "CLIENT_IP_HEADER",
     "OTEL_METRICS",
     "OTEL_TRACING",
     "OTEL_LOGS",
@@ -692,6 +994,12 @@ pub const ENV_SETTINGS: &[&str] = &[
     "OTEL_METRICS_ENABLED",
     "OTEL_TRACING_ENABLED",
     "OTEL_LOGS_ENABLED",
+    "OTEL_LOGS_EXCLUDE_AUDIT",
+    // OTEL_AUDIT_LOGS_HEADERS is left out for the same reason as the exporter headers above.
+    "OTEL_AUDIT_LOGS_ENABLED",
+    "OTEL_AUDIT_LOGS_ENDPOINT",
+    "OTEL_AUDIT_LOGS_PROTOCOL",
+    "OTEL_AUDIT_LOGS_WORKSPACES",
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
@@ -924,6 +1232,7 @@ pub fn workspace_integration_oauth_key(client_name: &str) -> &str {
 pub fn workspace_integration_token_endpoint(client_name: &str, base_url: &str) -> String {
     match client_name {
         "google" => "https://oauth2.googleapis.com/token".to_string(),
+        "github" => "https://github.com/login/oauth/access_token".to_string(),
         _ => format!("{}/apps/oauth2/api/v1/token", base_url),
     }
 }
@@ -932,6 +1241,7 @@ pub fn workspace_integration_token_endpoint(client_name: &str, base_url: &str) -
 pub fn workspace_integration_auth_endpoint(client_name: &str, base_url: &str) -> String {
     match client_name {
         "google" => "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
+        "github" => "https://github.com/login/oauth/authorize".to_string(),
         _ => format!("{}/apps/oauth2/authorize", base_url),
     }
 }
@@ -939,6 +1249,56 @@ pub fn workspace_integration_auth_endpoint(client_name: &str, base_url: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_base_url_applies_to_accepts_only_known_surfaces() {
+        use serde_json::json;
+        assert!(validate_api_base_url_applies_to(&json!(["mcp", "webhooks"])).is_ok());
+        assert!(validate_api_base_url_applies_to(&json!([])).is_ok());
+        assert!(validate_api_base_url_applies_to(&json!(["mpc"])).is_err());
+        assert!(validate_api_base_url_applies_to(&json!("mcp")).is_err());
+    }
+
+    #[test]
+    fn mcp_external_clients_get_an_access_level_or_a_selection() {
+        let with_scopes = |scopes: &[&str]| {
+            parse_mcp_external_idp(Some(&serde_json::json!({
+                "issuer": "https://idp.example.com/realms/main",
+                "clients": [{ "client_id": "a", "workspace_id": "w", "scopes": scopes }]
+            })))
+        };
+        let idp = with_scopes(&["mcp:flows:f/x/run", "mcp:scripts:f/x/*", "mcp:favorites"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (idp.client_claim.as_str(), idp.email_claim.as_str()),
+            ("azp", "email")
+        );
+        for (scopes, session) in [
+            (&["mcp:all"][..], true),
+            (&["mcp:all", "mcp:read_run", "mcp:session"], true),
+            (&["mcp:favorites", "mcp:runnables_as_tools"], false),
+        ] {
+            let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+            assert_eq!(client_access(&scopes), Ok(session), "{scopes:?}");
+        }
+        for refused in [
+            &["mcp:all", "mcp:read_only", "mcp:read_run"][..],
+            &["mcp:all", "mcp:scripts:f/x/run"],
+            &["mcp:all", "mcp:workspaces:a,b"],
+            &["mcp:all:f/x/*"],
+            &["mcp:endpoints:listJobs"],
+            &["mcp:scripts:"],
+            &[],
+        ] {
+            assert!(with_scopes(refused).is_err(), "{refused:?}");
+        }
+        assert_eq!(parse_mcp_external_idp(None), Ok(None));
+        assert_eq!(
+            parse_mcp_external_idp(Some(&serde_json::json!({"issuer": ""}))),
+            Ok(None)
+        );
+    }
 
     // `frontend/src/lib/tokenExpiration.test.ts` holds the same table for the token form's
     // parser; the two must stay in step.
@@ -1179,6 +1539,7 @@ mod tests {
             SCIM_TOKEN_SETTING,
             SAML_METADATA_SETTING,
             SECRET_BACKEND_SETTING,
+            EXTERNAL_SECRETS_SETTING,
             GITHUB_ENTERPRISE_APP_SETTING,
             OBJECT_STORE_CONFIG_SETTING,
             AI_CONFIG_SETTING,
@@ -1190,6 +1551,9 @@ mod tests {
             OTEL_TRACING_PROXY_SETTING,
             "custom_instance_pg_databases",
             "custom_instance_replication_pwd",
+            "default_error_handler_ws",
+            "default_recovery_handler_ws",
+            "default_success_handler_ws",
         ] {
             assert!(
                 !is_setting_readable_by_agent_worker(key),

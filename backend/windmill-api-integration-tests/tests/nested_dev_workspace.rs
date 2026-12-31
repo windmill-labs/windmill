@@ -432,13 +432,147 @@ async fn test_archive_takes_the_pairing_lock_for_a_standalone_workspace(
         .execute(&mut *held)
         .await?;
 
-    let finished =
-        tokio::time::timeout(std::time::Duration::from_secs(5), archive(port, "h-cand")).await;
-    assert!(
-        finished.is_err(),
-        "archive of a standalone workspace completed while its pairing lock was held: {finished:?}"
-    );
+    let archiving = tokio::spawn(async move { archive(port, "h-cand").await });
+
+    let mut parked = false;
+    for _ in 0..400 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+             AND wait_event = 'advisory' AND datname = current_database() \
+             AND query LIKE '%dev_workspace_pairing%' AND pid <> pg_backend_pid()",
+        )
+        .fetch_one(&db)
+        .await?;
+        if waiting > 0 {
+            parked = true;
+            break;
+        }
+        assert!(
+            !archiving.is_finished(),
+            "archive of a standalone workspace completed while its pairing lock was held: {:?}",
+            archiving.await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(parked, "archive never waited on the pairing lock");
 
     held.rollback().await?;
+    let (status, body) = archiving.await?;
+    assert!(
+        status.is_success(),
+        "archive after the lock was released returned {status}: {body}"
+    );
+    Ok(())
+}
+
+/// Disabling a member keeps `is_admin`, so the admin-of-the-other-workspace checks must skip
+/// disabled rows or a member removed from the candidate could still attach it.
+#[sqlx::test(migrations = "../migrations", fixtures("base", "nested_dev_workspace"))]
+async fn test_attach_ignores_a_disabled_admin_membership(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO usr (workspace_id, email, username, is_admin, role, disabled) VALUES \
+         ('prod-f', 'test2@windmill.dev', 'test-user-2', true, 'Admin', false), \
+         ('f-mid', 'test2@windmill.dev', 'test-user-2', true, 'Admin', true)",
+    )
+    .execute(&db)
+    .await?;
+
+    let attach_as_test2 = || async {
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://localhost:{port}/api/w/prod-f/workspaces/attach_dev_workspace"
+            ))
+            .header("Authorization", "Bearer SECRET_TOKEN_2")
+            .json(&json!({ "dev_workspace_id": "f-mid" }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.text().await.unwrap())
+    };
+
+    let (status, body) = attach_as_test2().await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+
+    sqlx::query("UPDATE usr SET disabled = false WHERE workspace_id = 'f-mid' AND email = 'test2@windmill.dev'")
+        .execute(&db)
+        .await?;
+    let (status, body) = attach_as_test2().await;
+    assert!(
+        status.is_success(),
+        "re-enabled admin attach returned {status}: {body}"
+    );
+    Ok(())
+}
+
+/// The fork's branch is created before its workspace row, so the label its branch is rooted on has
+/// to come from the workspace being forked: here `c-dev-dev` ('staging'), not its own parent ('dev').
+#[cfg(all(feature = "enterprise", feature = "private"))]
+#[sqlx::test(migrations = "../migrations", fixtures("base", "nested_dev_workspace"))]
+async fn test_fork_of_dev_branch_job_carries_parent_label(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let port = server.addr.port();
+
+    sqlx::query(
+        "INSERT INTO script (workspace_id, hash, path, summary, description, content, created_by, \
+                             language, kind, lock) \
+         SELECT w, 4242, 'u/test-user/sync', '', '', 'export function main() {}', 'test-user', \
+                'bun', 'script', '' \
+         FROM unnest(ARRAY['prod-c', 'c-dev-dev']) w",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "UPDATE workspace_settings SET git_sync = $1 WHERE workspace_id IN ('prod-c', 'c-dev-dev')",
+    )
+    .bind(json!({
+        "include_type": ["script"],
+        "include_path": ["**"],
+        "repositories": [{
+            "script_path": "u/test-user/sync",
+            "git_repo_resource_path": "$res:u/test-user/repo",
+            "use_individual_branch": false,
+            "group_by_folder": false
+        }]
+    }))
+    .execute(&db)
+    .await?;
+
+    for (parent, label) in [("c-dev-dev", Some("staging")), ("prod-c", None)] {
+        let resp = reqwest::Client::new()
+            .post(format!(
+                "http://localhost:{port}/api/w/{parent}/workspaces/create_workspace_fork_branch"
+            ))
+            .header("Authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .json(&json!({ "id": format!("wm-fork-of-{parent}"), "name": "fork" }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let body = resp.text().await?;
+        assert!(status.is_success(), "{parent}: {status} {body}");
+        let jobs: Vec<sqlx::types::Uuid> = serde_json::from_str(&body)?;
+        assert_eq!(jobs.len(), 1, "{parent}: {body}");
+
+        let args: serde_json::Value = sqlx::query_scalar("SELECT args FROM v2_job WHERE id = $1")
+            .bind(jobs[0])
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(args["parent_workspace_id"], json!(parent), "{args}");
+        assert_eq!(
+            args.get("parent_dev_workspace_label")
+                .and_then(|v| v.as_str()),
+            label,
+            "{args}"
+        );
+        // The fork itself is not a dev workspace: its parent's label must not name its branch.
+        assert!(args.get("dev_workspace_label").is_none(), "{args}");
+    }
     Ok(())
 }

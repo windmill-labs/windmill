@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT w.parent_workspace_id AS \"parent!\", u.username AS \"owner_username?\", u.email AS \"owner_email?\" FROM workspace w LEFT JOIN usr u ON u.workspace_id = w.id AND u.email = w.owner WHERE w.id = $1 AND w.parent_workspace_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "parent!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_username?",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "owner_email?",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "5f4eb5cef4a82355073ee09d8ef857fe45421d840743cb54ecb49fe87373ae38"
+}

@@ -10,19 +10,25 @@ on:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   refresh:
-    runs-on: ubicloud
+    # not a third-party runner: it holds the App key
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/create-github-app-token@v2
+      - uses: actions/create-github-app-token@v2.2.2
         id: app
         with:
           app-id: ${{ vars.INTERNAL_APP_ID }}
           private-key: ${{ secrets.INTERNAL_APP_KEY }}
-      - uses: actions/checkout@v4
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@v4.4.0
         with:
           token: ${{ steps.app.outputs.token }}
       - name: Fetch + re-gzip docs snapshot
@@ -37,7 +43,7 @@ jobs:
           pages=$(gzip -dc llms-full.txt.gz | grep -c '^Source:' || true)
           echo "pages in snapshot: $pages"
           test "${pages:-0}" -ge 200
-      - uses: peter-evans/create-pull-request@v6
+      - uses: peter-evans/create-pull-request@v6.1.0
         with:
           token: ${{ steps.app.outputs.token }}
           branch: chore/refresh-docs-snapshot

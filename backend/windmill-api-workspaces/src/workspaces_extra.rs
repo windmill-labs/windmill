@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use windmill_api_auth::{require_super_admin, ApiAuthed};
 use windmill_common::DB;
@@ -18,13 +18,14 @@ use tracing::info;
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
 
+use windmill_common::pg_params::typed;
 use windmill_common::worker::CLOUD_HOSTED;
 
 use windmill_common::{
     db::UserDB,
     error::{Error, Result},
     utils::require_admin,
-    workspaces::{DataTable, DEV_WORKSPACE_LOCK_RULE_NAME, WM_FORK_PREFIX},
+    workspaces::{DataTable, DEV_WORKSPACE_LOCK_RULE_NAME},
 };
 use windmill_queue::schedule::{get_schedule_opt, push_scheduled_job};
 
@@ -54,6 +55,40 @@ pub(crate) async fn change_workspace_id(
         require_admin(authed.is_admin, &authed.username)?;
     }
 
+    // An isolating fork's objects live under a prefix derived from its id: under a new id it
+    // would see none of them, and descendants would lose them from their read-through.
+    let isolates_storage = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM fork_storage_namespace WHERE workspace_id = $1)",
+        &old_id
+    )
+    .fetch_one(&db)
+    .await?
+    .unwrap_or(false);
+    if isolates_storage {
+        return Err(Error::BadRequest(
+            "This workspace isolates its object storage from its parent under a prefix derived \
+             from its id, so its id cannot be changed"
+                .to_string(),
+        ));
+    }
+
+    // An HTTP secret store reference reads the key derived from its workspace id.
+    let http_store_refs: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM variable WHERE workspace_id = $1 AND is_secret \
+         AND starts_with(value, '$http_store:'))",
+    )
+    .bind(&old_id)
+    .fetch_one(&db)
+    .await?;
+    if http_store_refs {
+        return Err(Error::BadRequest(
+            "This workspace has secret variables that reference the external HTTP secret store by \
+             a key derived from its id, so its id cannot be changed. Delete them, change the id, \
+             then recreate them once the store holds the keys for the new id."
+                .to_string(),
+        ));
+    }
+
     let mut tx = db.begin().await?;
 
     // The settings copy below carries every data table entry to the new id, which fork cleanup of
@@ -67,7 +102,15 @@ pub(crate) async fn change_workspace_id(
     // rename moves the chain from one to the other.
     crate::workspaces::lock_dev_pairing(&mut tx, &[&old_id, &rw.new_id]).await?;
 
-    check_w_id_conflict(&mut tx, &rw.new_id).await?;
+    let renames_fork = sqlx::query_scalar::<_, bool>(
+        "SELECT parent_workspace_id IS NOT NULL OR is_fork FROM workspace WHERE id = $1",
+    )
+    .bind(&old_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    check_w_id_conflict(&mut tx, &rw.new_id, renames_fork).await?;
+    delete_leftover_rows(&mut tx, &rw.new_id).await?;
 
     info!(
         "Changing workspace id from {} to {} (move and archive approach)",
@@ -101,10 +144,10 @@ pub(crate) async fn change_workspace_id(
         .await?;
     }
     sqlx::query!(
-        "INSERT INTO workspace (id, name, owner, deleted, premium, parent_workspace_id, is_dev_workspace, dev_workspace_label)
+        "INSERT INTO workspace (id, name, owner, deleted, premium, parent_workspace_id, is_dev_workspace, dev_workspace_label, created_by)
          SELECT $1, $2, owner, false, premium,
                 CASE WHEN $4 THEN parent_workspace_id ELSE NULL END, $5,
-                CASE WHEN $5 THEN dev_workspace_label ELSE NULL END
+                CASE WHEN $5 THEN dev_workspace_label ELSE NULL END, created_by
          FROM workspace WHERE id = $3",
         &rw.new_id,
         &rw.new_name,
@@ -114,11 +157,21 @@ pub(crate) async fn change_workspace_id(
     )
     .execute(&mut *tx)
     .await?;
+    // Every `wm-fork-` id is a fork: renaming a dev workspace onto one keeps it a fork once detached.
+    sqlx::query(
+        "UPDATE workspace
+         SET is_fork = (SELECT is_fork FROM workspace WHERE id = $2) OR starts_with($1, 'wm-fork-')
+         WHERE id = $1",
+    )
+    .bind(&rw.new_id)
+    .bind(&old_id)
+    .execute(&mut *tx)
+    .await?;
 
     // Duplicate workspace settings (keep copy in old workspace for reference)
     info!("Duplicating workspace_settings table");
     sqlx::query!(
-        "INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_access_enabled, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at) SELECT $1, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_access_enabled, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at FROM workspace_settings WHERE workspace_id = $2",
+        "INSERT INTO workspace_settings (workspace_id, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script, slack_app_id, slack_connection_kind, slack_confirm_by) SELECT $1, slack_team_id, slack_name, slack_command_script, slack_email, customer_id, plan, webhook, webhook_events, ai_config, large_file_storage, git_sync, default_app, default_scripts, deploy_ui, mute_critical_alerts, color, operator_settings, role_overrides, teams_command_script, teams_team_id, teams_team_name, git_app_installations, git_credentials, ducklake, dbt_warehouses, slack_oauth_client_id, slack_oauth_client_secret, slack_signing_secret, datatable, teams_team_guid, auto_invite, error_handler, success_handler, public_app_execution_limit_per_minute, error_handler_fallback_to_instance_alerts, guest_jwt_public_key, guest_jwt_jwks_url, add_admins_and_developers_to_forks, remote_deploy_target, remote_deploy_target_changed_at, variable_expiration_handler, post_fork_script, slack_app_id, slack_connection_kind, slack_confirm_by FROM workspace_settings WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -208,6 +261,14 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query!(
+        "UPDATE role_seat SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating account table");
     sqlx::query!(
         "UPDATE account SET workspace_id = $1 WHERE workspace_id = $2",
@@ -247,6 +308,15 @@ pub(crate) async fn change_workspace_id(
     info!("Updating http_trigger table");
     sqlx::query!(
         "UPDATE http_trigger SET workspace_id = $1 WHERE workspace_id = $2",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    info!("Updating mcp_toolset table");
+    sqlx::query!(
+        "UPDATE mcp_toolset SET workspace_id = $1 WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -403,6 +473,13 @@ pub(crate) async fn change_workspace_id(
     )
     .execute(&mut *tx)
     .await?;
+
+    info!("Updating recent_run_hidden_item table");
+    sqlx::query("UPDATE recent_run_hidden_item SET workspace_id = $1 WHERE workspace_id = $2")
+        .bind(&rw.new_id)
+        .bind(&old_id)
+        .execute(&mut *tx)
+        .await?;
 
     // Duplicate flow table rows (FK constraint requires insert then delete)
     info!("Duplicating flow table rows");
@@ -742,6 +819,15 @@ pub(crate) async fn change_workspace_id(
     .execute(&mut *tx)
     .await?;
 
+    sqlx::query!(
+        "UPDATE job_token SET workspace_id = $1
+         WHERE workspace_id = $2 AND job_id IN (SELECT id FROM v2_job WHERE workspace_id = $1)",
+        &rw.new_id,
+        &old_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
     info!("Updating raw_app table");
     sqlx::query!(
         "UPDATE raw_app SET workspace_id = $1 WHERE workspace_id = $2",
@@ -839,7 +925,7 @@ pub(crate) async fn change_workspace_id(
 
     info!("Duplicating usr table");
     sqlx::query!(
-        "INSERT INTO usr SELECT $1, username, email, is_admin, created_at, operator, disabled, role FROM usr WHERE workspace_id = $2",
+        "INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via) SELECT $1, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via FROM usr WHERE workspace_id = $2",
         &rw.new_id,
         &old_id
     )
@@ -868,11 +954,21 @@ pub(crate) async fn change_workspace_id(
         "Re-pushing jobs for {} enabled schedules",
         enabled_schedule_paths.len()
     );
-    for schedule_path in &enabled_schedule_paths {
-        if let Some(schedule) = get_schedule_opt(&mut *tx, &rw.new_id, schedule_path).await? {
-            tx = push_scheduled_job(&db, tx, &schedule, None, None).await?;
+    windmill_queue::tags::carry_lineage_over_rename(&old_id, &rw.new_id, &db).await?;
+    let new_id = &rw.new_id;
+    let repushed = async {
+        for schedule_path in &enabled_schedule_paths {
+            if let Some(schedule) = get_schedule_opt(&mut *tx, new_id, schedule_path).await? {
+                tx = push_scheduled_job(&db, tx, &schedule, None, None).await?;
+            }
         }
+        Ok::<_, Error>(tx)
     }
+    .await;
+    if repushed.is_err() {
+        windmill_queue::tags::invalidate_fork_parent_cache(new_id);
+    }
+    let mut tx = repushed?;
 
     // After every workspace_settings write above: fork cleanup locks a settings row before the
     // registry, so taking the registry first here would deadlock with it.
@@ -1020,15 +1116,11 @@ pub(crate) async fn delete_workspace(
     authed: ApiAuthed,
     Query(dwq): Query<DeleteWorkspaceQuery>,
 ) -> Result<String> {
-    let w_id = match w_id.as_str() {
-        "starter" => Err(Error::BadRequest(
-            "starter workspace cannot be deleted".to_string(),
-        )),
-        "admins" => Err(Error::BadRequest(
+    if w_id == "admins" {
+        return Err(Error::BadRequest(
             "admins workspace cannot be deleted".to_string(),
-        )),
-        _ => Ok(w_id),
-    }?;
+        ));
+    }
 
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     if dwq.only_delete_forks.unwrap_or(false) && !is_fork {
@@ -1099,212 +1191,36 @@ pub(crate) async fn delete_workspace(
             tracing::warn!("deleting workspace {w_id}: preparing ducklake cleanup: {e:#}");
             vec![]
         });
-
-    sqlx::query!("DELETE FROM ai_agent_memory WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM flow_conversation WHERE workspace_id = $1",
+    // A child fork reads through to this fork's prefix, or to the one this fork shares, and a
+    // child sharing the storage writes into it: deleting this link would destroy the child's
+    // data, or leave its chain without the isolating fork, writing the root's own keys. Under the
+    // lock forking this workspace takes, so no child can commit between the check and the delete.
+    windmill_common::workspaces::lock_fork_datatables(&mut tx, &w_id).await?;
+    let chain = windmill_common::workspaces::workspace_with_fork_ancestors(&db, &w_id).await?;
+    let isolating_with_children = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM fork_storage_namespace WHERE workspace_id = ANY($1))
+            AND EXISTS (SELECT 1 FROM workspace WHERE parent_workspace_id = $2)",
+        &chain,
         &w_id
     )
-    .execute(&mut *tx)
-    .await?;
+    .fetch_one(&mut *tx)
+    .await?
+    .unwrap_or(false);
+    if isolating_with_children {
+        return Err(Error::BadRequest(format!(
+            "the forks of {w_id} reach its fork chain's isolated object storage through it: \
+             delete them first"
+        )));
+    }
+    // Nothing can reach a deleted fork's prefix once it is gone, so it is always purged.
+    let fork_storage_purges = prepare_fork_storage_purges(&db, &w_id, None)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("deleting workspace {w_id}: preparing storage purge: {e:#}");
+            vec![]
+        });
 
-    sqlx::query!("DELETE FROM workspace_env WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM dependency_map WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM macro_usage WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM macro_definition WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!("DELETE FROM v2_job_queue WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    // dispatch_event / flow_conversation_message / zombie_job_counter no longer cascade from
-    // v2_job (see migration drop_v2_job_side_table_cascades); delete them before v2_job so the
-    // workspace's jobs leave no orphan side rows. One round-trip, scanning v2_job once.
-    sqlx::query!(
-        "WITH ids AS (SELECT id FROM v2_job WHERE workspace_id = $1),
-              _de AS (DELETE FROM dispatch_event WHERE workspace_id = $1),
-              _jr AS (DELETE FROM job_resolution WHERE workspace_id = $1),
-              _fc AS (DELETE FROM flow_conversation_message WHERE job_id IN (SELECT id FROM ids))
-         DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM ids)",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!("DELETE FROM v2_job WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM capture WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // capture_config has on delete cascade
-
-    sqlx::query!("DELETE FROM draft WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM script WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM flow WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM app WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM raw_app WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM input WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM variable WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query!("DELETE FROM resource WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM schedule WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM v2_job_completed WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM job_stats WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM deployment_metadata WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM usr WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM resource_type WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM workspace_invite WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM usr_to_group WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM group_ WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM folder WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM account WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM workspace_key WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM workspace_settings WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    // Unlike the rest of this list, this also moves an instance-wide figure: the guest
-    // allowance and the seats past it are counted over every workspace's rows.
-    sqlx::query("DELETE FROM guest_activity WHERE workspace_id = $1")
-        .bind(&w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM token WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!("DELETE FROM http_trigger WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    sqlx::query!(
-        "DELETE FROM websocket_trigger WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!("DELETE FROM kafka_trigger WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // NATS triggers have on delete cascade
-
-    sqlx::query!("DELETE FROM raw_script_temp WHERE workspace_id = $1", &w_id)
-        .execute(&mut *tx)
-        .await?;
-
-    // workspace_diff, workspace_diff_full_scan and skip_workspace_diff_tally are keyed
-    // by workspace id with no FK cascade. A fork id is reused when a fork is deleted
-    // and recreated under the same name, so leaving these rows behind leaks the
-    // previous fork's cached diff verdicts onto the new fork — causing a spurious
-    // "changes not visible" warning that hides the deploy button.
-    sqlx::query!(
-        "DELETE FROM workspace_diff WHERE source_workspace_id = $1 OR fork_workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM workspace_diff_full_scan WHERE source_workspace_id = $1 OR fork_workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM skip_workspace_diff_tally WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM runnable_job_stats WHERE workspace_id = $1",
-        &w_id
-    )
-    .execute(&mut *tx)
-    .await?;
+    delete_workspace_rows(&mut tx, &w_id).await?;
 
     // If this workspace is itself a dev workspace, deleting it dissolves the pairing, so also drop
     // the parent prod's reserved dev_workspace_lock (mirrors detach_dev_workspace) — otherwise prod
@@ -1327,6 +1243,16 @@ pub(crate) async fn delete_workspace(
     .fetch_all(&mut *tx)
     .await?;
 
+    sqlx::query(
+        "INSERT INTO workspace_id_release (workspace_id, owner, parent_workspace_id)
+         SELECT id, owner, parent_workspace_id FROM workspace WHERE id = $1
+         ON CONFLICT (workspace_id) DO UPDATE SET owner = EXCLUDED.owner,
+             parent_workspace_id = EXCLUDED.parent_workspace_id, released_at = now()",
+    )
+    .bind(&w_id)
+    .execute(&mut *tx)
+    .await?;
+
     sqlx::query!("DELETE FROM workspace WHERE id = $1", &w_id)
         .execute(&mut *tx)
         .await?;
@@ -1341,9 +1267,9 @@ pub(crate) async fn delete_workspace(
         .await?;
     }
 
-    // Record under the instance-level "admins" workspace. The per-workspace audit
-    // rows are deleted along with the workspace, so this instance-level entry is the
-    // only durable, superadmin-discoverable record of who deleted the workspace.
+    // Record under the instance-level "admins" workspace: the workspace's own audit rows are
+    // kept but only superadmins read them once it is gone (a later workspace with the same id
+    // reads from its own creation on), so this is where its deletion is found.
     audit_log(
         &mut *tx,
         &authed,
@@ -1354,7 +1280,17 @@ pub(crate) async fn delete_workspace(
         None,
     )
     .await?;
+    // The id is free once this commits, and a workspace created under it next must not inherit
+    // what callers were resolved to here: every server drops those identities. A rename does not
+    // free the old id, which stays archived until deleted here.
+    sqlx::query!(
+        "INSERT INTO notify_event (channel, payload) VALUES ('notify_workspace_auth_reset', $1)",
+        &w_id
+    )
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
+    windmill_api_auth::auth::invalidate_workspace_from_cache(&w_id);
 
     // Physical ducklake-namespace cleanup, post-commit, from the pre-read snapshot: fork
     // namespaces are deterministic from (id, lake), so an orphan would silently REATTACH to a
@@ -1368,6 +1304,14 @@ pub(crate) async fn delete_workspace(
             "deleted workspace {w_id}: ducklake namespace cleanup: {}",
             e.msg
         );
+    }
+    match purge_fork_storages_unless_live(&db, &w_id, fork_storage_purges).await {
+        Ok(errors) => {
+            for e in errors {
+                tracing::warn!("deleted workspace {w_id}: storage purge: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("deleted workspace {w_id}: storage purge: {e:#}"),
     }
 
     if let Some(parent) = dev_lock_parent {
@@ -1486,20 +1430,39 @@ pub async fn drop_forked_datatable_databases(
         serde_json::from_value(datatable_config).unwrap_or_default();
 
     let mut errors: Vec<String> = Vec::new();
+    // Data tables cloned from one database share its copy, which is dropped once for all of them.
+    // Keyed by where the database lives too: copies on other clusters or servers can share a name.
+    let mut dropped_dbs: HashSet<(String, Option<u16>, String)> = HashSet::new();
+    // Only a clone is droppable, and a clone is terminal by construction: a kept data table is a
+    // pointer at the parent's database, which this fork does not own.
+    let cloned_database = |name: &str| {
+        datatables
+            .get(name)
+            .filter(|dt| dt.forked_from.is_some())
+            .and_then(|dt| dt.database.as_ref())
+    };
 
     for dt_name in &req.datatable_names {
-        // Only a clone is droppable, and a clone is terminal by construction: a kept data table is
-        // a pointer at the parent's database, which this fork does not own.
-        let database = match datatables.get(dt_name) {
-            Some(dt) if dt.forked_from.is_some() => match dt.database.as_ref() {
-                Some(database) => database,
-                None => continue,
-            },
-            _ => continue,
+        let Some(database) = cloned_database(dt_name) else {
+            continue;
         };
 
         if database.resource_type.is_windmill_managed() {
             let db_to_drop = &database.resource_path;
+            let cluster = database.resource_type.as_ref().to_string();
+            if !dropped_dbs.insert((cluster, None, db_to_drop.clone())) {
+                continue;
+            }
+            let sharing: Vec<String> = req
+                .datatable_names
+                .iter()
+                .filter(|name| {
+                    cloned_database(name).is_some_and(|d| {
+                        d.resource_type == database.resource_type && &d.resource_path == db_to_drop
+                    })
+                })
+                .cloned()
+                .collect();
             if !db_to_drop.starts_with("wm_fork_") {
                 errors.push(format!(
                     "Refusing to drop instance database '{}' for datatable://{}:  name does not start with 'wm_fork_'",
@@ -1513,12 +1476,8 @@ pub async fn drop_forked_datatable_databases(
             // A task of its own, so a client going away cannot stop it between dropping the
             // database and committing the entry's removal.
             let dropped = tokio::spawn({
-                let (db, w_id, dt_name, db_to_drop) = (
-                    db.clone(),
-                    w_id.clone(),
-                    dt_name.clone(),
-                    db_to_drop.clone(),
-                );
+                let (db, w_id, sharing, db_to_drop) =
+                    (db.clone(), w_id.clone(), sharing.clone(), db_to_drop.clone());
                 let resource_type = database.resource_type;
                 async move {
                     let mut tx = db.begin().await?;
@@ -1527,26 +1486,29 @@ pub async fn drop_forked_datatable_databases(
                     // rename this entry, or point another one here, either side of the check below.
                     windmill_common::workspaces::lock_fork_datatables(&mut tx, &w_id).await?;
                     // The snapshot above was read unlocked: a save committing since could have
-                    // repointed this entry, and the entry is removed below whatever it names by then.
-                    let current = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-                        "SELECT datatable->'datatables'->$2 FROM workspace_settings
-                     WHERE workspace_id = $1 FOR UPDATE",
-                    )
-                    .bind(&w_id)
-                    .bind(&dt_name)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .flatten()
-                    .and_then(|v| serde_json::from_value::<DataTable>(v).ok());
-                    if !current.is_some_and(|dt| {
-                        dt.forked_from.is_some()
-                            && dt.database.is_some_and(|d| {
-                                d.resource_type == resource_type && d.resource_path == db_to_drop
-                            })
-                    }) {
-                        return Err(Error::BadRequest(
-                            "the data table changed while it was being cleaned up".to_string(),
-                        ));
+                    // repointed these entries, and they are removed below whatever they name by then.
+                    for dt_name in &sharing {
+                        let current = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+                            "SELECT datatable->'datatables'->$2 FROM workspace_settings
+                         WHERE workspace_id = $1 FOR UPDATE",
+                        )
+                        .bind(&w_id)
+                        .bind(dt_name)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .flatten()
+                        .and_then(|v| serde_json::from_value::<DataTable>(v).ok());
+                        if !current.is_some_and(|dt| {
+                            dt.forked_from.is_some()
+                                && dt.database.is_some_and(|d| {
+                                    d.resource_type == resource_type
+                                        && d.resource_path == db_to_drop
+                                })
+                        }) {
+                            return Err(Error::BadRequest(format!(
+                                "data table '{dt_name}' changed while it was being cleaned up"
+                            )));
+                        }
                     }
                     let external = resource_type
                         == windmill_common::workspaces::DataTableCatalogResourceType::ExternalInstance;
@@ -1564,11 +1526,13 @@ pub async fn drop_forked_datatable_databases(
                     )
                     .await?;
                     // Before the entry is removed: child fork pointers are found through it.
-                    let uses = windmill_common::workspaces::managed_database_uses(
+                    let names: Vec<&str> = sharing.iter().map(String::as_str).collect();
+                    let uses = windmill_common::workspaces::managed_database_uses_except(
                         &mut tx,
                         resource_type,
                         &db_to_drop,
-                        Some((w_id.as_str(), dt_name.as_str())),
+                        &w_id,
+                        &names,
                     )
                     .await?;
                     if !uses.is_empty() {
@@ -1579,20 +1543,22 @@ pub async fn drop_forked_datatable_databases(
                     }
                     // The entry goes with the database: a fork this one is cloned into afterwards
                     // must not inherit a pointer at a data table whose database is gone.
-                    sqlx::query(
-                        "UPDATE workspace_settings SET datatable = datatable #- ARRAY['datatables', $2]
-                         WHERE workspace_id = $1",
-                    )
-                    .bind(&w_id)
-                    .bind(&dt_name)
-                    .execute(&mut *tx)
-                    .await?;
+                    for dt_name in &sharing {
+                        sqlx::query(
+                            "UPDATE workspace_settings SET datatable = datatable #- ARRAY['datatables', $2]
+                             WHERE workspace_id = $1",
+                        )
+                        .bind(&w_id)
+                        .bind(dt_name)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     if external {
                         // Checks the uses of the database itself, and unregisters it.
                         windmill_common::external_instance_pg::drop_external_instance_database_unchecked(
                             &mut tx,
                             &db_to_drop,
-                            Some((w_id.as_str(), dt_name.as_str())),
+                            sharing.first().map(|name| (w_id.as_str(), name.as_str())),
                         )
                         .await?;
                     } else {
@@ -1615,10 +1581,38 @@ pub async fn drop_forked_datatable_databases(
             if let Err(e) = dropped {
                 errors.push(format!(
                     "Could not drop instance database '{}' for datatable://{}: {}",
-                    db_to_drop, dt_name, e
+                    db_to_drop,
+                    sharing.join(", datatable://"),
+                    e
                 ));
             }
         } else {
+            // Clones on one resource share its copy, which stays while any of them is kept. Only
+            // clones: a kept entry naming the resource cannot be put in the request.
+            let mut kept: Vec<&String> = datatables
+                .iter()
+                .filter(|(name, dt)| {
+                    !req.datatable_names.contains(name)
+                        && dt.forked_from.is_some()
+                        && dt.database.as_ref().is_some_and(|d| {
+                            d.resource_type == database.resource_type
+                                && d.resource_path == database.resource_path
+                        })
+                })
+                .map(|(name, _)| name)
+                .collect();
+            if !kept.is_empty() {
+                kept.sort();
+                errors.push(format!(
+                    "Could not drop the database of datatable://{dt_name}: it is still used by data \
+                     tables {}",
+                    kept.iter()
+                        .map(|name| format!("'{name}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                continue;
+            }
             let fork_pg = match crate::workspaces::resolve_pg_source_checked(
                 &db,
                 &user_db,
@@ -1673,6 +1667,9 @@ pub async fn drop_forked_datatable_databases(
                 ));
                 continue;
             }
+            if !dropped_dbs.insert((parent_pg.host.clone(), parent_pg.port, db_to_drop.clone())) {
+                continue;
+            }
 
             match parent_pg.connect(Some(&db)).await {
                 Ok((client, connection)) => {
@@ -1709,22 +1706,22 @@ async fn drop_database_with_sessions(
     dbname: &str,
 ) -> std::result::Result<(), tokio_postgres::Error> {
     let version = client
-        .query_one("SELECT current_setting('server_version_num')::int", &[])
+        .query_typed_one("SELECT current_setting('server_version_num')::int", &[])
         .await?
         .get::<_, i32>(0);
     if version >= 130000 {
         client
-            .execute(&format!("DROP DATABASE \"{dbname}\" WITH (FORCE)"), &[])
+            .execute_typed(&format!("DROP DATABASE \"{dbname}\" WITH (FORCE)"), &[])
             .await?;
         return Ok(());
     }
     // No `FORCE` before 13. The drop below waits a few seconds for the sessions to exit, and
     // reports the ones this role was not allowed to terminate.
     if let Err(e) = client
-        .execute(
+        .execute_typed(
             "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
              WHERE datname = $1 AND pid <> pg_backend_pid()",
-            &[&dbname],
+            &[typed(&dbname)],
         )
         .await
     {
@@ -1734,7 +1731,7 @@ async fn drop_database_with_sessions(
         );
     }
     client
-        .execute(&format!("DROP DATABASE \"{dbname}\""), &[])
+        .execute_typed(&format!("DROP DATABASE \"{dbname}\""), &[])
         .await?;
     Ok(())
 }
@@ -2054,7 +2051,7 @@ async fn drop_fork_ducklake_metadata_schema(
     let (client, connection) = pg.connect(Some(db)).await?;
     let join_handle = tokio::spawn(async move { connection.await });
     let res = client
-        .execute(
+        .execute_typed(
             &format!(
                 "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
                 metadata_schema.replace('"', "\"\"")
@@ -2179,7 +2176,13 @@ async fn resolve_res_with_fallback(
     match (res, res_fallback_w_id) {
         (Ok(v), _) => Ok(v),
         (Err(e), None) => Err(e),
-        (Err(_), Some(fb)) => {
+        (Err(e), Some(fb)) => {
+            // The registry path was chosen in the deleted fork's settings, not the fallback
+            // workspace's, and resolution here checks no permission: only borrow a resource
+            // the fallback workspace's own storage or ducklake settings already use.
+            if !storage_settings_name_resource(db, fb, resource_path).await? {
+                return Err(e);
+            }
             windmill_common::workspaces::transform_json_value_unchecked(
                 &serde_json::Value::String(format!("$res:{resource_path}")),
                 fb,
@@ -2188,6 +2191,26 @@ async fn resolve_res_with_fallback(
             .await
         }
     }
+}
+
+async fn storage_settings_name_resource(db: &DB, w_id: &str, resource_path: &str) -> Result<bool> {
+    let settings = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT jsonb_build_array(large_file_storage, ducklake) FROM workspace_settings \
+         WHERE workspace_id = $1",
+    )
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    fn names(v: &serde_json::Value, path: &str) -> bool {
+        match v {
+            serde_json::Value::String(s) => s.strip_prefix("$res:").unwrap_or(s) == path,
+            serde_json::Value::Array(a) => a.iter().any(|v| names(v, path)),
+            serde_json::Value::Object(o) => o.values().any(|v| names(v, path)),
+            _ => false,
+        }
+    }
+    Ok(settings.is_some_and(|s| names(&s, resource_path)))
 }
 
 /// Delete every object under the fork's data prefix in the pre-resolved storage. Requires the
@@ -2245,6 +2268,114 @@ async fn delete_fork_ducklake_data(
     ))
 }
 
+/// A storage a fork isolated, resolved while its `$res:` still exists.
+pub(crate) struct PreparedForkStoragePurge {
+    storage: String,
+    store: std::result::Result<(windmill_types::s3::LargeFileStorage, serde_json::Value), String>,
+}
+
+/// Read-only: one entry per `fork_storage_namespace` row of `w_id`. `res_fallback_w_id` as in
+/// [`prepare_fork_ducklake_cleanups`].
+pub(crate) async fn prepare_fork_storage_purges(
+    db: &DB,
+    w_id: &str,
+    res_fallback_w_id: Option<&str>,
+) -> Result<Vec<PreparedForkStoragePurge>> {
+    let rows = sqlx::query!(
+        "SELECT storage, storage_ref FROM fork_storage_namespace WHERE workspace_id = $1",
+        w_id
+    )
+    .fetch_all(db)
+    .await?;
+    let mut prepared = Vec::with_capacity(rows.len());
+    for row in rows {
+        let storage = Some(row.storage.as_str()).filter(|s| !s.is_empty());
+        let store = resolve_fork_storage(db, w_id, res_fallback_w_id, storage, &row.storage_ref)
+            .await
+            .map_err(|e| e.to_string());
+        prepared.push(PreparedForkStoragePurge { storage: row.storage, store });
+    }
+    Ok(prepared)
+}
+
+/// [`purge_fork_storages`] under the lock same-id fork creation takes, unless a workspace with
+/// that id exists again: the rows are then the new fork's, and its creation already purged the
+/// ones it found.
+pub(crate) async fn purge_fork_storages_unless_live(
+    db: &DB,
+    w_id: &str,
+    prepared: Vec<PreparedForkStoragePurge>,
+) -> Result<Vec<String>> {
+    // The lock only orders a purge against a same-id fork write; with nothing to purge, waiting
+    // on it would only hold fork creation's answer behind such a write.
+    if prepared.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut lock = db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('fork:' || $1))")
+        .bind(w_id)
+        .execute(&mut *lock)
+        .await?;
+    let live = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM workspace WHERE id = $1)",
+        w_id
+    )
+    .fetch_one(&mut *lock)
+    .await?
+    .unwrap_or(false);
+    let errors = if live {
+        vec![]
+    } else {
+        purge_fork_storages(db, w_id, prepared).await
+    };
+    lock.commit().await?;
+    Ok(errors)
+}
+
+/// Delete everything under the fork's `__wm_forks/<segment>/` in each prepared storage, then its
+/// registry row. Returns one message per storage that could not be purged; its row survives.
+async fn purge_fork_storages(
+    db: &DB,
+    w_id: &str,
+    prepared: Vec<PreparedForkStoragePurge>,
+) -> Vec<String> {
+    let area = format!(
+        "{}/{}",
+        windmill_common::workspaces::FORK_DUCKLAKE_DATA_DIR,
+        windmill_common::workspaces::fork_data_dir_segment(w_id)
+    );
+    let mut errors = vec![];
+    for p in prepared {
+        let name = if p.storage.is_empty() {
+            "default storage"
+        } else {
+            p.storage.as_str()
+        };
+        let purged = match p.store {
+            Ok((lfs, value)) => delete_fork_ducklake_data(lfs, value, &area)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = purged {
+            errors.push(format!("{name}: {e}"));
+            continue;
+        }
+        if let Err(e) = sqlx::query!(
+            "DELETE FROM fork_storage_namespace WHERE workspace_id = $1 AND storage = $2",
+            w_id,
+            p.storage
+        )
+        .execute(db)
+        .await
+        {
+            errors.push(format!("{name}: removing registry row: {e}"));
+        }
+    }
+    windmill_common::fork_storage::invalidate_fork_storage_keys_cache(w_id);
+    errors
+}
+
 /// Destroying an ATTACHED dev workspace (or its data environments) must be a prod-admin
 /// action, not just the dev's own owner (dev ownership can diverge from prod's) — mirrors
 /// detach_dev_workspace. Shared by `delete_workspace` and `drop_forked_ducklake_namespaces`
@@ -2264,15 +2395,7 @@ async fn require_prod_admin_for_dev_workspace(
     .await?
     .flatten()
     {
-        let is_prod_admin = sqlx::query_scalar!(
-            "SELECT is_admin FROM usr WHERE workspace_id = $1 AND email = $2",
-            &prod,
-            &authed.email
-        )
-        .fetch_optional(db)
-        .await?
-        .unwrap_or(false);
-        if !is_prod_admin && !windmill_api_auth::is_super_admin_authed(db, &authed).await? {
+        if !windmill_api_auth::is_own_admin_of_other_workspace(db, authed, &prod).await? {
             return Err(Error::PermissionDenied(format!(
                 "Destroying dev workspace '{w_id}' or its data requires being an admin of its parent prod workspace '{prod}' (or a superadmin)"
             )));
@@ -2286,33 +2409,291 @@ async fn is_workspace_owner(
     w_id: &str,
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<bool> {
-    let owner = sqlx::query_scalar!("SELECT owner FROM workspace WHERE id = $1", w_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let owner = sqlx::query_scalar!(
+        "SELECT owner::text AS \"owner!\" FROM workspace WHERE id = $1",
+        w_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
     Ok(owner.map(|o| o == authed.email).unwrap_or(false))
 }
 
-/// Whether a workspace is a fork or dev workspace. Both forks and dev workspaces set
-/// `parent_workspace_id`, but a `wm-fork-` workspace can outlive its parent (the FK is
-/// `ON DELETE SET NULL`), so also treat the prefix as fork-ness — otherwise an orphaned fork would
-/// lose owner-self-delete. Used to gate owner-self-delete, which is permitted for forks/dev
-/// workspaces but requires superadmin otherwise.
+/// Whether a workspace is a fork or dev workspace. Both set `parent_workspace_id`, but a fork
+/// outlives its parent (the FK is `ON DELETE SET NULL`), so the flag the fork route sets is read
+/// too. Gates owner-self-delete, which is permitted for forks/dev workspaces but requires
+/// superadmin otherwise.
 async fn workspace_is_fork(db: &DB, w_id: &str) -> Result<bool> {
-    if w_id.starts_with(WM_FORK_PREFIX) {
-        return Ok(true);
-    }
-    Ok(sqlx::query_scalar!(
-        r#"SELECT (parent_workspace_id IS NOT NULL) AS "has_parent!" FROM workspace WHERE id = $1"#,
-        w_id
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT parent_workspace_id IS NOT NULL OR is_fork FROM workspace WHERE id = $1",
     )
+    .bind(w_id)
     .fetch_optional(db)
     .await?
     .unwrap_or(false))
 }
 
+/// Every table holding rows of a workspace under its id that no foreign key with `ON DELETE
+/// CASCADE` removes, with the column naming the id, in the order they are deleted (several have a
+/// plain foreign key to `workspace`, or to a table listed after them). An id is taken again once
+/// freed, so a row left here belongs to its next holder. `workspace_deletion_covers_every_table`
+/// fails for a new table that is in none of these lists.
+pub(crate) const WORKSPACE_ROWS: &[(&str, &str)] = &[
+    ("ai_agent_memory", "workspace_id"),
+    ("ai_memory_turn", "workspace_id"),
+    ("flow_conversation", "workspace_id"),
+    ("workspace_env", "workspace_id"),
+    ("dependency_map", "workspace_id"),
+    ("macro_usage", "workspace_id"),
+    ("macro_definition", "workspace_id"),
+    ("v2_job_queue", "workspace_id"),
+    ("dispatch_event", "workspace_id"),
+    ("job_resolution", "workspace_id"),
+    ("job_token", "workspace_id"),
+    ("v2_job", "workspace_id"),
+    ("v2_job_completed", "workspace_id"),
+    ("job_stats", "workspace_id"),
+    ("runnable_job_stats", "workspace_id"),
+    ("capture", "workspace_id"),
+    ("draft", "workspace_id"),
+    ("workspace_runnable_dependencies", "workspace_id"),
+    ("workspace_dependencies", "workspace_id"),
+    ("script", "workspace_id"),
+    ("flow", "workspace_id"),
+    ("flow_version", "workspace_id"),
+    ("flow_node", "workspace_id"),
+    ("app_bundles", "w_id"),
+    ("app", "workspace_id"),
+    ("raw_app", "workspace_id"),
+    ("input", "workspace_id"),
+    ("variable", "workspace_id"),
+    ("resource_version", "workspace_id"),
+    ("resource", "workspace_id"),
+    ("schedule", "workspace_id"),
+    ("deployment_metadata", "workspace_id"),
+    ("favorite", "workspace_id"),
+    ("usr", "workspace_id"),
+    ("role_seat", "workspace_id"),
+    ("resource_type", "workspace_id"),
+    ("workspace_invite", "workspace_id"),
+    ("usr_to_group", "workspace_id"),
+    ("group_permission_history", "workspace_id"),
+    ("group_", "workspace_id"),
+    ("folder_permission_history", "workspace_id"),
+    ("folder", "workspace_id"),
+    ("account", "workspace_id"),
+    ("workspace_key", "workspace_id"),
+    ("workspace_settings", "workspace_id"),
+    // Also moves an instance-wide figure: the guest allowance and the seats past it are counted
+    // over every workspace's rows.
+    ("guest_activity", "workspace_id"),
+    ("token", "workspace_id"),
+    ("unique_ext_jwt_token", "workspace_id"),
+    ("mcp_oauth_refresh_token", "workspace_id"),
+    ("mcp_oauth_server_code", "workspace_id"),
+    ("http_trigger", "workspace_id"),
+    ("mcp_toolset", "workspace_id"),
+    ("websocket_trigger", "workspace_id"),
+    ("kafka_pending_commits", "workspace_id"),
+    ("kafka_trigger", "workspace_id"),
+    ("mqtt_trigger", "workspace_id"),
+    ("gcp_trigger", "workspace_id"),
+    ("azure_trigger", "workspace_id"),
+    ("email_trigger", "workspace_id"),
+    ("slack_agent_channel", "workspace_id"),
+    ("slack_thread_agent", "workspace_id"),
+    ("slack_answered_message", "workspace_id"),
+    ("github_app_repo_approval", "workspace_id"),
+    ("eval_experiment", "workspace_id"),
+    ("eval_case", "workspace_id"),
+    ("alerts", "workspace_id"),
+    ("raw_script_temp", "workspace_id"),
+    ("workspace_diff", "source_workspace_id"),
+    ("workspace_diff", "fork_workspace_id"),
+    ("workspace_diff_full_scan", "source_workspace_id"),
+    ("workspace_diff_full_scan", "fork_workspace_id"),
+    ("skip_workspace_diff_tally", "workspace_id"),
+];
+
+/// Tables keyed by job id that also carry the job's workspace id, deleted with the workspace's jobs
+/// through the job id, which they are indexed on, before `v2_job`.
+pub(crate) const JOB_ROWS: &[&str] = &[
+    "job_logs",
+    "job_perms",
+    "job_result_stream",
+    "job_result_stream_v2",
+    "job_delete_schedule",
+    "ai_agent_checkpoint",
+];
+
+/// Columns holding a workspace id whose rows are kept when that workspace is deleted, and why.
+#[cfg(test)]
+pub(crate) const KEPT_ON_DELETE: &[(&str, &str, &str)] = &[
+    // The instance's record, read by superadmins. A workspace reads its own from its
+    // `created_at` on, so a later holder of the id does not read these.
+    ("audit_partitioned", "workspace_id", "audit log"),
+    (
+        "audit",
+        "workspace_id",
+        "audit log being moved to audit_partitioned",
+    ),
+    // Ledgers of the cleanup that runs after the delete commits, retried by the next fork
+    // created under the id.
+    (
+        "fork_ducklake_namespace",
+        "workspace_id",
+        "post-commit cleanup ledger",
+    ),
+    (
+        "fork_storage_namespace",
+        "workspace_id",
+        "post-commit cleanup ledger",
+    ),
+    (
+        "workspace_fork_creation",
+        "fork_workspace_id",
+        "replaced by the next fork creation",
+    ),
+    (
+        "workspace_fork_creation",
+        "parent_workspace_id",
+        "replaced by the next fork creation",
+    ),
+    (
+        "workspace_id_release",
+        "workspace_id",
+        "the record of the id's last holder",
+    ),
+    (
+        "workspace_id_release",
+        "parent_workspace_id",
+        "the record of the id's last holder",
+    ),
+    (
+        "workspace",
+        "parent_workspace_id",
+        "set to NULL by its foreign key",
+    ),
+    (
+        "remote_deploy_token",
+        "remote_workspace_id",
+        "a workspace of another instance",
+    ),
+    (
+        "worker_ping",
+        "current_job_workspace_id",
+        "the job a worker runs now",
+    ),
+];
+
+/// Clears rows that older versions' deletion left under `w_id`, before a workspace takes the id.
+/// Only for an id used before, which its release, audit or usage rows show (no deletion removes
+/// them): several listed tables have no index on the workspace id, so a full pass scans them.
+pub(crate) async fn delete_leftover_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> Result<()> {
+    let used_before = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM workspace_id_release WHERE workspace_id = $1)
+             OR EXISTS(SELECT 1 FROM audit_partitioned WHERE workspace_id = $1)
+             OR EXISTS(SELECT 1 FROM usage WHERE id = $1 AND is_workspace)",
+    )
+    .bind(w_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if used_before {
+        delete_workspace_rows(tx, w_id).await?;
+    }
+    Ok(())
+}
+
+/// Deletes every row the workspace `w_id` owns under its id, its row in `workspace` excepted.
+pub(crate) async fn delete_workspace_rows(
+    tx: &mut Transaction<'_, Postgres>,
+    w_id: &str,
+) -> Result<()> {
+    // dispatch_event / flow_conversation_message / zombie_job_counter no longer cascade from
+    // v2_job (see migration drop_v2_job_side_table_cascades); deleted before v2_job so the
+    // workspace's jobs leave no orphan side rows. One round-trip, scanning v2_job once.
+    let job_rows = JOB_ROWS
+        .iter()
+        .map(|t| format!("_{t} AS (DELETE FROM {t} WHERE job_id IN (SELECT id FROM ids)),"))
+        .collect::<String>();
+    sqlx::query(&format!(
+        "WITH ids AS (SELECT id FROM v2_job WHERE workspace_id = $1), {job_rows}
+              _fc AS (DELETE FROM flow_conversation_message WHERE job_id IN (SELECT id FROM ids))
+         DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM ids)"
+    ))
+    .bind(w_id)
+    .execute(&mut **tx)
+    .await?;
+    for (table, column) in WORKSPACE_ROWS {
+        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
+            .bind(w_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    // Keyed by the id itself: the job and seat counts the free tier limits.
+    sqlx::query("DELETE FROM usage WHERE id = $1 AND is_workspace")
+        .bind(w_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::drop_database_with_sessions;
+    use super::{
+        delete_workspace_rows, drop_database_with_sessions, JOB_ROWS, KEPT_ON_DELETE,
+        WORKSPACE_ROWS,
+    };
+    use windmill_common::pg_params::typed;
+
+    /// A column holding a workspace id is removed with the workspace, by a cascading foreign key or
+    /// by `delete_workspace_rows`, or is kept on purpose.
+    #[sqlx::test(migrations = "../migrations")]
+    async fn workspace_deletion_covers_every_table(pool: sqlx::PgPool) {
+        let columns: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.relname::text, a.attname::text
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+               AND a.attnum > 0 AND NOT a.attisdropped
+               AND (a.attname = 'w_id' OR a.attname LIKE '%workspace_id')
+               AND NOT EXISTS (
+                   SELECT 1 FROM pg_constraint f
+                   WHERE f.contype = 'f' AND f.conrelid = c.oid AND f.confdeltype = 'c'
+                     AND f.conkey = ARRAY[a.attnum]
+                     AND f.confrelid = 'workspace'::regclass)
+             ORDER BY 1, 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let handled = |table: &str, column: &str| {
+            WORKSPACE_ROWS.contains(&(table, column))
+                || (column == "workspace_id" && JOB_ROWS.contains(&table))
+                || KEPT_ON_DELETE
+                    .iter()
+                    .any(|(t, c, _)| *t == table && *c == column)
+        };
+        let missing: Vec<String> = columns
+            .iter()
+            .filter(|(t, c)| !handled(t, c))
+            .map(|(t, c)| format!("{t}.{c}"))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not removed when a workspace is deleted: {missing:?}. Add each to WORKSPACE_ROWS \
+             (or JOB_ROWS), give it a cascading foreign key to workspace, or list it in \
+             KEPT_ON_DELETE with the reason"
+        );
+
+        let mut tx = pool.begin().await.unwrap();
+        delete_workspace_rows(&mut tx, "test-workspace")
+            .await
+            .unwrap();
+    }
 
     #[sqlx::test(migrations = false)]
     async fn a_database_is_dropped_under_a_connected_session(pool: sqlx::PgPool) {
@@ -2328,7 +2709,7 @@ mod tests {
         // The test database's name already fills an identifier.
         let held_db = format!("held_{}", &test_db[test_db.len().saturating_sub(40)..]);
         client
-            .execute(&format!("CREATE DATABASE \"{held_db}\""), &[])
+            .execute_typed(&format!("CREATE DATABASE \"{held_db}\""), &[])
             .await
             .unwrap();
         let (_session, connection) = config
@@ -2343,9 +2724,9 @@ mod tests {
             .unwrap();
 
         let left = client
-            .query_one(
+            .query_typed_one(
                 "SELECT count(*) FROM pg_database WHERE datname = $1",
-                &[&held_db],
+                &[typed(&held_db)],
             )
             .await
             .unwrap()

@@ -3,6 +3,8 @@ import { sendUserToast } from '$lib/toast'
 import { waitJob } from '$lib/components/waitJob'
 import { appNavigateSameWindow } from '../../utils'
 import { OpenAPI } from '$lib/gen/core/OpenAPI'
+import { apiPath } from '$lib/apiPathParams'
+import { isOpaqueOrigin } from '../../markupTrust'
 
 export function computeGlobalContext(
 	world: World | undefined,
@@ -300,7 +302,8 @@ export async function eval_like(
 				try {
 					inSandbox =
 						window.parent !== window &&
-						new URLSearchParams(window.location.search).get('wm_embed') === '1'
+						new URLSearchParams(window.location.search).get('wm_embed') === '1' &&
+						isOpaqueOrigin()
 				} catch (_) {}
 				if (inSandbox && appPath && typeof OpenAPI.TOKEN === 'string' && OpenAPI.TOKEN) {
 					// Sandboxed viewer: the opaque iframe carries no cookie, so the
@@ -311,10 +314,10 @@ export async function eval_like(
 					params.append('s3', input.s3 ?? '')
 					if (input.storage) params.append('storage', input.storage)
 					params.append('token', OpenAPI.TOKEN)
-					const s3href = `/api/w/${workspaceId}/apps_u/download_s3_file/${appPath}?${params.toString()}`
+					const s3href = apiPath`/api/w/${workspaceId}/apps_u/download_s3_file/${appPath}?${params.toString()}`
 					downloadFile(s3href, filename || input.s3)
 				} else {
-					const s3href = `/api/w/${workspaceId}/job_helpers/download_s3_file?file_key=${encodeURIComponent(
+					const s3href = apiPath`/api/w/${workspaceId}/job_helpers/download_s3_file?file_key=${encodeURIComponent(
 						input?.s3 ?? ''
 					)}${input?.storage ? `&storage=${input.storage}` : ''}`
 					downloadFile(s3href, filename || input.s3)

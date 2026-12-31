@@ -1,7 +1,13 @@
 <script lang="ts">
-	import { createBubbler } from 'svelte/legacy'
-
-	const bubble = createBubbler()
+	import { aiSandboxes, isAiSandbox } from '$lib/components/aiSandboxes'
+	import { languageLabel } from '$lib/components/common/languageIcons/languageLabels'
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
+	import DeployOnBehalfOfDialog from '$lib/components/itemSettings/DeployOnBehalfOfDialog.svelte'
+	import { deployAsksOnBehalfOf } from '$lib/components/itemSettings/onBehalfOf'
+	import { movesToAnotherOwner } from '$lib/components/itemSettings/inheritedAccess'
+	import PathMoveNote from '$lib/components/itemSettings/PathMoveNote.svelte'
+	import { useFolderDefaultPermissionedAs } from '$lib/components/useFolderDefaultPermissionedAs.svelte'
 	import {
 		ScriptService,
 		type Script,
@@ -13,7 +19,16 @@
 		WorkerService
 	} from '$lib/gen'
 	import { inferArgs } from '$lib/infer'
-	import { VERSION_PAGE_SIZE } from '$lib/components/diff_drawer'
+	import { schemaAsEditorMounts } from '$lib/scriptEditorSchema'
+	import { resource } from 'runed'
+	import {
+		diffMenuLabel,
+		prepareDiff,
+		summarizeDiff,
+		VERSION_PAGE_SIZE,
+		type DiffSummary
+	} from '$lib/components/diff_drawer'
+	import EditorDiffButton from './EditorDiffButton.svelte'
 	import {
 		initialCode,
 		canHavePreprocessor,
@@ -22,6 +37,11 @@
 	} from '$lib/script_helpers'
 	import { isWorkflowAsCode } from './graph/wacToFlow'
 	import AIFormSettings from './copilot/AIFormSettings.svelte'
+	import { SUPPORTED_CHAT_SCRIPT_LANGUAGES } from './copilot/chat/script/core'
+	import OpenInSessionButton, {
+		type OpenInSessionSource
+	} from './sessions/OpenInSessionButton.svelte'
+	import { assertDraftSaved } from './sessions/pageDrawerSession'
 	import {
 		defaultScripts,
 		enterpriseLicense,
@@ -45,43 +65,47 @@
 		type Value
 	} from '$lib/utils'
 	import Path from './Path.svelte'
+	import ShareDialog from './itemSettings/ShareDialog.svelte'
+	import FirstDeployDialog, {
+		applyFirstDeployMembers,
+		type FirstDeployChoice
+	} from './itemSettings/FirstDeployDialog.svelte'
+	import ShareButton from './itemSettings/ShareButton.svelte'
 	import { invalidateWorkspacePaths } from './PathNameAutocomplete.svelte'
 	import { notifyContractWarnings } from './assets/AssetGraph/schemaContracts'
 	import ScriptEditor from './ScriptEditor.svelte'
 	import DbtEditor from './dbt/DbtEditor.svelte'
 	import { findModulePathClash } from './scriptModulePath'
-	import { Alert, Button, Drawer, SecondsInput, Tab, TabContent, Tabs } from './common'
+	import { Button, Drawer, Tab, TabContent, Tabs } from './common'
 	import LanguageIcon from './common/languageIcons/LanguageIcon.svelte'
-	import type { SupportedLanguage, Schema } from '$lib/common'
+	import type { SupportedLanguage } from '$lib/common'
 	import Tooltip from './Tooltip.svelte'
 	import DrawerContent from './common/drawer/DrawerContent.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
-	import ErrorHandlerToggleButton from '$lib/components/details/ErrorHandlerToggleButton.svelte'
 	import {
 		Bug,
 		CheckCircle,
 		Code,
-		DiffIcon,
 		EllipsisVertical,
 		Network,
-		Plus,
 		Rocket,
 		Settings,
 		Shuffle,
 		Tag,
+		UserPlus,
 		X
 	} from 'lucide-svelte'
 	import { useLocalStorageValue } from '$lib/svelte5Utils.svelte'
 	import { parsePipelineAnnotations } from './assets/AssetGraph/parsePipelineAnnotations'
 	import DropdownV2 from './DropdownV2.svelte'
+	import { muteErrorHandlerMenuItem } from './details/errorHandlerToggle'
+	import { useDeployedItem } from './details/deployedItem.svelte'
 	import { getLocalSetting, storeLocalSetting, type Item } from '$lib/utils'
 	import { sendUserToast } from '$lib/toast'
 	import { isCloudHosted } from '$lib/cloud'
 	import Awareness from './Awareness.svelte'
-	import { fade } from 'svelte/transition'
 	import Popover from './Popover.svelte'
-	import Toggle from './Toggle.svelte'
 	import JobTokenScopesSetting from './JobTokenScopesSetting.svelte'
 	import ScriptSchema from './ScriptSchema.svelte'
 	import Section from './Section.svelte'
@@ -96,7 +120,7 @@
 	import EditorHeader from './EditorHeader.svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
 	import PathEditPopover from '$lib/components/PathEditPopover.svelte'
-	import { pageHeader, PHONE_BAR } from '$lib/components/pageHeaderRegistry.svelte'
+	import { pageHeader } from '$lib/components/pageHeaderRegistry.svelte'
 	import ScriptSettingsBadges from './ScriptSettingsBadges.svelte'
 	import Badge from './common/badge/Badge.svelte'
 	import Modal from './common/modal/Modal.svelte'
@@ -108,7 +132,7 @@
 	import type { ScheduleTrigger, TriggerContext } from './triggers'
 	import CaptureTable from './triggers/CaptureTable.svelte'
 	import type { SavedAndModifiedValue } from './common/confirmationModal/unsavedTypes'
-	import DeployButton from './DeployButton.svelte'
+	import DeployButton, { type DeployDropdownItem } from './DeployButton.svelte'
 	import { type Trigger, deployTriggers, handleSelectTriggerFromKind } from './triggers/utils'
 	import DraftChangesConfirmationModal from './common/confirmationModal/DraftChangesConfirmationModal.svelte'
 	import PerpetualRunsDeployModal from './scripts/PerpetualRunsDeployModal.svelte'
@@ -121,13 +145,19 @@
 	import type { ScriptBuilderProps } from './script_builder'
 	import WorkerTagSelect from './WorkerTagSelect.svelte'
 	import type { ButtonType } from './common/button/model'
-	import DebounceLimit from './flows/DebounceLimit.svelte'
 	import { editInForkAllowed, editInForkLabel, openEditInFork } from '$lib/utils/editInFork'
-	import OnBehalfOfSelector, { type OnBehalfOfChoice } from './OnBehalfOfSelector.svelte'
+	import RunOnBehalfOfSetting from './itemSettings/RunOnBehalfOfSetting.svelte'
+	import ScriptRuntimeSettings from './itemSettings/ScriptRuntimeSettings.svelte'
+	import { importsWorkspaceScripts, warnAfterDedicatedDeploy } from '$lib/workspaceImports'
+	import InvisibleRunsSetting from './itemSettings/InvisibleRunsSetting.svelte'
+	import SettingIcons from './itemSettings/SettingIcons.svelte'
+	import ActiveSettingChips, { revealSetting } from './itemSettings/ActiveSettingChips.svelte'
+	import { getActivePermissionBadges, getActiveScriptSettingsBadges } from './scriptSettings'
 	import WacExportDrawer from './scripts/WacExportDrawer.svelte'
 	import { UserDraft } from '$lib/userDraft.svelte'
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
+	import { previewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
 	const triggerLock = useTriggerLock()
 	const editRights = useEditRights()
 
@@ -147,6 +177,7 @@
 		neverShowMeta = false,
 		diffDrawer = undefined,
 		savedScript = $bindable(undefined),
+		deployedBaseline = undefined,
 		searchParams = new URLSearchParams(),
 		disableHistoryChange = false,
 		customUi = {},
@@ -156,6 +187,7 @@
 		onDeploy,
 		onDeployError,
 		onSeeDetails,
+		seeDetailsHref,
 		onNavigate,
 		onTestJob,
 		disableAi,
@@ -206,19 +238,18 @@
 	let pathSnapshot = $state<string | undefined>(undefined)
 
 	let topbarWidth = $state(0)
-	// In the page header the buttons share the row with the breadcrumb, so they collapse sooner:
-	// the trail and the summary take ~560px before either truncates, and the full button group is
-	// ~515px — about 1100px between them, plus slack for a longer path than most.
-	const compactBelow = $derived(ownsPageHeader ? 1200 : 900)
-	const compactTopbar = $derived.by(() => {
-		const w = ownsPageHeader ? pageHeader.barWidth : topbarWidth
-		return w > 0 && w < compactBelow
-	})
-	// A phone's bar holds the trail and one button. Diff and Settings join the menu that compact
-	// already shows, and Deploy stays out: it is what this page is for.
-	const phoneTopbar = $derived(
-		ownsPageHeader && pageHeader.barWidth > 0 && pageHeader.barWidth < PHONE_BAR
+	// In the page header the bar folds the buttons (`actionFolds` below), once its breadcrumb has
+	// given all it can; anywhere else this editor's own top bar is theirs alone.
+	const compactTopbar = $derived(
+		ownsPageHeader ? pageHeader.actionFold >= 1 : topbarWidth > 0 && topbarWidth < 900
 	)
+	// In the page header no fold drops a button's label: what does not fit goes into the menu. The
+	// second fold holds the trail and one button. Diff and Settings join the menu that compact
+	// already shows, and Deploy stays out: it is what this page is for.
+	const phoneTopbar = $derived(ownsPageHeader && pageHeader.actionFold >= 2)
+	// The third fold leaves the autosave indicator as its icon, so the AI session button still fits
+	// right before Deploy on a phone.
+	const narrowTopbar = $derived(ownsPageHeader && pageHeader.actionFold >= 3)
 
 	// The workspace this editor operates on: deploy, save-draft, trigger loading
 	// and the AutosaveIndicator all target it. Falls back to the full-page
@@ -230,6 +261,31 @@
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 	const opWorkspace = $derived(autosaveWorkspace ?? $operatingWorkspace)
+
+	let shareDialog: ShareDialog | undefined = $state()
+	let firstDeployDialog: FirstDeployDialog | undefined = $state()
+	/** Where a deploy from this editor left the script. After a deploy that stays,
+	 *  `savedScript.no_deployed` survives and the route's path still names the draft or the
+	 *  pre-rename row. */
+	let deployedPath: string | undefined = $state()
+	const neverDeployed = $derived(
+		deployedPath === undefined && (initialPath == '' || savedScript?.no_deployed === true)
+	)
+	let pendingFirstDeploy: FirstDeployChoice | undefined = undefined
+	// Where the deployed script is, which a staged path change moves it from: `initialPath` is
+	// re-seeded from a staged rename.
+	const deployedRowPath = $derived(
+		neverDeployed ? undefined : (deployedPath ?? (userDraftPath || initialPath))
+	)
+
+	function openShare() {
+		if (!deployedRowPath) return
+		shareDialog?.openDialog('script', deployedRowPath, {
+			source: 'editor_header',
+			fromEditor: true,
+			stagedPath: script.path
+		})
+	}
 	const indicatorPath = $derived(autosavePath ?? userDraftPath)
 
 	// The shared `workerTags` store caches tags for the navigation workspace. A
@@ -239,22 +295,115 @@
 	let localWorkerTags = $state<string[] | undefined>(undefined)
 	const scriptWorkerTags = $derived(usesLocalTags ? localWorkerTags : $workerTags)
 
+	const deployedItem = useDeployedItem(
+		'script',
+		() => opWorkspace,
+		() => deployedRowPath,
+		() => deployedScriptHash
+	)
+	const diffEnabled = $derived(!!diffDrawer && customUi?.topBar?.diff !== false)
+	const diffInMenu = $derived((compactTopbar && !ownsPageHeader) || phoneTopbar)
+	let diffSummary = $state<DiffSummary>()
+
+	const deployedForDiff = $derived.by(() => {
+		const fallback =
+			deployedBaseline ??
+			(inSessionPane && savedScript && 'hash' in savedScript ? savedScript : undefined)
+		const deployed =
+			deployedItem.current ??
+			(deployedItem.lookupFailed &&
+			!deployedPath &&
+			fallback?.workspace_id === opWorkspace &&
+			fallback?.path === deployedRowPath
+				? fallback
+				: undefined)
+		return diffEnabled && deployed && 'content' in deployed && !deployed.draft_only
+			? deployed
+			: undefined
+	})
+
+	const deployedDiff = resource(
+		() => deployedForDiff,
+		async (deployed, _, { signal }) => {
+			if (!deployed) return undefined
+			const prepared = prepareDiff(await deployedScriptDiff(deployed))
+			signal.throwIfAborted()
+			return { deployed, prepared }
+		}
+	)
+
+	$effect(() => {
+		const baseline = deployedDiff.current
+		const deployed = deployedForDiff
+		if (!deployed || !fullyLoaded) {
+			diffSummary = undefined
+			return
+		}
+		if (baseline?.deployed !== deployed) {
+			// A refresh of the same version can keep its count until the comparison is ready.
+			if (
+				baseline?.deployed.hash !== deployed.hash ||
+				baseline?.deployed.path !== deployed.path ||
+				baseline?.deployed.workspace_id !== deployed.workspace_id
+			) {
+				diffSummary = undefined
+			}
+			return
+		}
+		readFieldsRecursively(script)
+		readFieldsRecursively(triggersState.triggers)
+		const preprocessor = selectedInputTab === 'preprocessor'
+		let cancelled = false
+		const timer = setTimeout(async () => {
+			const current = await currentScriptDiff(deployed.ws_error_handler_muted, preprocessor)
+			if (!cancelled) diffSummary = summarizeDiff(baseline.prepared, prepareDiff(current))
+		}, 250)
+		return () => {
+			cancelled = true
+			clearTimeout(timer)
+		}
+	})
+	// Who the deployed script runs as: `savedScript` carries its draft's user.
+	const savedRunAs = $derived(deployedRowPath ? (deployedItem.current ?? savedScript) : savedScript)
+	const offersMute = $derived(customUi?.settingsPanel?.metadata?.disableMute !== true)
+
+	function getMoreMenuItems(): Item[] {
+		return [
+			...(compactTopbar ? getCompactMenuItems() : []),
+			...(offersMute
+				? [
+						// Before the first deploy the switch edits the script, and the deploy sends it.
+						muteErrorHandlerMenuItem({
+							kind: 'script',
+							deployed: !!deployedRowPath,
+							muted: deployedRowPath ? deployedItem.muted : !!script.ws_error_handler_muted,
+							hasEnterpriseLicense: !!$enterpriseLicense,
+							onToggle: () => {
+								if (deployedRowPath) deployedItem.toggle()
+								else script.ws_error_handler_muted = !script.ws_error_handler_muted
+							}
+						})
+					]
+				: [])
+		]
+	}
+
 	function getCompactMenuItems(): Item[] {
 		const hasTags = (scriptWorkerTags?.length ?? 0) > 0
-		const isDraftOnly = savedScript?.no_deployed === true
 		return [
-			...(phoneTopbar && customUi?.topBar?.diff != false
+			...(diffEnabled && diffInMenu && diffSummary
 				? [
 						{
-							displayName: 'Diff',
-							icon: DiffIcon,
-							disabled: !savedScript || !diffDrawer || isDraftOnly,
+							displayName: diffMenuLabel(diffSummary),
 							action: () => openDiffDrawer()
 						}
 					]
 				: []),
 			...(phoneTopbar && customUi?.topBar?.settings != false
 				? [{ displayName: 'Settings', icon: Settings, action: () => (metadataOpen = true) }]
+				: []),
+			...(phoneTopbar && ownsPageHeader
+				? [{ displayName: 'Share', icon: UserPlus, disabled: neverDeployed, action: openShare }]
 				: []),
 			...(customUi?.topBar?.tagEdit != false && hasTags
 				? [
@@ -273,17 +422,23 @@
 	let open: boolean = $state(false) // Is confirmation modal open
 	let args: Record<string, any> = $state(untrack(() => initialArgs)) // Test args input
 	let selectedInputTab: 'main' | 'preprocessor' | 'diagram' = $state('main')
+	let mainSchemaBeforePreprocessor: NewScript['schema']
+	$effect.pre(() => {
+		if (selectedInputTab === 'preprocessor') {
+			mainSchemaBeforePreprocessor = untrack(() => $state.snapshot(script.schema))
+		}
+	})
 	let hasPreprocessor = $state(false)
-	let preserveOnBehalfOf = $state(false)
-
-	const WM_DEPLOYERS_GROUP = 'wm_deployers'
-	let isDeployer = $derived(actingUser?.groups?.includes(WM_DEPLOYERS_GROUP) ?? false)
-	let canPreserve = $derived(!!actingUser?.is_admin || !!actingUser?.is_super_admin || isDeployer)
-	let originalOnBehalfOfEmail = $derived(savedScript?.on_behalf_of_email)
-	let originalOnBehalfOfPermissionedAs = $derived(savedScript?.on_behalf_of)
-	let onBehalfOfChoice: OnBehalfOfChoice = $state(undefined)
-	let customOnBehalfOfEmail: string = $state('')
-	let myPermissionedAs = $derived($userStore?.username ? `u/${$userStore.username}` : undefined)
+	// Only the script's first deploy takes the folder's default user.
+	// A rename is a create at the new path, so the backend applies that path's folder default too.
+	const folderDefault = useFolderDefaultPermissionedAs(
+		() => (!deployedRowPath || script.path !== deployedRowPath ? script.path : undefined),
+		() => opWorkspace
+	)
+	let deployDialogOpen = $state(false)
+	let deployDialogMsg = $state('')
+	let deployButton: DeployButton | undefined = $state(undefined)
+	let deployDialogStay = false
 
 	let metadataOpen = $state(
 		!untrack(() => neverShowMeta) &&
@@ -311,6 +466,7 @@
 				[
 					['metadata', customUi?.settingsPanel?.disableMetadata],
 					['runtime', customUi?.settingsPanel?.disableRuntime],
+					['permissions', customUi?.settingsPanel?.disableRuntime],
 					['triggers', customUi?.settingsPanel?.disableTriggers]
 				] as const
 			).find(([, disabled]) => disabled !== true)?.[0]
@@ -408,8 +564,7 @@
 			opWorkspace,
 			initialPath,
 			false,
-			$primaryScheduleStore,
-			$userStore
+			$primaryScheduleStore
 		)
 	}
 
@@ -596,6 +751,8 @@
 			| 'powershell'
 			| 'bunnative'
 			| 'claudesandbox'
+			| 'codexsandbox'
+			| 'opencodesandbox'
 			| 'pisandbox'
 			| 'wac_python'
 			| 'wac_typescript'
@@ -620,6 +777,67 @@
 	}
 
 	async function handleEditScript(stay: boolean, deployMsg?: string): Promise<void> {
+		// Every deploy path of the full-page editor comes through here, the message popover and
+		// "Deploy & Stay here" included.
+		pendingFirstDeploy = undefined
+		if (neverDeployed && firstDeployDialog) {
+			// The dialog also asks who the script runs on behalf of, for the path it chose.
+			const choice = await firstDeployDialog.ask({
+				kind: 'script',
+				summary: script.summary,
+				path: script.path,
+				pathChosen: dirtyPath,
+				runAs: {
+					email: script.on_behalf_of_email,
+					permissionedAs: script.on_behalf_of,
+					targetWorkspace: opWorkspace ?? ''
+				}
+			})
+			if (!choice) return
+			script.summary = choice.summary
+			script.path = choice.path
+			if (choice.runAs) {
+				script.on_behalf_of_email = choice.runAs.email
+				script.on_behalf_of = choice.runAs.permissionedAs
+			}
+			pendingFirstDeploy = choice
+			await deployScript(stay, choice.message)
+			return
+		}
+		// Compares against the user deployed right now; a failed lookup asks rather than trusting
+		// the draft's user.
+		const deployed = deployedRowPath ? await deployedItem.refetch() : undefined
+		const asksRunAs =
+			(!!deployedRowPath && !deployed) ||
+			// Asks while the folder default is loading: the backend would apply it unconfirmed.
+			folderDefault.loading ||
+			deployAsksOnBehalfOf('script', {
+				user: actingUser,
+				email: script.on_behalf_of_email,
+				permissionedAs: script.on_behalf_of,
+				savedEmail: deployed?.on_behalf_of_email,
+				savedPermissionedAs: deployed?.on_behalf_of,
+				folderDefault: folderDefault.value
+			})
+		const from = deployedRowPath
+		if (
+			shareDialog &&
+			from &&
+			movesToAnotherOwner(from, script.path) &&
+			!(await shareDialog.confirmMove('script', from, script.path, asksRunAs ? 'Next' : 'Deploy'))
+		) {
+			return
+		}
+		if (asksRunAs) {
+			deployDialogStay = stay
+			deployDialogMsg = deployMsg ?? ''
+			deployDialogOpen = true
+			return
+		}
+		await deployScript(stay, deployMsg)
+	}
+
+	async function deployScript(stay: boolean, deployMsg?: string): Promise<void> {
 		scriptEditor?.flushModuleState()
 		// Fetch latest version and fetch entire script after if needed
 		let actual_parent_hash: string | undefined = undefined
@@ -682,20 +900,16 @@
 		}
 	}
 
-	async function syncWithDeployed(opening?: number) {
+	async function syncWithDeployed() {
 		const latestScript = await ScriptService.getScriptByPath({
 			workspace: opWorkspace!,
 			// The draft row's own path, not `initialPath` — that one tracks the path
 			// the user has typed, so after someone renames the item it still names
 			// the old location and this would compare against the archived row left
 			// there. Resolving by the row is what lets the diff show the rename.
-			path: userDraftPath || initialPath,
-			withStarredInfo: true
+			path: userDraftPath || initialPath
 		})
 
-		// A superseded opening must not write these: the current one would then render
-		// and offer Take latest against the older head.
-		if (opening != null && !diffDrawer?.ownsOpening(opening)) return
 		deployedValue = replaceFalseWithUndefined({
 			...latestScript,
 			workspace_id: undefined,
@@ -782,6 +996,16 @@
 				sendUserToast(`Could not parse code, are you sure it is valid?`, true)
 			}
 
+			// Muting applies to the deployed script at once, from the editor menu or the script's
+			// page, and a new version without the value is unmuted: keep the one deployed now.
+			const deployedMuted = deployedRowPath
+				? await ScriptService.getScriptByPath({
+						workspace: opWorkspace!,
+						path: deployedRowPath
+					})
+						.then((s) => !!s.ws_error_handler_muted)
+						.catch(() => undefined)
+				: undefined
 			const newHash = await ScriptService.createScript({
 				workspace: opWorkspace!,
 				requestBody: {
@@ -799,6 +1023,7 @@
 					dedicated_worker: script.dedicated_worker,
 					concurrent_limit: script.concurrent_limit,
 					concurrency_time_window_s: script.concurrency_time_window_s,
+					on_concurrency_limit: script.on_concurrency_limit,
 					debounce_key: emptyString(script.debounce_key) ? undefined : script.debounce_key,
 					debounce_delay_s: script.debounce_delay_s,
 					debounce_args_to_accumulate:
@@ -809,7 +1034,7 @@
 					max_total_debounces_amount: script.max_total_debounces_amount,
 					cache_ttl: script.cache_ttl,
 					cache_ignore_s3_path: script.cache_ignore_s3_path,
-					ws_error_handler_muted: script.ws_error_handler_muted,
+					ws_error_handler_muted: deployedMuted ?? script.ws_error_handler_muted,
 					priority: script.priority,
 					restart_unless_cancelled: script.restart_unless_cancelled,
 					delete_after_secs: script.delete_after_secs,
@@ -821,7 +1046,7 @@
 					deployment_message: deploymentMsg || undefined,
 					on_behalf_of_email: script.on_behalf_of_email,
 					on_behalf_of: script.on_behalf_of,
-					preserve_on_behalf_of: preserveOnBehalfOf || undefined,
+					preserve_on_behalf_of: script.on_behalf_of_email ? true : undefined,
 					assets: script.assets,
 					modules: script.modules,
 					labels: script.labels,
@@ -837,7 +1062,7 @@
 			// Authoritative save-time schema-contract check (pipelines gap #2b):
 			// warn-only, post-commit so a self-produced target resolves to the
 			// content just deployed. Fire-and-forget — must never gate the deploy.
-			notifyContractWarnings(opWorkspace!, script.language, script.content)
+			notifyContractWarnings(opWorkspace!, script.language, script.content, script.path)
 
 			// Gated for operators without `manage_triggers`, who cannot have captures to move.
 			if (!initialPath && !$triggerLock) {
@@ -865,6 +1090,12 @@
 			const { draft_triggers: _, ...newScript } = structuredClone($state.snapshot(script))
 			savedScript = structuredClone($state.snapshot(newScript))
 			setDraftTriggers([])
+			deployedPath = script.path
+			if (pendingFirstDeploy) {
+				const { members } = pendingFirstDeploy
+				pendingFirstDeploy = undefined
+				await applyFirstDeployMembers(opWorkspace!, 'script', script.path, members)
+			}
 
 			if (!disableHistoryChange) {
 				history.replaceState(history.state, '', `/scripts/edit/${script.path}`)
@@ -880,6 +1111,17 @@
 				// Re-pin parent_hash so the next deploy's conflict check is against
 				// the version we just wrote.
 				script.parent_hash = newHash
+			}
+			// Settings shows the deployed run-as user while the editor stays open, a session's
+			// included: read the version just written.
+			void deployedItem.refetch()
+			deployButton?.clearMessage()
+			if (script.dedicated_worker) {
+				warnAfterDedicatedDeploy(
+					'script',
+					script.path,
+					importsWorkspaceScripts(script.language, script.content)
+				)
 			}
 			// Always notify on a successful deploy; the consumer decides whether to
 			// navigate (route) or stay + sync the preview (session). Previously the
@@ -914,9 +1156,29 @@
 	// discardIf baseline, safe only when there is none.
 	async function persistDraftForSession(): Promise<void> {
 		await saveDraft()
-		if (opWorkspace && userDraftPath && savedScript?.no_deployed === true) {
+		if (!opWorkspace || !userDraftPath) return
+		if (savedScript?.no_deployed === true) {
 			await UserDraft.forcePersist('script', userDraftPath, { workspace: opWorkspace })
 		}
+		assertDraftSaved({ workspace: opWorkspace, itemKind: 'script', path: userDraftPath })
+	}
+
+	const sessionOpen: OpenInSessionSource | undefined = $derived(
+		indicatorPath
+			? {
+					// Draft path the editor loads/saves by, not the friendly
+					// `script.path` (a new script's has no row → "not found").
+					target: { kind: 'script', path: indicatorPath },
+					workspaceId: opWorkspace ?? undefined,
+					beforeOpen: persistDraftForSession
+				}
+			: undefined
+	)
+	// The header's button, gated like the code editor's AI entry point it stands in for.
+	function headerSessionOpen(): OpenInSessionSource | undefined {
+		if (disableAi || customUi?.editorBar?.aiGen == false) return undefined
+		if (!SUPPORTED_CHAT_SCRIPT_LANGUAGES.includes(script?.language ?? '')) return undefined
+		return sessionOpen
 	}
 
 	// Inside an AI session pane (which injects an aiChatManager via context) the
@@ -926,28 +1188,20 @@
 	// details page itself, so it switches the tab instead of leaving. Diff is exposed
 	// as a standalone top-bar button (rendered independently of the pane), not here.
 	const inSessionPane = !!getContext('aiChatManager')
-
-	/** Names the version on the deployed side of the diff. Without it the reader is
-	 *  shown two panes and told nothing about what the left one is — which matters
-	 *  most in the stale-draft case, where the whole question is "whose version am I
-	 *  about to overwrite". */
-	function deployedVersionLabel(deployed: any): string | undefined {
-		if (!deployed?.hash) return undefined
-		// `deployedBy` is captured in `syncWithDeployed` before it strips `created_by`.
-		// Only used when the version list is unavailable; otherwise the picker labels it.
-		return `Deployed${deployedBy ? ` by ${deployedBy}` : ''} · latest`
-	}
+	// Share and the first-deploy dialog belong to Windmill's own editors: an embedding host (the
+	// SDK) can lock the path, which the dialog would let the user change.
+	const offersSharing = $derived(ownsPageHeader || inSessionPane)
 
 	/** Deployed versions to offer in the diff picker, newest first. Best-effort: a
 	 *  failure here costs the picker, not the diff, so the drawer still opens on the
 	 *  head. `deployment_msg` is all the history endpoint carries besides the hash. */
 	/** Throws: the drawer says so and lets the reader ask for the same page again. */
 	async function fetchVersionPage(headHash: string | undefined, page: number) {
-		if (!opWorkspace || !userDraftPath) return undefined
+		if (!opWorkspace || !deployedRowPath) return undefined
 		{
 			const history = await ScriptService.getScriptHistoryByPath({
 				workspace: opWorkspace,
-				path: userDraftPath,
+				path: deployedRowPath,
 				page,
 				perPage: VERSION_PAGE_SIZE
 			})
@@ -1000,64 +1254,139 @@
 		if (lastOpening != null) diffDrawer?.abandonOpening(lastOpening)
 	})
 
-	export async function openDiffDrawer() {
-		if (!savedScript) {
-			return
+	function scriptDiffValue(value: Value): Value {
+		return {
+			...value,
+			description: value.description ?? '',
+			tag: value.tag ?? undefined,
+			concurrency_key: value.concurrency_key || undefined,
+			debounce_key: value.debounce_key || undefined,
+			debounce_args_to_accumulate: value.debounce_args_to_accumulate?.length
+				? value.debounce_args_to_accumulate
+				: undefined,
+			lock: undefined,
+			extra_perms: undefined,
+			draft_path: undefined,
+			no_deployed: undefined,
+			has_draft: undefined,
+			deleted: undefined,
+			archived: undefined,
+			marked: undefined,
+			auto_kind: undefined,
+			has_preprocessor: undefined
 		}
+	}
+
+	let normalizedSchema:
+		| {
+				hash: string
+				workspace: string | undefined
+				schema: ReturnType<typeof schemaAsEditorMounts>
+		  }
+		| undefined
+
+	async function deployedScriptDiff(deployed: Script): Promise<Value> {
+		const workspace = opWorkspace
+		if (
+			deployedBaseline?.hash === deployed.hash &&
+			deployedBaseline.path === deployed.path &&
+			deployedBaseline.workspace_id === workspace
+		) {
+			return scriptDiffValue({ ...deployed, schema: deployedBaseline.schema })
+		}
+		// The editor re-infers older schemas on mount. Compare against what it would load.
+		if (
+			!normalizedSchema ||
+			normalizedSchema.hash !== deployed.hash ||
+			normalizedSchema.workspace !== workspace
+		) {
+			normalizedSchema = {
+				hash: deployed.hash,
+				workspace,
+				schema: schemaAsEditorMounts(
+					deployed.language,
+					deployed.content,
+					$state.snapshot(deployed.schema),
+					deployed.kind,
+					true
+				)
+			}
+		}
+		return scriptDiffValue({ ...deployed, schema: await normalizedSchema.schema })
+	}
+
+	async function currentScriptDiff(
+		muted: boolean | undefined,
+		preprocessor: boolean
+	): Promise<Value> {
+		const current = scriptDiffValue({
+			...script,
+			ws_error_handler_muted: muted,
+			draft_triggers: triggersState.getDraftTriggersSnapshot()
+		})
+		if (preprocessor) {
+			// Switching test tabs must not look like a signature edit.
+			// Use the main signature and the input metadata captured before the switch.
+			current.schema = await schemaAsEditorMounts(
+				script.language,
+				script.content,
+				$state.snapshot({
+					...script.schema,
+					properties: mainSchemaBeforePreprocessor?.properties ?? {}
+				}),
+				script.kind,
+				true
+			)
+		}
+		return current
+	}
+
+	export async function openDiffDrawer() {
+		const path = deployedRowPath
+		if (!path) return
 		// The fetches below are awaited, so a reopen (or a path change, which remounts
 		// this editor but not the drawer) while they run must not have the older one
 		// land last. The drawer counts the openings for that reason.
 		const opening = diffDrawer?.beginOpening()
 		lastOpening = opening
 		if (opening == null) return
-		await syncWithDeployed(opening)
-
-		const currentDraftTriggers = structuredClone(triggersState.getDraftTriggersSnapshot())
-
-		const deployed = deployedValue ?? savedScript
-		// `script` comes from the full DB row (since #9351), so it carries `lock`/`extra_perms`
-		// while the deployed side is trimmed in `syncWithDeployed` — null them here to match
-		// that strip. They stay in the shared `cleanValueProperties` so version-to-version and
-		// folder workspace/fork diffs still surface lockfile / sharing-permission changes.
-		const current = {
-			...script,
-			lock: undefined,
-			extra_perms: undefined,
-			draft_triggers: currentDraftTriggers
+		const latest = await deployedItem.refetch()
+		if (!diffDrawer?.ownsOpening(opening) || path !== deployedRowPath) return
+		if (!latest || !('content' in latest)) {
+			sendUserToast('Could not read the deployed script', true)
+			return
 		}
-		if (current.assets && !current.assets.length) delete current.assets
-
+		const deployed = await deployedScriptDiff(latest)
+		const current = await currentScriptDiff(
+			latest.ws_error_handler_muted,
+			selectedInputTab === 'preprocessor'
+		)
 		// Blanking the drawer belongs to the opening that will fill it.
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.openDrawer(opening)
-		const headHash = (deployed as { hash?: string } | undefined)?.hash
+		const headHash = latest.hash
 		const versions = await deployedVersionOptions(headHash)
 		if (!diffDrawer?.ownsOpening(opening)) return
 		diffDrawer.setDiff(
 			{
 				mode: 'normal',
 				deployed,
-				deployedLabel: deployedVersionLabel(deployed),
+				deployedLabel: `Deployed${latest.created_by ? ` by ${latest.created_by}` : ''} · latest`,
 				versions,
 				loadMoreVersions: moreVersionsLoader(headHash),
 				onTakeLatest,
 				draftBase: draftBaseHash,
 				deployedHead: headHash,
 				loadVersion: async (hash) => {
+					if (hash === headHash) return deployed
 					const v = await ScriptService.getScriptByHash({ workspace: opWorkspace!, hash })
-					return replaceFalseWithUndefined({
-						...v,
-						workspace_id: undefined,
-						created_at: undefined,
-						created_by: undefined,
-						extra_perms: undefined,
-						lock: undefined,
-						lock_error_logs: undefined,
-						parent_hashes: undefined
-					})
+					return scriptDiffValue(v)
 				},
-				draft: savedScript['draft'],
-				current
+				draft: savedScript?.['draft'],
+				current,
+				aiReview: opWorkspace
+					? { workspaceId: opWorkspace, kind: 'script', path: script.path }
+					: undefined
 			},
 			opening
 		)
@@ -1067,22 +1396,21 @@
 		initialPath: string,
 		savedScript: ((Script | NewScript) & { no_deployed?: boolean }) | undefined
 	) {
-		let dropdownItems: { label: string; onClick: () => void }[] =
+		let dropdownItems: DeployDropdownItem[] =
 			initialPath != '' && customUi?.topBar?.extraDeployOptions != false
 				? [
 						...(!inSessionPane
 							? [
 									{
 										label: 'Deploy & Stay here',
-										onClick: () => {
-											handleEditScript(true)
+										onClick: (deploymentMsg: string) => {
+											handleEditScript(true, deploymentMsg)
 										}
 									},
 									{
 										label: 'Fork',
-										onClick: () => {
-											window.open(`/scripts/add?template=${initialPath}`)
-										}
+										href: `/scripts/add?template=${initialPath}`,
+										hrefTarget: '_blank' as const
 									},
 									...(!isCloudHosted() && editInForkAllowed(opWorkspace, $userWorkspaces)
 										? [
@@ -1096,14 +1424,19 @@
 										: [])
 								]
 							: []),
-						...(savedScript?.no_deployed !== true && script.kind === 'script' && !script.auto_kind
+						...(!inSessionPane &&
+						savedScript?.no_deployed !== true &&
+						script.kind === 'script' &&
+						!script.auto_kind
 							? [
-									{
-										label: 'Exit & See details',
-										onClick: () => {
-											onSeeDetails?.({ path: initialPath })
-										}
-									}
+									seeDetailsHref
+										? { label: 'Exit & See details', href: seeDetailsHref(initialPath) }
+										: {
+												label: 'Exit & See details',
+												onClick: () => {
+													onSeeDetails?.({ path: initialPath })
+												}
+											}
 								]
 							: []),
 						...(!inSessionPane && isWorkflowAsCode(script.content, script.language)
@@ -1137,6 +1470,7 @@
 		return dropdownItems.length > 0 ? dropdownItems : undefined
 	}
 
+	const hostActive = overlayHostActive()
 	function onKeyDown(event: KeyboardEvent) {
 		// Lowercased so Caps Lock (which yields `S`) still saves. Shift excluded:
 		// Ctrl+Shift+S must reach the browser/OS.
@@ -1154,8 +1488,9 @@
 	// window handler above; Editor/SimpleEditor/TemplateEditor re-broadcast it
 	// (untyped event, hence the manual listener).
 	$effect(() => {
-		window.addEventListener('wm-monaco-save-shortcut', saveDraft)
-		return () => window.removeEventListener('wm-monaco-save-shortcut', saveDraft)
+		const onSaveShortcut = () => hostActive() && saveDraft()
+		window.addEventListener('wm-monaco-save-shortcut', onSaveShortcut)
+		return () => window.removeEventListener('wm-monaco-save-shortcut', onSaveShortcut)
 	})
 
 	let path: Path | undefined = $state(undefined)
@@ -1165,7 +1500,7 @@
 	// (empty initialPath) but with a path the AI already picked.
 	let dirtyPath = $state(initialPathChosen)
 
-	let selectedTab: 'metadata' | 'runtime' | 'ui' | 'triggers' = $state(
+	let selectedTab: 'metadata' | 'runtime' | 'permissions' | 'ui' | 'triggers' = $state(
 		(() => {
 			if (customUi?.settingsPanel?.disableMetadata !== true) {
 				// first option: either no custom UI or metadata is enabled
@@ -1183,6 +1518,15 @@
 			return 'metadata'
 		})()
 	)
+
+	let runtimeBadges = $derived(getActiveScriptSettingsBadges(script))
+	let permissionBadges = $derived(getActivePermissionBadges(script))
+	let settingsContent: HTMLElement | undefined = $state(undefined)
+	async function openSetting(tab: string, setting: string) {
+		selectedTab = tab as typeof selectedTab
+		await tick()
+		revealSetting(settingsContent, setting)
+	}
 
 	setContext('disableTooltips', untrack(() => customUi)?.disableTooltips === true)
 
@@ -1356,8 +1700,23 @@
 	}
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
 {@render children?.()}
+
+<DeployOnBehalfOfDialog
+	kind="script"
+	bind:open={deployDialogOpen}
+	bind:message={deployDialogMsg}
+	bind:email={script.on_behalf_of_email}
+	bind:permissionedAs={script.on_behalf_of}
+	savedEmail={neverDeployed ? undefined : savedRunAs?.on_behalf_of_email}
+	savedPermissionedAs={neverDeployed ? undefined : savedRunAs?.on_behalf_of}
+	isNew={neverDeployed}
+	folderDefault={folderDefault.value}
+	folderDefaultLoading={folderDefault.loading}
+	targetWorkspace={opWorkspace ?? ''}
+	onConfirmed={() => deployScript(deployDialogStay, deployDialogMsg)}
+/>
 
 <DeployOverrideConfirmationModal
 	{deployedBy}
@@ -1385,48 +1744,52 @@
 	onCanceled={() => (perpetualRunsToConfirm = undefined)}
 />
 
+{#if offersSharing}
+	<ShareDialog bind:this={shareDialog} />
+	<FirstDeployDialog bind:this={firstDeployDialog} />
+{/if}
+
 {#if editRights.roleCanAuthor('script')}
 	<Drawer
 		placement="right"
 		bind:open={metadataOpen}
 		size={selectedTab === 'ui' || selectedTab === 'triggers' ? '1200px' : '800px'}
 	>
-		<DrawerContent
-			noPadding
-			title="Settings"
-			on:close={() => (metadataOpen = false)}
-			aiId="script-builder-settings"
-			aiDescription="Script builder settings"
-		>
+		<DrawerContent noPadding title="Settings" on:close={() => (metadataOpen = false)}>
+			{#snippet titleExtra()}
+				{#if customUi?.settingsPanel?.disableRuntime !== true}
+					<ActiveSettingChips
+						groups={[
+							{ tab: 'runtime', badges: runtimeBadges },
+							{ tab: 'permissions', badges: permissionBadges }
+						]}
+						onopen={openSetting}
+					/>
+				{/if}
+			{/snippet}
 			<!-- svelte-ignore a11y_autofocus -->
 			<div class="flex flex-col h-full">
 				<Tabs bind:selected={selectedTab} wrapperClass="flex-none w-full">
 					{#if customUi?.settingsPanel?.disableMetadata !== true}
-						<Tab
-							value="metadata"
-							aiId="script-builder-metadata"
-							aiDescription="Metadata settings"
-							label="Metadata"
-						/>
+						<Tab value="metadata" label="Metadata" />
 					{/if}
 					{#if customUi?.settingsPanel?.disableRuntime !== true}
-						<Tab
-							value="runtime"
-							aiId="script-builder-runtime"
-							aiDescription="Runtime settings"
-							label="Runtime"
-						/>
+						<Tab value="runtime" label="Runtime">
+							{#snippet extra()}
+								<SettingIcons badges={runtimeBadges} />
+							{/snippet}
+						</Tab>
+						<Tab value="permissions" label="Permissions">
+							{#snippet extra()}
+								<SettingIcons badges={permissionBadges} />
+							{/snippet}
+						</Tab>
 					{/if}
 					<!-- Not for dbt: its run form is derived from the descriptor server-side
 					     (`dbt_arg_schema`), so anything refined here is overwritten by the
 					     next deploy. -->
 					{#if customUi?.settingsPanel?.disableGeneratedUi !== true && !isDbt}
-						<Tab
-							value="ui"
-							aiId="script-builder-ui"
-							aiDescription="Generated UI settings"
-							label="Generated UI"
-						>
+						<Tab value="ui" label="Generated UI">
 							{#snippet extra()}
 								<Tooltip
 									documentationLink="https://www.windmill.dev/docs/core_concepts/json_schema_and_parsing"
@@ -1438,12 +1801,7 @@
 						</Tab>
 					{/if}
 					{#if customUi?.settingsPanel?.disableTriggers !== true}
-						<Tab
-							value="triggers"
-							aiId="script-builder-triggers"
-							aiDescription="Triggers settings"
-							label="Triggers"
-						>
+						<Tab value="triggers" label="Triggers">
 							{#snippet extra()}
 								<Tooltip documentationLink="https://www.windmill.dev/docs/getting_started/triggers">
 									Configure how this script will be triggered.
@@ -1453,88 +1811,75 @@
 					{/if}
 
 					{#snippet content()}
-						<div class="min-h-0 grow overflow-y-auto">
+						<div class="min-h-0 grow overflow-y-auto" bind:this={settingsContent}>
 							<TabContent value="metadata">
-								<div class="flex flex-col gap-8 px-4 py-2 pb-12">
-									<Section label="Metadata">
-										{#snippet action()}
-											{#if customUi?.settingsPanel?.metadata?.disableMute !== true}
-												<div class="flex flex-row items-center gap-2">
-													<ErrorHandlerToggleButton
-														kind="script"
-														scriptOrFlowPath={script.path}
-														bind:errorHandlerMuted={script.ws_error_handler_muted}
-														iconOnly={false}
-													/>
-												</div>
-											{/if}
-										{/snippet}
-										<div class="flex flex-col gap-6">
-											<Label label="Summary">
-												<MetadataGen
-													aiId="create-script-summary-input"
-													aiDescription="Summary / Title of the new script"
-													bind:content={script.summary}
-													code={script.content}
-													promptConfigName="summary"
-													generateOnAppear
-													onChange={() => onSummaryChange(script.summary)}
-													elementProps={{
-														type: 'text',
-														placeholder: 'Short summary to be displayed when listed'
-													}}
-												/>
-											</Label>
-											<LabelsInput bind:labels={script.labels} class="-mt-4" />
-											<Label label="Path">
-												{#snippet header()}
-													<Tooltip
-														documentationLink="https://www.windmill.dev/docs/core_concepts/roles_and_permissions#path"
-													>
-														The unique identifier of the script in the workspace that defines
-														permissions
-													</Tooltip>
-												{/snippet}
-												<Path
-													bind:this={path}
-													bind:error={pathError}
-													bind:path={script.path}
-													bind:dirty={dirtyPath}
-													{initialPath}
-													autofocus={false}
-													namePlaceholder="script"
-													kind="script"
-													workspaceOverride={opWorkspace}
-												/>
-												{#if initialPath && script.path && script.path !== initialPath}
-													<Alert
-														type="info"
-														size="xs"
-														title="Deploy the script to make the path change effective."
-														class="mt-2"
-													/>
-												{/if}
-											</Label>
-											<Label label="Description">
-												<MetadataGen
-													bind:content={script.description}
-													code={script.content}
-													promptConfigName="description"
-													elementType="textarea"
-													elementProps={{
-														placeholder: 'What this script does and how to use it'
-													}}
-												/>
-											</Label>
-										</div>
-									</Section>
+								<div class="flex flex-col gap-8 p-4 pb-8">
+									<div class="flex flex-col gap-6">
+										<Label label="Summary">
+											<MetadataGen
+												bind:content={script.summary}
+												code={script.content}
+												promptConfigName="summary"
+												generateOnAppear
+												onChange={() => onSummaryChange(script.summary)}
+												elementProps={{
+													type: 'text',
+													placeholder: 'Short summary to be displayed when listed'
+												}}
+											/>
+										</Label>
+										<LabelsInput bind:labels={script.labels} class="-mt-4" />
+										<Label label="Path">
+											{#snippet header()}
+												<Tooltip
+													documentationLink="https://www.windmill.dev/docs/core_concepts/roles_and_permissions#path"
+												>
+													The unique identifier of the script in the workspace that defines
+													permissions
+												</Tooltip>
+											{/snippet}
+											<Path
+												bind:this={path}
+												bind:error={pathError}
+												bind:path={script.path}
+												bind:dirty={dirtyPath}
+												{initialPath}
+												autofocus={false}
+												namePlaceholder="script"
+												kind="script"
+												workspaceOverride={opWorkspace}
+											/>
+											<PathMoveNote
+												kind="script"
+												deployedPath={deployedRowPath}
+												path={script.path}
+											/>
+										</Label>
+										<Label label="Description">
+											<MetadataGen
+												bind:content={script.description}
+												code={script.content}
+												promptConfigName="description"
+												elementType="textarea"
+												elementProps={{
+													placeholder: 'What this script does and how to use it'
+												}}
+											/>
+										</Label>
+										{#if script.schema && !disableAi && !customUi?.settingsPanel?.metadata?.disableAiFilling}
+											<AIFormSettings
+												bind:prompt={script.schema.prompt_for_ai as string | undefined}
+												type="script"
+											/>
+										{/if}
+									</div>
 									{#if !customUi?.settingsPanel?.metadata?.languages || customUi?.settingsPanel?.metadata?.languages?.length > 1}
 										<Section label="Language">
 											{#snippet action()}
 												<DefaultScripts />
 											{/snippet}
 											{#if lockedLanguage}
-												<div class="text-sm text-primary italic mb-2">
+												<div class="text-xs text-secondary mb-2">
 													As a forked script, the language '{script.language}' cannot be modified.
 												</div>
 											{/if}
@@ -1544,18 +1889,14 @@
 														(lang == script.language &&
 															template != 'bunnative' &&
 															template != 'docker' &&
-															template != 'claudesandbox' &&
-															template != 'pisandbox') ||
+															!isAiSandbox(template)) ||
 														(template == 'bunnative' && lang == 'bunnative') ||
 														(template == 'docker' && lang == 'docker') ||
-														((template == 'claudesandbox' || template == 'pisandbox') &&
-															lang == 'bun')}
+														(isAiSandbox(template) && lang == 'bun')}
 													<Popover
 														disablePopup={!enterpriseLangs.includes(lang) || !!$enterpriseLicense}
 													>
 														<Button
-															aiId={`create-script-language-button-${lang}`}
-															aiDescription={`Choose ${lang} as the language of the script`}
 															unifiedSize="lg"
 															variant="default"
 															selected={isPicked}
@@ -1580,123 +1921,105 @@
 													</Popover>
 												{/each}
 											</div>
+											<div class="flex items-center gap-2 mt-4 flex-wrap">
+												<span class="text-2xs text-secondary">Template</span>
+												{#each aiSandboxes as { subkind } (subkind)}
+													<Button
+														unifiedSize="xs"
+														variant="default"
+														startIcon={{
+															icon: LanguageIcon,
+															props: { lang: subkind, width: 16, height: 16 }
+														} as ButtonType.Icon}
+														onclick={() => {
+															template = subkind
+															script.language = 'bun'
+															initContent('bun', script.kind, template)
+														}}
+													>
+														{languageLabel[subkind]}
+													</Button>
+												{/each}
+												<span title="Workflow-as-Code">
+													<Button
+														unifiedSize="xs"
+														variant="default"
+														startIcon={{
+															icon: LanguageIcon,
+															props: { lang: 'bun', width: 16, height: 16 }
+														} as ButtonType.Icon}
+														onclick={() => {
+															template = 'wac_typescript'
+															script.language = 'bun'
+															script.modules = {
+																'helper.ts': {
+																	content:
+																		'export function main(a: string): string {\n  return `hello ${a}`\n}\n',
+																	language: 'bun'
+																}
+															}
+															initContent('bun', script.kind, template)
+														}}
+													>
+														WAC TypeScript
+													</Button>
+												</span>
+												<span title="Workflow-as-Code">
+													<Button
+														unifiedSize="xs"
+														variant="default"
+														startIcon={{
+															icon: LanguageIcon,
+															props: { lang: 'python3', width: 16, height: 16 }
+														} as ButtonType.Icon}
+														onclick={() => {
+															template = 'wac_python'
+															script.language = 'python3'
+															script.modules = {
+																'helper.py': {
+																	content: 'def main(a: str) -> str:\n    return f"hello {a}"\n',
+																	language: 'python3'
+																}
+															}
+															initContent('python3', script.kind, template)
+														}}
+													>
+														WAC Python
+													</Button>
+												</span>
+												<Button
+													unifiedSize="xs"
+													variant="default"
+													startIcon={{
+														icon: LanguageIcon,
+														props: { lang: 'bun', width: 16, height: 16 }
+													} as ButtonType.Icon}
+													onclick={() => {
+														template = 'ci_test_bun'
+														script.language = 'bun'
+														initContent('bun', script.kind, template)
+													}}
+												>
+													CI Test TypeScript
+												</Button>
+												<Button
+													unifiedSize="xs"
+													variant="default"
+													startIcon={{
+														icon: LanguageIcon,
+														props: { lang: 'python3', width: 16, height: 16 }
+													} as ButtonType.Icon}
+													onclick={() => {
+														template = 'ci_test_python'
+														script.language = 'python3'
+														initContent('python3', script.kind, template)
+													}}
+												>
+													CI Test Python
+												</Button>
+											</div>
 										</Section>
 									{/if}
-									<div class="flex items-center gap-2 mt-2 flex-wrap">
-										<span class="text-2xs text-secondary">Template</span>
-										<Button
-											size="xs2"
-											variant="border"
-											color="light"
-											startIcon={{
-												icon: LanguageIcon,
-												props: { lang: 'claudesandbox', width: 16, height: 16 }
-											} as ButtonType.Icon}
-											on:click={() => {
-												template = 'claudesandbox'
-												script.language = 'bun'
-												initContent('bun', script.kind, template)
-											}}
-										>
-											Claude Sandbox
-										</Button>
-										<Button
-											unifiedSize="xs"
-											variant="default"
-											startIcon={{
-												icon: LanguageIcon,
-												props: { lang: 'pisandbox', width: 16, height: 16 }
-											} as ButtonType.Icon}
-											onclick={() => {
-												template = 'pisandbox'
-												script.language = 'bun'
-												initContent('bun', script.kind, template)
-											}}
-										>
-											Pi Sandbox
-										</Button>
-										<span title="Workflow-as-Code">
-											<Button
-												size="xs2"
-												variant="border"
-												color="light"
-												startIcon={{
-													icon: LanguageIcon,
-													props: { lang: 'bun', width: 16, height: 16 }
-												} as ButtonType.Icon}
-												on:click={() => {
-													template = 'wac_typescript'
-													script.language = 'bun'
-													script.modules = {
-														'helper.ts': {
-															content:
-																'export function main(a: string): string {\n  return `hello ${a}`\n}\n',
-															language: 'bun'
-														}
-													}
-													initContent('bun', script.kind, template)
-												}}
-											>
-												WAC TypeScript
-											</Button>
-										</span>
-										<span title="Workflow-as-Code">
-											<Button
-												size="xs2"
-												variant="border"
-												color="light"
-												startIcon={{
-													icon: LanguageIcon,
-													props: { lang: 'python3', width: 16, height: 16 }
-												} as ButtonType.Icon}
-												on:click={() => {
-													template = 'wac_python'
-													script.language = 'python3'
-													script.modules = {
-														'helper.py': {
-															content: 'def main(a: str) -> str:\n    return f"hello {a}"\n',
-															language: 'python3'
-														}
-													}
-													initContent('python3', script.kind, template)
-												}}
-											>
-												WAC Python
-											</Button>
-										</span>
-										<Button
-											size="xs2"
-											variant="border"
-											color="light"
-											startIcon={{
-												icon: LanguageIcon,
-												props: { lang: 'bun', width: 16, height: 16 }
-											} as ButtonType.Icon}
-											on:click={() => {
-												template = 'ci_test_bun'
-												script.language = 'bun'
-												initContent('bun', script.kind, template)
-											}}
-										>
-											CI Test TypeScript
-										</Button>
-										<Button
-											size="xs2"
-											variant="border"
-											color="light"
-											startIcon={{
-												icon: LanguageIcon,
-												props: { lang: 'python3', width: 16, height: 16 }
-											} as ButtonType.Icon}
-											on:click={() => {
-												template = 'ci_test_python'
-												script.language = 'python3'
-												initContent('python3', script.kind, template)
-											}}
-										>
-											CI Test Python
-										</Button>
-									</div>
 									<!-- Not for dbt: each kind tags a script for a role in a flow that a project
 										     bundle cannot fill (approval, trigger, preprocessor), and the runtime only
 										     ever runs it as an action. -->
@@ -1744,521 +2067,43 @@
 										</Section>
 									{/if}
 									{#if customUi?.settingsPanel?.disableRuntime}
-										<Section label="Worker group tag (queue)">
+										<Section label="Worker group tag">
 											<WorkerTagPicker
 												bind:tag={script.tag}
 												placeholder={customUi?.tagSelectPlaceholder}
 											/>
 										</Section>
 									{/if}
-
-									{#if script.schema && !disableAi && !customUi?.settingsPanel?.metadata?.disableAiFilling}
-										<div class="mt-3">
-											<AIFormSettings
-												bind:prompt={script.schema.prompt_for_ai as string | undefined}
-												type="script"
-											/>
-										</div>
-									{/if}
 								</div>
 							</TabContent>
 							<TabContent value="runtime">
-								<div class="flex flex-col gap-8 px-4 py-2 pb-12">
-									<Section label="Worker group tag (queue)">
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/core_concepts/worker_groups"
-											>
-												The script will be executed on a worker configured to listen to this worker
-												group tag (queue). For instance, you could setup an "highmem", or "gpu" tag.
-											</Tooltip>
-										{/snippet}
-										<WorkerTagPicker
-											bind:tag={script.tag}
-											placeholder={customUi?.tagSelectPlaceholder}
-										/>
-									</Section>
-
-									<Section label="Concurrency limits" eeOnly>
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/core_concepts/concurrency_limits"
-											>
-												Allowed concurrency within a given timeframe
-											</Tooltip>
-										{/snippet}
-										<Toggle
-											size="sm"
-											checked={Boolean(script.concurrent_limit)}
-											on:change={() => {
-												if (script.concurrent_limit && script.concurrent_limit != undefined) {
-													script.concurrent_limit = undefined
-													script.concurrency_time_window_s = undefined
-													script.concurrency_key = undefined
-												} else {
-													script.concurrent_limit = 1
-												}
-											}}
-											options={{
-												right: 'Concurrency limits'
-											}}
-										/>
-										{#if Boolean(script.concurrent_limit)}
-											<div class="flex flex-col gap-4 mt-2">
-												<Label label="Max number of executions within the time window">
-													<div class="flex flex-row gap-2 max-w-sm whitespace-nowrap">
-														<input
-															disabled={!$enterpriseLicense}
-															bind:value={script.concurrent_limit}
-															type="number"
-														/>
-													</div>
-												</Label>
-												{#if Boolean(script.concurrent_limit)}
-													<Label label="Time window in seconds">
-														<SecondsInput
-															disabled={!$enterpriseLicense}
-															bind:seconds={script.concurrency_time_window_s}
-														/>
-													</Label>
-													<Label label="Custom concurrency key (optional)">
-														{#snippet header()}
-															<Tooltip
-																documentationLink="https://www.windmill.dev/docs/core_concepts/concurrency_limits#custom-concurrency-key"
-															>
-																Concurrency keys are global, you can have them be workspace specific
-																using the variable `$workspace`. You can also use an argument's
-																value using `$args[name_of_arg]`</Tooltip
-															>
-														{/snippet}
-														<input
-															disabled={!$enterpriseLicense}
-															type="text"
-															autofocus
-															bind:value={script.concurrency_key}
-															placeholder={`$workspace/script/${script.path}-$args[foo]`}
-														/>
-													</Label>
-												{/if}
-											</div>
-										{/if}
-									</Section>
-									<Section label="Cache">
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/core_concepts/caching"
-											>
-												Cache the results for each possible inputs
-											</Tooltip>
-										{/snippet}
-										<div class="flex gap-2 shrink flex-col">
-											<Toggle
-												size="sm"
-												bind:checked={
-													() => !!script.cache_ttl, (v) => (script.cache_ttl = v ? 300 : undefined)
-												}
-												options={{ right: 'Cache the results for each possible inputs' }}
-											/>
-											{#if script.cache_ttl}
-												<div class="text-2xs text-secondary">How long to keep the cache valid</div>
-												<SecondsInput bind:seconds={script.cache_ttl} />
-												<Toggle
-													size="2xs"
-													bind:checked={
-														() => script.cache_ignore_s3_path,
-														(v) => (script.cache_ignore_s3_path = v || undefined)
-													}
-													options={{
-														right: 'Ignore S3 Object paths for caching purposes',
-														rightTooltip:
-															'If two S3 objects passed as input have the same content, they will hit the same cache entry, regardless of their path.'
-													}}
-												/>
-											{/if}
-										</div>
-									</Section>
-									<Section label="Timeout">
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/script_editor/settings#timeout"
-											>
-												Add a custom timeout for this script
-											</Tooltip>
-										{/snippet}
-										<div class="flex gap-2 shrink flex-col">
-											<Toggle
-												size="sm"
-												checked={Boolean(script.timeout)}
-												on:change={() => {
-													if (script.timeout && script.timeout != undefined) {
-														script.timeout = undefined
-													} else {
-														script.timeout = customUi?.defaultTimeout ?? 300
-													}
-												}}
-												options={{
-													right: 'Add a custom timeout for this script'
-												}}
-											/>
-											{#if Boolean(script.timeout)}
-												<span class="text-xs font-semibold text-emphasis leading-none mt-2">
-													Timeout duration
-												</span>
-												{#if script.timeout}
-													<SecondsInput bind:seconds={script.timeout} />
-												{:else}
-													<SecondsInput disabled />
-												{/if}
-											{/if}
-										</div>
-									</Section>
-									<Section label="Debouncing">
-										<DebounceLimit
-											size="sm"
-											bind:debounce_delay_s={script.debounce_delay_s}
-											bind:debounce_key={script.debounce_key}
-											bind:debounce_args_to_accumulate={script.debounce_args_to_accumulate}
-											bind:max_total_debouncing_time={script.max_total_debouncing_time}
-											bind:max_total_debounces_amount={script.max_total_debounces_amount}
-											schema={script.schema as Schema}
-											placeholder={`$workspace/script/${script.path}-$args[foo]`}
-										/>
-
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/core_concepts/job_debouncing"
-											>
-												Debounce Jobs
-											</Tooltip>
-										{/snippet}
-									</Section>
-
-									<Section label="Perpetual script">
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/script_editor/perpetual_scripts"
-											>
-												Restart the script upon ending unless cancelled
-											</Tooltip>
-										{/snippet}
-										<div class="flex gap-2 shrink flex-col">
-											<Toggle
-												size="sm"
-												checked={Boolean(script.restart_unless_cancelled)}
-												on:change={() => {
-													if (script.restart_unless_cancelled) {
-														script.restart_unless_cancelled = undefined
-													} else {
-														script.restart_unless_cancelled = true
-													}
-												}}
-												options={{
-													right: 'Restart upon ending unless cancelled'
-												}}
-											/>
-										</div>
-									</Section>
-									<Section label="Dedicated workers" eeOnly>
-										<Toggle
-											disabled={!$enterpriseLicense ||
-												isCloudHosted() ||
-												(script.language != 'bun' &&
-													script.language != 'bunnative' &&
-													script.language != 'python3' &&
-													script.language != 'deno')}
-											size="sm"
-											checked={Boolean(script.dedicated_worker)}
-											on:change={() => {
-												if (script.dedicated_worker) {
-													script.dedicated_worker = undefined
-												} else {
-													script.dedicated_worker = true
-												}
-											}}
-											options={{
-												right: 'Script is run on dedicated workers'
-											}}
-										/>
-										{#if script.dedicated_worker}
-											<div class="py-2">
-												<Alert type="info" title="Require dedicated workers">
-													A worker group needs to be configured to listen to this script. Select it
-													in the dedicated workers section of the worker group configuration.
-												</Alert>
-											</div>
-										{/if}
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/core_concepts/dedicated_workers"
-											>
-												In this mode, the script is meant to be run on dedicated workers that run
-												the script at native speed. Can reach &gt;1500rps per dedicated worker. Only
-												available on enterprise edition and for Python3, Deno, Bun and Bunnative.
-												For other languages, the efficiency is already on par with dedicated workers
-												since they do not spawn a full runtime</Tooltip
-											>
-										{/snippet}
-									</Section>
-									<Section label="Delete after completion">
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/script_editor/settings#delete-after-use"
-											>
-												WARNING: This settings ONLY applies to synchronous webhooks or when the
-												script is used within a flow. If used individually, this script must be
-												triggered using a synchronous endpoint to have the desired effect.
-												<br />
-												<br />
-												The logs, arguments and results of the job will be completely deleted from Windmill
-												after the specified delay once it is complete and the result has been returned.
-												Set to 0 for immediate deletion.
-												<br />
-												<br />
-												The deletion is irreversible.
-												{#if !$enterpriseLicense}
-													<br />
-													<br />
-													This option is only available on Windmill Enterprise Edition.
-												{/if}
-											</Tooltip>
-										{/snippet}
-										<div class="flex gap-2 shrink flex-col">
-											<Toggle
-												disabled={!$enterpriseLicense}
-												size="sm"
-												checked={script.delete_after_secs != null}
-												on:change={() => {
-													if (script.delete_after_secs != null) {
-														script.delete_after_secs = undefined
-													} else {
-														script.delete_after_secs = 0
-													}
-												}}
-												options={{
-													right: 'Delete logs, arguments and results after completion'
-												}}
-											/>
-											{#if script.delete_after_secs != null}
-												<SecondsInput
-													bind:seconds={script.delete_after_secs}
-													disabled={!$enterpriseLicense}
-												/>
-											{/if}
-										</div>
-									</Section>
-									{#if !isCloudHosted()}
-										<Section label="High priority script" eeOnly>
-											<Toggle
-												disabled={!$enterpriseLicense || isCloudHosted()}
-												size="sm"
-												checked={script.priority !== undefined && script.priority > 0}
-												on:change={() => {
-													if (script.priority) {
-														script.priority = undefined
-													} else {
-														script.priority = 100
-													}
-												}}
-												options={{
-													right: 'Label as high priority'
-												}}
-											>
-												{#snippet right()}
-													<input
-														type="number"
-														class="!w-16 ml-4"
-														disabled={script.priority === undefined}
-														bind:value={script.priority}
-														onfocus={bubble('focus')}
-														onchange={() => {
-															if (script.priority && script.priority > 100) {
-																script.priority = 100
-															} else if (script.priority && script.priority < 0) {
-																script.priority = 0
-															}
-														}}
-													/>
-												{/snippet}
-											</Toggle>
-											{#snippet header()}
-												<!-- TODO: Add EE-only badge when we have it -->
-												<Tooltip
-													documentationLink="https://www.windmill.dev/docs/core_concepts/jobs#high-priority-jobs"
-												>
-													Jobs from script labeled as high priority take precedence over the other
-													jobs when in the jobs queue.
-													{#if !$enterpriseLicense}This is a feature only available on enterprise
-														edition.{/if}
-												</Tooltip>
-											{/snippet}
-										</Section>
-									{/if}
-									<Section label="Runs visibility">
-										{#snippet header()}
-											<Tooltip
-												documentationLink="https://www.windmill.dev/docs/core_concepts/monitor_past_and_future_runs#invisible-runs"
-											>
-												When this option is enabled, manual executions of this script are invisible
-												to users other than the user running it, including the owner(s). This
-												setting can be overridden when this script is run manually from the advanced
-												menu.
-											</Tooltip>
-										{/snippet}
-										<div class="flex gap-2 shrink flex-col">
-											<Toggle
-												size="sm"
-												checked={Boolean(script.visible_to_runner_only)}
-												on:change={() => {
-													if (script.visible_to_runner_only) {
-														script.visible_to_runner_only = undefined
-													} else {
-														script.visible_to_runner_only = true
-													}
-												}}
-												options={{
-													right: 'Make runs invisible to others'
-												}}
-											/>
-										</div>
-									</Section>
-									<Section label="Job token">
-										<JobTokenScopesSetting bind:value={script.job_token_scopes} kind="script" />
-									</Section>
-									<Section
-										label={canPreserve
-											? 'Run on behalf of a specified user'
-											: 'On behalf of last editor'}
-									>
-										{#snippet header()}
-											<Tooltip>
-												When this option is enabled, the script will be run with the permissions of
-												{canPreserve ? 'the specified user' : 'the last editor'}.
-											</Tooltip>
-										{/snippet}
-										<div class="flex gap-2 shrink flex-col">
-											<span class="inline-flex gap-2">
-												<Toggle
-													size="sm"
-													checked={Boolean(script.on_behalf_of_email)}
-													on:change={() => {
-														if (script.on_behalf_of_email) {
-															script.on_behalf_of_email = undefined
-															script.on_behalf_of = undefined
-															preserveOnBehalfOf = false
-															onBehalfOfChoice = undefined
-														} else {
-															script.on_behalf_of_email = $userStore?.email
-															script.on_behalf_of = myPermissionedAs
-														}
-													}}
-													options={{
-														right: `Run on behalf of ${canPreserve ? 'a specified user' : 'last editor'}`
-													}}
-												/>
-												{#if script.on_behalf_of_email && canPreserve}
-													&rarr; <OnBehalfOfSelector
-														targetWorkspace={opWorkspace ?? ''}
-														targetValue={originalOnBehalfOfEmail}
-														selected={onBehalfOfChoice}
-														onSelect={(choice, details) => {
-															onBehalfOfChoice = choice
-															if (choice === 'me') {
-																script.on_behalf_of_email = $userStore?.email
-																script.on_behalf_of = myPermissionedAs
-																customOnBehalfOfEmail = ''
-																preserveOnBehalfOf = false
-															} else if (choice === 'target') {
-																// Keep the saved pair. A script that has no recorded principal yet
-																// sends the email alone and the backend derives one from it.
-																script.on_behalf_of_email = originalOnBehalfOfEmail
-																script.on_behalf_of = originalOnBehalfOfPermissionedAs
-																customOnBehalfOfEmail = ''
-																preserveOnBehalfOf = true
-															} else if (choice === 'custom' && details) {
-																script.on_behalf_of_email = details.email
-																script.on_behalf_of = details.permissionedAs
-																customOnBehalfOfEmail = details.email
-																preserveOnBehalfOf = true
-															}
-														}}
-														kind="script"
-														{canPreserve}
-														customValue={customOnBehalfOfEmail}
-														isDeployment={false}
-													/>
-												{:else if script.on_behalf_of_email && !canPreserve}
-													<span class="text-xs text-tertiary">
-														Currently: <span class="font-medium"
-															>{originalOnBehalfOfEmail ?? script.on_behalf_of_email}</span
-														>. Will be set to <span class="font-medium">{$userStore?.email}</span> on
-														deploy (requires admin or wm_deployers group to override)
-													</span>
-												{/if}
-											</span>
-										</div>
-									</Section>
-									{#if !isCloudHosted()}
-										<Section label="Custom env variables">
-											{#snippet header()}
-												<Tooltip
-													documentationLink="https://www.windmill.dev/docs/script_editor/custom_environment_variables"
-												>
-													Additional static custom env variables to pass to the script.
-												</Tooltip>
-											{/snippet}
-											{#if script.envs && script.envs.length > 0}
-												<Alert type="warning" title="Not passed in previews" size="xs">
-													Static envs variables are not passed in preview but solely on deployed
-													scripts.
-												</Alert>
-											{/if}
-											<div class="w-full mt-2">
-												<span class="text-primary text-xs pb-2">Format is: `{'<KEY>=<VALUE>'}`</span
-												>
-												{#if Array.isArray(script.envs ?? [])}
-													{#each script.envs ?? [] as _v, i}
-														<div class="flex max-w-md mt-1 w-full items-center relative">
-															{#if script.envs}
-																<input
-																	type="text"
-																	bind:value={script.envs[i]}
-																	placeholder="<KEY>=<VALUE>"
-																/>
-															{/if}
-															<button
-																transition:fade|local={{ duration: 50 }}
-																class="rounded-full p-1 bg-surface/60 duration-200 hover:bg-gray-200 absolute right-2"
-																aria-label="Clear"
-																onclick={() => {
-																	script.envs && script.envs.splice(i, 1)
-																	script.envs = script.envs
-																}}
-															>
-																<X size={14} />
-															</button>
-														</div>
-													{/each}
-												{/if}
-											</div>
-											<div class="flex mt-2">
-												<Button
-													variant="default"
-													size="xs"
-													on:click={() => {
-														if (script.envs == undefined || !Array.isArray(script.envs)) {
-															script.envs = []
-														}
-														script.envs = script.envs.concat('')
-													}}
-												>
-													<div class="flex flex-row gap-1">
-														<Plus size="16" />
-														Add item
-													</div>
-												</Button>
-											</div>
-										</Section>
-									{/if}
+								<div class="p-4 pb-8">
+									<ScriptRuntimeSettings
+										bind:script
+										usesWorkspaceScripts={script.dedicated_worker
+											? importsWorkspaceScripts(script.language, script.content)
+											: undefined}
+										tagPlaceholder={customUi?.tagSelectPlaceholder}
+										defaultTimeout={customUi?.defaultTimeout}
+									/>
+								</div>
+							</TabContent>
+							<TabContent value="permissions">
+								<div class="flex flex-col gap-6 p-4 pb-8">
+									<RunOnBehalfOfSetting
+										kind="script"
+										bind:email={script.on_behalf_of_email}
+										bind:permissionedAs={script.on_behalf_of}
+										savedEmail={savedRunAs?.on_behalf_of_email}
+										savedPermissionedAs={savedRunAs?.on_behalf_of}
+										targetWorkspace={opWorkspace ?? ''}
+										isNew={neverDeployed}
+									/>
+									<InvisibleRunsSetting
+										kind="script"
+										bind:visibleToRunnerOnly={script.visible_to_runner_only}
+									/>
+									<JobTokenScopesSetting bind:value={script.job_token_scopes} kind="script" />
 								</div>
 							</TabContent>
 							{#if !isDbt}
@@ -2316,6 +2161,7 @@
 					// route binds here and drops the `{#if}` around this editor in one flush, which
 					// invalidates the band before this component is torn down.
 					path: pathSnapshot ?? script?.path,
+					summary: script?.summary,
 					summaryContent: scriptSummary,
 					// Gated like the summary's own editor: a host that allows neither field keeps the
 					// band's segment, which copies the path.
@@ -2326,6 +2172,8 @@
 				}}
 				afterName={scriptMarks}
 				actions={scriptHeaderActions}
+				sessionSource={headerSessionOpen()}
+				actionFolds={3}
 				separator="none"
 			/>
 		{:else}
@@ -2483,6 +2331,7 @@
 					{loadedFromDraft}
 					{othersDraftsCount}
 					{onOpenOthersDrafts}
+					compact={narrowTopbar}
 				/>
 			{/if}
 		{/snippet}
@@ -2506,13 +2355,11 @@
 			{#snippet settingsButton()}
 				{#if customUi?.topBar?.settings != false}
 					<Button
-						aiId="script-builder-settings"
-						aiDescription="Script builder settings to configure metadata, runtime, triggers, and generated UI."
 						variant="default"
 						unifiedSize={headerBtnSize}
 						on:click={() => (metadataOpen = true)}
 						startIcon={{ icon: Settings }}
-						iconOnly={compactTopbar}
+						iconOnly={compactTopbar && !ownsPageHeader}
 						title="Settings"
 					>
 						<span> Settings </span>
@@ -2520,33 +2367,16 @@
 				{/if}
 			{/snippet}
 			{#snippet diffButton()}
-				{#if customUi?.topBar?.diff != false}
-					{@const isDraftOnly = savedScript?.no_deployed === true}
-					{@const diffDisabled = !savedScript || !diffDrawer || isDraftOnly}
-					{@const diffTitle = isDraftOnly
-						? 'Deploy this script once to compare against the deployed version'
-						: 'Diff'}
-					<!-- A disabled <button> fires no pointer events, so a title/tooltip on it
-						     never shows on hover. pointer-events-none on the button lets the hover
-						     reach this titled wrapper instead. -->
-					<div title={diffTitle} class={diffDisabled ? 'flex cursor-not-allowed' : 'flex'}>
-						<Button
-							variant="default"
-							unifiedSize={headerBtnSize}
-							on:click={() => openDiffDrawer()}
-							disabled={diffDisabled}
-							btnClasses={diffDisabled ? 'pointer-events-none' : undefined}
-							iconOnly={compactTopbar}
-							title={diffTitle}
-							startIcon={{ icon: DiffIcon }}
-						>
-							Diff
-						</Button>
-					</div>
+				{#if diffEnabled && !diffInMenu && diffSummary}
+					<EditorDiffButton
+						summary={diffSummary}
+						unifiedSize={headerBtnSize}
+						onclick={openDiffDrawer}
+					/>
 				{/if}
 			{/snippet}
-			{#if compactTopbar}
-				<DropdownV2 items={getCompactMenuItems} placement="bottom-end">
+			{#snippet moreMenu()}
+				<DropdownV2 items={getMoreMenuItems} placement="bottom-end">
 					{#snippet buttonReplacement()}
 						<Button
 							nonCaptureEvent
@@ -2558,11 +2388,17 @@
 						/>
 					{/snippet}
 				</DropdownV2>
+			{/snippet}
+			{#if compactTopbar}
+				{@render moreMenu()}
 				{#if !phoneTopbar}
 					{@render diffButton()}
 					{@render settingsButton()}
 				{/if}
 			{:else}
+				{#if offersMute}
+					{@render moreMenu()}
+				{/if}
 				{@render diffButton()}
 				{#if customUi?.topBar?.tagEdit != false}
 					{#if scriptWorkerTags}
@@ -2582,7 +2418,19 @@
 				{@render settingsButton()}
 			{/if}
 
+			{#if ownsPageHeader}
+				<OpenInSessionButton source={headerSessionOpen()} />
+			{/if}
+			{#if offersSharing && !phoneTopbar}
+				<ShareButton
+					deployed={!neverDeployed}
+					iconOnly={compactTopbar}
+					unifiedSize={headerBtnSize}
+					onclick={openShare}
+				/>
+			{/if}
 			<DeployButton
+				bind:this={deployButton}
 				loading={!fullyLoaded}
 				{loadingSave}
 				unifiedSize={headerBtnSize}
@@ -2638,6 +2486,7 @@
 				bind:this={scriptEditor}
 				bind:schema={script.schema}
 				path={script.path}
+				storagePath={indicatorPath}
 				bind:code={script.content}
 				timeout={script.timeout}
 				tag={script.tag}
@@ -2648,16 +2497,13 @@
 		{:else}
 			<ScriptEditor
 				{disableAi}
+				previewOnBehalfOf={previewOnBehalfOf(
+					actingUser,
+					script.on_behalf_of,
+					script.on_behalf_of_email
+				)}
 				workspaceOverride={opWorkspace}
-				sessionOpen={userDraftPath
-					? {
-							// URL draft path the editor loads/saves by, not the friendly
-							// `script.path` (a new script's has no row → "not found").
-							target: { kind: 'script', path: userDraftPath },
-							workspaceId: opWorkspace ?? undefined,
-							beforeOpen: persistDraftForSession
-						}
-					: undefined}
+				{sessionOpen}
 				bind:selectedTab={selectedInputTab}
 				{customUi}
 				{onTestJob}
@@ -2684,7 +2530,6 @@
 				autoKind={script.auto_kind}
 				{template}
 				tag={script.tag}
-				lastSavedCode={savedScript?.content}
 				lastDeployedCode={savedScript?.content}
 				bind:args
 				bind:hasPreprocessor

@@ -34,7 +34,7 @@ async fn ee_otel_init_config_populates_otel_globals() {
     // deno_telemetry::init builds an HttpExporter (uses rustls) — it
     // needs a process-wide CryptoProvider, which the real binary
     // installs in setup_deno_runtime / main. Mirror that here.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Pre-condition: nothing else in this test binary has touched the
     // OnceCell, so it must be empty.

@@ -181,6 +181,10 @@ export interface DbManagerUriState {
 	/** Workspace the drawer's DB operations run against — the acting workspace of
 	 * the editor that opened it, else the navigation workspace. */
 	workspace: string | undefined
+	/** False while the drawer shows a target only named by the URL: nothing connects to it (no
+	 * listing, no query job) until the user confirms. Opening from the app confirms. */
+	readonly connectConfirmed: boolean
+	confirmConnect: () => void
 	openDrawer: (nInput: DbInput, workspace?: string) => void
 	closeDrawer: () => void
 }
@@ -225,13 +229,16 @@ export function useDbManagerUriState(): DbManagerUriState {
 	// Not URL-persisted: the drawer defaults back to the nav workspace on reload,
 	// which is the correct fallback outside the session that opened it.
 	let workspace = $state<string | undefined>(undefined)
+	let connectConfirmed = $state(false)
 
 	function openDrawer(nInput: DbInput, ws?: string) {
 		workspace = ws
+		connectConfirmed = true
 		params.dbm = buildDbm(dbmOfInput(nInput))
 	}
 
 	function closeDrawer() {
+		connectConfirmed = false
 		params.dbm = null
 	}
 
@@ -278,6 +285,12 @@ export function useDbManagerUriState(): DbManagerUriState {
 		},
 		set workspace(v: string | undefined) {
 			workspace = v
+		},
+		get connectConfirmed() {
+			return connectConfirmed
+		},
+		confirmConnect() {
+			connectConfirmed = true
 		},
 		openDrawer,
 		closeDrawer

@@ -71,15 +71,32 @@ impl AuthedClient {
     }
 
     pub async fn get_id_token(&self, audience: &str) -> anyhow::Result<String> {
+        self.get_id_token_expiring_in(audience, None).await
+    }
+
+    /// `expires_in` caps the token's lifetime below the instance default, for
+    /// audiences that refuse long-lived assertions.
+    pub async fn get_id_token_expiring_in(
+        &self,
+        audience: &str,
+        expires_in: Option<i64>,
+    ) -> anyhow::Result<String> {
+        // An audience can be a URL, whose slashes would otherwise split the path segment.
         let url = format!(
             "{}/api/w/{}/oidc/token/{}",
-            self.base_internal_url, self.workspace, audience
+            self.base_internal_url,
+            self.workspace,
+            urlencoding::encode(audience)
         );
-        let response = self
+        let mut request = self
             .force_client
             .as_ref()
             .unwrap_or(&HTTP_CLIENT)
-            .post(&url)
+            .post(&url);
+        if let Some(expires_in) = expires_in {
+            request = request.query(&[("expires_in", expires_in)]);
+        }
+        let response = request
             .header(
                 reqwest::header::AUTHORIZATION,
                 reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.token))?,
@@ -105,15 +122,45 @@ impl AuthedClient {
     pub async fn get_resource_value<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
         let url = format!(
             "{}/api/w/{}/resources/get_value/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         make_basic_get_request(self, &url, None, Some("decoding resource value as json")).await
+    }
+
+    /// The value of the `ai_agent` resource at `path`, refused when the resource there is of another
+    /// type. Only writes of an agent are checked for operators, so a step linking a path must not run
+    /// tools from a resource retyped, or recreated as another type, since the link was approved.
+    pub async fn get_agent_value(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        #[derive(serde::Deserialize)]
+        struct Resource {
+            resource_type: String,
+            value: Option<serde_json::Value>,
+        }
+        let url = format!(
+            "{}/api/w/{}/resources/get/{}",
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
+        );
+        let resource: Resource =
+            make_basic_get_request(self, &url, None, Some("decoding the agent resource")).await?;
+        if resource.resource_type != "ai_agent" {
+            anyhow::bail!(
+                "{path} is a {} resource, not an AI agent",
+                resource.resource_type
+            );
+        }
+        Ok(resource.value.unwrap_or_default())
     }
 
     pub async fn get_variable_value(&self, path: &str) -> anyhow::Result<String> {
         let url = format!(
             "{}/api/w/{}/variables/get_value/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         make_basic_get_request(self, &url, None, Some("decoding variable value as json")).await
     }
@@ -125,7 +172,9 @@ impl AuthedClient {
     ) -> anyhow::Result<T> {
         let url = format!(
             "{}/api/w/{}/resources/get_value_interpolated/{}",
-            self.base_internal_url, self.workspace, path
+            self.base_internal_url,
+            self.workspace,
+            item_path_segments(path)?
         );
         let mut query = Vec::with_capacity(1usize);
         if let Some(v) = &job_id {
@@ -381,6 +430,27 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    #[test]
+    fn item_path_stays_under_its_route() {
+        let route = "http://localhost/api/w/ws/variables/get_value/";
+        for path in [
+            "u/alice/../../jobs/run/p/u/a/b",
+            "u/alice/%2e%2e/x?a=1#b",
+            "u/a\\..\\b",
+        ] {
+            let url = item_path_segments(path)
+                .map(|p| reqwest::Url::parse(&format!("{route}{p}")).unwrap());
+            assert!(url.map_or(true, |u| u.as_str().starts_with(route)
+                && u.query().is_none()
+                && u.fragment().is_none()));
+        }
+        assert!(item_path_segments("u/alice/../x").is_err());
+        assert_eq!(
+            item_path_segments("f/my folder/x").unwrap(),
+            "f/my%20folder/x"
+        );
+    }
+
     async fn download_response(
         response: &'static str,
         max_bytes: Option<usize>,
@@ -445,6 +515,19 @@ mod tests {
             );
         }
     }
+}
+
+/// `path` as the trailing segments of an item route. Each segment is percent-encoded so it stays
+/// one segment of that route, and a `.` or `..` segment is refused: the URL parser resolves it,
+/// encoded or not, which would point the request at another route.
+fn item_path_segments(path: &str) -> anyhow::Result<String> {
+    path.split('/')
+        .map(|segment| match segment {
+            "." | ".." => Err(anyhow::anyhow!("Invalid item path: {path}")),
+            _ => Ok(urlencoding::encode(segment)),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map(|segments| segments.join("/"))
 }
 
 #[inline]

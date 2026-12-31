@@ -15,6 +15,7 @@
 		type OpenFlow
 	} from '$lib/gen'
 	import { getViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import { WM_LOGS_SKIPPED } from '$lib/consts'
 	import { getContext, onDestroy, tick, untrack } from 'svelte'
 	import type { SupportedLanguage } from '$lib/common'
@@ -250,7 +251,8 @@
 	export async function runFlowByPath(
 		path: string,
 		args: Record<string, any>,
-		callbacks?: Callbacks
+		callbacks?: Callbacks,
+		tag?: string
 	): Promise<string> {
 		return abstractRun(
 			() =>
@@ -258,7 +260,8 @@
 					workspace: workspace!,
 					path: path ?? '',
 					requestBody: args,
-					skipPreprocessor: true
+					skipPreprocessor: true,
+					tag
 				}),
 			callbacks
 		)
@@ -268,7 +271,8 @@
 		args: Record<string, any>,
 		flow: OpenFlow & { tag?: string },
 		callbacks?: Callbacks,
-		path?: string
+		path?: string,
+		onBehalfOf?: string
 	): Promise<string> {
 		return abstractRun(
 			() =>
@@ -278,7 +282,8 @@
 						args,
 						value: flow.value,
 						tag: flow.tag,
-						path
+						path,
+						on_behalf_of: onBehalfOf
 					}
 				}),
 			callbacks
@@ -336,7 +341,8 @@
 		flowPath?: string,
 		modules?: Record<string, import('$lib/gen').ScriptModule> | null,
 		tempScriptRefs?: Record<string, string>,
-		timeout?: number
+		timeout?: number,
+		previewAs?: { onBehalfOf?: string; viewerDataAccess?: boolean }
 	): Promise<string> {
 		return abstractRun(
 			() =>
@@ -353,7 +359,9 @@
 						script_hash: hash,
 						flow_path: flowPath,
 						modules: modules ?? undefined,
-						temp_script_refs: tempScriptRefs
+						temp_script_refs: tempScriptRefs,
+						on_behalf_of: previewAs?.onBehalfOf,
+						viewer_data_access: previewAs?.viewerDataAccess || undefined
 					}
 				}),
 			callbacks
@@ -410,6 +418,8 @@
 		syncIteration = 0
 		errorIteration = 0
 		currentId = testId
+		// Else turning logs back on fetches the previously watched job's logs into this one.
+		lastCompletedJobId = undefined
 		scriptProgress = undefined
 		notfound = false
 		loadError = undefined
@@ -448,6 +458,9 @@
 											: completedResult
 									njob.raw_code ??= job?.raw_code
 									njob.raw_flow = job?.raw_flow ?? njob.raw_flow
+									njob.token_prefix ??= job?.token_prefix
+									njob.token_label ??= job?.token_label
+									njob.token_owner ??= job?.token_owner
 									job = njob
 									await onJobCompleted(testId, job, callbacks)
 								}
@@ -808,7 +821,7 @@
 						params.set('view_token', viewToken)
 					}
 
-					const sseUrl = `/api/w/${workspace}/jobs_u/getupdate_sse/${id}?${params.toString()}`
+					const sseUrl = apiPath`/api/w/${workspace}/jobs_u/getupdate_sse/${id}?${params.toString()}`
 
 					currentEventSource = new EventSource(sseUrl)
 
@@ -882,6 +895,10 @@
 									// steps), so keep the code fetched with the initial job.
 									njob.raw_code ??= job?.raw_code
 									njob.raw_flow = job?.raw_flow ?? njob.raw_flow
+									// Only the single-job GET carries the token that started the run.
+									njob.token_prefix ??= job?.token_prefix
+									njob.token_label ??= job?.token_label
+									njob.token_owner ??= job?.token_owner
 									job = njob
 									onJobCompleted(id, job, callbacks)
 								}
@@ -967,10 +984,10 @@
 			return
 		}
 		let nextIteration = 50
-		if (syncIteration > ITERATIONS_BEFORE_SLOW_REFRESH) {
-			nextIteration = 500
-		} else if (syncIteration > ITERATIONS_BEFORE_SUPER_SLOW_REFRESH) {
+		if (syncIteration > ITERATIONS_BEFORE_SUPER_SLOW_REFRESH) {
 			nextIteration = 2000
+		} else if (syncIteration > ITERATIONS_BEFORE_SLOW_REFRESH) {
+			nextIteration = 500
 		}
 		setTimeout(() => syncer(id, callbacks), nextIteration)
 	}

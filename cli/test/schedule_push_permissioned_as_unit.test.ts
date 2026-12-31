@@ -13,17 +13,20 @@ import { mockServices } from "./mock_services.ts";
 
 let updateScheduleCalls: any[] = [];
 let remotePermissionedAs: string | undefined = "u/svc";
+let remoteScriptPath = "u/admin/script";
+let remoteOnFailure: string | undefined;
 
 const REMOTE_SCHEDULE = () => ({
   path: "u/admin/sched",
   schedule: "0 0 */6 * * *",
   timezone: "Etc/UTC",
-  script_path: "u/admin/script",
+  script_path: remoteScriptPath,
   is_flow: false,
   args: {},
   enabled: false,
   summary: "before",
   permissioned_as: remotePermissionedAs,
+  on_failure: remoteOnFailure,
 });
 
 // A module mock is process-global and outlives the file that installs it, and
@@ -74,8 +77,8 @@ await mockModule("../src/core/auth.ts", (real) => ({
   requireLogin: async () => ({}),
 }));
 
-const scheduleCommand = (await import("../src/commands/schedule/schedule.ts"))
-  .default;
+const scheduleModule = await import("../src/commands/schedule/schedule.ts");
+const scheduleCommand = scheduleModule.default;
 
 async function pushIn(wmillYamlTail: string): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "windmill_sched_push_"));
@@ -107,6 +110,8 @@ describe("wmill schedule push ownership", () => {
   beforeEach(() => {
     updateScheduleCalls = [];
     remotePermissionedAs = "u/svc";
+    remoteScriptPath = "u/admin/script";
+    remoteOnFailure = undefined;
   });
 
   test("keeps the remote's permissioned_as under syncBehavior v1", async () => {
@@ -140,5 +145,43 @@ describe("wmill schedule push ownership", () => {
     const body = updateScheduleCalls[0].requestBody;
     expect(body.permissioned_as).toBeUndefined();
     expect(body.preserve_permissioned_as).toBeUndefined();
+  });
+
+  for (const [server, stored] of [
+    ["a current server", "u/admin/script"],
+    ["an older server", "/u/admin/script"],
+  ]) {
+    test(`a target written with one leading slash matches what ${server} stores (${stored})`, async () => {
+      remoteScriptPath = stored;
+      const { permissioned_as: _, path: __, ...remote } = REMOTE_SCHEDULE();
+      await scheduleModule.pushSchedule("w", "u/admin/sched.schedule.yaml", undefined, {
+        ...remote,
+        script_path: "/u/admin/script",
+      } as any);
+
+      expect(updateScheduleCalls).toHaveLength(0);
+    });
+  }
+
+  test("a handler the file omits or states empty is cleared, once", async () => {
+    const { permissioned_as: _, path: __, on_failure: ___, ...file } = REMOTE_SCHEDULE();
+    const push = (extra: object) =>
+      scheduleModule.pushSchedule("w", "u/admin/sched.schedule.yaml", undefined, {
+        ...file,
+        ...extra,
+      } as any);
+
+    remoteOnFailure = "";
+    await push({});
+    remoteOnFailure = "script/f/ops/alert";
+    await push({ on_failure: "" });
+    expect(updateScheduleCalls).toHaveLength(2);
+    for (const call of updateScheduleCalls) {
+      expect(call.requestBody.on_failure ?? null).toBeNull();
+    }
+
+    remoteOnFailure = undefined;
+    await push({ on_failure: "", permissioned_as: "u/someone_else" });
+    expect(updateScheduleCalls).toHaveLength(2);
   });
 });

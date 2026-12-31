@@ -9,7 +9,8 @@
 	import type { OpenInSessionSource } from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import WindmillIcon from '../icons/WindmillIcon.svelte'
 	import { Skeleton } from '../common'
-	import { getContext, onDestroy, onMount, setContext, untrack } from 'svelte'
+	import { getContext, onDestroy, onMount, setContext, tick, untrack } from 'svelte'
+	import { sendUserToast } from '$lib/toast'
 	import type { FlowEditorContext, FlowPanelDetachContext } from './types'
 	import { getOverlayHost } from '$lib/components/common/overlayHost.svelte'
 	import Portal from '$lib/components/Portal.svelte'
@@ -22,34 +23,27 @@
 	import type { PickableProperties } from '$lib/components/flows/previousResults'
 	import type { Flow, Job } from '$lib/gen'
 	import type { Trigger } from '$lib/components/triggers/utils'
-	import FlowAIChat from '../copilot/chat/flow/FlowAIChat.svelte'
 	import {
 		AIChatManager,
-		aiChatManager as singletonAiChatManager,
-		AIMode
+		aiChatManager as singletonAiChatManager
 	} from '../copilot/chat/AIChatManager.svelte'
+	import { chatMemoryId } from '../copilot/chat/global/core'
+	import { getEditorStoragePath } from '$lib/components/editorStoragePathContext'
+	import { ApiError } from '$lib/gen'
 	import type { GraphModuleState } from '../graph'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import type { ModulesTestStates } from '../modulesTest.svelte'
 	import type { StateStore } from '$lib/utils'
-	import type { FlowOptions } from '../copilot/chat/ContextManager.svelte'
-	import { extractAllModules } from '../copilot/chat/shared'
 	import type { Snippet } from 'svelte'
 	import { Button } from '../common'
 	import { MousePointerClick, X } from 'lucide-svelte'
 	import FlowPanelPlacementPicker from './common/FlowPanelPlacementPicker.svelte'
-	import { prefersSessionHandoff } from '../copilot/chat/global/gate'
 	import { openSourceInSession } from '$lib/components/sessions/sessionSwitch.svelte'
-	import {
-		useOperatingUser,
-		useOperatingWorkspace
-	} from '$lib/components/operatingWorkspace.svelte'
+	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const operatingUser = useOperatingUser()
-	const actingUser = $derived(operatingUser.current)
-	const { flowStore, selectionManager, pathStore, opWorkspace } =
+	const { flowStore, selectionManager, pathStore, opWorkspace, previewArgs } =
 		getContext<FlowEditorContext>('FlowEditorContext')
+	const editorStoragePath = getEditorStoragePath()
 	// Flow paths repeat across workspaces, and a session keeps every tab it has visited alive, so two
 	// editors can hold the same path at once. Both halves are needed to tell them apart.
 	let editorWorkspace = $derived(opWorkspace?.() ?? $operatingWorkspace)
@@ -79,9 +73,7 @@
 		onEditInput?: ((moduleId: string, key: string) => void) | undefined
 		forceTestTab?: Record<string, boolean>
 		highlightArg?: Record<string, string | undefined>
-		aiChatOpen?: boolean
 		showFlowAiButton?: boolean
-		toggleAiChat?: () => void
 		sessionOpen?: OpenInSessionSource
 		localModuleStates?: Record<string, GraphModuleState>
 		testModuleStates?: ModulesTestStates
@@ -120,9 +112,7 @@
 		highlightArg,
 		localModuleStates = {},
 		testModuleStates = undefined,
-		aiChatOpen,
 		showFlowAiButton,
-		toggleAiChat,
 		sessionOpen,
 		isOwner,
 		onTestFlow,
@@ -293,21 +283,37 @@
 		}
 	})
 
+	// A session's flow test runs in the editor its draft is open in.
 	$effect(() => {
-		const options: FlowOptions = {
-			currentFlow: flowStore.val,
-			lastDeployedFlow: savedFlow,
-			lastSavedFlow: savedFlow?.draft,
-			path: savedFlow?.path,
-			modules: extractAllModules(flowStore.val.value.modules)
-		}
-		aiChatManager.flowOptions = options
+		if (disableAi) return
+		return aiChatManager.registerFlowEditor({
+			getStoragePath: () => editorStoragePath?.(),
+			testFlow: async (args, conversationId) => {
+				if (args) previewArgs.val = args
+				try {
+					return await onTestFlow?.(conversationId ?? chatMemoryId(flowStore.val.value))
+				} catch (e) {
+					// The flow chat is still answering in that conversation, and the server takes one
+					// turn at a time. Said plainly here: the raw refusal names a job the model has
+					// no use for.
+					if (e instanceof ApiError && e.status === 409) {
+						throw new Error(
+							'That chat is still answering an earlier message; wait for it to finish before testing again.'
+						)
+					}
+					throw e
+				}
+			}
+		})
 	})
 
-	// The step exists but is empty, so name it: a GLOBAL-mode request carries no
-	// implicit "current step" the way the old SCRIPT-mode generateStep did.
+	// Name the step and draft explicitly. A session can send its first message before
+	// the preview registers the active draft and chat has no implicit current step.
 	function stepInstructionsPrompt(moduleId: string, instructions: string): string {
-		return `Write the code for step \`${moduleId}\` of the flow open in the editor:\n\n${instructions}`
+		const target = sessionOpen?.target
+		const flow =
+			target?.kind === 'flow' ? `flow draft \`${target.path}\`` : 'the flow open in the editor'
+		return `Write the code for step \`${moduleId}\` of ${flow}.\n\n${instructions}`
 	}
 
 	onMount(() => {
@@ -319,22 +325,20 @@
 				}
 			})
 		}
-		if (!sessionScopedManager) {
-			aiChatManager.saveAndClear()
-			aiChatManager.changeMode(AIMode.FLOW)
-		}
 	})
 
 	onDestroy(() => {
-		aiChatManager.flowOptions = undefined
 		if (modalPanel) {
 			selectionManager.setOnSelectIntent(undefined)
 		}
-		if (!sessionScopedManager) {
-			aiChatManager.saveAndClear()
-			aiChatManager.changeMode(AIMode.NAVIGATOR)
-		}
 	})
+
+	// The docked scroller outlives the selection, so without this a step opens at the scroll
+	// position of the one selected before it.
+	function scrollToTopOnSelect(node: HTMLElement) {
+		selectionManager.getSelectedId()
+		node.scrollTop = 0
+	}
 </script>
 
 {#snippet panelBody()}
@@ -362,10 +366,6 @@
 	bind:clientWidth={null, (w) => panelController.measure(w)}
 	id="flow-editor"
 	class={'relative h-full overflow-hidden transition-colors duration-[400ms] ease-linear border-t'}
-	use:triggerableByAI={{
-		id: 'flow-editor',
-		description: 'Component to edit a flow'
-	}}
 >
 	<Splitpanes>
 		<Pane size={panelMode === 'docked' ? 50 : 100} minSize={15} class="h-full relative z-0">
@@ -403,45 +403,31 @@
 						{newFlow}
 						{showJobStatus}
 						on:reload
-						on:generateStep={({ detail }) => {
-							// The step is already inserted; the prompt describes what it should
-							// contain. Hand it to a session opened on that step rather than the
-							// docked chat, which sessions leave unmounted. Sent on arrival: the
-							// user already said what they wanted in the description field.
-							if (
-								!sessionScopedManager &&
-								sessionOpen &&
-								prefersSessionHandoff(actingUser?.operator)
-							) {
-								void openSourceInSession(sessionOpen, {
+						on:generateStep={async ({ detail }) => {
+							const seedPrompt = stepInstructionsPrompt(detail.moduleId, detail.instructions)
+							// The draft autosave and the session's flow context both pick up the
+							// inserted step through effects. Let them run before flushing or sending.
+							await tick()
+							if (sessionScopedManager) {
+								sessionScopedManager.sendOrQueue(seedPrompt)
+								return
+							}
+							if (!sessionOpen) return
+							try {
+								await openSourceInSession(sessionOpen, {
 									previewParams: { selected: detail.moduleId },
-									seedPrompt: stepInstructionsPrompt(detail.moduleId, detail.instructions),
+									seedPrompt,
 									autoSend: true
 								})
-								return
+							} catch (e) {
+								sendUserToast(e instanceof Error ? e.message : String(e), true)
 							}
-							// Already in a session: its chat is on screen, so ask it directly.
-							// Not `generateStep` — that forces the request into SCRIPT mode, and
-							// changeMode is persistent, so it would strand the session outside
-							// GLOBAL. Global mode writes step code through set_flow_module_code.
-							if (sessionScopedManager) {
-								sessionScopedManager.sendOrQueue(
-									stepInstructionsPrompt(detail.moduleId, detail.instructions)
-								)
-								return
-							}
-							if (!aiChatManager.open) {
-								aiChatManager.openChat()
-							}
-							aiChatManager.generateStep(detail.moduleId, detail.lang, detail.instructions)
 						}}
 						{onTestUpTo}
 						{onEditInput}
 						{localModuleStates}
 						{testModuleStates}
-						{aiChatOpen}
 						{showFlowAiButton}
-						{toggleAiChat}
 						{sessionOpen}
 						{isOwner}
 						{onTestFlow}
@@ -459,9 +445,10 @@
 			</div>
 		</Pane>
 		{#if panelMode === 'docked'}
-			<!-- Panels manage their own scrolling, so the pane must not scroll as well or a second
-			     scrollbar appears beside theirs. `!` because splitpanes' own `overflow: auto` rule
-			     has equal specificity and wins on cascade order. -->
+			<!-- The wrapper around the panel body scrolls, not the pane: scrolling the pane would
+			     carry the placement strip away. A panel with its own scrolling must fill the wrapper
+			     exactly, or a second scrollbar appears. `!` because splitpanes' own `overflow: auto`
+			     rule has equal specificity and wins on cascade order. -->
 			<Pane class="relative z-10 !overflow-hidden" size={50} minSize={20}>
 				{#if loading}
 					<div class="w-full h-full">
@@ -469,28 +456,23 @@
 							<WindmillIcon height="40px" width="40px" spin="fast" />
 						</div>
 					</div>
-				{:else if modalPanel}
+				{:else}
 					<div class="flex h-full flex-col">
 						<!-- Fallback for panels without a card header hosting the placement
 						     picker: a slim strip so moving the panel stays reachable. Toggled
 						     around a stable panelBody — re-parenting it would re-mount
 						     the claiming header and loop. -->
-						{#if detachClaims === 0}
+						{#if modalPanel && detachClaims === 0}
 							<div class="flex items-center justify-end border-b px-1">
 								<FlowPanelPlacementPicker variant="header" />
 							</div>
 						{/if}
-						<div class="min-h-0 flex-1">
+						<div class="min-h-0 flex-1 overflow-auto" {@attach scrollToTopOnSelect}>
 							{@render panelBody()}
 						</div>
 					</div>
-				{:else}
-					{@render panelBody()}
 				{/if}
 			</Pane>
-		{/if}
-		{#if !disableAi}
-			<FlowAIChat {flowModuleSchemaMap} {onTestFlow} />
 		{/if}
 	</Splitpanes>
 

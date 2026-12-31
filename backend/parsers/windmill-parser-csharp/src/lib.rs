@@ -69,15 +69,26 @@ pub fn parse_csharp_sig_meta(code: &str) -> anyhow::Result<CsharpMainSigMeta> {
             for p_list_node in param_list.children(&mut param_list.walk()) {
                 if p_list_node.kind() == "parameter" {
                     let mut default = None;
+                    let mut has_default = false;
                     for a in p_list_node.children(&mut p_list_node.walk()) {
                         if a.kind() == "=" {
                             if let Some(node) = a.next_sibling() {
+                                // Optional even when the default (1.5f, 'x', a const) is not JSON.
+                                has_default = true;
                                 default = csharp_param_default_value(node, code);
                             }
                         }
                     }
                     let (otyp, typ, name) = parse_csharp_typ(p_list_node, code)?;
-                    args.push(Arg { name, otyp, typ, default, has_default: false, oidx: None, otyp_inferred: false });
+                    args.push(Arg {
+                        name,
+                        otyp,
+                        typ,
+                        default,
+                        has_default,
+                        oidx: None,
+                        otyp_inferred: false,
+                    });
                 }
             }
         }
@@ -218,15 +229,61 @@ fn parse_nuget_req(line: &str) -> Option<(String, Option<String>)> {
         let start_idx = start + 10;
         let end_idx = line[start_idx..].find('"')?;
         let line = &line[start_idx..start_idx + end_idx];
-        let mut splitted = line.split(",");
+        // Only the first comma separates the id from the version: a range has its own.
+        let mut splitted = line.splitn(2, ',');
         if let Some(pkg) = splitted.next() {
             return Some((
                 pkg.trim().to_string(),
-                splitted.next().map(|s| s.trim().to_string()),
+                splitted
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             ));
         }
     }
     None
+}
+
+const NUGET_ID_MAX_LEN: usize = 100;
+const NUGET_VERSION_MAX_LEN: usize = 256;
+
+/// Checks a `#r "nuget: <id>, <version>"` reference against what NuGet accepts and returns
+/// the version with its whitespace removed. The id is ASCII letters, digits and `_`, in
+/// segments joined by `.` or `-`; the version is a version, a floating version or a version
+/// range, made of ASCII letters, digits and `.-+*[](),`.
+pub fn validate_nuget_req(id: &str, version: Option<&str>) -> Result<Option<String>, String> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let id_ok = !id.is_empty()
+        && id.len() <= NUGET_ID_MAX_LEN
+        && id.chars().all(|c| is_word(c) || c == '.' || c == '-')
+        && id
+            .split(|c| c == '.' || c == '-')
+            .all(|seg| !seg.is_empty());
+    if !id_ok {
+        return Err(format!(
+            "invalid NuGet package id `{id}`: expected letters, digits and `_`, in segments \
+             separated by `.` or `-`, at most {NUGET_ID_MAX_LEN} characters"
+        ));
+    }
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    let version: String = version.chars().filter(|c| !c.is_whitespace()).collect();
+    if version.is_empty() {
+        return Ok(None);
+    }
+    let version_ok = version.len() <= NUGET_VERSION_MAX_LEN
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-+*[](),".contains(c));
+    if !version_ok {
+        return Err(format!(
+            "invalid version `{version}` for NuGet package `{id}`: expected a version or \
+             version range made of letters, digits and `.-+*[](),`, at most \
+             {NUGET_VERSION_MAX_LEN} characters"
+        ));
+    }
+    Ok(Some(version))
 }
 
 #[cfg(test)]
@@ -279,14 +336,47 @@ class LilProgram
         assert_eq!(ret.args[0].name, "myString");
         assert_eq!(ret.args[0].otyp, Some("string".to_string()));
         assert_eq!(ret.args[0].typ, Typ::Str(None));
+        assert_eq!(ret.args[0].default, Some(serde_json::json!("World")));
+        assert_eq!(ret.args[0].has_default, true);
 
         assert_eq!(ret.args[1].name, "myInt");
         assert_eq!(ret.args[1].otyp, Some("int".to_string()));
         assert_eq!(ret.args[1].typ, Typ::Int);
+        assert_eq!(ret.args[1].default, None);
+        assert_eq!(ret.args[1].has_default, false);
 
         assert_eq!(ret.args[2].name, "jj");
         assert_eq!(ret.args[2].otyp, Some("string[]".to_string()));
         assert_eq!(ret.args[2].typ, Typ::List(Box::new(Typ::Str(None))));
+        assert_eq!(ret.args[2].default, None);
+        assert_eq!(ret.args[2].has_default, false);
+    }
+
+    #[test]
+    fn a_default_that_is_not_json_still_makes_the_argument_optional() {
+        let code = r#"
+class Script
+{
+    const int Answer = 42;
+    public static string Main(double ratio = 1.5f, char c = 'x', int n = Answer, int required)
+    {
+        return "";
+    }
+}"#;
+        let args = parse_csharp_signature(code).unwrap().args;
+        let summary: Vec<_> = args
+            .iter()
+            .map(|a| (a.name.as_str(), a.has_default, a.default.clone()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("ratio", true, None),
+                ("c", true, None),
+                ("n", true, None),
+                ("required", false, None),
+            ]
+        );
     }
 
     #[test]
@@ -315,5 +405,78 @@ using System;
             requirements[2],
             ("Serilog".to_string(), Some("2.10.0".to_string()))
         );
+    }
+
+    #[test]
+    fn test_parse_csharp_reqs_range_and_no_version() {
+        let reqs = parse_csharp_reqs(
+            "#r \"nuget: Humanizer, [2.14, 3.0)\"\n#r \"nuget: Serilog\"\n#r \"nuget: Dapper, \"\n",
+        )
+        .0;
+        assert_eq!(
+            reqs,
+            vec![
+                ("Humanizer".to_string(), Some("[2.14, 3.0)".to_string())),
+                ("Serilog".to_string(), None),
+                ("Dapper".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_validate_nuget_req() {
+        for id in [
+            "Newtonsoft.Json",
+            "Microsoft.Extensions.Http",
+            "my_pkg-2",
+            "A",
+        ] {
+            assert_eq!(validate_nuget_req(id, None), Ok(None), "{id}");
+        }
+        for (v, expected) in [
+            ("13.0.1", "13.0.1"),
+            ("1.0.0-beta.2+build.5", "1.0.0-beta.2+build.5"),
+            ("6.*", "6.*"),
+            ("[1.0, 2.0)", "[1.0,2.0)"),
+            ("(,3.0]", "(,3.0]"),
+            ("[1.2.3]", "[1.2.3]"),
+        ] {
+            assert_eq!(
+                validate_nuget_req("Serilog", Some(v)),
+                Ok(Some(expected.to_string())),
+                "{v}"
+            );
+        }
+        assert_eq!(validate_nuget_req("Serilog", Some("  ")), Ok(None));
+
+        for id in [
+            "",
+            "Foo..Bar",
+            ".Foo",
+            "Foo-",
+            "Foo Bar",
+            "Foo$Bar",
+            "Foo;Bar",
+            "Foo\"Bar",
+            "Foo<Bar>",
+            "Foo%Bar",
+            "Foo@Bar",
+            "Föö",
+            &"a".repeat(101),
+        ] {
+            assert!(validate_nuget_req(id, None).is_err(), "{id}");
+        }
+        for v in [
+            "1.0$",
+            "1.0;2.0",
+            "1.0%",
+            "1.0@x",
+            "1.0\"",
+            "1.0<",
+            "1.0'",
+            &"1".repeat(257),
+        ] {
+            assert!(validate_nuget_req("Serilog", Some(v)).is_err(), "{v}");
+        }
     }
 }

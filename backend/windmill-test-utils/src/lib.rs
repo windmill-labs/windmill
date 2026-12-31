@@ -71,6 +71,22 @@ fn next_worker_name() -> String {
     format!("{id}/worker-{thread_name}")
 }
 
+/// The migration only creates audit partitions for the day it ran and the next three, and the
+/// monitor that rolls new ones does not run in tests. A test database cloned from an older
+/// template therefore has no partition for today, and a failed audit insert fails the request.
+pub async fn ensure_today_audit_partition(db: &Pool<Postgres>) {
+    let today = chrono::Utc::now().date_naive();
+    let next = today + chrono::Duration::days(1);
+    let partition = format!("audit_{}", today.format("%Y%m%d"));
+    sqlx::query(&format!(
+        "CREATE TABLE IF NOT EXISTS \"{partition}\" PARTITION OF audit_partitioned \
+         FOR VALUES FROM ('{today}') TO ('{next}')"
+    ))
+    .execute(db)
+    .await
+    .expect("creating today's audit partition");
+}
+
 pub struct ApiServer {
     pub addr: std::net::SocketAddr,
     #[allow(unused)]
@@ -104,6 +120,7 @@ impl ApiServer {
         server_mode: bool,
         mcp_mode: bool,
     ) -> anyhow::Result<Self> {
+        ensure_today_audit_partition(&db).await;
         let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -151,6 +168,22 @@ impl ApiServer {
         drop(tx);
         task.await.unwrap()
     }
+}
+
+/// The id of a queued job, for minting a job token the API accepts: a job token is valid only
+/// while its job is queued. Only the queue row exists, with no `job_perms`, so a token minted
+/// for it keeps the identity its caller passes. Scheduled far ahead so no test worker pulls it.
+pub async fn queued_job_id(db: &Pool<Postgres>) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now() + interval '1 day', false)",
+    )
+    .bind(id)
+    .execute(db)
+    .await
+    .unwrap();
+    id
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +245,7 @@ impl RunJob {
     }
 
     pub async fn push(self, db: &Pool<Postgres>) -> Uuid {
+        ensure_today_audit_partition(db).await;
         let RunJob { payload, args, scheduled_for_o, username, email, job_id, workspace_id } = self;
         let mut hm_args = std::collections::HashMap::new();
         for (k, v) in args {
@@ -260,6 +294,7 @@ impl RunJob {
 
     /// Push the job as a specific user (for testing permissions)
     pub async fn push_as(self, db: &Pool<Postgres>, username: &str, email: &str) -> Uuid {
+        ensure_today_audit_partition(db).await;
         let RunJob { payload, args, scheduled_for_o, job_id, workspace_id, .. } = self;
         let mut hm_args = std::collections::HashMap::new();
         for (k, v) in args {
@@ -457,7 +492,8 @@ pub fn spawn_test_worker(
     port: u16,
 ) -> (KillpillSender, tokio::task::JoinHandle<()>) {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime().expect("V8 init failed");
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
 
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -507,7 +543,8 @@ pub fn spawn_test_worker_dedicated(
     dedicated_workers: Vec<windmill_common::worker::WorkspacedPath>,
 ) -> (KillpillSender, tokio::task::JoinHandle<()>) {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime().expect("V8 init failed");
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)
+        .expect("V8 init failed");
 
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -1153,4 +1190,57 @@ pub fn parse_dedicated_worker_line(line: &str) -> DedicatedWorkerResult {
     }
 
     DedicatedWorkerResult::Other(line.to_string())
+}
+
+/// One version's row for [`start_stub_hub`], as the Hub's `GET /scripts/access_meta` returns it.
+pub fn hub_meta(
+    version_id: i32,
+    app: &str,
+    read_only: bool,
+    script_approved: bool,
+    version_ever_approved: bool,
+) -> serde_json::Value {
+    serde_json::json!({ "version_id": version_id, "ask_id": 1, "app": app, "read_only": read_only,
+        "script_approved": script_approved, "version_ever_approved": version_ever_approved })
+}
+
+/// A Hub serving `GET /scripts/access_meta` from `rows`, each a version's metadata, and for every
+/// script a bash one echoing the Hub's URL, set as the instance's Hub. Returns its URL and the
+/// number of lookups it served.
+pub async fn start_stub_hub(
+    rows: Vec<serde_json::Value>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::{atomic::AtomicUsize, Arc};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let served = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let script = serde_json::json!({ "content": format!("echo {url}"), "lockfile": null,
+        "language": "bash", "schema": {}, "summary": null });
+    let app = axum::Router::new()
+        .route(
+            "/scripts/access_meta",
+            axum::routing::get(
+                move |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let ids: Vec<i64> =
+                        q["ids"].split(',').filter_map(|s| s.parse().ok()).collect();
+                    let known: Vec<_> = rows
+                        .iter()
+                        .filter(|r| ids.contains(&r["version_id"].as_i64().unwrap()))
+                        .cloned()
+                        .collect();
+                    axum::Json(known)
+                },
+            ),
+        )
+        .route(
+            "/raw2/{id}/script",
+            axum::routing::get(move || async move { axum::Json(script) }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    windmill_common::HUB_BASE_URL.store(Arc::new(url.clone()));
+    (url, calls)
 }

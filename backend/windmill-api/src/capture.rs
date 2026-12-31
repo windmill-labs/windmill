@@ -364,6 +364,14 @@ async fn set_postgres_trigger_config(
     else {
         return Err(Error::BadRequest("Invalid postgres config".to_string()));
     };
+    // The listener streams the database's changes as the saver, so this takes the scope the
+    // trigger and slot routes take on the same resource.
+    check_scopes(&authed, || {
+        format!(
+            "postgres_triggers:write:{}",
+            postgres_config.postgres_resource_path
+        )
+    })?;
 
     if postgres_config.basic_mode.unwrap_or(false) {
         let mut pg_connection = get_default_pg_connection(
@@ -569,7 +577,34 @@ async fn set_config(
         _ => nc,
     };
 
+    // The listener runs a capture's `$script:`/`$flow:` URL as its saver, as it does a
+    // trigger's, so the URL takes the trigger save's Hub rule. A capture keeps nothing to compare.
+    #[cfg(feature = "websocket")]
+    if matches!(nc.trigger_kind, TriggerKind::Websocket) {
+        use windmill_api_auth::composed::check_builder_can_name_hub;
+        use windmill_trigger::TriggerCrud;
+        let config = serde_json::to_value(&nc.trigger_config)?;
+        let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
+        check_builder_can_name_hub(&new, &authed, &db, &w_id).await?;
+        windmill_api_auth::check_run_scopes(&authed, &new)?;
+    }
+
     let mut tx = user_db.begin(&authed).await?;
+    #[cfg(feature = "websocket")]
+    if matches!(nc.trigger_kind, TriggerKind::Websocket) {
+        use windmill_trigger::TriggerCrud;
+        let config = serde_json::to_value(&nc.trigger_config)?;
+        let new = windmill_trigger_websocket::WebsocketTrigger::config_runnables(&config);
+        windmill_trigger::handler::authorize_trigger_runnables(
+            &db,
+            &mut tx,
+            &authed,
+            &w_id,
+            &new,
+            &[],
+        )
+        .await?;
+    }
     if matches!(nc.trigger_kind, TriggerKind::Postgres) {
         windmill_common::datatable_roles::lock_datatable_streams(&mut *tx, false).await?;
     }
@@ -636,11 +671,14 @@ async fn ping_config(
             AND path = $2 
             AND is_flow = $3 
             AND trigger_kind = $4
+            -- the listener runs a config as its owner, so only the owner keeps it active
+            AND owner = $5
         "#,
         &w_id,
         &path.to_path(),
         matches!(runnable_kind, RunnableKind::Flow),
         trigger_kind as TriggerKind,
+        &authed.username,
     )
     .execute(&mut *tx)
     .await?;
@@ -775,8 +813,9 @@ async fn get_capture(
         id,
         &w_id,
     )
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let capture = not_found_if_none(capture, "Capture", id.to_string())?;
 
     tx.commit().await?;
     Ok(Json(capture))
@@ -883,7 +922,7 @@ pub async fn get_active_capture_owner_and_email(
         ActiveCaptureOwner,
         r#"
         SELECT 
-            owner, 
+            owner::text AS "owner!",
             email
         FROM 
             capture_config
@@ -933,7 +972,7 @@ async fn get_capture_trigger_config_and_owner<T: DeserializeOwned>(
         r#"
         SELECT 
             trigger_config AS "trigger_config: _", 
-            owner, 
+            owner::text AS "owner!",
             email
         FROM 
             capture_config
@@ -1025,6 +1064,11 @@ pub async fn insert_capture_payload(
     preprocessor_args: PushArgsOwned,
     owner: &str,
 ) -> Result<()> {
+    // A capture is replayed as its tester's job, so it holds what the trigger would deliver.
+    let [main_args, preprocessor_args] = [main_args, preprocessor_args].map(|mut args| {
+        args.sanitize_untrusted();
+        args.omit_untrusted_interpolation()
+    });
     sqlx::query!(
         r#"
     INSERT INTO 
@@ -1073,9 +1117,22 @@ async fn webhook_payload(
     let preprocessor_args = args.clone().to_args_from_format(RunnableFormat {
         has_preprocessor: true,
         version: RunnableFormatVersion::V2,
+        takes_wm_event_meta: false,
     })?;
 
-    let main_args = args.to_main_args()?;
+    let takes_wm_event_meta = crate::triggers::trigger_helpers::runnable_takes_wm_event_meta(
+        &db,
+        &w_id,
+        &path.to_path(),
+        matches!(runnable_kind, RunnableKind::Flow),
+        &TriggerKind::Webhook,
+    )
+    .await;
+    let main_args = args.to_args_from_format(RunnableFormat {
+        has_preprocessor: false,
+        version: RunnableFormatVersion::V2,
+        takes_wm_event_meta,
+    })?;
 
     insert_capture_payload(
         &db,
@@ -1125,7 +1182,9 @@ async fn gcp_payload(
 
     let (payload, trigger_info) = process_google_push_request(headers, request).await?;
 
-    let (main_args, preprocessor_args) = GcpTrigger::build_capture_payloads(&payload, trigger_info);
+    let (main_args, preprocessor_args) =
+        GcpTrigger::build_capture_payloads_for(&db, &w_id, &path, is_flow, &payload, trigger_info)
+            .await;
 
     let _ = insert_capture_payload(
         &db,
@@ -1188,8 +1247,15 @@ async fn azure_payload(
 
     for event in cloud_events {
         let (payload, trigger_info) = cloud_event_to_args(&event, &headers_map);
-        let (main_args, preprocessor_args) =
-            AzureTrigger::build_capture_payloads(&payload, trigger_info);
+        let (main_args, preprocessor_args) = AzureTrigger::build_capture_payloads_for(
+            &db,
+            &w_id,
+            &path,
+            is_flow,
+            &payload,
+            trigger_info,
+        )
+        .await;
         let _ = insert_capture_payload(
             &db,
             &w_id,
@@ -1250,8 +1316,18 @@ async fn http_payload(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
-    let headers = build_headers(&args.0.metadata.headers, None, true);
-    let query = build_query(args.0.metadata.query.as_deref(), None, true);
+    let headers = build_headers(&args.0.metadata.headers, None, true, false);
+    let query = build_query(args.0.metadata.query.as_deref(), None, true, false);
+
+    let takes_wm_event_meta = crate::triggers::trigger_helpers::runnable_takes_wm_event_meta(
+        &db,
+        &w_id,
+        &path,
+        is_flow,
+        &TriggerKind::Http,
+    )
+    .await;
+    let wrap_body = http_trigger_config.wrap_body.unwrap_or(false);
 
     let preprocessor_args = args
         .clone()
@@ -1260,14 +1336,25 @@ async fn http_payload(
             &route_path,
             "",
             &params,
-            headers,
-            query,
+            headers.clone(),
+            query.clone(),
         )
         .map_err(|e| e.into_response())?;
 
-    let main_args = args
-        .to_main_args(http_trigger_config.wrap_body.unwrap_or(false))
-        .map_err(|e| e.into_response())?;
+    let main_args = if takes_wm_event_meta {
+        args.to_args_with_wm_event_meta(
+            &http_trigger_config.route_path,
+            &route_path,
+            "",
+            &params,
+            wrap_body,
+            headers,
+            query,
+        )
+    } else {
+        args.to_main_args(wrap_body)
+    }
+    .map_err(|e| e.into_response())?;
 
     insert_capture_payload(
         &db,

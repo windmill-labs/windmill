@@ -277,7 +277,6 @@ async fn try_dispatch(db: &DB, job: &MiniCompletedJob) -> Result<DispatchResult>
         return Ok(DispatchResult::default());
     };
 
-
     let args = fetch_args(db, &job.workspace_id, job.id).await?;
     if read_skip_arg(args.as_ref()) {
         return Ok(DispatchResult::default());
@@ -768,9 +767,7 @@ async fn push_subscriber(
     .await?
     .prefetch_cached(db)
     .await?;
-    let on_behalf_of = script
-        .on_behalf_of(&producer.workspace_id, db)
-        .await?;
+    let on_behalf_of = script.on_behalf_of(&producer.workspace_id, db).await?;
     let hash = ScriptHash(script.hash);
     let tag = script.tag;
     let concurrency_settings = script.runnable_settings.concurrency_settings;
@@ -789,6 +786,10 @@ async fn push_subscriber(
     // carrying the policy + `language`; `push` materializes it into a native
     // retryable `Script` (not a flow), so a failed/recovered subscriber stays
     // eligible to trigger its own downstream. No retry = plain `ScriptHash`.
+    // `push` reads a one-step flow's dedicated worker from the script row, so the queue the
+    // subscriber runs on is decided from the row here too, whichever payload carries it.
+    let on_dedicated_worker =
+        script.dedicated_worker == Some(true) && script.job_token_scopes.is_none();
     let payload = if let Some(retry) = crate::cascade::cascade_retry(retry_count, retry_delay_s) {
         JobPayload::SingleStepFlow {
             path: subscriber_path.to_string(),
@@ -866,10 +867,25 @@ async fn push_subscriber(
     if let Some(p) = partition {
         args.insert(PARTITION_ARG.to_string(), to_raw_value(&p));
     }
+    // The partition and chain come from the producer's args, which its author controls, while
+    // the subscriber runs as its own deployer.
+    let args = windmill_common::variables::omit_untrusted_interpolation(
+        args,
+        windmill_common::variables::UNRESOLVED_RESOURCE,
+    );
 
     // Attribute the dispatched run to a synthetic user so audit logs reflect
     // it came from the asset cascade, not the original human runner.
     let pseudo_user = format!("asset-{producer_path}");
+
+    crate::check_tag_reserved_for_push(
+        db,
+        &producer.workspace_id,
+        tag.as_deref().filter(|_| !on_dedicated_worker),
+        &PushArgs { args: &args, extra: None },
+        windmill_common::auth::run_identity_lifts_tag_restrictions(&email),
+    )
+    .await?;
 
     let tx = PushIsolationLevel::IsolatedRoot(db.clone());
     let (id, tx) = push(

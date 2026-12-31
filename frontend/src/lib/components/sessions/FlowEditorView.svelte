@@ -15,7 +15,6 @@
 		path,
 		workspaceId,
 		onNavigate,
-		onSeeDetails,
 		isActiveSession = true,
 		active = true,
 		initialSelectedId
@@ -24,9 +23,6 @@
 		path: string
 		workspaceId: string
 		onNavigate?: (item: WorkspaceItem) => void
-		/** `Exit & see details` — flips this tab to the item's deployed view rather than
-		 * navigating out of the session. */
-		onSeeDetails?: (e: { path: string }) => void
 		/** Forwarded to SessionEditorTarget — only the visible session claims the
 		 * workspace's single live-editor slot. */
 		isActiveSession?: boolean
@@ -77,7 +73,7 @@
 </script>
 
 {#if cell.saved.val}
-	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} isFlow />
+	<DiffDrawer bind:this={diffDrawer} {restoreDeployed} aiChat={runtime.manager} isFlow />
 {/if}
 <SessionEditorTarget
 	{runtime}
@@ -95,8 +91,9 @@
 		path}
 >
 	{#snippet editor()}
-		<!-- customUi hides the in-editor "Flow AI Chat" button: the session already
-		     has its own AI chat in the left pane, so the toggle is redundant here.
+		<!-- customUi hides the editor's AI entry points (the graph's AI button and
+		     "Open in session"): the session already has its own AI chat in the left
+		     pane, so they are redundant here.
 		     newFlow: a draft-only flow has a synthesized `savedFlow` (no_deployed=true)
 		     but no deployed row, so it must deploy via createFlow — treating it as
 		     !newFlow would updateFlow the draft_<uuid> path and 404 "Flow not found".
@@ -128,13 +125,12 @@
 			version={cell.saved.val?.version_id}
 			{diffDrawer}
 			{onNavigate}
-			onDetails={onSeeDetails}
 			condensedHeader={true}
 			customUi={{ topBar: { aiBuilder: false } }}
-			onDeploy={() => {
+			onDeploy={(e) => {
 				// FlowBuilder has no deploy toast and the session stays put, so toast here.
 				sendUserToast('Deployed')
-				runtime.itemDeployed(workspaceId, 'flow', path)
+				runtime.itemDeployed(workspaceId, 'flow', path, e.path)
 			}}
 		/>
 	{/snippet}

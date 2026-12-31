@@ -15,6 +15,9 @@ clone_newuser: {CLONE_NEWUSER}
 skip_setsid: true
 keep_caps: false
 keep_env: true
+# The script's env vars, proto-escaped. Set here rather than on the process that
+# execs nsjail: the loader honours `LD_PRELOAD` before the jail exists.
+{ENVARS}
 mount_proc: true
 
 mount {
@@ -74,9 +77,11 @@ mount {
     is_bind: true
 }
 
+# The jars on the classpath. The classes come from {JOB_DIR}/target above, a link to this
+# script's own cached build when there is one; nothing else of the java cache is mounted.
 mount {
-    src: "{CACHE_DIR}"
-    dst: "{CACHE_DIR}"
+    src: "{REPOSITORY_DIR}"
+    dst: "{REPOSITORY_DIR}"
     is_bind: true
     mandatory: false
 }

@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT value->>'from' AS \"from!\", (value->>'received_at')::timestamptz AS \"received_at!\"\n         FROM background_task_state\n         WHERE name = $1 AND value->>'id' = $2 AND value ? 'received_at'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "received_at!",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "4b245859d1d3423b4b7b6f1c4506d1ed83b5b7f6eb240fbe7b5bed6243247639"
+}

@@ -33,7 +33,7 @@ import {
 } from "./script_common.ts";
 import { dbtGeneratedDirs, isUnderGeneratedDir, isBundledModuleFile, getModuleFolderSuffix, isModuleEntryPoint, scriptPathToRemotePath } from "./resource_folders.ts";
 import { findCodebase, yamlOptions } from "../commands/sync/sync.ts";
-import { generateHash, readInlinePathSync, getHeaders, readTextFile, readTextFileSync } from "./utils.ts";
+import { generateHash, inlinePathWithin, readInlinePathSync, getHeaders, readTextFile, readTextFileSync } from "./utils.ts";
 import { DBT_DESCRIPTOR_NAME, isMissingDbtDescriptor } from "./resource_folders.ts";
 import { detectAuthGatewayChallenge } from "./http_guards.ts";
 
@@ -169,9 +169,10 @@ export async function filterWorkspaceDependenciesForScripts(
 
     // Resolve !inline reference to actual content
     if (content.startsWith("!inline ")) {
-      const filePath = folder + sep + content.replace("!inline ", "");
       try {
-        content = await readTextFile(filePath);
+        content = await readTextFile(
+          inlinePathWithin(content.replace("!inline ", ""), folder),
+        );
       } catch {
         continue;
       }
@@ -229,12 +230,15 @@ export async function generateScriptMetadataInternal(
   // the metadata sync actually reads untouched.
   const metadataInFolder = isFolderLayout && language !== "dbt";
 
-  // For folder layout, parseMetadataFile is called with remotePath which
-  // will find __mod/script.yaml via the folder layout fallback
-  const metadataWithType = await parseMetadataFile(
-    remotePath,
-    undefined,
-  );
+  // A tree run's dry pass only detects staleness; it must not create missing
+  // metadata, or a folder-scoped run writes files for every script it walks.
+  // A script without metadata is stale, and the generation pass creates it.
+  const detectOnly = tree !== undefined && dryRun && !opts.rehashOnly;
+  // For folder layout, the lookup uses remotePath, which finds
+  // __mod/script.yaml via the folder layout fallback
+  const existingMetadata = detectOnly
+    ? await findMetadataFile(remotePath)
+    : await parseMetadataFile(remotePath, undefined);
 
   // read script content — a dbt project's descriptor is optional, and absent
   // means an empty descriptor rather than a script that cannot be pushed.
@@ -242,7 +246,9 @@ export async function generateScriptMetadataInternal(
     if (isMissingDbtDescriptor(scriptPath, e)) return "";
     throw e;
   });
-  const metadataContent = await readTextFile(metadataWithType.path);
+  const metadataContent = existingMetadata
+    ? await readTextFile(existingMetadata.path)
+    : "";
 
   const filteredRawWorkspaceDependencies = filterWorkspaceDependencies(
     rawWorkspaceDependencies,
@@ -306,7 +312,8 @@ export async function generateScriptMetadataInternal(
   }
 
   // Use checkHash (includes module hashes) so module changes are detected as stale
-  const isDirectlyStale = !(await checkifMetadataUptodate(remotePath, checkHash, conf, checkSubpath));
+  const isDirectlyStale = !existingMetadata ||
+    !(await checkifMetadataUptodate(remotePath, checkHash, conf, checkSubpath));
 
   // Tree-based dependency tracking
   if (tree) {
@@ -346,6 +353,9 @@ export async function generateScriptMetadataInternal(
   if (!justUpdateMetadataLock && !noStaleMessage) {
     log.info(colors.gray(`Generating metadata for ${scriptPath}`));
   }
+
+  const metadataWithType = existingMetadata ??
+    (await parseMetadataFile(remotePath, undefined));
 
   const metadataParsedContent = metadataWithType?.payload as Record<
     string,
@@ -609,7 +619,7 @@ async function fetchScriptLock(
     {
       method: "POST",
       headers: {
-        Cookie: `token=${workspace.token}`,
+        Authorization: `Bearer ${workspace.token}`,
         "Content-Type": "application/json",
         ...extraHeaders,
       },
@@ -983,8 +993,17 @@ export async function inferSchema(
     argSigToJsonSchemaType(arg.typ, currentSchema.properties[arg.name]);
 
     // For T | T[] detection for debouncing arg accumulation
-    if ((arg as any).otyp && (arg as any).otyp.includes('[') && (arg as any).otyp.includes('|')) {
-      currentSchema.properties[arg.name].originalType = (arg as any).otyp
+    const otyp: string | undefined = (arg as any).otyp;
+    if (otyp && otyp.includes("[") && otyp.includes("|")) {
+      currentSchema.properties[arg.name].originalType = otyp;
+    } else if (
+      otyp &&
+      !currentSchema.properties[arg.name].description &&
+      ["python3", "deno", "bun", "bunnative", "nativets"].includes(language)
+    ) {
+      // Python docstring `Args:` and TS JSDoc `@param` text: the parsers pass it as `otyp`.
+      // It only fills an empty description, never replaces one typed in the schema.
+      currentSchema.properties[arg.name].description = otyp;
     }
 
     // Most languages cannot write a resource default in code, so one picked in the
@@ -1079,18 +1098,10 @@ export async function parseMetadataFileIfExists(
   }
 }
 
-export async function parseMetadataFile(
-  scriptPath: string,
-  generateMetadataIfMissing:
-    | (GlobalOptions & {
-      path: string;
-      workspaceRemote: Workspace;
-      schemaOnly?: boolean;
-      rawWorkspaceDependencies: Record<string, string>;
-      codebases: SyncCodebase[]
-    })
-    | undefined
-): Promise<{ isJson: boolean; payload: any; path: string }> {
+/** The script's metadata file, flat or folder layout, or undefined when it has none. */
+async function findMetadataFile(
+  scriptPath: string
+): Promise<{ isJson: boolean; payload: any; path: string } | undefined> {
   let metadataFilePath = scriptPath + ".script.json";
   try {
     await stat(metadataFilePath);
@@ -1134,13 +1145,29 @@ export async function parseMetadataFile(
             isJson: false,
           };
         } catch {
-          // fall through to create metadata
+          return undefined;
         }
       }
     }
   }
+}
+
+export async function parseMetadataFile(
+  scriptPath: string,
+  generateMetadataIfMissing:
+    | (GlobalOptions & {
+      path: string;
+      workspaceRemote: Workspace;
+      schemaOnly?: boolean;
+      rawWorkspaceDependencies: Record<string, string>;
+      codebases: SyncCodebase[]
+    })
+    | undefined
+): Promise<{ isJson: boolean; payload: any; path: string }> {
+  const existing = await findMetadataFile(scriptPath);
+  if (existing) return existing;
   // no metadata file at all. Create it
-  metadataFilePath = scriptPath + ".script.yaml";
+  const metadataFilePath = scriptPath + ".script.yaml";
   log.info(
     (await blueColor())(
       `Creating script metadata file for ${metadataFilePath}`
@@ -1233,21 +1260,26 @@ export function normalizeLockPath(p: string): string {
 // pool with `beginLockfileBatch()`/`flushLockfileBatch()` so the lockfile is
 // only written once at the end — see `generate-metadata` parallelism.
 let inMemoryLock: Lock | null = null;
+// A batch that changed no entry must leave the file as it is on disk.
+let inMemoryLockDirty = false;
 
 export async function beginLockfileBatch(): Promise<void> {
   if (inMemoryLock) return;
   inMemoryLock = await readLockfile();
+  inMemoryLockDirty = false;
 }
 
 export async function flushLockfileBatch(): Promise<void> {
   if (!inMemoryLock) return;
   // Write first, then clear: if the disk write throws (e.g. ENOSPC), the
   // buffered updates remain in memory and a retry can re-attempt the flush.
-  await writeFile(
-    WMILL_LOCKFILE,
-    yamlStringify(inMemoryLock as Record<string, any>, yamlOptions),
-    "utf-8",
-  );
+  if (inMemoryLockDirty) {
+    await writeFile(
+      WMILL_LOCKFILE,
+      yamlStringify(inMemoryLock as Record<string, any>, yamlOptions),
+      "utf-8",
+    );
+  }
   inMemoryLock = null;
 }
 
@@ -1417,7 +1449,9 @@ export async function clearGlobalLock(path: string): Promise<void> {
         }
       });
     }
-    if (!inMemoryLock) {
+    if (inMemoryLock) {
+      inMemoryLockDirty = true;
+    } else {
       await writeFile(
         WMILL_LOCKFILE,
         yamlStringify(conf as Record<string, any>, yamlOptions),
@@ -1452,7 +1486,9 @@ export async function updateMetadataGlobalLock(
       conf.locks[path] = hash;
     }
   }
-  if (!inMemoryLock) {
+  if (inMemoryLock) {
+    inMemoryLockDirty = true;
+  } else {
     await writeFile(
       WMILL_LOCKFILE,
       yamlStringify(conf as Record<string, any>, yamlOptions),

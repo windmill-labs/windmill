@@ -1,9 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
-
-// `agentToolUtils` reaches the copilot bundle, and Monaco's CSS with it, through this one import.
-// Only `createAiAgentTool` reads it, and nothing below does.
-vi.mock('../aiProviderStorage', () => ({ loadStoredConfig: () => undefined }))
-
+import { describe, expect, it } from 'vitest'
 import { getToolNameError, toolEnabledName, WEBSEARCH_ENABLED_NAME } from './agentToolUtils'
 
 /**
@@ -48,5 +43,12 @@ describe('toolEnabledName', () => {
 		expect(getToolNameError(WEBSEARCH_ENABLED_NAME)).toBe(
 			`'${WEBSEARCH_ENABLED_NAME}' is a reserved name`
 		)
+	})
+
+	it("names the question tool by the worker's reserved name", () => {
+		expect(
+			toolEnabledName({ id: 't', summary: 'label', value: { tool_type: 'question' } } as any)
+		).toBe('__wm_question')
+		expect(getToolNameError('__wm_question')).toBe(`'__wm_question' is a reserved name`)
 	})
 })

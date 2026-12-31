@@ -1,0 +1,1 @@
+-- Nothing to undo: the up migration only states the value apps already had.

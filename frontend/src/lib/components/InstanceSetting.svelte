@@ -21,12 +21,20 @@
 	import SimpleEditor from './SimpleEditor.svelte'
 	import CriticalAlertChannels from './instanceSettings/CriticalAlertChannels.svelte'
 	import RetentionPeriodOverrides from './instanceSettings/RetentionPeriodOverrides.svelte'
+	import AgentWorkloadIdentityIssuers from './instanceSettings/AgentWorkloadIdentityIssuers.svelte'
+	import McpExternalIdp from './instanceSettings/McpExternalIdp.svelte'
+	import InstanceIpAllowlist from './instanceSettings/InstanceIpAllowlist.svelte'
+	import OtelAuditLogsSettings from './instanceSettings/OtelAuditLogsSettings.svelte'
+	import WorkspaceRolesSetting from './instanceSettings/WorkspaceRolesSetting.svelte'
 	import SmtpSettings from './instanceSettings/SmtpSettings.svelte'
 	import SecretBackendConfig from './instanceSettings/SecretBackendConfig.svelte'
+	import ExternalSecretsConfig from './instanceSettings/ExternalSecretsConfig.svelte'
 	import ExternalInstancePgSettings from './instanceSettings/ExternalInstancePgSettings.svelte'
 	import InstancePgSettings from './instanceSettings/InstancePgSettings.svelte'
 	import GhesAppSettings from './instanceSettings/GhesAppSettings.svelte'
 	import WebhookBaseUrlSetting from './instanceSettings/WebhookBaseUrlSetting.svelte'
+	import ApiBaseUrlSetting from './instanceSettings/ApiBaseUrlSetting.svelte'
+	import EmailDomainSetting from './instanceSettings/EmailDomainSetting.svelte'
 	import WsConnectivityTest from './instanceSettings/WsConnectivityTest.svelte'
 	import InstanceBannerSetting from './instanceSettings/InstanceBannerSetting.svelte'
 	import AccentColorSetting from './instanceSettings/AccentColorSetting.svelte'
@@ -46,6 +54,8 @@
 		oauths?: Record<string, any>
 		warning?: string
 		markSettingSaved?: (key: string) => void
+		/** The setting as last loaded or saved. */
+		savedValue?: unknown
 	}
 
 	let {
@@ -56,7 +66,8 @@
 		openSmtpSettings,
 		oauths,
 		warning,
-		markSettingSaved
+		markSettingSaved,
+		savedValue
 	}: Props = $props()
 	const dispatch = createEventDispatcher()
 
@@ -73,6 +84,10 @@
 		current_cu: number
 		cu_cap: number
 		cu_over_cap: boolean
+		cu_blocked?: boolean
+		cu_grace_until?: string | null
+		cu_grace_used_secs?: number
+		cu_grace_budget_secs?: number
 	} | null = $state(null)
 
 	function showSetting(setting: string, values: Record<string, any>) {
@@ -95,6 +110,14 @@
 		if (setting == 'nsjail_tmpfs_size_mb' && values['nsjail_tmp_backing'] === 'disk') {
 			return false
 		}
+		if (
+			(setting == 'workspace_fairness_max_percent' ||
+				setting == 'workspace_fairness_duration_secs' ||
+				setting == 'workspace_fairness_min_total_jobs') &&
+			values['workspace_fairness_enabled'] !== true
+		) {
+			return false
+		}
 		return true
 	}
 
@@ -115,7 +138,8 @@
 
 	async function reloadLicenseKey() {
 		$values['license_key'] = await SettingService.getGlobal({
-			key: 'license_key'
+			key: 'license_key',
+			dangerouslyRevealSecrets: true
 		})
 	}
 
@@ -136,8 +160,6 @@
 			})
 			sendUserToast('Key renewal successful')
 			reloadLicenseKey()
-		} catch (err) {
-			throw err
 		} finally {
 			reloadKeyrenewalAttemptInfo()
 			renewing = false
@@ -341,6 +363,8 @@
 		     getInstanceConfig() has populated the persisted overrides (which would let a save drop
 		     them). -->
 		<RetentionPeriodOverrides {values} disabled={!$enterpriseLicense || loading} />
+	{:else if setting.fieldType == 'workspace_roles'}
+		<WorkspaceRolesSetting {values} {savedValue} {loading} unlicensed={!$enterpriseLicense} />
 	{:else}
 		<SettingCard
 			label={setting.key === 'disable_stats'
@@ -562,6 +586,12 @@
 							{@const cap = offlineCapStatus}
 							{@const seatsOver = cap.seats_used > cap.seats_cap}
 							{@const cuOver = cap.cu_over_cap}
+							{@const cuInGrace = cuOver && cap.cu_blocked === false}
+							{@const cuClass = cuInGrace
+								? 'text-yellow-600'
+								: cuOver
+									? 'text-red-600'
+									: 'text-green-600'}
 							<div class="mt-1 flex flex-row items-center gap-2 text-xs">
 								<div class="flex flex-row items-center gap-1">
 									{#if seatsOver}
@@ -575,14 +605,24 @@
 								</div>
 								<div class="flex flex-row items-center gap-1">
 									{#if cuOver}
-										<BadgeX class="text-red-600" size={12} />
+										<BadgeX class={cuClass} size={12} />
 									{:else}
-										<BadgeCheck class="text-green-600" size={12} />
+										<BadgeCheck class={cuClass} size={12} />
 									{/if}
-									<span class={cuOver ? 'text-red-600' : 'text-green-600'}>
+									<span class={cuClass}>
 										CUs: {cap.current_cu.toFixed(2)} / {cap.cu_cap.toFixed(2)}
+										{#if cuInGrace && cap.cu_grace_until}
+											(over cap, jobs run until {new Date(cap.cu_grace_until).toLocaleTimeString()})
+										{/if}
 									</span>
 								</div>
+								{#if cap.cu_grace_budget_secs && cap.cu_grace_used_secs}
+									<span class="text-secondary">
+										Over cap in the last 7 days: {Math.ceil(cap.cu_grace_used_secs / 60)} of {Math.round(
+											cap.cu_grace_budget_secs / 60
+										)} min
+									</span>
+								{/if}
 							</div>
 						{/if}
 
@@ -629,6 +669,12 @@
 							</Button>
 						</div>
 					</div>
+				{:else if setting.fieldType == 'agent_workload_identity_issuers'}
+					<AgentWorkloadIdentityIssuers {values} disabled={!$enterpriseLicense} />
+				{:else if setting.fieldType == 'mcp_external_idp'}
+					<McpExternalIdp {values} disabled={!$enterpriseLicense} />
+				{:else if setting.fieldType == 'instance_ip_allowlist'}
+					<InstanceIpAllowlist {values} licensed={!!$enterpriseLicense} />
 				{:else if setting.fieldType == 'critical_error_channels'}
 					<CriticalAlertChannels {values} {openSmtpSettings} {oauths} />
 				{:else if setting.fieldType == 'otel'}
@@ -707,6 +753,7 @@
 								Service name, environment, resource attributes, metrics temporality and other
 								options are set with environment variables.
 							</Description>
+							<OtelAuditLogsSettings {values} disabled={!$enterpriseLicense} />
 						{/if}
 					</div>
 				{:else if setting.fieldType == 'otel_tracing_proxy'}
@@ -869,6 +916,8 @@
 					<SmtpSettings {values} disabled={loading} />
 				{:else if setting.fieldType == 'secret_backend'}
 					<SecretBackendConfig {values} disabled={loading} />
+				{:else if setting.fieldType == 'external_secrets'}
+					<ExternalSecretsConfig {values} disabled={loading} />
 				{:else if setting.fieldType == 'external_instance_pg'}
 					<ExternalInstancePgSettings
 						{values}
@@ -879,8 +928,21 @@
 					<InstancePgSettings {values} {markSettingSaved} disabled={loading} />
 				{:else if setting.fieldType == 'github_enterprise_app'}
 					<GhesAppSettings {values} disabled={loading || !$enterpriseLicense} />
+				{:else if setting.fieldType == 'api_base_url'}
+					<ApiBaseUrlSetting
+						{values}
+						placeholder={setting.placeholder}
+						disabled={loading || !$enterpriseLicense}
+					/>
 				{:else if setting.fieldType == 'webhook_base_url'}
 					<WebhookBaseUrlSetting {values} disabled={loading || !$enterpriseLicense} />
+				{:else if setting.fieldType == 'email_domain'}
+					<EmailDomainSetting
+						{values}
+						{savedValue}
+						valid={!hasError}
+						placeholder={setting.placeholder}
+					/>
 				{:else if setting.fieldType == 'ws_connectivity'}
 					<WsConnectivityTest {values} />
 				{:else if setting.fieldType == 'instance_banner'}

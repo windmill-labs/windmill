@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO raw_app (path, version, workspace_id, summary, edited_at, data, extra_perms, labels)\n         SELECT path, version, $2, summary, edited_at, data, extra_perms, labels\n         FROM raw_app\n         WHERE workspace_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f2d208bcb735dcc3c24c8e09b5720037162032a79fc54a03652322a1543161a5"
+}

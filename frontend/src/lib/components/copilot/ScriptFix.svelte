@@ -3,16 +3,15 @@
 
 	import { SUPPORTED_LANGUAGES } from './lib'
 	import type { SupportedLanguage } from '$lib/common'
-	import Popover from '$lib/components/meltComponents/Popover.svelte'
-	import { autoPlacement } from '@floating-ui/core'
 	import { WandSparkles } from 'lucide-svelte'
-	import { aiChatManager, type AIChatManager } from './chat/AIChatManager.svelte'
-	import { copilotInfo } from '$lib/aiStore'
+	import type { AIChatManager } from './chat/AIChatManager.svelte'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
 	import OpenInSessionButton from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { getOpenInSessionHandoff } from '$lib/components/sessions/openInSessionContext'
 	import { AIBtnClasses } from './chat/AIButtonStyle'
 	import { getContext } from 'svelte'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
+	import { DEFAULT_AI_FIX_REQUEST, userAiFixRequest } from '$lib/aiStore'
 
 	let {
 		lang,
@@ -32,18 +31,22 @@
 		moduleId?: string
 	} = $props()
 
+	const aiChat = getAiChatManager()
+	const aiInfo = $derived(aiChat.aiInfo)
+
 	// The enclosing editor's "Open in AI session" hand-off (ScriptEditor for a
 	// standalone script, FlowBuilder for a step).
 	const handoff = getOpenInSessionHandoff()
 	const seedPrompt = $derived.by(() => {
 		const what = moduleId ? `step \`${moduleId}\`` : 'this script'
+		const request = $userAiFixRequest || DEFAULT_AI_FIX_REQUEST
 		if (jobId) {
-			return `The last test run of ${what} failed (job \`${jobId}\`). Read its logs, then fix the code.`
+			return `The last test run of ${what} failed (job \`${jobId}\`). ${request}`
 		}
 		// No job to read: the error text has to travel with the request.
 		return error
-			? `Fix this error in ${what}:\n\n\`\`\`\n${error}\n\`\`\``
-			: `Fix the error from the last run of ${what}.`
+			? `The last run of ${what} failed with this error:\n\n\`\`\`\n${error}\n\`\`\`\n\n${request}`
+			: `The last run of ${what} failed. ${request}`
 	})
 	// Anonymous counter for a failing run being handed to AI, keyed by where the run was. All
 	// three branches below report the same action: which one is on screen follows the session
@@ -76,7 +79,7 @@
 	const sessionScopedManager = getContext<AIChatManager | undefined>('aiChatManager')
 </script>
 
-{#if SUPPORTED_LANGUAGES.has(lang) && !$copilotInfo.workspaceDisabled}
+{#if SUPPORTED_LANGUAGES.has(lang) && aiInfo && !aiInfo.workspaceDisabled}
 	{#if sessionScopedManager}
 		<Button
 			title="Fix the failing run in this chat"
@@ -99,54 +102,6 @@
 			label="Fix in AI session"
 			tooltip="Open an AI session on this item and fix the failing run"
 			btnProps={{ iconOnly: false, startIcon: { icon: WandSparkles } }}
-		>
-			{#snippet fallback()}
-				<Popover
-					floatingConfig={{
-						middleware: [
-							autoPlacement({
-								allowedPlacements: ['bottom-end', 'top-end']
-							})
-						]
-					}}
-					displayArrow={true}
-				>
-					{#snippet trigger()}
-						<div class="flex flex-row">
-							<Button
-								title="Fix code"
-								size="xs"
-								color="light"
-								spacingSize="xs2"
-								startIcon={{ icon: WandSparkles }}
-								on:click={() => {
-									if ($copilotInfo.enabled) {
-										logAiFix()
-										aiChatManager.fix()
-									}
-								}}
-								btnClasses="text-ai bg-violet-100 dark:bg-gray-700 min-w-[84px]"
-								propagateEvent={!$copilotInfo.enabled}
-							>
-								AI Fix
-							</Button>
-						</div>
-					{/snippet}
-					{#snippet content()}
-						<div class="p-4">
-							<div class="w-80">
-								<p class="text-sm"
-									>Enable Windmill AI in the <a
-										class="inline-flex flex-row items-center gap-1"
-										href="/workspace_settings?tab=ai"
-										target="_blank">workspace settings</a
-									></p
-								></div
-							>
-						</div>
-					{/snippet}
-				</Popover>
-			{/snippet}
-		</OpenInSessionButton>
+		/>
 	{/if}
 {/if}

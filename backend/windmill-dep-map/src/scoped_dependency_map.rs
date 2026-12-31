@@ -11,6 +11,8 @@ use windmill_common::{
 
 use std::collections::HashSet;
 
+use crate::raw_app_runnables::RawAppRunnables;
+
 lazy_static::lazy_static! {
     pub static ref WMDEBUG_NO_DMAP_DISSOLVE: bool = std::env::var("WMDEBUG_NO_DMAP_DISSOLVE").is_ok();
 }
@@ -442,7 +444,13 @@ SELECT importer_node_id, imported_path, imported_lockfile_hash
         tracing::info!(workspace_id = w_id, "Rebuilding dependency map for flows");
         for r in sqlx::query!("SELECT path, versions[array_upper(versions, 1)] as version FROM flow WHERE workspace_id = $1 AND archived = false", w_id).fetch_all(db).await? {
                 if let Some(version) = r.version {
-                    let flow_data = cache::flow::fetch_version(&db.clone().into(), version).await?;
+                    let flow_data = match cache::flow::fetch_version(&db.clone().into(), w_id, version).await {
+                        Ok(flow_data) => flow_data,
+                        Err(e) => {
+                            tracing::warn!("dependency map: skipping flow {} in {w_id}: {e}", r.path);
+                            continue;
+                        }
+                    };
 
                     let mut dmap = ScopedDependencyMap::fetch(w_id, &r.path, "flow", db).await?;
 
@@ -506,15 +514,19 @@ SELECT importer_node_id, imported_path, imported_lockfile_hash
                     let mut dmap = ScopedDependencyMap::fetch(w_id, &r.path, "app", db).await?;
                     let mut tx = db.begin().await?;
                     let mut to_process = vec![];
+                    let runnables = RawAppRunnables::from_value(&r.path, &value);
                     traverse_app_inline_scripts(&value, None, &mut |ais, id| {
-                        to_process.push((
-                            crate::extract_referenced_paths(
+                        let referenced_paths = match ais.language {
+                            Some(language) => {
+                                runnables.referenced_paths(&r.path, &ais.content, language)
+                            }
+                            None => crate::extract_referenced_paths(
                                 &ais.content,
                                 &(r.path.clone() + "/app"),
-                                ais.language,
+                                None,
                             ),
-                            id,
-                        ));
+                        };
+                        to_process.push((referenced_paths, id));
 
                         Ok(())
                     })?;

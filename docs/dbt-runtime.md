@@ -126,10 +126,16 @@ through dbt stricter than reaching it natively, which is backwards.
 Those two are *recognized* (for the gate and for the pip package the 1.x
 engine's venv needs), but no Windmill connection resource translates into them:
 an `oracledb` resource is `{user, password, database}` with no
-host/protocol/service, and dbt-sqlserver needs an ODBC `driver` the images do not
-install. They reach their warehouse through a `dbt_profile` resource or the
+host/protocol/service, and an `ms_sql_server` resource does not say which
+dbt-sqlserver `backend` to use. They reach their warehouse through a `dbt_profile` resource or the
 project's own `profiles.yml`, which is also how duckdb, clickhouse and salesforce
 work.
+
+dbt-sqlserver is installed with both of its optional drivers (`[mssql,pyodbc]`);
+since 1.12 the bare package has neither and fails every run. `backend:
+mssql-python` bundles Microsoft's driver and needs only `libgssapi-krb5-2`,
+which the EE images carry through `krb5-user`. `backend: pyodbc`, the adapter's
+default, also needs `msodbcsql18`, which no image installs.
 
 Recognition is what the gate keys on, and it survives the open adapter set: a
 `dbt_profile` stating `sqlserver`, `mssql` or `oracle` resolves to the same
@@ -236,7 +242,7 @@ points at the object-storage resource and a DuckLake names its catalog.
 
 **What a warehouse may point at.** Either a Windmill connection resource whose
 type `render_profile` translates (`postgresql`, `redshift`, `mysql`, `snowflake`,
-`snowflake_oauth`, `bigquery`, `gcp_service_account`, `databricks`), or a
+`snowflake_oauth`, `bigquery`, `google_service_account`, `gcp_service_account`, `databricks`), or a
 **`dbt_profile`** resource, whose VALUE IS one entry of that file's `outputs`
 map — `type` included, nothing lifted out or renamed. A block is copied from a
 working `profiles.yml` and pasted in, which is the whole point: a type that asked
@@ -275,14 +281,25 @@ Windmill release. The name is constrained to `[a-z0-9_-]` starting alphanumeric
 where a leading `-` is a flag and a `/` is a path segment.
 
 **Installing one is a separate question from using one.** `dbt-core-1x` fetches
-`dbt-<name>` from PyPI, `dbt-` is not a reserved prefix there, and that install
-runs through `run_tool` — outside the nsjail ordinary Python dependency
-installation uses, with uv executing a source distribution's PEP 517 backend. An
-unbounded name would therefore let a script author publish `dbt-<x>` and run code
-as the worker, on the one dependency path that is not sandboxed. So
-`ensure_adapter_installable` gates that install on `PUBLISHED_ADAPTERS` plus
+`dbt-<name>` from PyPI, `dbt-` is not a reserved prefix there, and uv may execute a
+source distribution's PEP 517 backend to install it. The install gets a cleared
+environment (the instance's proxy, CA, index and uv settings, as the Python
+dependency install does) and, when the worker sandboxes jobs, runs under the same
+nsjail profile as a Python lock resolution, with only the venv being built
+writable. Source builds stay allowed: dbt-greenplum, dbt-hive, dbt-impala and
+dbt-materialize (or a dependency of theirs) publish no wheel. On a worker without
+sandboxing an unbounded name would still let a script author publish `dbt-<x>` and
+run code as the worker. So `ensure_adapter_installable` gates that install on
+`PUBLISHED_ADAPTERS` plus
 whatever an operator lists in `DBT_EXTRA_ADAPTERS`: the author chooses which
-adapter to use, the admin decides which packages this instance trusts. Nothing
+adapter to use, the admin decides which packages this instance trusts. The list
+takes adapter types, not package names: `saphanacloud` installs SAP's
+`dbt-sap-hana-cloud`, which is not on PyPI and must come from a private index. The
+index settings are Enterprise-only: a CE build ignores them with a log line and asks
+PyPI for the name, so leave `saphanacloud` out of the list there. An
+extra index alone does not reserve that name: Windmill's default uv index strategy (`unsafe-best-match`) takes the
+highest version across all indexes, PyPI included. So either that index replaces PyPI
+as the main index URL and does not proxy the name, or the strategy is `first-index`. Nothing
 else is gated — a profile still renders for any adapter, and `dbt-core-2x` and
 `fusion` carry their adapters in the binary, install nothing, and take any
 `type` at all.
@@ -1790,8 +1807,7 @@ the compile that produced it, and a run that re-ingests describes its own run.
 **Phase 1: run it.** `ScriptLang::Dbt` across the 41 `ADD_NEW_LANG` sites (mostly
 one-liners in `EditorBar.svelte`, `scripts.ts`, `script_helpers.ts`,
 `LanguageIcon.svelte`, `script_common.ts`). Engine provisioning for all three
-options in `Dockerfile` and `docker/DockerfileFull*` (bundle 1x and 2x, fetch
-Fusion at runtime). New `backend/windmill-worker/src/dbt_executor.rs`: descriptor
+options at runtime, with no engine baked into the images (decision 1). New `backend/windmill-worker/src/dbt_executor.rs`: descriptor
 parse, bundle materialisation, `profiles.yml` render, `dbt build`, log
 passthrough, structured result, retry.
 

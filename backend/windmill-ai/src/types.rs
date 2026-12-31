@@ -16,12 +16,16 @@ pub struct McpToolSource {
     pub resource_path: String,
 }
 
+use crate::proxy::AI_SETTINGS_ONLY_HEADER;
+use crate::vertex_workload_identity::VertexWorkloadIdentity;
 use crate::{
     ai_google::sanitize_schema_for_google,
     ai_providers::{empty_string_as_none, AIProvider},
-    credentials::ProviderCredentials,
+    credentials::{AnthropicFederation, ProviderCredentials},
 };
-use windmill_common::{db::DB, error::Error, flow_status::AgentAction, flows::FlowModule};
+use windmill_common::{
+    client::AuthedClient, db::DB, error::Error, flow_status::AgentAction, flows::FlowModule,
+};
 use windmill_parser::Typ;
 use windmill_types::s3::S3Object;
 
@@ -60,6 +64,14 @@ pub struct Tool {
     pub module: Option<FlowModule>,
     pub def: ToolDef,
     pub mcp_source: Option<McpToolSource>,
+    /// Each call waits for a person to approve it, without the agent holding a worker.
+    pub requires_approval: bool,
+    /// Set on the built-in question tool, which the worker answers by parking the agent until
+    /// someone answers or this many seconds pass.
+    pub question_timeout_secs: Option<u32>,
+    /// A flow module tool whose call is answered once its job is queued (`Some(0)`) or, unfinished,
+    /// this many seconds after; see `AgentTool::background`.
+    pub background_after_secs: Option<u32>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -224,7 +236,7 @@ impl From<AIAgentArgsRaw> for AIAgentArgs {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Default)]
 pub struct ProviderResource {
     #[serde(alias = "apiKey", default, deserialize_with = "empty_string_as_none")]
     pub api_key: Option<String>,
@@ -270,17 +282,62 @@ pub struct ProviderResource {
     /// credentials exchange this crate does not perform.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub token_url: Option<String>,
+    /// Set only by `anthropic_federated` resources, which authenticate through
+    /// Workload Identity Federation with an OIDC token minted for the job.
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub federation_rule_id: Option<String>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub organization_id: Option<String>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub service_account_id: Option<String>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub workspace_id: Option<String>,
+    /// Set only by `vertex_ai_federated` resources, which authenticate to Vertex AI
+    /// through Google Cloud Workload Identity Federation.
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub workload_identity_provider: Option<String>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub service_account_email: Option<String>,
+    #[serde(default, deserialize_with = "empty_string_as_none")]
+    pub workload_identity_audience: Option<String>,
     /// The API token of a `cloudflare` resource, which names it `token` rather than `api_key`.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub token: Option<String>,
     /// The account of a `cloudflare` resource, which its Workers AI URL is built from.
     #[serde(default, deserialize_with = "empty_string_as_none")]
     pub account_id: Option<String>,
+    /// See [`crate::request_overrides::RequestOverrides`].
+    #[serde(default)]
+    pub request_overrides: Option<serde_json::Value>,
+    /// Set when the step names [`AI_SETTINGS_MARKER`] instead of a resource: every other
+    /// field is then empty, and the calls go through the API's AI proxy.
+    #[serde(skip)]
+    pub ai_settings: bool,
+}
+
+/// The `resource` of a provider that uses the workspace AI settings through the AI proxy,
+/// so the worker never holds a provider key.
+pub const AI_SETTINGS_MARKER: &str = "$ai_settings";
+
+fn deserialize_provider_resource<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ProviderResource, D::Error> {
+    use serde::de::Error as _;
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(s) if s == AI_SETTINGS_MARKER => {
+            Ok(ProviderResource { ai_settings: true, ..Default::default() })
+        }
+        serde_json::Value::String(s) => Err(D::Error::custom(format!(
+            "invalid AI provider resource {s:?}: expected an AI resource or \"{AI_SETTINGS_MARKER}\""
+        ))),
+        value => serde_json::from_value(value).map_err(D::Error::custom),
+    }
 }
 
 #[derive(Deserialize, Debug)]
 pub struct ProviderWithResource {
     pub kind: AIProvider,
+    #[serde(deserialize_with = "deserialize_provider_resource")]
     pub resource: ProviderResource,
     pub model: String,
     /// Provider-native reasoning effort token (e.g. `low`, `high`, `none`).
@@ -322,9 +379,33 @@ impl ProviderWithResource {
     ///
     /// Callers must only pass resources that were already authorized for the
     /// current job/workspace; this helper does not perform access checks.
-    pub async fn to_provider_credentials(&self, db: &DB) -> Result<ProviderCredentials, Error> {
+    pub async fn to_provider_credentials(
+        &self,
+        db: &DB,
+        client: &AuthedClient,
+    ) -> Result<ProviderCredentials, Error> {
+        if self.resource.ai_settings {
+            return self.ai_settings_credentials(client);
+        }
+        let anthropic_federation = self.anthropic_federation()?;
+        let vertex_workload_identity = VertexWorkloadIdentity::from_resource(
+            &self.kind,
+            self.resource.workload_identity_provider.as_deref(),
+            self.resource.service_account_email.as_deref(),
+            self.resource.workload_identity_audience.as_deref(),
+        )?;
+        let platform = if vertex_workload_identity.is_some() {
+            AIPlatform::GoogleVertexAi
+        } else {
+            self.resource.platform.clone()
+        };
+        let instance_headers = anthropic_federation.is_some() || self.resource.base_url.is_none();
         let base_url = if self.kind == AIProvider::AWSBedrock {
             String::new()
+        } else if anthropic_federation.is_some() {
+            // The exchanged token is the job's identity, so it only ever goes to
+            // Anthropic: a resource cannot point it at another host.
+            crate::providers::anthropic::ANTHROPIC_API_BASE_URL.to_string()
         } else {
             self.get_base_url(db).await?
         };
@@ -348,9 +429,99 @@ impl ProviderWithResource {
             aws_secret_access_key: self.resource.aws_secret_access_key.clone(),
             aws_session_token: self.resource.aws_session_token.clone(),
             oidc_role_arn: self.resource.oidc_role_arn.clone(),
-            platform: self.resource.platform.clone(),
+            anthropic_federation,
+            vertex_workload_identity,
+            platform,
             custom_headers: self.resource.headers.clone(),
+            request_overrides: if self.kind == AIProvider::CustomAI {
+                crate::request_overrides::parse_request_overrides(
+                    self.resource.request_overrides.as_ref(),
+                )?
+            } else {
+                Default::default()
+            },
+            windmill_ai_proxy: false,
+            instance_headers,
         })
+    }
+
+    /// Credentials for the API's AI proxy, which adds the workspace's configured key and holds
+    /// the call to its enabled models and output limits. The job token authenticates the call
+    /// and the proxy never forwards it to the provider.
+    fn ai_settings_credentials(&self, client: &AuthedClient) -> Result<ProviderCredentials, Error> {
+        // The proxy takes Gemini only in OpenAI's format and Bedrock only through its SDK,
+        // while the worker sends each provider's own format.
+        if matches!(self.kind, AIProvider::GoogleAI | AIProvider::AWSBedrock) {
+            return Err(Error::BadRequest(format!(
+                "{:?} can't be used through the AI settings yet: pick an AI resource for this step",
+                self.kind
+            )));
+        }
+        let base_url = format!(
+            "{}/api/w/{}/ai/proxy",
+            client.base_internal_url.trim_end_matches('/'),
+            client.workspace
+        );
+        let provider = serde_json::to_string(&self.kind).unwrap_or_default();
+        Ok(ProviderCredentials {
+            provider: self.kind.clone(),
+            base_url,
+            api_key: None,
+            access_token: None,
+            organization_id: None,
+            user: None,
+            region: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            oidc_role_arn: None,
+            anthropic_federation: None,
+            vertex_workload_identity: None,
+            platform: AIPlatform::Standard,
+            custom_headers: HashMap::from([
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", client.token),
+                ),
+                (
+                    "X-Provider".to_string(),
+                    provider.trim_matches('"').to_string(),
+                ),
+                (AI_SETTINGS_ONLY_HEADER.to_string(), "true".to_string()),
+            ]),
+            // The proxy applies the configured resource's overrides.
+            request_overrides: Default::default(),
+            windmill_ai_proxy: true,
+            instance_headers: false,
+        })
+    }
+
+    /// The federation settings of an `anthropic_federated` resource, which only
+    /// `federation_rule_id` identifies; the other required fields are checked here.
+    fn anthropic_federation(&self) -> Result<Option<AnthropicFederation>, Error> {
+        let resource = &self.resource;
+        let Some(federation_rule_id) = resource.federation_rule_id.clone() else {
+            return Ok(None);
+        };
+        if self.kind != AIProvider::Anthropic {
+            return Err(Error::ExecutionErr(format!(
+                "An anthropic_federated resource can only be used with the Anthropic provider, not {:?}",
+                self.kind
+            )));
+        }
+        let required = |value: &Option<String>, name: &str| {
+            value.clone().ok_or_else(|| {
+                Error::ExecutionErr(format!(
+                    "The anthropic_federated resource needs {name} to be set"
+                ))
+            })
+        };
+        Ok(Some(AnthropicFederation {
+            federation_rule_id,
+            organization_id: required(&resource.organization_id, "organization_id")?,
+            service_account_id: required(&resource.service_account_id, "service_account_id")?,
+            workspace_id: resource.workspace_id.clone(),
+        }))
     }
 
     #[cfg(feature = "bedrock")]
@@ -504,6 +675,9 @@ pub enum StreamingEvent {
     ToolExecution { call_id: String, function_name: String },
     /// Tool execution result
     ToolResult { call_id: String, function_name: String, result: String, success: bool },
+    /// The agent has answered and waits, without a worker, on tools still running in the
+    /// background: nothing more streams until one of them finishes and wakes it.
+    BackgroundWait,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -982,6 +1156,150 @@ pub struct S3ObjectWithType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The API is usually at a private address, which every other AI base URL is refused for.
+    #[tokio::test]
+    async fn only_the_ai_proxy_skips_the_private_address_check() {
+        let client = AuthedClient::new(
+            "http://10.0.0.5:8000".to_string(),
+            "ws".to_string(),
+            "job-token".to_string(),
+            None,
+        );
+        let proxy = serde_json::from_str::<ProviderWithResource>(
+            r#"{"kind":"anthropic","model":"m","resource":"$ai_settings"}"#,
+        )
+        .unwrap()
+        .ai_settings_credentials(&client)
+        .unwrap();
+        assert!(crate::utils::ai_client_for(&proxy).await.is_ok());
+        let other = ProviderCredentials { windmill_ai_proxy: false, ..proxy };
+        assert!(crate::utils::ai_client_for(&other).await.is_err());
+    }
+
+    /// A step on the workspace AI settings calls the API's proxy with the job token, and holds
+    /// no provider key the request could carry.
+    #[test]
+    fn ai_settings_credentials_point_at_the_proxy_without_a_provider_key() {
+        use crate::proxy::{common_outbound_headers, retain_effective_credentials};
+        let provider = |kind: &str, resource: &str| {
+            serde_json::from_str::<ProviderWithResource>(&format!(
+                r#"{{"kind":"{kind}","model":"m","resource":{resource}}}"#
+            ))
+        };
+        let client = AuthedClient::new(
+            "http://windmill:8000/".to_string(),
+            "ws".to_string(),
+            "job-token".to_string(),
+            None,
+        );
+        let proxy = "http://windmill:8000/api/w/ws/ai/proxy";
+        // The proxy applies a provider's own address rules (Foundry's `/anthropic/v1/`), so
+        // the worker's path must not apply them first.
+        for (kind, model, endpoint) in [
+            ("anthropic", "m", format!("{proxy}/v1/messages")),
+            ("azure_foundry", "claude-x", format!("{proxy}/v1/messages")),
+            (
+                "azure_foundry",
+                "gpt-x",
+                format!("{proxy}/chat/completions"),
+            ),
+            ("azure_openai", "m", format!("{proxy}/responses")),
+            ("openai", "m", format!("{proxy}/responses")),
+            ("customai", "m", format!("{proxy}/chat/completions")),
+        ] {
+            let credentials = provider(kind, r#""$ai_settings""#)
+                .unwrap()
+                .ai_settings_credentials(&client)
+                .unwrap();
+            assert_eq!(credentials.base_url, proxy);
+            assert!(credentials.windmill_ai_proxy);
+            assert!(credentials.api_key.is_none() && credentials.access_token.is_none());
+            let builder = crate::providers::create_query_builder(&credentials, model);
+            assert_eq!(
+                builder.get_endpoint(&credentials.base_url, model, &OutputType::Text),
+                endpoint,
+                "{kind}"
+            );
+            let built = retain_effective_credentials(
+                &credentials,
+                builder.get_auth_headers("", &credentials.base_url, &OutputType::Text),
+            );
+            let headers: HashMap<String, String> = built
+                .into_iter()
+                .map(|(k, v)| (k.to_lowercase(), v))
+                .chain(common_outbound_headers(&credentials).map(|(k, v)| (k.to_lowercase(), v)))
+                .collect();
+            assert_eq!(headers["authorization"], "Bearer job-token", "{kind}");
+            assert_eq!(headers["x-provider"], kind);
+            assert_eq!(headers[AI_SETTINGS_ONLY_HEADER], "true");
+            assert!(!headers.contains_key("x-api-key"), "{kind}: {headers:?}");
+            assert!(!headers.contains_key("api-key"), "{kind}: {headers:?}");
+        }
+        // A worker's own AI headers are for the provider: an `Authorization` among them would
+        // reach the API ahead of the job token.
+        let gateway = [("Authorization".to_string(), "Bearer gateway".to_string())];
+        let credentials = provider("anthropic", r#""$ai_settings""#)
+            .unwrap()
+            .ai_settings_credentials(&client)
+            .unwrap();
+        let authorization: Vec<String> = crate::proxy::outbound_headers(&gateway, &credentials)
+            .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(authorization, ["Bearer job-token"]);
+        for kind in ["googleai", "aws_bedrock"] {
+            let err = provider(kind, r#""$ai_settings""#)
+                .unwrap()
+                .ai_settings_credentials(&client)
+                .unwrap_err();
+            assert!(err.to_string().contains("pick an AI resource"), "{err}");
+        }
+        for resource in [r#""""#, r#""$res:u/x/y""#] {
+            assert!(provider("openai", resource).is_err(), "{resource}");
+        }
+    }
+
+    #[test]
+    fn a_federated_resource_resolves_its_federation_and_names_a_missing_field() {
+        let provider = |kind: &str, resource: &str| -> ProviderWithResource {
+            serde_json::from_str(&format!(
+                r#"{{"kind":"{kind}","model":"m","resource":{resource}}}"#
+            ))
+            .unwrap()
+        };
+        let federated = r#"{"federation_rule_id":"fdrl_x","organization_id":"org","service_account_id":"svac_x","workspace_id":""}"#;
+
+        assert_eq!(
+            provider("anthropic", federated)
+                .anthropic_federation()
+                .unwrap(),
+            Some(AnthropicFederation {
+                federation_rule_id: "fdrl_x".to_string(),
+                organization_id: "org".to_string(),
+                service_account_id: "svac_x".to_string(),
+                workspace_id: None,
+            })
+        );
+        let incomplete = provider(
+            "anthropic",
+            r#"{"federation_rule_id":"fdrl_x","organization_id":"org"}"#,
+        );
+        assert!(incomplete
+            .anthropic_federation()
+            .unwrap_err()
+            .to_string()
+            .contains("service_account_id"));
+        assert!(provider("openai", federated)
+            .anthropic_federation()
+            .is_err());
+        assert_eq!(
+            provider("anthropic", r#"{"api_key":"k","organization_id":"org"}"#)
+                .anthropic_federation()
+                .unwrap(),
+            None
+        );
+    }
 
     /// The schema is part of the prompt prefix the provider caches on, so its keys must
     /// serialize in the same order on every request.

@@ -11,29 +11,36 @@ import * as windmillUtils from "@windmill-labs/shared-utils";
 import { yamlParseFile } from "../../utils/yaml.ts";
 import { stringify as yamlStringify } from "yaml";
 import * as wmill from "../../../gen/services.gen.ts";
-import { Policy } from "../../../gen/types.gen.ts";
+import { AppIcon, Policy } from "../../../gen/types.gen.ts";
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 
-import { GlobalOptions, isSuperset } from "../../types.ts";
+import { GlobalOptions } from "../../types.ts";
+import { isUpToDate, withoutIgnoredFields, withResets } from "../../core/synced_fields.ts";
 import { deepEqual, readTextFile } from "../../utils/utils.ts";
 
 import {
   type AppExecutionMode,
   type AppIsolation,
   basePolicy,
+  changedCustomPath,
   executionModeForPush,
   finalizeDerivedPolicy,
+  iconForUpdate,
+  iconUpToDate,
   isolationUpToDate,
   markAccessFromPolicy,
+  policyUpToDate,
   preserveOnBehalfOfFields,
   replaceInlineScripts,
   repopulateFields,
   statedIsolation,
+  checkIsolationForPush,
 } from "./app.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
 import { createBundle, detectFrameworks } from "./bundle.ts";
+import { importsSharedUi, sharedUiHash } from "../shared_ui.ts";
 import { APP_BACKEND_FOLDER, RECORDINGS_FOLDER } from "./app_metadata.ts";
 import {
   NEVER_DEPLOYED_DIRS,
@@ -56,6 +63,7 @@ export interface AppFile {
   frontend_api?: string[];
   summary: string;
   policy: Policy;
+  icon?: AppIcon;
   data?: {
     tables?: string[];
     datatable?: string;
@@ -229,7 +237,8 @@ export async function loadRunnablesFromBackend(
       } else if (
         runnable?.type === "script" ||
         runnable?.type === "hubscript" ||
-        runnable?.type === "flow"
+        runnable?.type === "flow" ||
+        runnable?.type === "agent"
       ) {
         // For path-based runnables, convert from file format to API format
         // { type: "script" } -> { type: "path", runType: "script" }
@@ -369,6 +378,12 @@ async function collectAppFiles(
   return files;
 }
 
+/** What a push states of the app besides its content, policy and icon. */
+function rawAppMetadata(localApp: AppFile & { labels?: string[] }, app?: unknown) {
+  const { summary, labels } = withResets("app", localApp, app);
+  return { summary, labels };
+}
+
 export async function pushRawApp(
   workspace: string,
   remotePath: string,
@@ -376,6 +391,7 @@ export async function pushRawApp(
   message?: string,
   defaultTs: "bun" | "deno" = "bun",
   permissionedAsContext?: PermissionedAsContext,
+  customPathFromFile = true,
 ): Promise<void> {
   if (alreadySynced.includes(localPath)) {
     return;
@@ -462,8 +478,15 @@ export async function pushRawApp(
     ),
     isolation,
   );
+  await warnAboutPinnedHashesMissingFromWorkspace(workspace, remotePath, runnables);
 
   const files = await collectAppFiles(localPath);
+  checkIsolationForPush(
+    remotePath,
+    appForPolicy.policy as Policy | undefined,
+    app ? { policy: deployedPolicy, sandbox_optional: app.sandbox_optional } : undefined,
+    { runnables, files },
+  );
   async function createBundleRaw() {
     log.info(colors.yellow.bold(`Creating raw app ${remotePath} bundle...`));
     // Detect frameworks to determine entry point
@@ -485,6 +508,12 @@ export async function pushRawApp(
   if (localApp.data) {
     value.data = localApp.data;
   }
+  // The bundle inlines ui/, so its content decides staleness as much as the
+  // app's own files do. Only the CLI reads this key back.
+  const uiHash = importsSharedUi(files) ? await sharedUiHash() : undefined;
+  if (uiHash) {
+    value.shared_ui_hash = uiHash;
+  }
 
   // extra_perms is synced independently via /acls/* — strip from the
   // up-to-date comparison so a perm-only edit doesn't trigger a rebuild +
@@ -496,18 +525,36 @@ export async function pushRawApp(
     extra_perms: localPerms,
     sandbox: _sandbox,
     frontend_api: _frontendApi,
+    custom_path: localCustomPath,
     ...localAppNoPerms
-  } = localApp as AppFile & {
+  } = withoutIgnoredFields("app", localApp) as AppFile & {
     extra_perms?: Record<string, boolean>;
   };
+  const customPath = customPathFromFile ? localCustomPath : undefined;
 
   if (app) {
     // Check both metadata/runnables AND files for changes
-    // Files need separate comparison because isSuperset only checks if local keys exist in remote
+    // Files need separate comparison because the metadata comparison leaves `value` out
+    // The deployed app keeps runnables and data under `value`, and its policy
+    // is compared regenerated, so none of the three is matched at the top level.
+    const {
+      runnables: _legacyRunnables,
+      data: _data,
+      policy: _statedPolicy,
+      icon: _icon,
+      ...localMetadata
+    } = localAppNoPerms as typeof localAppNoPerms & { runnables?: unknown; data?: unknown };
     const metadataUpToDate =
-      isSuperset({ ...localAppNoPerms, runnables }, app) &&
+      isUpToDate("app", localMetadata, app) &&
+      iconUpToDate(localApp.icon, app) &&
+      deepEqual(runnables, app.value?.runnables) &&
+      deepEqual(value.data, app.value?.data) &&
+      policyUpToDate(appForPolicy.policy, deployedPolicy) &&
+      changedCustomPath(customPath, app) === undefined &&
       isolationUpToDate(isolation, deployedPolicy, true);
-    const filesUpToDate = deepEqual(files, app.value?.files);
+    const filesUpToDate =
+      deepEqual(files, app.value?.files) &&
+      app.value?.shared_ui_hash === value.shared_ui_hash;
     if (metadataUpToDate && filesUpToDate) {
       log.info(colors.green(`App ${remotePath} is up to date`));
     } else {
@@ -520,15 +567,14 @@ export async function pushRawApp(
           app: {
             value,
             path: remotePath,
-            summary: localApp.summary,
+            ...rawAppMetadata(localApp, app),
             policy: appForPolicy.policy,
+            icon: iconForUpdate(localApp.icon),
             ...preserveFields,
             deployment_message: message,
             // Preserve any user draft at this path (see backend skip_draft_deletion).
             skip_draft_deletion: true,
-            ...(localApp.custom_path
-              ? { custom_path: localApp.custom_path }
-              : {}),
+            custom_path: changedCustomPath(customPath, app),
           },
           js,
           css,
@@ -543,14 +589,13 @@ export async function pushRawApp(
         app: {
           value,
           path: remotePath,
-          summary: localApp.summary,
+          ...rawAppMetadata(localApp),
           policy: appForPolicy.policy,
+          ...(localApp.icon ? { icon: localApp.icon } : {}),
           deployment_message: message,
           // Preserve any user draft at this path (see backend skip_draft_deletion).
           skip_draft_deletion: true,
-          ...(localApp.custom_path
-            ? { custom_path: localApp.custom_path }
-            : {}),
+          ...(customPath ? { custom_path: customPath } : {}),
         },
         js,
         css,
@@ -569,6 +614,85 @@ export async function pushRawApp(
   );
 }
 
+/**
+ * `@windmill-labs/shared-utils` up to 1.0.13 derives the policy without `viewer_data_access`,
+ * which would silently deploy an inline runnable that asks to connect as its viewer as one
+ * connecting as the app. The server honors the flag on inline runnables only.
+ */
+export function carryViewerDataAccess(
+  runnables: Record<string, any> | undefined,
+  policy: Policy | undefined,
+) {
+  const triggerables = policy?.triggerables_v2 as Record<string, any> | undefined;
+  if (!runnables || !triggerables) return;
+  for (const [id, runnable] of Object.entries(runnables)) {
+    if (runnable?.viewer_data_access !== true) continue;
+    if (runnable.type !== "inline" && runnable.type !== "runnableByName") continue;
+    for (const [key, triggerable] of Object.entries(triggerables)) {
+      if (key.startsWith(`${id}:rawscript/`)) triggerable.viewer_data_access = true;
+    }
+  }
+}
+
+function pinnedScripts(
+  runnables: Record<string, any> | undefined,
+): [string, any, string][] {
+  return Object.entries(runnables ?? {}).flatMap(([id, runnable]) =>
+    (runnable?.type === "path" || runnable?.type === "runnableByPath") &&
+      runnable.runType === "script" &&
+      typeof runnable.hash === "string" &&
+      runnable.hash !== ""
+      ? [[id, runnable, runnable.hash]]
+      : []
+  );
+}
+
+/**
+ * `@windmill-labs/shared-utils` up to 1.0.14 derives the policy without a script runnable's
+ * pinned `hash`. The server fills it in on deploy, so without it here `policyUpToDate` would
+ * find a pinned app changed on every push.
+ */
+export function carryPinnedHashes(
+  runnables: Record<string, any> | undefined,
+  policy: Policy | undefined,
+) {
+  const triggerables = policy?.triggerables_v2 as Record<string, any> | undefined;
+  if (!triggerables) return;
+  for (const [id, runnable, hash] of pinnedScripts(runnables)) {
+    const triggerable = triggerables[`${id}:script/${runnable.path}`];
+    if (triggerable) triggerable.hash = hash;
+  }
+}
+
+// A script hash covers the version history and the deployer, so the same script pushed to
+// another workspace gets another hash: a runnable pinned to one in an app pulled elsewhere
+// names a version the target never had, and fails there with "script not found".
+async function warnAboutPinnedHashesMissingFromWorkspace(
+  workspace: string,
+  remotePath: string,
+  runnables: Record<string, any> | undefined,
+): Promise<void> {
+  const missing: string[] = [];
+  for (const [id, runnable, hash] of pinnedScripts(runnables)) {
+    try {
+      await wmill.getScriptByHash({ workspace, hash });
+    } catch (e: any) {
+      if (e?.status === 404) {
+        missing.push(`- ${id}: ${runnable.path} (hash ${hash})`);
+      }
+    }
+  }
+  if (missing.length > 0) {
+    log.warn(
+      `App ${remotePath} has runnable(s) locked to a script version that does not exist in workspace ${workspace}:\n` +
+        `${missing.join("\n")}\n` +
+        `A script's hash depends on its version history and on who deployed it, so it usually differs between workspaces, ` +
+        `and these runnables will fail with "script not found". ` +
+        `Remove the \`hash:\` line from these runnables so they run the latest version deployed at their path.`,
+    );
+  }
+}
+
 export async function generatingPolicy(
   app: any,
   path: string,
@@ -579,6 +703,8 @@ export async function generatingPolicy(
   log.info(colors.gray(`Generating fresh policy for app ${path}...`));
   try {
     app.policy = await windmillUtils.updateRawAppPolicy(app.runnables, base);
+    carryViewerDataAccess(app.runnables, app.policy);
+    carryPinnedHashes(app.runnables, app.policy);
     finalizeDerivedPolicy(app.policy, executionMode, isolation, true);
   } catch (e) {
     log.error(colors.red(`Error generating policy for app ${path}: ${e}`));

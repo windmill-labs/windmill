@@ -30,6 +30,41 @@ pub fn effective_reasoning_effort<'a>(model: &str, effort: Option<&'a str>) -> O
     }
 }
 
+/// Providers ignore the limit field they don't read, so a wrong pick silently lifts the
+/// limit: DeepSeek reads only `max_tokens`, OpenAI's reasoning models refuse it, and
+/// Azure deployment and Custom AI model names don't reveal the model behind them.
+pub fn reads_max_completion_tokens(provider: &AIProvider) -> bool {
+    matches!(
+        provider,
+        AIProvider::OpenAI
+            | AIProvider::AzureOpenAI
+            | AIProvider::AzureFoundry
+            | AIProvider::CustomAI
+            | AIProvider::Groq
+            | AIProvider::OpenRouter
+    )
+}
+
+/// Whether this is one of OpenAI's reasoning models (gpt-5 and later, the o-series),
+/// which think by default and refuse `max_tokens`. Mirrors `requiresMaxCompletionTokens`
+/// in the frontend's `modelConfig.ts`.
+pub fn is_openai_reasoning_model(model: &str) -> bool {
+    let model = model.to_lowercase();
+    let model = model.strip_prefix('~').unwrap_or(&model);
+    gpt_version(model).is_some_and(|(major, _)| major >= 5) || is_o_series(model)
+}
+
+/// o1, o3, o4-mini… The digit keeps out ids such as `open-mistral-*` and `optimus-*`.
+fn is_o_series(model: &str) -> bool {
+    let base = base_id(model);
+    base.starts_with('o') && base[1..].starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Whether Chat Completions refuses function tools while this model reasons.
+pub(crate) fn completions_rejects_tools_with_reasoning(model: &str) -> bool {
+    reasoning_rule(model).is_some_and(|rule| rule.completions_tools_need_off)
+}
+
 /// Whether a request with function tools must send the off sentinel on Chat Completions:
 /// the model refuses tools there while it reasons, and does accept being turned off.
 pub(crate) fn completions_tools_need_reasoning_off(model: &str) -> bool {
@@ -93,14 +128,7 @@ const REASONING_RULES: &[ReasoningRule] = &[
         can_disable: false,
         completions_tools_need_off: false,
     },
-    ReasoningRule {
-        matches: |m| {
-            let base = base_id(m);
-            base.starts_with('o') && base[1..].starts_with(|c: char| c.is_ascii_digit())
-        },
-        can_disable: false,
-        completions_tools_need_off: false,
-    },
+    ReasoningRule { matches: is_o_series, can_disable: false, completions_tools_need_off: false },
 ];
 
 fn reasoning_rule(model: &str) -> Option<&'static ReasoningRule> {
@@ -168,6 +196,27 @@ pub(crate) fn anthropic_model_rejects_sampling_params(model: &str) -> bool {
         || model.contains("claude-mythos")
 }
 
+/// Whether to force the structured output tool on a Claude model. Unforced, Claude 3 and 4
+/// often write prose before calling it, and a small `max_tokens` then cuts the call off.
+/// Every Claude model rejects a forced tool while thinking, and Sonnet/Opus 5.5 and Fable 5.x
+/// reject it outright, so newer models are only told to call it.
+pub(crate) fn force_claude_structured_output_tool(
+    model: &str,
+    reasoning_effort: Option<&str>,
+) -> bool {
+    let thinking = reasoning_effort.is_some_and(|effort| effort != REASONING_OFF_SENTINEL);
+    let model = model.to_lowercase().replace('.', "-");
+    !thinking
+        && [
+            "claude-3",
+            "claude-opus-4",
+            "claude-sonnet-4",
+            "claude-haiku-4",
+        ]
+        .iter()
+        .any(|generation| model.contains(generation))
+}
+
 use windmill_common::cache::Cache;
 
 use crate::{
@@ -205,15 +254,34 @@ pub fn create_query_builder(
             credentials.platform.clone(),
         )),
         AIProvider::OpenRouter => Box::new(OpenRouterQueryBuilder::new()),
-        AIProvider::AzureFoundry if AIProvider::is_anthropic_model(model) => Box::new(
-            AnthropicQueryBuilder::new(AIProvider::AzureFoundry, AIPlatform::Standard),
-        ),
+        // Through Windmill's AI proxy the request takes Anthropic's own path, since the proxy
+        // adds Foundry's `/anthropic/v1/` prefix when it forwards; adding it here too doubles it.
+        AIProvider::AzureFoundry if AIProvider::is_anthropic_model(model) => {
+            Box::new(AnthropicQueryBuilder::new(
+                if credentials.windmill_ai_proxy {
+                    AIProvider::Anthropic
+                } else {
+                    AIProvider::AzureFoundry
+                },
+                AIPlatform::Standard,
+            ))
+        }
+        // Foundry serves its OpenAI models on `/openai/v1/responses` too. `/chat/completions`
+        // takes function tools from these only with reasoning off, which gpt-6.1-sol and
+        // gpt-6-astra cannot do at all.
+        AIProvider::AzureFoundry if completions_rejects_tools_with_reasoning(model) => {
+            Box::new(OpenAIQueryBuilder::new(AIProvider::AzureFoundry))
+        }
         // Only for forwarding through the API proxy, which is bearer auth on `<base>/<path>` as
         // TypeSafe and Cloudflare expect. Neither serves a chat route for its decision models, and
         // `run_agent` refuses both before a chat request could be built.
         AIProvider::TypeSafe | AIProvider::Cloudflare => {
             Box::new(OtherQueryBuilder::new(credentials.provider.clone()))
         }
+        AIProvider::CustomAI => Box::new(
+            OtherQueryBuilder::new(AIProvider::CustomAI)
+                .with_request_overrides(credentials.request_overrides.clone()),
+        ),
         _ => Box::new(OtherQueryBuilder::new(credentials.provider.clone())),
     }
 }
@@ -230,32 +298,66 @@ pub fn create_chat_completions_query_builder(
 lazy_static::lazy_static! {
     /// Deployments that turned out not to serve the endpoint their provider prefers,
     /// so the steps after the one that found out start on `/chat/completions` rather
-    /// than paying a rejected call each to learn the same thing. Keyed by endpoint and
-    /// deployment name, because Azure's Responses API support varies by both.
+    /// than paying a rejected call each to learn the same thing. Keyed by provider,
+    /// endpoint and deployment name: Azure's Responses API support varies by deployment,
+    /// and every provider of the workspace AI settings shares the proxy's one endpoint.
     ///
     /// Only rejections are remembered: a surface that answers costs nothing to keep
     /// using. The entry expires because a deployment can gain Responses support
     /// (Azure rolls it out per model and region) without anything here changing.
-    static ref CHAT_COMPLETIONS_ONLY: Cache<(String, String), Instant> = Cache::new(500);
+    static ref CHAT_COMPLETIONS_ONLY: Cache<(AIProvider, String, String), Instant> = Cache::new(500);
 }
 
 const CHAT_COMPLETIONS_ONLY_TTL: Duration = Duration::from_secs(3600);
 
 /// Whether this deployment is known not to serve the endpoint its provider prefers.
-pub fn is_chat_completions_only(base_url: &str, model: &str) -> bool {
+pub fn is_chat_completions_only(provider: &AIProvider, base_url: &str, model: &str) -> bool {
     CHAT_COMPLETIONS_ONLY
-        .get(&(base_url.to_string(), model.to_string()))
+        .get(&(provider.clone(), base_url.to_string(), model.to_string()))
         .is_some_and(|learned_at| learned_at.elapsed() < CHAT_COMPLETIONS_ONLY_TTL)
 }
 
 /// Record that this deployment rejected the endpoint its provider prefers.
-pub fn remember_chat_completions_only(base_url: &str, model: &str) {
-    CHAT_COMPLETIONS_ONLY.insert((base_url.to_string(), model.to_string()), Instant::now());
+pub fn remember_chat_completions_only(provider: &AIProvider, base_url: &str, model: &str) {
+    CHAT_COMPLETIONS_ONLY.insert(
+        (provider.clone(), base_url.to_string(), model.to_string()),
+        Instant::now(),
+    );
 }
 
 #[cfg(test)]
 mod reasoning_rule_tests {
     use super::*;
+
+    /// Probed against the Messages API: forcing 400s on Sonnet/Opus 5.5 and Fable 5.x.
+    #[test]
+    fn forces_the_structured_output_tool_only_on_claude_3_and_4_without_thinking() {
+        for model in [
+            "claude-haiku-4-5-20251001",
+            "claude-3-7-sonnet-latest",
+            "anthropic/claude-sonnet-4.5",
+            "us.anthropic.claude-opus-4-1-20250805-v1:0",
+            "claude-sonnet-4-5@20250929",
+        ] {
+            assert!(force_claude_structured_output_tool(model, None), "{model}");
+            assert!(
+                force_claude_structured_output_tool(model, Some(REASONING_OFF_SENTINEL)),
+                "{model}"
+            );
+            assert!(
+                !force_claude_structured_output_tool(model, Some("high")),
+                "{model}"
+            );
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "claude-opus-5-5",
+            "claude-fable-5-2",
+            "anthropic/claude-sonnet-5.5",
+        ] {
+            assert!(!force_claude_structured_output_tool(model, None), "{model}");
+        }
+    }
 
     /// The frontend registry's test reads the same file. These rules see the model id
     /// alone, so it holds only rows whose answer doesn't depend on the provider.
@@ -291,6 +393,41 @@ mod reasoning_rule_tests {
         assert!(completions_tools_need_reasoning_off("openai/gpt-6-sol"));
         assert_eq!(effective_reasoning_effort("openai/o3", Some("none")), None);
     }
+
+    /// The frontend's `requiresMaxCompletionTokens` cases in `lib.test.ts`, plus the id
+    /// forms its `parseModelId` handles and the version edges: `~`, `:tag`, gpt-6, gpt-50.
+    #[test]
+    fn is_openai_reasoning_model_matches_the_frontend() {
+        for model in [
+            "gpt-5",
+            "gpt-5.5",
+            "gpt-5-mini",
+            "o1",
+            "o3",
+            "o4-mini",
+            "openai/gpt-5",
+            "openai/o3",
+            "~openai/gpt-5",
+            "gpt-5:free",
+            "GPT-6-astra",
+        ] {
+            assert!(is_openai_reasoning_model(model), "{model}");
+        }
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "openai/gpt-4o",
+            "open-mistral-7b",
+            "open-mixtral-8x7b",
+            "open-mistral-nemo-2407",
+            "optimus-alpha",
+            "openchat/openchat-7b",
+            "gpt-50",
+            "gpt-10",
+        ] {
+            assert!(!is_openai_reasoning_model(model), "{model}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -302,14 +439,44 @@ mod chat_completions_only_tests {
     #[test]
     fn a_rejection_is_remembered_per_deployment() {
         let base_url = "https://rejection-per-deployment.openai.azure.com/openai";
+        let azure = AIProvider::AzureOpenAI;
 
-        remember_chat_completions_only(base_url, "legacy-deployment");
+        remember_chat_completions_only(&azure, base_url, "legacy-deployment");
 
-        assert!(is_chat_completions_only(base_url, "legacy-deployment"));
-        assert!(!is_chat_completions_only(base_url, "gpt-5-deployment"));
+        assert!(is_chat_completions_only(
+            &azure,
+            base_url,
+            "legacy-deployment"
+        ));
         assert!(!is_chat_completions_only(
+            &azure,
+            base_url,
+            "gpt-5-deployment"
+        ));
+        assert!(!is_chat_completions_only(
+            &azure,
             "https://other.openai.azure.com/openai",
             "legacy-deployment"
+        ));
+    }
+
+    /// Every provider of the workspace AI settings is reached at the same proxy address, so
+    /// what one provider's deployment rejected says nothing about another's of the same name.
+    #[test]
+    fn a_rejection_through_the_proxy_stays_with_its_provider() {
+        let proxy = "http://localhost:8000/api/w/rejection-per-provider/ai/proxy";
+
+        remember_chat_completions_only(&AIProvider::AzureFoundry, proxy, "gpt-5");
+
+        assert!(is_chat_completions_only(
+            &AIProvider::AzureFoundry,
+            proxy,
+            "gpt-5"
+        ));
+        assert!(!is_chat_completions_only(
+            &AIProvider::AzureOpenAI,
+            proxy,
+            "gpt-5"
         ));
     }
 }
@@ -359,8 +526,13 @@ mod parity_tests {
             aws_secret_access_key: None,
             aws_session_token: None,
             oidc_role_arn: None,
+            anthropic_federation: None,
+            vertex_workload_identity: None,
             platform: kase.platform.clone(),
             custom_headers: HashMap::new(),
+            request_overrides: Default::default(),
+            windmill_ai_proxy: false,
+            instance_headers: true,
         }
     }
 
@@ -407,6 +579,12 @@ mod parity_tests {
                 "https://example.services.ai.azure.com",
                 "claude-sonnet-5",
                 "v1/messages",
+            ),
+            case(
+                AIProvider::AzureFoundry,
+                "https://example.services.ai.azure.com",
+                "gpt-6.1-sol",
+                "responses",
             ),
             case(
                 AIProvider::AzureOpenAI,
@@ -518,6 +696,46 @@ mod parity_tests {
                 .map(|(name, value)| (name.to_string(), value)),
         )
         .pop()
+    }
+
+    /// Azure reads Entra ID tokens only from `authorization`, whichever header its keys use,
+    /// and the agent step's query builders know only the key's header.
+    #[test]
+    fn an_entra_token_replaces_the_key_header_on_both_paths() {
+        for kase in [
+            case(
+                AIProvider::AzureOpenAI,
+                "https://r.openai.azure.com",
+                "gpt-5",
+                "responses",
+            ),
+            case(
+                AIProvider::AzureFoundry,
+                "https://r.services.ai.azure.com",
+                "claude-sonnet-5",
+                "v1/messages",
+            ),
+        ] {
+            let credentials = ProviderCredentials {
+                api_key: Some("ms_entraid".to_string()),
+                access_token: Some("token".to_string()),
+                ..credentials(&kase)
+            };
+            let body = format!(r#"{{"model":"{}","messages":[]}}"#, kase.model);
+            let proxied = create_query_builder(&credentials, kase.model)
+                .build_proxy_request(&ProxyBuildArgs {
+                    method: &Method::POST,
+                    path: kase.proxy_path,
+                    headers: &HeaderMap::new(),
+                    body: body.as_bytes(),
+                    credentials: &credentials,
+                })
+                .unwrap();
+            let bearer = ("authorization".to_string(), "Bearer token".to_string());
+            assert_eq!(only_credentials(proxied.headers), [bearer.clone()]);
+            let (name, value) = agent_step_credential(&credentials, &kase).unwrap();
+            assert_eq!((name.to_ascii_lowercase(), value), bearer);
+        }
     }
 
     #[test]

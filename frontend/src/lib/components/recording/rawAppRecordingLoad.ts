@@ -305,7 +305,7 @@ function countFlowModules(modules: unknown, budget: number): number {
 	for (const m of modules) {
 		if (++n > budget) return n
 		if (!isObject(m) || !isObject(m.value)) continue
-		for (const key of ['modules', 'default'] as const) {
+		for (const key of ['modules', 'default', 'try', 'catch'] as const) {
 			n += countFlowModules((m.value as Record<string, unknown>)[key], budget - n)
 			if (n > budget) return n
 		}
@@ -609,7 +609,9 @@ export async function fetchRecording(
 	url: string,
 	onProgress?: (loaded: number, total: number) => void
 ): Promise<unknown> {
-	const res = await fetch(url)
+	// `url` comes from the page's `?src=`, so anyone who can send a link picks it.
+	// Fetched with the visitor's cookies, a same-origin API URL would run as them.
+	const res = await fetch(url, { credentials: 'omit' })
 	if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
 	const total = Number(res.headers.get('content-length')) || 0
 	if (total > MAX_RECORDING_BYTES) throw new Error(`Recording is too large (${total} bytes)`)

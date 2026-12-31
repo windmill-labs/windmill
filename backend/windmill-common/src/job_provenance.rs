@@ -6,7 +6,8 @@ use crate::{db::DB, error::Result, item_digest, jobs::JobKind, scripts::ScriptHa
 /// Where a job's code comes from, as far as its chain of parents can prove it.
 pub struct JobProvenance {
     /// True only when the job and every ancestor run code at a path taken from a
-    /// deployed version, never from the request that created the job.
+    /// deployed version, never from the request that created the job. A chain rooted at a
+    /// hub script is never deployed.
     pub deployed: bool,
     /// Deployed, and every script and flow in the chain runs the version its path
     /// currently resolves to. Any past version still counts as deployed, and a run started
@@ -96,6 +97,8 @@ struct LineageJob {
     permissioned_as: String,
     origin_verified: bool,
     current_version: bool,
+    /// A parentless preview running a deployed flow's dynamic select code, unaltered.
+    dyn_select: bool,
     restarted: bool,
     /// The job a restart rebuilt this one from.
     restarted_from: Option<String>,
@@ -143,7 +146,10 @@ pub async fn job_provenance(db: &DB, job_id: &Uuid, w_id: &str) -> Result<Option
                     WHERE s.path = runnable_path AND s.workspace_id = $2 AND NOT s.deleted
                         AND s.lock IS NOT NULL AND s.lock_error_logs IS NULL
                     ORDER BY s.created_at DESC LIMIT 1)
+                WHEN 'preview' THEN dyn_select.version = (SELECT f.versions[array_upper(f.versions, 1)]
+                    FROM flow f WHERE f.path = runnable_path AND f.workspace_id = $2)
             END, false) AS "current_version!",
+            dyn_select.version IS NOT NULL AS "dyn_select!",
             EXISTS (SELECT 1 FROM v2_job_status st WHERE st.id = lineage.id
                     AND jsonb_typeof(st.flow_status->'restarted_from') = 'object')
                 OR EXISTS (SELECT 1 FROM v2_job_completed c WHERE c.id = lineage.id
@@ -185,7 +191,33 @@ pub async fn job_provenance(db: &DB, job_id: &Uuid, w_id: &str) -> Result<Option
                         'lock', n.lock)
                     FROM flow_node n WHERE n.id = runnable_id AND n.workspace_id = $2)
             END END AS digest_source
-        FROM lineage ORDER BY depth"#,
+        FROM lineage
+        -- A deployed flow's dynamic select runs the code its schema stores as a parentless
+        -- preview at the flow's path. `run/preview` takes the same shape from the caller, so
+        -- only content equal to a version's, with nothing else that changes what runs, counts:
+        -- a hash runs that script instead, as does a dedicated worker (a `<ws>:` tag, or a long one
+        -- hashed by `dedicated_worker_tag` past its first 33 chars), and a lock, modules or temp
+        -- script refs alter it.
+        LEFT JOIN LATERAL (
+            SELECT max(fv.id) AS version FROM v2_job j JOIN flow_version fv
+                ON fv.workspace_id = $2 AND fv.path = j.runnable_path
+                    AND fv.schema->>'x-windmill-dyn-select-code' = j.raw_code
+                    -- `push` reconciles bun and bunnative from the code's `//native`.
+                    AND replace(fv.schema->>'x-windmill-dyn-select-lang', 'bunnative', 'bun')
+                        = replace(j.script_lang::text, 'bunnative', 'bun')
+            WHERE j.id = lineage.id AND j.runnable_id IS NULL AND j.raw_lock IS NULL
+                AND NOT starts_with(j.tag, left($2 || ':', 33))
+                AND jsonb_typeof(j.args->'_MODULES') IS NULL
+                AND jsonb_typeof(j.args->'_TEMP_SCRIPT_REFS') IS NULL
+                -- Its token's `sub` is that of a script at the path, or of an app's inline
+                -- script when the path is `<app>/<component>`: a flow may share that path, and
+                -- only a writer of the script or app can then mint it.
+                AND NOT EXISTS (SELECT 1 FROM script s
+                    WHERE s.workspace_id = $2 AND s.path = j.runnable_path)
+                AND NOT EXISTS (SELECT 1 FROM app a WHERE a.workspace_id = $2
+                    AND a.path = regexp_replace(j.runnable_path, '/[^/]*$', ''))
+        ) dyn_select ON lineage.kind = 'preview' AND lineage.parent_job IS NULL
+        ORDER BY depth"#,
         job_id,
         w_id
     )
@@ -228,7 +260,14 @@ pub async fn job_provenance(db: &DB, job_id: &Uuid, w_id: &str) -> Result<Option
         parent = Some((job, stored));
     }
 
-    let deployed = !unproven_ancestry && all_stored;
+    // Hub code counts as stored for the jobs under it, but a chain rooted at a hub script was
+    // never deployed here: any member may start one, with whatever arguments they choose.
+    let hub_root = root.kind == JobKind::Script_Hub
+        || root
+            .runnable_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("hub/"));
+    let deployed = !unproven_ancestry && all_stored && !hub_root;
     if deployed && all_current {
         for origin in restart_origins {
             if !restart_origin_is_current(db, &origin, w_id).await? {
@@ -326,6 +365,7 @@ fn runs_current_version(job: &LineageJob) -> bool {
         // deployment's script cannot be told apart from the current one's.
         JobKind::AppScript => false,
         JobKind::Preview if job.app_stamped => false,
+        JobKind::Preview if job.dyn_select => job.current_version,
         // They run no code of their own beyond what checked jobs above them define, or
         // (hub) the path names the version.
         JobKind::Script_Hub
@@ -360,8 +400,8 @@ fn runs_stored_code(job: &LineageJob, parent: Option<(&LineageJob, bool)>) -> bo
         | JobKind::AIAgent => job.origin_verified,
         JobKind::AppScript => job.app_stamped,
         // A deployed app without `app_script` entries runs its inline scripts as previews
-        // of the content its policy pins.
-        JobKind::Preview if job.app_stamped => true,
+        // of the content its policy pins; a deployed flow runs its dynamic select code as one.
+        JobKind::Preview if job.app_stamped || job.dyn_select => true,
         // No API route takes a preview's code together with a parent (`restart_flow` drops
         // the parent of a restarted flow preview): a preview with a parent runs its parent's
         // own definition (a flow step, loop or branch body, agent tool, workflow-as-code

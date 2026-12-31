@@ -289,9 +289,9 @@ pub fn error_source_chain(e: &dyn std::error::Error) -> String {
     msg
 }
 
-impl IntoResponse for Error {
-    fn into_response(self) -> axum::response::Response {
-        let status = match self {
+impl Error {
+    pub fn status_code(&self) -> axum::http::StatusCode {
+        match self {
             Self::NotFound(_) => axum::http::StatusCode::NOT_FOUND,
             Self::NotAuthorized(_) => axum::http::StatusCode::UNAUTHORIZED,
             Self::RequireAdmin(_) | Self::PermissionDenied(_) => axum::http::StatusCode::FORBIDDEN,
@@ -301,16 +301,24 @@ impl IntoResponse for Error {
             | Self::JsonErr(_)
             | Self::QuotaExceeded(_) => axum::http::StatusCode::BAD_REQUEST,
             Self::BadGateway(_) => axum::http::StatusCode::BAD_GATEWAY,
-            Self::Generic(status_code, _) => status_code,
+            Self::Generic(status_code, _) => *status_code,
             _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-        };
+        }
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> axum::response::Response {
+        let status = self.status_code();
 
         let e = &self;
 
         // A refused turn is as expected as a miss: the chat follows the turn that refused it.
         if matches!(
             status,
-            axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::CONFLICT
+            axum::http::StatusCode::NOT_FOUND
+                | axum::http::StatusCode::GONE
+                | axum::http::StatusCode::CONFLICT
         ) {
             tracing::warn!(message = e.to_string());
         } else {
@@ -322,10 +330,16 @@ impl IntoResponse for Error {
         axum::response::Response::builder()
             .header("Content-Type", "text/plain")
             .status(status)
+            .extension(ServerError)
             .body(body)
             .unwrap()
     }
 }
+
+/// Marks a response rendered from an [`Error`], so a layer can tell Windmill's own refusals
+/// from a body a job chose, such as a sync run's custom status and content type.
+#[derive(Clone, Copy, Debug)]
+pub struct ServerError;
 
 /// Render a `JsonErr` payload as a readable message suitable for direct
 /// display in a toast: surface the `error` field as the headline, append a

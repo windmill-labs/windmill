@@ -1,5 +1,5 @@
 /**
- * Message-scoped text-file attachments for the GLOBAL chat composer.
+ * Message-scoped text-file attachments for the copilot composer.
  *
  * Text files attach like images: chips in the composer, riding the next
  * message, cleared on send. Unlike images, only a *reference* (name + size)

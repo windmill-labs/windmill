@@ -112,9 +112,8 @@ impl QueryBuilder for OpenRouterQueryBuilder {
         &self,
         response: reqwest::Response,
     ) -> Result<ParsedResponse, Error> {
-        let image_response: OpenRouterImageResponse = response.json().await.map_err(|e| {
-            Error::internal_err(format!("Failed to parse OpenRouter image response: {}", e))
-        })?;
+        let image_response: OpenRouterImageResponse =
+            crate::retry::read_json_capped(response, "OpenRouter image").await?;
 
         if let Some(image) = image_response
             .choices

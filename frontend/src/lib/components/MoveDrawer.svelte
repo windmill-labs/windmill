@@ -76,7 +76,7 @@
 		push('http route', c.http_routes_count)
 		push('websocket', c.websocket_count)
 		push('webhook token', c.webhook_count)
-		push('default-email token', c.default_email_count)
+		push('built-in email token', c.default_email_count)
 		push('nextcloud', c.nextcloud_count)
 		push('google', c.google_count)
 		push('github', c.github_count)

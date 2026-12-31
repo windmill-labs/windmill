@@ -2,11 +2,12 @@
 	import PanelSection, {
 		SUBTLE_PANEL_TITLE
 	} from '../apps/editor/settingsPanel/common/PanelSection.svelte'
-	import type { Runnable } from '../apps/inputType'
+	import type { Runnable } from './utils'
 	import { WMILL_TS_PATH } from './utils'
 	import RawAppInlineScriptPanelList from './RawAppInlineScriptPanelList.svelte'
 	import FileExplorer from '../FileExplorer.svelte'
-	import { Plus, File, Folder, Camera } from 'lucide-svelte'
+	import { Plus, FilePlus, FolderPlus, Camera, Package } from 'lucide-svelte'
+	import Popover from '../meltComponents/Popover.svelte'
 	import type { Modules } from './RawAppModules.svelte'
 	import RawAppModules from './RawAppModules.svelte'
 	import RawAppHistoryList from './RawAppHistoryList.svelte'
@@ -24,6 +25,7 @@
 		files: Record<string, string>
 		modules?: Modules
 		onSelectRunnable?: (key: string) => void
+		onEditRunnable: (key: string) => void
 		onDeleteRunnable: (key: string) => void
 		onSelectPath?: (path: string) => void
 		/** Read-only; the editor switches selection through `onSelectPath`. */
@@ -50,11 +52,12 @@
 	}
 
 	let {
-		runnables,
+		runnables = $bindable(),
 		selectedRunnable,
 		files = $bindable({}),
 		modules,
 		onSelectRunnable,
+		onEditRunnable,
 		onDeleteRunnable,
 		onSelectPath,
 		selectedDocument,
@@ -105,46 +108,67 @@
 	}
 
 	let fileExplorer: FileExplorer | undefined = $state()
+	let packagesOpen = $state(false)
 </script>
 
 <PanelSection
 	size="sm"
 	fullHeight={false}
-	title="frontend"
+	title="Frontend"
 	titleClass={SUBTLE_PANEL_TITLE}
 	id="app-editor-frontend-panel"
 >
 	{#snippet action()}
-		<div class="flex gap-1">
+		<div class="flex items-center">
 			<Button
 				onClick={() => fileExplorer?.handleAddFileBesideSelection()}
 				title="New file beside the selected one"
+				aria-label="New file"
 				unifiedSize="xs"
 				variant="subtle"
-				btnClasses="px-1 gap-0.5"
-			>
-				<Plus size={12} />
-				<File size={12} />
-			</Button>
+				startIcon={{ icon: FilePlus }}
+				iconOnly
+			/>
 			<Button
 				onClick={() => fileExplorer?.handleAddFolderBesideSelection()}
 				title="New folder beside the selected file"
+				aria-label="New folder"
 				unifiedSize="xs"
 				variant="subtle"
-				btnClasses="px-1 gap-0.5"
-			>
-				<Plus size={12} />
-				<Folder size={12} />
-			</Button>
+				startIcon={{ icon: FolderPlus }}
+				iconOnly
+			/>
 			<Button
 				onClick={() => sharedUiDrawer?.openDrawer()}
 				title="Browse the workspace shared ui/ folder"
 				unifiedSize="xs"
 				variant="subtle"
-				btnClasses="px-1 gap-0.5 text-xs"
+				btnClasses="w-5 px-0 text-xs"
 			>
 				ui/
 			</Button>
+			<Popover
+				bind:isOpen={packagesOpen}
+				placement="right-start"
+				openFocus="#app-editor-frontend-panel-modules input"
+				contentClasses="w-80 max-w-[calc(100vw-2rem)] max-h-[min(32rem,80vh)] overflow-y-auto border border-border-light"
+			>
+				{#snippet triggerButton(props)}
+					<Button
+						{...props}
+						aria-label="Frontend packages"
+						title="Frontend packages ({Object.keys(modules?.installed ?? {}).length})"
+						variant="subtle"
+						unifiedSize="xs"
+						startIcon={{ icon: Package }}
+						iconOnly
+						selected={packagesOpen}
+					/>
+				{/snippet}
+				{#snippet content()}
+					<RawAppModules {modules} />
+				{/snippet}
+			</Popover>
 		</div>
 	{/snippet}
 	<FileExplorer
@@ -157,17 +181,14 @@
 	/>
 </PanelSection>
 
-<RawAppModules {modules} />
-
-<div class="py-4"></div>
 <RawAppInlineScriptPanelList
 	{selectedRunnable}
-	{runnables}
+	bind:runnables
 	onSelect={onSelectRunnable}
+	onEdit={onEditRunnable}
 	onDelete={onDeleteRunnable}
 />
 
-<div class="py-4"></div>
 <RawAppDataTableList
 	{dataTableRefs}
 	{defaultDatatable}
@@ -188,11 +209,12 @@
 <RawAppSharedUiDrawer bind:this={sharedUiDrawer} />
 
 {#if historyManager && onHistorySelect && onManualSnapshot}
-	<div class="py-4"></div>
 	<PanelSection
 		fullHeight={false}
 		size="sm"
-		title="history"
+		title="History"
+		collapsible
+		initiallyCollapsed
 		titleClass={SUBTLE_PANEL_TITLE}
 		id="app-editor-history-panel"
 	>

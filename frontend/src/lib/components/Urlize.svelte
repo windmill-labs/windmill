@@ -1,12 +1,17 @@
 <script lang="ts">
-	import { urlize } from '$lib/utils'
+	import { linkifySegments } from '$lib/linkify'
 
 	interface Props {
-		text: string;
+		text: string
 	}
 
-	let { text }: Props = $props();
-	let parsed = $derived(text ? urlize(text, 'html') : '')
+	let { text }: Props = $props()
+	let segments = $derived(text ? linkifySegments(text) : [])
 </script>
 
-{@html parsed}
+{#each segments as s}{#if s.href}<a
+			href={s.href}
+			target="_blank"
+			rel="noopener noreferrer"
+			class="underline break-all">{s.text}</a
+		>{:else}{s.text}{/if}{/each}

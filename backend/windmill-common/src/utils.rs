@@ -12,11 +12,11 @@ use crate::ee_oss::LICENSE_KEY_ID;
 use crate::ee_oss::{send_critical_alert, CriticalAlertKind};
 use crate::error::{to_anyhow, Error, Result};
 use crate::global_settings::UNIQUE_ID_SETTING;
+use crate::tz::Tz;
 use crate::worker::{EXIT_AFTER_N_JOBS, WORKER_SUFFIX};
 use crate::DB;
 use anyhow::Context;
 use gethostname::gethostname;
-use git_version::git_version;
 
 use chrono::Utc;
 use croner::Cron;
@@ -36,8 +36,37 @@ use url::Url;
 pub const MAX_PER_PAGE: usize = 10000;
 pub const DEFAULT_PER_PAGE: usize = 1000;
 
-pub const GIT_VERSION: &str =
-    git_version!(args = ["--tag", "--always"], fallback = "unknown-version");
+/// The `git describe` version of the running binary, which `main` hands over with [`GitVersion::set`].
+/// Do not resolve it with `git_version!` in a library crate: the macro makes `.git/index` and
+/// `.git/logs/HEAD` inputs of the crate, so every commit rebuilds it and all of its dependents.
+pub static GIT_VERSION: GitVersion = GitVersion(OnceLock::new());
+
+/// Reads as the crate version until [`GitVersion::set`] is called, which test binaries never do.
+pub struct GitVersion(OnceLock<&'static str>);
+
+impl GitVersion {
+    /// Call before anything reads the version: `GIT_SEM_VERSION` keeps the first value it sees.
+    pub fn set(&self, version: &'static str) {
+        let _ = self.0.set(version);
+    }
+}
+
+impl std::ops::Deref for GitVersion {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0
+            .get()
+            .copied()
+            .unwrap_or(concat!("v", env!("CARGO_PKG_VERSION")))
+    }
+}
+
+impl Display for GitVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
 
 pub const AGENT_JWT_PREFIX: &str = "jwt_agent_";
 pub const WORKER_NAME_PREFIX: &str = "wk";
@@ -46,6 +75,7 @@ pub const AGENT_WORKER_NAME_PREFIX: &str = "ag";
 use crate::CRITICAL_ALERT_MUTE_UI_ENABLED;
 use std::panic::{self, AssertUnwindSafe, Location};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::worker::CLOUD_HOSTED;
 
@@ -93,7 +123,7 @@ lazy_static::lazy_static! {
         if GIT_VERSION.starts_with('v') {
             &GIT_VERSION[1..]
         } else {
-            GIT_VERSION
+            &GIT_VERSION
         }
     ).unwrap_or(Version::new(0, 1, 0));
 
@@ -124,8 +154,10 @@ lazy_static::lazy_static! {
                 if std::env::var("BASE_INTERNAL_URL").is_err() {
                     panic!("BASE_INTERNAL_URL is required in agent mode")
                 }
-                if std::env::var("AGENT_TOKEN").is_err() {
-                    println!("AGENT_TOKEN is not passed. This is required for the agent to work and contains the JWT to authenticate with the server.")
+                if std::env::var("AGENT_TOKEN").is_err()
+                    && std::env::var(crate::agent_workers::AGENT_IDENTITY_TOKEN_FILE_ENV).is_err()
+                {
+                    println!("Neither AGENT_TOKEN nor AGENT_IDENTITY_TOKEN_FILE is passed. One is required for the agent to authenticate with the server.")
                 }
 
                 #[cfg(not(feature = "enterprise"))]
@@ -214,6 +246,21 @@ impl StripPath {
     }
 }
 
+/// The Hub serves scripts and flows by their numeric id alone and ignores the rest of the
+/// path, so URLs and cache keys must be built from the parsed id: passing the path through
+/// lets dot segments make the URL name one item while the cache key names another.
+pub(crate) fn parse_hub_id(path: &str, prefix: &str) -> Result<i32> {
+    path.strip_prefix(prefix)
+        .and_then(|p| p.split('/').next())
+        .and_then(|id| id.parse::<i32>().ok())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| {
+            Error::BadRequest(format!(
+                "expected a positive numeric id after {prefix} (got {path})"
+            ))
+        })
+}
+
 /// Escape ILIKE special characters (`%`, `_`, `\`) so user input is matched
 /// literally. Use this when building `ILIKE '%…%'` patterns from user-supplied
 /// strings to prevent wildcard injection.
@@ -284,6 +331,13 @@ pub fn sanitize_db_error(e: sqlx::Error) -> Error {
         Some("23514") if db_err.constraint() == Some("variable_value_length") => {
             Error::BadRequest("A field exceeds its maximum length".to_string())
         }
+        Some("23514") if db_err.constraint() == Some("variable_oauth_no_value_expiry") => {
+            Error::BadRequest(
+                "A variable linked to an OAuth account cannot have a value expiry: Windmill \
+                 refreshes its token"
+                    .to_string(),
+            )
+        }
         // check_violation — `proper_id` / `proper_name` and friends
         Some("23514") => Error::BadRequest(
             "Invalid path or name: it does not match the required format".to_string(),
@@ -342,10 +396,21 @@ pub async fn require_admin_or_devops(
     // branch on a workspace it isn't admin of (GHSA-hfh4-cx4h-3fcr). Workspace admin
     // (`is_admin`) stays allowed — that is the cap ceiling.
     is_job_token: bool,
+    // True when the caller's token withholds its owner's superadmin rights: only the
+    // account's own devops role counts then, not the one a superadmin implies.
+    super_admin_withheld: bool,
     db: &DB,
 ) -> Result<()> {
     if !is_admin {
-        if is_job_token || !is_devops_email(db, email).await? {
+        let is_devops = if super_admin_withheld {
+            sqlx::query_scalar!("SELECT devops FROM password WHERE email = $1", email)
+                .fetch_optional(db)
+                .await?
+                .unwrap_or(false)
+        } else {
+            is_devops_email(db, email).await?
+        };
+        if is_job_token || !is_devops {
             return Err(Error::RequireAdmin(username.to_string()));
         }
     }
@@ -593,22 +658,7 @@ pub async fn http_get_from_hub(
         None => None,
     };
 
-    let mut request = http_client.get(url).header(
-        "Accept",
-        if plain {
-            "text/plain"
-        } else {
-            "application/json"
-        },
-    );
-
-    if let Some(uid) = uid {
-        request = request.header("X-uid", uid);
-    }
-
-    if let Some(hub_api_secret) = (**HUB_API_SECRET.load()).clone() {
-        request = request.header("X-api-secret", hub_api_secret);
-    }
+    let mut request = hub_request(http_client, url, plain, uid);
 
     if let Some(query_params) = query_params {
         for (key, value) in query_params {
@@ -622,6 +672,136 @@ pub async fn http_get_from_hub(
         .context(format!("error fetching script at {url} from hub"))?;
 
     Ok(response)
+}
+
+fn hub_request(
+    http_client: &reqwest::Client,
+    url: &str,
+    plain: bool,
+    uid: Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut request = http_client.get(url).header(
+        "Accept",
+        if plain {
+            "text/plain"
+        } else {
+            "application/json"
+        },
+    );
+    if let Some(uid) = uid {
+        request = request.header("X-uid", uid);
+    }
+    if let Some(hub_api_secret) = (**HUB_API_SECRET.load()).clone() {
+        request = request.header("X-api-secret", hub_api_secret);
+    }
+    request
+}
+
+/// What the Hub says about one script version, for [`crate::jobs::check_can_name_runnable`].
+#[derive(Deserialize, Clone, Debug)]
+pub struct HubScriptMeta {
+    pub version_id: i32,
+    /// The integration, as the Hub spells it ("Slack" and "slack" both occur).
+    pub app: String,
+    /// Whether an approver marked the script read-only; the Hub reports it on each of its versions.
+    /// Absent counts as able to write.
+    #[serde(default)]
+    pub read_only: bool,
+    pub script_approved: bool,
+    pub version_ever_approved: bool,
+}
+
+lazy_static::lazy_static! {
+    /// Keyed by the configured Hub too, so a changed `hub_base_url` is not answered from the old one.
+    static ref HUB_SCRIPT_META: quick_cache::sync::Cache<(String, i32), (HubScriptMeta, std::time::Instant)> =
+        quick_cache::sync::Cache::new(10_000);
+}
+
+const HUB_SCRIPT_META_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The Hub's metadata of each known version in `ids`; unknown ones are left out. Cached per version
+/// for [`HUB_SCRIPT_META_TTL`], so an unapproval takes up to that long to be seen.
+pub async fn hub_script_meta(
+    db: &DB,
+    ids: &[i32],
+) -> Result<std::collections::HashMap<i32, HubScriptMeta>> {
+    let hub = (**crate::HUB_BASE_URL.load()).clone();
+    let mut out = std::collections::HashMap::new();
+    let mut missing = vec![];
+    for &id in ids {
+        match HUB_SCRIPT_META.get(&(hub.clone(), id)) {
+            Some((m, at)) if at.elapsed() < HUB_SCRIPT_META_TTL => {
+                out.insert(id, m);
+            }
+            _ => missing.push(id),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(out);
+    }
+    let uid = get_license_id_or_uid(db).await.ok();
+    let mut found = fetch_hub_script_meta(&hub, &missing, uid.clone()).await?;
+    if hub != crate::DEFAULT_HUB_BASE_URL {
+        // Same fallback as the script fetch: low ids a private Hub lacks are public Hub scripts.
+        let public: Vec<i32> = missing
+            .into_iter()
+            .filter(|id| {
+                *id < crate::PRIVATE_HUB_MIN_VERSION && !found.iter().any(|m| m.version_id == *id)
+            })
+            .collect();
+        if !public.is_empty() {
+            found.extend(fetch_hub_script_meta(crate::DEFAULT_HUB_BASE_URL, &public, uid).await?);
+        }
+    }
+    let now = std::time::Instant::now();
+    for m in found {
+        HUB_SCRIPT_META.insert((hub.clone(), m.version_id), (m.clone(), now));
+        out.insert(m.version_id, m);
+    }
+    Ok(out)
+}
+
+/// The Hub's URL goes to the log only: a private Hub's address is not every member's business.
+fn hub_meta_err(hub: &str, what: &str, e: impl Display) -> Error {
+    tracing::warn!("hub script access lookup at {hub}: {what}: {e}");
+    Error::BadGateway(what.to_string())
+}
+
+async fn fetch_hub_script_meta(
+    hub: &str,
+    ids: &[i32],
+    uid: Option<String>,
+) -> Result<Vec<HubScriptMeta>> {
+    let mut out = vec![];
+    for chunk in ids.chunks(100) {
+        let resp = hub_request(
+            &HTTP_CLIENT,
+            &format!("{hub}/scripts/access_meta"),
+            false,
+            uid.clone(),
+        )
+        .query(&[("ids", chunk.iter().join(","))])
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|e| hub_meta_err(hub, "the Hub is unreachable", e))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(hub_meta_err(
+                hub,
+                "the Hub cannot report script approvals and needs an update",
+                "404",
+            ));
+        }
+        let resp = resp
+            .error_for_status()
+            .map_err(|e| hub_meta_err(hub, "the Hub failed", e))?;
+        out.extend(
+            resp.json::<Vec<HubScriptMeta>>()
+                .await
+                .map_err(|e| hub_meta_err(hub, "the Hub answered badly", e))?,
+        );
+    }
+    Ok(out)
 }
 
 pub fn rd_string(len: usize) -> String {
@@ -1008,10 +1188,7 @@ impl ScheduleType {
     /// date), and schedule pushes disable the schedule on it. Every other error must stay
     /// transient: croner fails across a DST jump longer than an hour (Antarctica/Troll)
     /// and succeeds again once the jump has passed.
-    pub fn find_next(
-        &self,
-        starting_from: &chrono::DateTime<chrono_tz::Tz>,
-    ) -> Result<chrono::DateTime<chrono_tz::Tz>> {
+    pub fn find_next(&self, starting_from: &chrono::DateTime<Tz>) -> Result<chrono::DateTime<Tz>> {
         let no_run_left = || {
             Error::NotFound(format!(
                 "cron: the schedule has no run left after {}",
@@ -1092,7 +1269,7 @@ impl ScheduleType {
 
                 // Additional check to make sure the provided schedule can generate a next event
                 if let Ok(ScheduleType::Croner(croner_schedule)) = &schedule_type_result {
-                    let test_time = chrono::Utc::now().with_timezone(&chrono_tz::UTC);
+                    let test_time = chrono::Utc::now().with_timezone(&Tz::UTC);
                     let result = panic::catch_unwind(AssertUnwindSafe(|| {
                         croner_schedule
                             .find_next_occurrence(&test_time, false)
@@ -1124,7 +1301,7 @@ impl ScheduleType {
 
     pub fn upcoming(
         &self,
-        tz: chrono_tz::Tz,
+        tz: Tz,
         count: usize, // Number of upcoming events to take
     ) -> Result<Vec<chrono::DateTime<Utc>>> {
         let start_time = Utc::now().with_timezone(&tz);
@@ -1378,19 +1555,38 @@ pub async fn get_custom_pg_instance_password(db: &DB) -> Result<String> {
 /// capability is carried by the `rds_replication` role instead. Both privilege failures
 /// raise `insufficient_privilege`, so the attribute is attempted first and the provider
 /// role is the fallback.
+///
+/// Each grant is skipped when already in place: on PG 16+ a non-superuser may neither alter a
+/// role that has REPLICATION nor re-grant a membership without ADMIN OPTION on the granted role,
+/// so an unconditional statement fails every boot once the role was set up by a superuser.
 const GRANT_REPLICATION_CAPABILITY_PLPGSQL: &str = r#"
-            BEGIN
-                EXECUTE 'ALTER ROLE custom_instance_replication_user REPLICATION';
-            EXCEPTION WHEN insufficient_privilege THEN
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN
-                    EXECUTE 'GRANT rds_replication TO custom_instance_replication_user';
-                ELSE
-                    RAISE;
-                END IF;
-            END;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'custom_instance_replication_user' AND rolreplication)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_auth_members m
+                    JOIN pg_roles g ON g.oid = m.roleid
+                    JOIN pg_roles u ON u.oid = m.member
+                    WHERE g.rolname = 'rds_replication' AND u.rolname = 'custom_instance_replication_user')
+            THEN
+                BEGIN
+                    EXECUTE 'ALTER ROLE custom_instance_replication_user REPLICATION';
+                EXCEPTION WHEN insufficient_privilege THEN
+                    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_replication') THEN
+                        EXECUTE 'GRANT rds_replication TO custom_instance_replication_user';
+                    ELSE
+                        RAISE;
+                    END IF;
+                END;
+            END IF;
 
             IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'custom_instance_user') THEN
-                EXECUTE 'GRANT custom_instance_user TO custom_instance_replication_user';
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_auth_members m
+                    JOIN pg_roles g ON g.oid = m.roleid
+                    JOIN pg_roles u ON u.oid = m.member
+                    WHERE g.rolname = 'custom_instance_user' AND u.rolname = 'custom_instance_replication_user')
+                THEN
+                    EXECUTE 'GRANT custom_instance_user TO custom_instance_replication_user';
+                END IF;
                 -- Stripping REPLICATION off custom_instance_user is a cleanup, so it is both
                 -- guarded and best-effort: the clause is superuser-only on PG <= 15 even when the
                 -- attribute is already unset, and failing it must not roll back the role above.
@@ -1676,6 +1872,86 @@ pub fn strip_json_nul(serialized: &str) -> Cow<'_, str> {
     Cow::Owned(String::from_utf8(out).expect("removing a NUL escape preserves valid UTF-8"))
 }
 
+/// The key serde_json's `raw_value` feature reserves: read as a `Value`, an object holding it
+/// first is replaced by the JSON text in its string, parsed again with a fresh nesting limit.
+const RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// A `serde_json::Value` read from a request body. Unlike `Value`, it refuses
+/// [`RAW_VALUE_TOKEN`] as a key at any depth, so the value read is the one jsonb stores, and
+/// texts nested in texts stay under serde_json's nesting limit.
+#[derive(Debug, Clone)]
+pub struct PlainValue(pub serde_json::Value);
+
+impl<'de> Deserialize<'de> for PlainValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{MapAccess, SeqAccess, Visitor};
+        use serde_json::Value;
+
+        struct PlainVisitor;
+        impl<'de> Visitor<'de> for PlainVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_none<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> std::result::Result<Value, D::Error> {
+                PlainValue::deserialize(d).map(|v| v.0)
+            }
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E> {
+                Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
+                Ok(v.into())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(v) = seq.next_element::<PlainValue>()? {
+                    values.push(v.0);
+                }
+                Ok(Value::Array(values))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    if k == RAW_VALUE_TOKEN {
+                        return Err(A::Error::custom("reserved key"));
+                    }
+                    values.insert(k, map.next_value::<PlainValue>()?.0);
+                }
+                Ok(Value::Object(values))
+            }
+        }
+        deserializer.deserialize_any(PlainVisitor).map(PlainValue)
+    }
+}
+
 /// Prefix of `s` holding at most `max_chars` characters.
 /// Slicing by byte index (`&s[..n]`) panics when `n` lands inside a multibyte character.
 pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
@@ -1683,6 +1959,18 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
         Some((byte_idx, _)) => &s[..byte_idx],
         None => s,
     }
+}
+
+/// Longest prefix of `s` that is at most `max_bytes` bytes and ends on a character boundary.
+pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Keep at most `max_chars` characters of `s`, appending `...` when anything was dropped —
@@ -1696,9 +1984,102 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// The origin of the window that started an OAuth connect, when this instance may hand it the
+/// connect's result: an `http(s)` origin on the base URL's host (any port), or on
+/// `cookie_domain` or a host under it. Those are the origins a browser already sends this
+/// instance's session cookie from; any wider set would hand provider tokens to a page that
+/// never held the session.
+pub fn connect_opener_origin(
+    raw: &str,
+    base_url: &str,
+    cookie_domain: Option<&str>,
+) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin != raw.trim_end_matches('/') {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let base_host = url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    let under_cookie_domain = cookie_domain
+        .map(|d| d.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .is_some_and(|d| host == d || host.ends_with(&format!(".{d}")));
+    (base_host.as_deref() == Some(host.as_str()) || under_cookie_domain).then_some(origin)
+}
+
+#[cfg(test)]
+mod connect_opener_origin_tests {
+    use super::connect_opener_origin;
+
+    #[test]
+    fn accepts_origins_that_share_the_instance_session() {
+        let base = "https://windmill.example.com";
+        let ok = |raw: &str, domain| connect_opener_origin(raw, base, domain);
+        assert_eq!(ok(base, None).as_deref(), Some(base));
+        assert_eq!(
+            ok("https://windmill.example.com/", None).as_deref(),
+            Some(base)
+        );
+        // A proxy or dev server on another port of the same host.
+        assert_eq!(
+            ok("http://windmill.example.com:3000", None).as_deref(),
+            Some("http://windmill.example.com:3000")
+        );
+        assert_eq!(
+            ok("https://app.example.com", Some(".example.com")).as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            ok("https://example.com", Some("example.com")).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            connect_opener_origin("http://localhost:3000", "http://localhost:8000", None)
+                .as_deref(),
+            Some("http://localhost:3000")
+        );
+    }
+
+    #[test]
+    fn refuses_everything_else() {
+        let base = "https://windmill.example.com";
+        for raw in [
+            "https://app.example.com",
+            "https://windmill.example.com.other.net",
+            "https://otherexample.com",
+            "https://windmill.example.com/path",
+            "https://windmill.example.com?x=1",
+            "https://user@windmill.example.com",
+            "file:///etc",
+            "javascript:alert(1)",
+            "null",
+            "",
+        ] {
+            assert_eq!(connect_opener_origin(raw, base, None), None, "{raw}");
+        }
+        assert_eq!(
+            connect_opener_origin("https://badexample.com", base, Some("example.com")),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_bytes_stays_on_a_char_boundary() {
+        assert_eq!(truncate_bytes("abcdé", 5), "abcd");
+        assert_eq!(truncate_bytes("abcdé", 6), "abcdé");
+        assert_eq!(truncate_bytes("ab", 10), "ab");
+    }
 
     #[test]
     fn test_paginate_optional_answers_whole_but_bounds_what_is_asked_for() {
@@ -1780,7 +2161,7 @@ mod tests {
     #[test]
     fn find_next_reports_only_a_cron_with_no_run_left_as_not_found() {
         use chrono::TimeZone;
-        let troll: chrono_tz::Tz = "Antarctica/Troll".parse().unwrap();
+        let troll: Tz = "Antarctica/Troll".parse().unwrap();
         // Troll's clocks jump from 01:00 to 03:00 on the last Sunday of March.
         let before_jump = troll.with_ymd_and_hms(2027, 3, 28, 0, 30, 0).unwrap();
 

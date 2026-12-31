@@ -31,17 +31,19 @@ use windmill_common::{
 /// these languages have a body-asset parser. Returns `None` for unsupported
 /// languages or on parse failure — callers then keep the client-supplied list.
 fn parse_assets_for_lang(
+    w_id: &str,
     lang: &ScriptLang,
     content: &str,
 ) -> Option<Vec<windmill_parser::asset_parser::ParseAssetsResult>> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(w_id);
     let parsed = match lang {
-        ScriptLang::DuckDb => windmill_parser_sql_asset::parse_assets(content),
+        ScriptLang::DuckDb => windmill_parse_helper::sql_assets_blocking(&ctx, content),
         ScriptLang::Bun | ScriptLang::Deno | ScriptLang::Nativets => {
-            windmill_parser_ts_asset::parse_assets(content)
+            windmill_parse_helper::ts_assets_blocking(&ctx, content)
         }
         #[cfg(feature = "python")]
-        ScriptLang::Python3 => windmill_parser_py_asset::parse_assets(content),
-        ScriptLang::Ansible => windmill_parser_yaml::parse_assets(content),
+        ScriptLang::Python3 => windmill_parse_helper::py_assets_blocking(&ctx, content),
+        ScriptLang::Ansible => windmill_parse_helper::ansible_assets_blocking(&ctx, content),
         // dbt is the one language whose assets are not a function of the script
         // content: they come from `manifest.json`, which needs a clone of the
         // project's repo and a dbt invocation. The deploy-time dependency job
@@ -86,7 +88,7 @@ fn comment_prefix(lang: &ScriptLang) -> Option<&'static str> {
 
 /// Mirror of the frontend `parseVolumeAnnotations` (infer.ts): `<prefix>
 /// volume: <path>` lines in the leading comment block, each an `rw` volume
-/// asset. Scanning stops at the first non-comment line; blank lines and PHP's
+/// asset (`r` for `volume:ro <path>`). Scanning stops at the first non-comment line; blank lines and PHP's
 /// opening tag line are skipped whole (the tag may carry code, so an annotation
 /// must sit on its own line below it), exactly like the frontend.
 fn parse_volume_annotations(content: &str, prefix: &str) -> Vec<AssetWithAltAccessType> {
@@ -105,11 +107,16 @@ fn parse_volume_annotations(content: &str, prefix: &str) -> Vec<AssetWithAltAcce
         };
         let after = after.trim();
         if let Some(rest) = after.strip_prefix("volume:") {
+            // `volume:ro <name>`; with a space after the colon, `ro` is the volume's name
+            let (access_type, rest) = match rest.strip_prefix("ro") {
+                Some(r) if r.starts_with(char::is_whitespace) => (AssetUsageAccessType::R, r),
+                _ => (AssetUsageAccessType::RW, rest),
+            };
             if let Some(path) = rest.trim().split_whitespace().next() {
                 volumes.push(AssetWithAltAccessType {
                     path: path.to_string(),
                     kind: AssetKind::Volume,
-                    access_type: Some(AssetUsageAccessType::RW),
+                    access_type: Some(access_type),
                     alt_access_type: None,
                     columns: None,
                 });
@@ -124,8 +131,12 @@ fn parse_volume_annotations(content: &str, prefix: &str) -> Vec<AssetWithAltAcce
 /// means "no server parser produced anything for this language" — distinct
 /// from `Some(vec![])`, which is an authoritative "this script uses no
 /// assets".
-fn infer_script_assets(lang: &ScriptLang, content: &str) -> Option<Vec<AssetWithAltAccessType>> {
-    let body_assets = parse_assets_for_lang(lang, content);
+fn infer_script_assets(
+    w_id: &str,
+    lang: &ScriptLang,
+    content: &str,
+) -> Option<Vec<AssetWithAltAccessType>> {
+    let body_assets = parse_assets_for_lang(w_id, lang, content);
     let volume_assets = comment_prefix(lang)
         .map(|p| parse_volume_annotations(content, p))
         .unwrap_or_default();
@@ -154,11 +165,12 @@ fn infer_script_assets(lang: &ScriptLang, content: &str) -> Option<Vec<AssetWith
 /// The asset list to persist at deploy: server-parsed assets unioned with the
 /// client-supplied ones. See the module docs for the exact semantics.
 pub fn effective_script_assets(
+    w_id: &str,
     lang: &ScriptLang,
     content: &str,
     client_assets: Option<Vec<AssetWithAltAccessType>>,
 ) -> Option<Vec<AssetWithAltAccessType>> {
-    let Some(inferred) = infer_script_assets(lang, content) else {
+    let Some(inferred) = infer_script_assets(w_id, lang, content) else {
         return client_assets;
     };
     let mut merged: Vec<AssetWithAltAccessType> = inferred;
@@ -205,7 +217,7 @@ mod tests {
         let content = "ATTACH 'datatable://main' AS pg;\n\
                        CREATE TABLE IF NOT EXISTS pg.out_table AS\n\
                        SELECT * FROM (SELECT 1 AS placeholder);";
-        let got = effective_script_assets(&ScriptLang::DuckDb, content, None).unwrap();
+        let got = effective_script_assets("test", &ScriptLang::DuckDb, content, None).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].kind, AssetKind::DataTable);
         assert_eq!(got[0].path, "main/out_table");
@@ -218,8 +230,8 @@ mod tests {
                        CREATE TABLE IF NOT EXISTS pg.out_table AS SELECT 1;";
         let mut client = asset(AssetKind::DataTable, "main/out_table", None);
         client.alt_access_type = Some(AssetUsageAccessType::RW);
-        let got =
-            effective_script_assets(&ScriptLang::DuckDb, content, Some(vec![client])).unwrap();
+        let got = effective_script_assets("test", &ScriptLang::DuckDb, content, Some(vec![client]))
+            .unwrap();
         assert_eq!(got.len(), 1);
         // Parser-derived access wins; the user's alt override rides along.
         assert_eq!(got[0].access_type, Some(AssetUsageAccessType::W));
@@ -235,7 +247,8 @@ mod tests {
             "bucket/file.parquet",
             Some(AssetUsageAccessType::R),
         );
-        let got = effective_script_assets(&ScriptLang::DuckDb, content, Some(vec![extra])).unwrap();
+        let got = effective_script_assets("test", &ScriptLang::DuckDb, content, Some(vec![extra]))
+            .unwrap();
         assert_eq!(got.len(), 2);
         assert!(got.iter().any(|a| a.kind == AssetKind::S3Object));
     }
@@ -247,10 +260,15 @@ mod tests {
             "b/f.json",
             Some(AssetUsageAccessType::W),
         )];
-        let got = effective_script_assets(&ScriptLang::Go, "package main", Some(client.clone()));
+        let got = effective_script_assets(
+            "test",
+            &ScriptLang::Go,
+            "package main",
+            Some(client.clone()),
+        );
         assert_eq!(got.map(|v| v.len()), Some(1));
         assert_eq!(
-            effective_script_assets(&ScriptLang::Go, "package main", None).is_none(),
+            effective_script_assets("test", &ScriptLang::Go, "package main", None).is_none(),
             true
         );
     }
@@ -258,7 +276,7 @@ mod tests {
     #[test]
     fn volume_annotations_parsed_from_leading_comment_block() {
         let content = "// volume: my_vol\n// some other comment\nconsole.log(1)\n// volume: ignored_after_code\n";
-        let got = effective_script_assets(&ScriptLang::Bun, content, None).unwrap();
+        let got = effective_script_assets("test", &ScriptLang::Bun, content, None).unwrap();
         let vols: Vec<_> = got.iter().filter(|a| a.kind == AssetKind::Volume).collect();
         assert_eq!(vols.len(), 1);
         assert_eq!(vols[0].path, "my_vol");
@@ -266,9 +284,27 @@ mod tests {
     }
 
     #[test]
+    fn read_only_volume_annotation_is_a_read() {
+        let content = "// volume:ro models /opt/models\n// volume: ro /tmp/ro\nconsole.log(1)\n";
+        let got = effective_script_assets("test", &ScriptLang::Bun, content, None).unwrap();
+        let vols: Vec<_> = got
+            .iter()
+            .filter(|a| a.kind == AssetKind::Volume)
+            .map(|a| (a.path.as_str(), a.access_type))
+            .collect();
+        assert_eq!(
+            vols,
+            vec![
+                ("models", Some(AssetUsageAccessType::R)),
+                ("ro", Some(AssetUsageAccessType::RW))
+            ]
+        );
+    }
+
+    #[test]
     fn php_volume_annotations_survive_the_open_tag() {
         let content = "<?php\n\n// volume: my_vol\nfunction main() {}\n";
-        let got = effective_script_assets(&ScriptLang::Php, content, None).unwrap();
+        let got = effective_script_assets("test", &ScriptLang::Php, content, None).unwrap();
         let vols: Vec<_> = got.iter().filter(|a| a.kind == AssetKind::Volume).collect();
         assert_eq!(vols.len(), 1);
         assert_eq!(vols[0].path, "my_vol");

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAppRunHold, waitForAppRun } from '../../appRunHold'
 	import type { Schema } from '$lib/common'
 	import Alert from '$lib/components/common/alert/Alert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
@@ -32,6 +33,8 @@
 	import { selectId } from '../../editor/appUtils'
 	import { collectOneOfFields } from '../../editor/appUtilsCore'
 	import { userStore } from '$lib/stores'
+	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
+	import { appPreviewOnBehalfOf } from '$lib/utils/previewOnBehalfOf'
 	import { get } from 'svelte/store'
 	import RefreshButton from '$lib/components/apps/components/helpers/RefreshButton.svelte'
 	import { ctxRegex } from '../../utils'
@@ -120,7 +123,6 @@
 		noBackend,
 		errorByComponent,
 		mode,
-		stateId,
 		state: stateStore,
 		componentControl,
 		initialized,
@@ -128,8 +130,10 @@
 		app,
 		connectingInput,
 		bgRuns,
-		recomputeAllContext
+		recomputeAllContext,
+		policy
 	} = getContext<AppViewerContext>('AppViewerContext')
+	const operatingUser = useOperatingUser()
 	const editorContext = getContext<AppEditorContext>('AppEditorContext')
 
 	const iterContext = getContext<ListContext>('ListWrapperContext')
@@ -294,38 +298,30 @@
 	// Test job internal state
 	let resultJobLoader: JobLoader | undefined = $state(undefined)
 
-	let schemaStripped: Schema | undefined = $state(
-		untrack(() => autoRefresh) || untrack(() => forceSchemaDisplay) ? emptySchema() : undefined
-	)
-
-	function stripSchema(inputs: AppInputs, s: any): Schema {
-		if (inputs === undefined) {
+	// The runnable's schema without the inputs the user does not fill in.
+	let schemaStripped: Schema | undefined = $derived.by(() => {
+		if (!autoRefresh && !forceSchemaDisplay) {
+			return undefined
+		}
+		const inputs = Object.entries(fields ?? {})
+		if (inputs.length === 0) {
 			return emptySchema()
 		}
-		let schema = isRunnableByName(runnable) ? runnable.inlineScript?.schema : runnable?.schema
+		const schema = isRunnableByName(runnable) ? runnable.inlineScript?.schema : runnable?.schema
+		let stripped: Schema
 		try {
-			schemaStripped = JSON.parse(JSON.stringify(schema))
+			stripped = JSON.parse(JSON.stringify(schema))
 		} catch (e) {
 			console.warn('Error loading schema')
 			return emptySchema()
 		}
-		// schema.order = Object.keys(fields)
-		// console.log(schema.order)
-
-		// Remove hidden static inputs
-		Object.keys(inputs ?? {}).forEach((key: string) => {
-			const input = inputs[key]
-
-			if (
-				['static', 'eval', 'connected', 'evalv2'].includes(input.type) &&
-				schemaStripped !== undefined &&
-				schemaStripped.properties
-			) {
-				delete schemaStripped.properties[key]
+		for (const [key, input] of inputs) {
+			if (['static', 'eval', 'connected', 'evalv2'].includes(input.type)) {
+				delete stripped?.properties?.[key]
 			}
-		})
-		return schemaStripped as Schema
-	}
+		}
+		return stripped
+	})
 
 	function generateNextFrontendJobId() {
 		const prefix = 'Frontend: '
@@ -363,6 +359,7 @@
 		callbacks?: RunnableCallback
 	): Promise<string | undefined> {
 		let jobId: string | undefined
+		await waitForAppRun(runHold)
 		console.debug(`Executing ${id}`)
 		if (iterContext && $iterContext.disabled) {
 			callbacks?.onDone?.({})
@@ -530,7 +527,8 @@
 			force_viewer_one_of_fields: !isEditor ? undefined : undefinedIfEmpty(oneOfRunnableInputs),
 			force_viewer_allow_user_resources: !isEditor
 				? undefined
-				: undefinedIfEmpty(allowUserResources)
+				: undefinedIfEmpty(allowUserResources),
+			on_behalf_of: isEditor ? appPreviewOnBehalfOf(operatingUser.current, policy) : undefined
 		}
 		return requestBody
 	}
@@ -840,11 +838,8 @@
 	let refreshOn = $derived(
 		runnable && isRunnableByName(runnable) ? (runnable.inlineScript?.refreshOn ?? []) : []
 	)
-	$effect(() => {
-		;(autoRefresh || forceSchemaDisplay) &&
-			Object.keys(fields ?? {}).length > 0 &&
-			untrack(() => (schemaStripped = stripSchema(fields, $stateId)))
-	})
+
+	const runHold = getAppRunHold()
 </script>
 
 {#each Object.entries(fields ?? {}) as [key, v] (key)}

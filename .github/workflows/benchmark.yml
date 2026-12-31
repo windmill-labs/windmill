@@ -5,6 +5,9 @@ on:
     - cron: "0 0 */1 * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   benchmark_single:
     runs-on: ubicloud-standard-8
@@ -35,7 +38,7 @@ jobs:
         ports:
           - 8000:8000
     steps:
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@v2.0.5
         with:
           deno-version: v2.x
       - name: benchmark
@@ -45,7 +48,7 @@ jobs:
           -c
           https://raw.githubusercontent.com/windmill-labs/windmill/${GITHUB_REF##ref/head/}/benchmarks/suite_config.json
       - name: Save benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: benchmark_single
           path: |
@@ -77,7 +80,7 @@ jobs:
         ports:
           - 8000:8000
     steps:
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@v2.0.5
         with:
           deno-version: v2.x
       - name: benchmark
@@ -87,7 +90,7 @@ jobs:
           --no-warm-up -c
           https://raw.githubusercontent.com/windmill-labs/windmill/${GITHUB_REF##ref/head/}/benchmarks/suite_dedicated.json
       - name: Save benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: benchmark_dedicated
           path: |
@@ -152,7 +155,7 @@ jobs:
           --pull always
 
     steps:
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@v2.0.5
         with:
           deno-version: v2.x
       - name: benchmark
@@ -164,7 +167,7 @@ jobs:
           --workers 4
           --factor 3
       - name: Save benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: benchmark_4workers
           path: |
@@ -272,7 +275,7 @@ jobs:
         options: >-
           --pull always
     steps:
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@v2.0.5
         with:
           deno-version: v2.x
       - name: benchmark
@@ -284,7 +287,7 @@ jobs:
           --workers 8
           --factor 3
       - name: Save benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: benchmark_8workers
           path: |
@@ -317,7 +320,7 @@ jobs:
         ports:
           - 8000:8000
     steps:
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@v2.0.5
         with:
           deno-version: v2.x
       - name: benchmark
@@ -327,14 +330,16 @@ jobs:
           -c
           https://raw.githubusercontent.com/windmill-labs/windmill/${GITHUB_REF##ref/head/}/benchmarks/suite_wac.json
       - name: Save benchmark results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         with:
           name: benchmark_wac
           path: |
             *.json
 
   benchmark_graphs:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs:
       - benchmark_single
       - benchmark_dedicated
@@ -342,14 +347,14 @@ jobs:
       - benchmark_8workers
       - benchmark_wac
     steps:
-      - uses: denoland/setup-deno@v2
+      - uses: denoland/setup-deno@v2.0.5
         with:
           deno-version: v2.x
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           ref: benchmarks
       - name: Download benchmark results
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v4.3.0
         with:
           merge-multiple: true
       - name: graphs

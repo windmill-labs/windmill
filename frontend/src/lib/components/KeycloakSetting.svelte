@@ -5,6 +5,8 @@
 	import Password from './Password.svelte'
 	import Toggle from './Toggle.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
+	import PkceToggle from './PkceToggle.svelte'
+	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 
 	interface Props {
 		value: any
@@ -50,7 +52,7 @@
 			checked={enabled}
 			on:change={(e) => {
 				if (e.detail) {
-					value = { id: '', secret: '', org: '' }
+					value = { id: '', secret: '', pkce: true, org: '' }
 				} else {
 					value = undefined
 				}
@@ -70,9 +72,12 @@
 				/>
 			</label>
 			<label class="flex flex-col gap-1">
-				<span class="text-emphasis font-semibold text-xs">Custom Name</span>
+				<span class="text-emphasis font-semibold text-xs">Display name</span>
+				<span class="block text-secondary font-normal text-xs"
+					>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
+				>
 				<TextInput
-					inputProps={{ type: 'text', placeholder: 'Custom Name' }}
+					inputProps={{ type: 'text', placeholder: 'keycloak' }}
 					bind:value={value['display_name']}
 				/>
 			</label>
@@ -91,6 +96,11 @@
 					bind:password={value['secret']}
 				/>
 			</label>
+			<PkceToggle bind:pkce={value['pkce']} />
+			<SsoLogoutUrl
+				bind:logoutUrl={value['logout_url']}
+				placeholder={value?.['org'] ? `${value['org']}/protocol/openid-connect/logout` : undefined}
+			/>
 		</SettingCard>
 	{/if}
 </div>

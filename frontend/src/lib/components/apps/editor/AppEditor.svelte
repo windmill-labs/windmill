@@ -26,7 +26,7 @@
 	import { Alert, Button, Tab } from '$lib/components/common'
 	import TabContent from '$lib/components/common/tabs/TabContent.svelte'
 	import Tabs from '$lib/components/common/tabs/TabsV2.svelte'
-	import { userStore, workspaceStore } from '$lib/stores'
+	import { roleCapabilities, userStore, workspaceStore } from '$lib/stores'
 	import {
 		classNames,
 		getModifierKey,
@@ -39,9 +39,7 @@
 	import ComponentList from './componentsPanel/ComponentList.svelte'
 	import ContextPanel from './contextPanel/ContextPanel.svelte'
 
-	import ItemPicker from '$lib/components/ItemPicker.svelte'
-	import VariableEditor from '$lib/components/VariableEditor.svelte'
-	import { VariableService } from '$lib/gen'
+	import VariablePicker from '$lib/components/VariablePicker.svelte'
 	import { initHistory } from '$lib/history.svelte'
 	import { Component, Minus, Paintbrush, Plus, Smartphone, Scan, Hand, Grab } from 'lucide-svelte'
 	import { animateTo, findGridItemParentGrid } from './appUtils'
@@ -67,9 +65,10 @@
 	let {
 		app,
 		path,
-		policy,
+		policy = $bindable(),
 		summary,
 		labels,
+		icon,
 		deployedBaseline = undefined,
 		fromHub = false,
 		diffDrawer = undefined,
@@ -87,6 +86,7 @@
 		onOpenOthersDrafts,
 		onRestore,
 		onDeploy,
+		detailsHref,
 		ownsPageHeader = false
 	}: AppEditorProps = $props()
 
@@ -205,6 +205,9 @@
 	const panzoomActive = writable(false)
 
 	summaryStore.subscribe((s) => {
+		// The preview builds its own `ctx` from `context`, which would otherwise keep the summary
+		// the editor was opened with.
+		context.summary = s
 		$worldStore?.outputsById['ctx'].summary.set(s)
 	})
 
@@ -340,9 +343,7 @@
 		}
 	}
 
-	let itemPicker: ItemPicker | undefined = $state(undefined)
-
-	let variableEditor: VariableEditor | undefined = $state(undefined)
+	let variablePicker: VariablePicker | undefined = $state(undefined)
 
 	setContext<ContextPanelContext>('ContextPanel', {
 		search: writable<string>(''),
@@ -749,6 +750,9 @@
 			maxZoom: 1.5,
 			minZoom: 0.3,
 			zoomDoubleClickSpeed: 1,
+			// Returning false keeps panzoom from stopping the event, which would
+			// otherwise never reach the components' delegated dblclick handlers.
+			onDoubleClick: () => false,
 			smoothScroll: false,
 			initialZoom: $scale / 100.0,
 			beforeMouseDown: (e) => {
@@ -819,7 +823,7 @@
 	})
 	$effect(() => {
 		if ($pickVariableCallback) {
-			itemPicker?.openDrawer()
+			variablePicker?.openDrawer()
 		}
 	})
 	// Animation logic for cssInput
@@ -883,13 +887,14 @@
 />
 
 <!-- {$focusedGrid?.parentComponentId} -->
-{#if !$userStore?.operator}
+{#if $roleCapabilities.apps === 'full'}
 	{#if $appStore}
 		<AppEditorHeader
 			{ownsPageHeader}
 			{newPath}
 			{newApp}
 			{labels}
+			{icon}
 			userDraftPath={appDraftPath}
 			{onResetToDeployed}
 			{loadedFromDraft}
@@ -897,7 +902,8 @@
 			{onOpenOthersDrafts}
 			{onRestore}
 			{onDeploy}
-			{policy}
+			{detailsHref}
+			bind:policy
 			{fromHub}
 			bind:this={appEditorHeader}
 			{diffDrawer}
@@ -1299,38 +1305,7 @@
 	App editor not available to operators
 {/if}
 
-<ItemPicker
-	bind:this={itemPicker}
-	pickCallback={(path, _) => {
-		$pickVariableCallback?.(path)
-	}}
-	itemName="Variable"
-	extraField="path"
-	loadItems={async () =>
-		(await VariableService.listVariable({ workspace: $workspaceStore ?? '' })).map((x) => ({
-			name: x.path,
-			...x
-		}))}
->
-	{#snippet submission()}
-		<div
-			class="flex flex-row-reverse w-full bg-surface border-t border-gray-200 rounded-bl-lg rounded-br-lg"
-		>
-			<Button
-				variant="default"
-				size="sm"
-				startIcon={{ icon: Plus }}
-				on:click={() => {
-					variableEditor?.initNew?.()
-				}}
-			>
-				New variable
-			</Button>
-		</div>
-	{/snippet}
-</ItemPicker>
-
-<VariableEditor bind:this={variableEditor} />
+<VariablePicker bind:this={variablePicker} onPick={(path) => $pickVariableCallback?.(path)} />
 
 <style global>
 	#o1 > .splitpanes__pane {

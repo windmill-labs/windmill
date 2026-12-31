@@ -188,6 +188,12 @@ describe("WindmillYamlValidator resource validation", () => {
         mqtt_resource_path: "f/resources/mqtt",
         subscribe_topics: [],
       },
+      amqp: {
+        script_path: "f/triggers/amqp_handler",
+        is_flow: false,
+        amqp_resource_path: "f/resources/amqp",
+        queue_name: "jobs",
+      },
       sqs: {
         script_path: "f/triggers/sqs_handler",
         is_flow: false,
@@ -204,6 +210,15 @@ describe("WindmillYamlValidator resource validation", () => {
         delivery_type: "pull",
         subscription_mode: "existing",
       },
+      azure: {
+        script_path: "f/triggers/azure_handler",
+        is_flow: false,
+        azure_resource_path: "f/resources/azure",
+        azure_mode: "basic_push",
+        scope_resource_id:
+          "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.EventGrid/topics/events",
+        subscription_name: "windmill-sub",
+      },
       email: {
         script_path: "f/triggers/email_handler",
         is_flow: false,
@@ -218,8 +233,10 @@ describe("WindmillYamlValidator resource validation", () => {
       nats: "subjects",
       postgres: "publication_name",
       mqtt: "mqtt_resource_path",
+      amqp: "queue_name",
       sqs: "queue_url",
       gcp: "topic_id",
+      azure: "scope_resource_id",
       email: "local_part",
     };
 
@@ -589,7 +606,7 @@ describe("getValidationTargetFromFilename", () => {
     });
   });
 
-  it("detects all 9 trigger kinds", () => {
+  it("detects all 11 trigger kinds", () => {
     const kinds = [
       "http",
       "websocket",
@@ -597,8 +614,10 @@ describe("getValidationTargetFromFilename", () => {
       "nats",
       "postgres",
       "mqtt",
+      "amqp",
       "sqs",
       "gcp",
+      "azure",
       "email",
     ] as const;
 

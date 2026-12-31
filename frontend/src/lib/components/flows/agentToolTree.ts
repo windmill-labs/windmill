@@ -2,6 +2,7 @@ import type { FlowModule } from '$lib/gen'
 import {
 	getToolNameError,
 	isFlowModuleTool,
+	isNamedTool,
 	type AgentTool,
 	type FlowModuleTool
 } from './agentToolUtils'
@@ -98,6 +99,13 @@ function findAgentToolOwnerInNode(
 		return undefined
 	}
 
+	if (node.value.type === 'trycatch') {
+		return (
+			findAgentToolOwnerInModules(node.value.try, toolId, depth) ??
+			findAgentToolOwnerInModules(node.value.catch, toolId, depth)
+		)
+	}
+
 	if (node.value.type !== 'aiagent') {
 		return undefined
 	}
@@ -160,6 +168,13 @@ function collectFlowNodeIdsFromNode(node: FlowNodeLike): string[] {
 		return ids
 	}
 
+	if (node.value.type === 'trycatch') {
+		for (const module of [...node.value.try, ...node.value.catch]) {
+			ids.push(...collectFlowNodeIds(module))
+		}
+		return ids
+	}
+
 	if (node.value.type === 'aiagent') {
 		for (const tool of node.value.tools ?? []) {
 			ids.push(...collectAgentToolIds(tool))
@@ -195,10 +210,8 @@ export function collectInvalidAgentToolNames(modules: unknown): InvalidAgentTool
 	forEachAiAgentModule(modules, (mod, v) => {
 		const tools: AgentTool[] = Array.isArray(v.tools) ? v.tools : []
 		// Only a flowmodule tool's summary is a callable name: the worker never reads an mcp or
-		// websearch summary, so a blank one there must stay writable (both default to '').
-		const named = tools.filter(
-			(tool) => tool.value?.tool_type !== 'mcp' && tool.value?.tool_type !== 'websearch'
-		)
+		// built-in tool's summary, so a blank one there must stay writable.
+		const named = tools.filter(isNamedTool)
 		const siblingNames = named.map((tool) => tool.summary ?? '')
 		for (const tool of named) {
 			const name = tool.summary ?? ''

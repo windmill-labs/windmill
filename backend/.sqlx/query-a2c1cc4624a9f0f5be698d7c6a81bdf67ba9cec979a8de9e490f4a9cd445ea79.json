@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT EXISTS(\n                SELECT 1\n                FROM usr u\n                WHERE u.workspace_id = $1\n                  AND u.email = $2\n                  AND u.disabled = false\n                  AND (\n                      u.is_admin = true\n                      OR $3 IN (SELECT g FROM user_groups($1, u.username, u.email) g)\n                  )\n            ) as \"exists!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a2c1cc4624a9f0f5be698d7c6a81bdf67ba9cec979a8de9e490f4a9cd445ea79"
+}

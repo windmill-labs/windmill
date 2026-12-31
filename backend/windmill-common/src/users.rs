@@ -48,6 +48,29 @@ pub const SUPERADMIN_SECRET_EMAIL: &str = "superadmin_secret@windmill.dev";
 pub const SUPERADMIN_NOTIFICATION_EMAIL: &str = "superadmin_notification@windmill.dev";
 pub const SUPERADMIN_SYNC_EMAIL: &str = "superadmin_sync@windmill.dev";
 
+/// Whether `email` is one of the internal identities above, which belong to no person.
+/// Case-insensitive, as external addresses arrive in any case.
+pub fn is_reserved_email(email: &str) -> bool {
+    let email = email.trim();
+    [
+        SUPERADMIN_SECRET_EMAIL,
+        SUPERADMIN_NOTIFICATION_EMAIL,
+        SUPERADMIN_SYNC_EMAIL,
+    ]
+    .iter()
+    .any(|reserved| reserved.eq_ignore_ascii_case(email))
+}
+
+/// Refuses an internal identity where an external identity is mapped to an address.
+pub fn refuse_reserved_email(email: &str) -> crate::error::Result<()> {
+    if is_reserved_email(email) {
+        return Err(crate::error::Error::BadRequest(format!(
+            "{email} is a reserved email address"
+        )));
+    }
+    Ok(())
+}
+
 pub const COOKIE_NAME: &str = "token";
 
 /// `password.login_type` of an account created for someone before they have signed in:
@@ -109,6 +132,14 @@ pub fn username_to_permissioned_as(user: &str) -> String {
     format!("{}{}", PERMISSIONED_AS_USER_PREFIX, user)
 }
 
+/// The principal a user's runnables carry, which a rename moves and offboarding hands over;
+/// `None` for a legacy `group-*` username, which canonicalizes to the group it names: what runs
+/// as that group outlives any one member.
+pub fn username_to_own_permissioned_as(user: &str) -> Option<String> {
+    let principal = username_to_permissioned_as(user);
+    (!principal.starts_with(PERMISSIONED_AS_GROUP_PREFIX)).then_some(principal)
+}
+
 /// Borrowed key for zero-allocation cache lookups via `Equivalent<(String, String)>`.
 #[derive(Hash)]
 struct EmailCacheKey<'a>(&'a str, &'a str);
@@ -152,11 +183,30 @@ pub async fn resolve_username_to_email<'c>(
     .flatten())
 }
 
+/// Whether `g/{name}` names a group in this workspace. Instance groups are granted through the
+/// same `g/{name}` keys, so a name from either table is a group here. No authorization of its
+/// own: same contract as [`permissioned_as_exists`].
+pub async fn group_exists<'c>(
+    workspace_id: &str,
+    name: &str,
+    db: impl sqlx::PgExecutor<'c>,
+) -> crate::error::Result<bool> {
+    Ok(sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)
+            OR EXISTS(SELECT 1 FROM instance_group WHERE name = $2)",
+        workspace_id,
+        name
+    )
+    .fetch_one(db)
+    .await?
+    .unwrap_or(false))
+}
+
 /// Whether a permissioned_as names something that exists in this workspace.
 ///
 /// An existence probe over the non-RLS pool, no authorization of its own: callers must
-/// already be authorized for `w_id`. Same contract for [`permissioned_as_from_email`] and
-/// [`resolve_username_to_email`].
+/// already be authorized for `w_id`. Same contract for [`permissioned_as_from_email`],
+/// [`resolve_username_to_email`] and [`group_exists`].
 ///
 /// Accepts the three forms `username_to_permissioned_as` can produce: `u/{username}`,
 /// `g/{group}`, and a bare address when the username is itself email-shaped. Anything else
@@ -179,14 +229,7 @@ pub async fn permissioned_as_exists(
             .is_some());
     }
     if let Some(group) = permissioned_as.strip_prefix(PERMISSIONED_AS_GROUP_PREFIX) {
-        return Ok(sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)",
-            workspace_id,
-            group
-        )
-        .fetch_one(db)
-        .await?
-        .unwrap_or(false));
+        return group_exists(workspace_id, group, db).await;
     }
     // The bare form names an account acting without a `usr` row, not anyone who merely holds
     // that address: `u/{username}` is the canonical principal for a member, and the bare branch
@@ -277,14 +320,7 @@ pub async fn permissioned_as_from_email(
     else {
         return Ok(None);
     };
-    let exists = sqlx::query_scalar!(
-        "SELECT EXISTS(SELECT 1 FROM group_ WHERE workspace_id = $1 AND name = $2)",
-        workspace_id,
-        group
-    )
-    .fetch_one(&mut *conn)
-    .await?
-    .unwrap_or(false);
+    let exists = group_exists(workspace_id, group, &mut *conn).await?;
     Ok(exists.then(|| format!("{}{}", PERMISSIONED_AS_GROUP_PREFIX, group)))
 }
 
@@ -379,49 +415,59 @@ async fn get_email_from_permissioned_as_inner<'c>(
     }
 }
 
-/// Compute the highest-precedence workspace role for a user across all their instance groups.
+/// The highest-precedence workspace role a user holds across their instance groups.
 ///
-/// Precedence: admin (3) > developer (2) > operator (1).
-/// Returns `(best_group_name, is_admin, is_operator)`.
+/// `admin` ranks first, then the workspace's roles in `role_order` (earlier is higher). A group
+/// with no mapped role grants `roles::default_role_name`; a role name not in `role_order` ranks
+/// last. Returns `(best_group_name, is_admin, role)`, where `role` is the role the membership
+/// holds and, for an admin, the one it keeps under the admin flag.
 pub fn compute_highest_workspace_role(
     user_igroups: &[String],
     ws_configured_groups: &[String],
     ws_roles: &std::collections::HashMap<String, String>,
-) -> (String, bool, bool) {
-    let mut best_group = String::new();
-    let mut best_precedence = 0u8;
+    role_order: &[String],
+) -> (String, bool, String) {
+    let rank = |role: &str| -> usize {
+        if role == "admin" {
+            0
+        } else {
+            1 + role_order
+                .iter()
+                .position(|r| r == role)
+                .unwrap_or(role_order.len())
+        }
+    };
+    let default_role = crate::roles::default_role_name(role_order.iter().map(String::as_str));
+    let role_of = |group: &str| -> String {
+        ws_roles
+            .get(group)
+            .cloned()
+            .unwrap_or_else(|| default_role.clone())
+    };
 
+    let mut best: Option<(usize, String)> = None;
     for group in user_igroups {
         if !ws_configured_groups.contains(group) {
             continue;
         }
-        let default_role = "developer".to_string();
-        let role = ws_roles.get(group).unwrap_or(&default_role);
-        let precedence = match role.as_str() {
-            "admin" => 3u8,
-            "operator" => 1,
-            _ => 2,
-        };
-        if precedence > best_precedence {
-            best_precedence = precedence;
-            best_group = group.clone();
+        let r = rank(&role_of(group));
+        if best.as_ref().map_or(true, |(b, _)| r < *b) {
+            best = Some((r, group.clone()));
         }
     }
 
-    let default_role = "developer".to_string();
-    let best_role_str = ws_roles.get(&best_group).unwrap_or(&default_role);
-    let (is_admin, is_operator) = match best_role_str.as_str() {
-        "admin" => (true, false),
-        "operator" => (false, true),
-        _ => (false, false),
-    };
-
-    (best_group, is_admin, is_operator)
+    let best_group = best.map(|(_, g)| g).unwrap_or_default();
+    let role = role_of(&best_group);
+    if role == "admin" {
+        (best_group, true, default_role)
+    } else {
+        (best_group, false, role)
+    }
 }
 
 pub fn truncate_token(token: &str) -> String {
     if token.len() > 10 {
-        let mut s = token[..10].to_owned();
+        let mut s = crate::utils::truncate_bytes(token, 10).to_owned();
         s.push_str("*****");
         s
     } else {
@@ -432,6 +478,14 @@ pub fn truncate_token(token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_identities_are_reserved_in_any_case() {
+        assert!(is_reserved_email("Superadmin_Secret@windmill.dev"));
+        assert!(is_reserved_email(" superadmin_sync@windmill.dev"));
+        assert!(refuse_reserved_email(SUPERADMIN_NOTIFICATION_EMAIL).is_err());
+        assert!(refuse_reserved_email("someone@windmill.dev").is_ok());
+    }
 
     #[test]
     fn test_username_to_permissioned_as() {
@@ -478,62 +532,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_compute_highest_workspace_role_admin_wins() {
-        let user_groups = vec!["ops".to_string(), "admins".to_string()];
-        let ws_groups = vec!["ops".to_string(), "admins".to_string()];
-        let mut roles = std::collections::HashMap::new();
-        roles.insert("ops".to_string(), "operator".to_string());
-        roles.insert("admins".to_string(), "admin".to_string());
-
-        let (group, is_admin, is_operator) =
-            compute_highest_workspace_role(&user_groups, &ws_groups, &roles);
-        assert_eq!(group, "admins");
-        assert!(is_admin);
-        assert!(!is_operator);
+    fn order() -> Vec<String> {
+        vec![
+            "developer".to_string(),
+            "builder".to_string(),
+            "operator".to_string(),
+        ]
     }
 
     #[test]
-    fn test_compute_highest_workspace_role_developer_over_operator() {
-        let user_groups = vec!["devs".to_string(), "ops".to_string()];
-        let ws_groups = vec!["devs".to_string(), "ops".to_string()];
+    fn test_compute_highest_workspace_role_follows_role_order() {
+        let user_groups = vec!["ops".to_string(), "builders".to_string()];
+        let ws_groups = user_groups.clone();
         let mut roles = std::collections::HashMap::new();
-        roles.insert("devs".to_string(), "developer".to_string());
         roles.insert("ops".to_string(), "operator".to_string());
+        roles.insert("builders".to_string(), "builder".to_string());
+        assert_eq!(
+            compute_highest_workspace_role(&user_groups, &ws_groups, &roles, &order()),
+            ("builders".to_string(), false, "builder".to_string())
+        );
 
-        let (group, is_admin, is_operator) =
-            compute_highest_workspace_role(&user_groups, &ws_groups, &roles);
-        assert_eq!(group, "devs");
-        assert!(!is_admin);
-        assert!(!is_operator);
+        roles.insert("ops".to_string(), "admin".to_string());
+        assert_eq!(
+            compute_highest_workspace_role(&user_groups, &ws_groups, &roles, &order()),
+            ("ops".to_string(), true, "developer".to_string())
+        );
     }
 
     #[test]
-    fn test_compute_highest_workspace_role_skips_unconfigured_groups() {
-        let user_groups = vec!["admins".to_string(), "other".to_string()];
-        let ws_groups = vec!["ops".to_string()]; // admins not configured for this workspace
-        let mut roles = std::collections::HashMap::new();
-        roles.insert("admins".to_string(), "admin".to_string());
-        roles.insert("ops".to_string(), "operator".to_string());
-
-        let (group, is_admin, is_operator) =
-            compute_highest_workspace_role(&user_groups, &ws_groups, &roles);
-        // No user groups match ws_configured_groups, so best_group stays empty
-        assert_eq!(group, "");
-        assert!(!is_admin);
-        assert!(!is_operator);
-    }
-
-    #[test]
-    fn test_compute_highest_workspace_role_defaults_to_developer() {
-        let user_groups = vec!["team".to_string()];
+    fn test_compute_highest_workspace_role_unmapped_group_is_developer() {
+        let user_groups = vec!["team".to_string(), "other".to_string()];
         let ws_groups = vec!["team".to_string()];
-        let roles = std::collections::HashMap::new(); // no role configured → developer
-
-        let (group, is_admin, is_operator) =
-            compute_highest_workspace_role(&user_groups, &ws_groups, &roles);
-        assert_eq!(group, "team");
-        assert!(!is_admin);
-        assert!(!is_operator);
+        assert_eq!(
+            compute_highest_workspace_role(&user_groups, &ws_groups, &Default::default(), &order()),
+            ("team".to_string(), false, "developer".to_string())
+        );
+        // An instance that dropped `developer` falls back to its first role.
+        let no_dev = vec!["builder".to_string(), "operator".to_string()];
+        assert_eq!(
+            compute_highest_workspace_role(&user_groups, &ws_groups, &Default::default(), &no_dev),
+            ("team".to_string(), false, "builder".to_string())
+        );
     }
 }

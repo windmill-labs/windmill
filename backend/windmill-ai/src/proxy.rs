@@ -10,6 +10,12 @@ use crate::utils::AI_HTTP_HEADERS;
 
 pub mod fim;
 
+/// Sent by a worker calling the proxy for a step that uses the workspace AI settings. Such a
+/// call is served from the AI settings only, never from a named resource or the free tier, and
+/// is sent upstream once. The agent step retries it itself, so each retry shows in the job
+/// log; decisions and compaction send once, as they do with a named resource.
+pub const AI_SETTINGS_ONLY_HEADER: &str = "x-windmill-ai-settings";
+
 /// Inputs needed to transform an OpenAI-compatible proxy request for a provider.
 pub struct ProxyBuildArgs<'a> {
     pub method: &'a Method,
@@ -17,6 +23,25 @@ pub struct ProxyBuildArgs<'a> {
     pub headers: &'a HeaderMap,
     pub body: &'a [u8],
     pub credentials: &'a ProviderCredentials,
+}
+
+/// Refuses a client-supplied proxy path that could resolve outside the provider's base
+/// path once appended to it. URL parsing treats `\` as `/`, drops tabs and newlines, trims
+/// spaces and ends the path at `?` or `#`, so `.\t./`, `..\`, `.. ` and `..?x` climb a
+/// segment like `../`. The path arrives decoded once, so any `%` left is a second encoding
+/// (`%2e`, `%2f`) that the URL parser or a gateway in front of the provider may decode again.
+pub fn validate_proxy_path(path: &str) -> Result<()> {
+    let invalid = || Error::BadRequest(format!("Invalid AI proxy path: {path}"));
+    if path
+        .chars()
+        .any(|c| matches!(c, '\\' | ' ' | '?' | '#' | '%') || c.is_control())
+        || path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Provider-specific request produced by proxy request builders.
@@ -162,21 +187,31 @@ pub fn needs_unavailable_oauth_exchange(
 /// request another way (its own header, mTLS, or no auth), and an empty credential
 /// must not go out in its place. This applies `credential_header`'s rule to headers a
 /// query builder already built from `credentials.api_key`, so the agent step and the
-/// proxy send the same credential. (An OAuth `access_token` never reaches a query
-/// builder: only the API resolves one.) Non-credential headers always stay.
+/// proxy send the same credential: an `access_token` replaces the built-in header with a
+/// bearer one, whatever header the provider's keys use. Non-credential headers always stay.
 pub fn retain_effective_credentials(
     credentials: &ProviderCredentials,
     auth_headers: Vec<(&'static str, String)>,
 ) -> Vec<(&'static str, String)> {
     auth_headers
         .into_iter()
-        .filter(|(header_name, _)| {
+        .filter_map(|(header_name, value)| {
             let carries_credential = CREDENTIAL_HEADERS
                 .iter()
                 .any(|name| header_name.eq_ignore_ascii_case(name));
-            !carries_credential
-                || (credentials.api_key.is_some()
-                    && !resource_replaces_credential(credentials, header_name))
+            if !carries_credential {
+                return Some((header_name, value));
+            }
+            if resource_replaces_credential(credentials, header_name) {
+                return None;
+            }
+            match &credentials.access_token {
+                Some(token) => Some(("Authorization", format!("Bearer {token}"))),
+                None => credentials
+                    .api_key
+                    .is_some()
+                    .then_some((header_name, value)),
+            }
         })
         .collect()
 }
@@ -186,7 +221,22 @@ pub fn retain_effective_credentials(
 pub fn common_outbound_headers(
     credentials: &ProviderCredentials,
 ) -> impl Iterator<Item = (String, String)> + '_ {
-    AI_HTTP_HEADERS
+    outbound_headers(&AI_HTTP_HEADERS, credentials)
+}
+
+/// `AI_HTTP_HEADERS` are for the provider, so a call to the instance's own AI proxy leaves them
+/// out too: the proxy adds the API's when it calls the provider, and an `Authorization` among
+/// them would reach the API ahead of the job token it authenticates with.
+pub(crate) fn outbound_headers<'a>(
+    global: &'a [(String, String)],
+    credentials: &'a ProviderCredentials,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    let global = if credentials.instance_headers && !credentials.windmill_ai_proxy {
+        global
+    } else {
+        &[]
+    };
+    global
         .iter()
         .map(|(name, value)| (name.clone(), value.clone()))
         .chain(
@@ -266,8 +316,63 @@ mod tests {
             aws_secret_access_key: None,
             aws_session_token: None,
             oidc_role_arn: None,
+            anthropic_federation: None,
+            vertex_workload_identity: None,
             platform: AIPlatform::Standard,
             custom_headers: HashMap::new(),
+            request_overrides: Default::default(),
+            windmill_ai_proxy: false,
+            instance_headers: true,
+        }
+    }
+
+    #[test]
+    fn instance_headers_follow_the_credentials() {
+        let global = [("X-Gateway".to_string(), "secret".to_string())];
+        let mut credentials = credentials(AIProvider::OpenAI, "https://example.com");
+        credentials
+            .custom_headers
+            .insert("X-Own".to_string(), "own".to_string());
+        let names = |c: &ProviderCredentials| {
+            outbound_headers(&global, c)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&credentials), ["X-Gateway", "X-Own"]);
+        credentials.instance_headers = false;
+        assert_eq!(names(&credentials), ["X-Own"]);
+    }
+
+    #[test]
+    fn proxy_path_refuses_dot_segments() {
+        for path in [
+            "chat/completions",
+            "v1/messages",
+            "models",
+            "openai/deployments/gpt-4.1/chat/completions",
+            "a..b/c",
+        ] {
+            assert!(validate_proxy_path(path).is_ok(), "{path}");
+        }
+        for path in [
+            "../key/info",
+            "..",
+            "models/../../key/info",
+            "./x",
+            "%2e%2e/key/info",
+            "%2E./key/info",
+            ".%2E/key/info",
+            "..\\key/info",
+            ".\t./key/info",
+            "..\n/key/info",
+            ".. ",
+            "..?x=1",
+            "..#f",
+            "%2e%2e?x",
+            "..%2fkey/info",
+            "%2e%2e%2fkey",
+        ] {
+            assert!(validate_proxy_path(path).is_err(), "{path:?}");
         }
     }
 

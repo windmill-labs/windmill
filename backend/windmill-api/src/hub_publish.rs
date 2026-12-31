@@ -39,6 +39,11 @@ pub fn workspaced_service() -> Router {
         )
         .route("/resource_types", post(publish_resource_type))
         .route("/resources", post(publish_resources))
+        .route("/agents", post(publish_agents))
+        .route(
+            "/projects/{slug}/agent_recording",
+            post(publish_agent_recording),
+        )
         .route("/triggers", post(publish_triggers))
         .route("/migrations", post(publish_migrations))
         .route("/projects/{slug}/export", get(get_project_export))
@@ -57,12 +62,16 @@ struct HubScope {
     folder: Option<String>,
 }
 
+/// A base folder name, or one followed by `/`-separated sub-path segments
+/// (`hub/billing`): every segment non-empty, so no leading, trailing or doubled `/`.
 fn validate_folder(folder: &str) -> Result<(), Error> {
-    let ok = !folder.is_empty()
-        && folder.len() <= 255
-        && folder
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let ok = folder.len() <= 255
+        && folder.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
     if ok {
         Ok(())
     } else {
@@ -118,10 +127,11 @@ impl std::fmt::Display for ProjectSlug {
 /// Handlers can only reach the Hub via this extractor's methods, so a new
 /// endpoint cannot forget the admin check or folder validation.
 ///
-/// A workspace can publish one Hub project per folder. The stable, never-mutated
-/// link key is `workspace_id:folder_name` (folder name is the path segment and is
+/// A workspace can publish one Hub project per folder or folder sub-path. The
+/// stable, never-mutated link key is `workspace_id:folder` (`folder` is the base
+/// folder name, optionally followed by `/`-separated sub-path segments, and is
 /// never renamed — only display_name changes). `:` is safe: neither workspace ids
-/// nor folder names (alphanumeric, underscore, hyphen) contain it.
+/// nor folder paths (alphanumeric, underscore, hyphen, `/`) contain it.
 struct HubPublishCtx {
     source_id: Option<String>,
     token: String,
@@ -379,10 +389,10 @@ struct ProjectLogoBody {
     logo: Option<Option<ProjectLogoInner>>,
 }
 
-fn deserialize_explicit<'de, D: Deserializer<'de>>(
+fn deserialize_explicit<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
-) -> Result<Option<Option<ProjectLogoInner>>, D::Error> {
-    Option::<ProjectLogoInner>::deserialize(d).map(Some)
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 // Mirrors the Hub's own limits so an oversized/invalid payload is rejected
@@ -480,6 +490,63 @@ async fn publish_resources(
         .await
 }
 
+// A saved agent is an `ai_agent` resource whose value is the product: its prompt, model and
+// tools. Unlike the stubs above it ships whole, since it holds no credential, only `$res:`
+// references to the provider and to what its tools take, which travel as stubs.
+#[derive(Deserialize, Serialize)]
+struct PublishAgentBody {
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    value: serde_json::Value,
+}
+
+// Full-set sync, as for triggers: the agents the folder holds now, absent ones removed.
+#[derive(Deserialize, Serialize)]
+struct PublishAgentsBody {
+    agents: Vec<PublishAgentBody>,
+    project_slug: ProjectSlug,
+}
+
+async fn publish_agents(
+    ctx: HubPublishCtx,
+    Json(body): Json<PublishAgentsBody>,
+) -> Result<impl IntoResponse, Error> {
+    ctx.post(&format!("/projects/{}/agents", body.project_slug), &body)
+        .await
+}
+
+// The demo of an agent is a recorded conversation, kept on the agent's row of the draft.
+// Double-Option, as for the logo: `recording: null` clears it, and a body without the key
+// is refused rather than read as that.
+#[derive(Deserialize, Serialize)]
+struct AgentRecordingBody {
+    path: String,
+    #[serde(default, deserialize_with = "deserialize_explicit")]
+    recording: Option<Option<serde_json::Value>>,
+}
+
+async fn publish_agent_recording(
+    ctx: HubPublishCtx,
+    Path((_workspace, slug)): Path<(String, ProjectSlug)>,
+    Json(body): Json<AgentRecordingBody>,
+) -> Result<impl IntoResponse, Error> {
+    let Some(recording) = body.recording else {
+        return Err(Error::BadRequest(
+            "recording field is required: an object to set it, or null to clear it".to_string(),
+        ));
+    };
+    ctx.post(
+        &format!("/projects/{}/agent_recording", slug),
+        &serde_json::json!({ "path": body.path, "recording": recording }),
+    )
+    .await
+}
+
 #[derive(Deserialize, Serialize)]
 struct PublishTriggerBody {
     path: String,
@@ -536,14 +603,26 @@ async fn publish_migrations(
     .await
 }
 
+#[derive(Deserialize)]
+struct ExportQuery {
+    version: Option<u32>,
+}
+
 // Export is owner-scoped only when re-exporting your own draft; approved
-// projects are public, so the folder scope is optional here.
+// projects are public, so the folder scope is optional here. `version` pins one
+// reviewed version instead of the current one; it is forwarded explicitly because
+// the hub request is rebuilt rather than proxied, so an unforwarded param would
+// silently export the current version instead.
 async fn get_project_export(
     ctx: HubPublishCtx,
     Path((_workspace, slug)): Path<(String, ProjectSlug)>,
+    Query(query): Query<ExportQuery>,
 ) -> Result<impl IntoResponse, Error> {
-    ctx.get_maybe_unscoped(&format!("/projects/{}/export", slug))
-        .await
+    let path = match query.version {
+        Some(v) => format!("/projects/{}/export?version={}", slug, v),
+        None => format!("/projects/{}/export", slug),
+    };
+    ctx.get_maybe_unscoped(&path).await
 }
 
 async fn get_project_by_source(ctx: HubPublishCtx) -> Result<impl IntoResponse, Error> {
@@ -728,7 +807,28 @@ async fn forward_to_hub<T: Serialize>(
 
 #[cfg(test)]
 mod tests {
-    use super::is_public_hub;
+    use super::{is_public_hub, validate_folder};
+
+    #[test]
+    fn folder_accepts_nested_sub_paths() {
+        for ok in ["hub", "my-folder_2", "hub/billing", "hub/billing/v-2"] {
+            assert!(validate_folder(ok).is_ok(), "{ok} should be valid");
+        }
+        let too_long = format!("a/{}", "b".repeat(254));
+        for bad in [
+            "",
+            "/hub",
+            "hub/",
+            "hub//billing",
+            "hub/../x",
+            "hub/./x",
+            "hub/bil ling",
+            "hub\\billing",
+            too_long.as_str(),
+        ] {
+            assert!(validate_folder(bad).is_err(), "{bad} should be rejected");
+        }
+    }
 
     #[test]
     fn public_hub_recognized_in_every_spelling() {

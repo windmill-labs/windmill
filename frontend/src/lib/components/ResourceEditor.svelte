@@ -9,6 +9,7 @@
 	} from '$lib/gen'
 	import { canEditItem } from '$lib/editRights'
 	import { userWorkspaces } from '$lib/stores'
+	import { capabilitiesIn } from '$lib/roleCapabilities'
 	import { createEventDispatcher, onDestroy, untrack } from 'svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { clearJsonSchemaResourceCache } from './schema/jsonSchemaResource.svelte'
@@ -269,8 +270,12 @@
 		path: string,
 		extraPerms: Record<string, boolean> | undefined
 	): boolean {
-		const settings = $userWorkspaces.find((w) => w.id === ws)?.operator_settings
-		return canEditItem('resource', path, extraPerms, acting.in(ws), settings)
+		const user = acting.in(ws)
+		const caps = capabilitiesIn(
+			user,
+			$userWorkspaces.find((w) => w.id === ws)
+		)
+		return canEditItem('resource', path, extraPerms, user, caps)
 	}
 
 	const dirtyWorkspaces = $derived(
@@ -625,8 +630,9 @@
 
 	/** Sole writer of `current.path` — an arg still holding `$var:<the path being
 	 * replaced>` is the resource's own linked secret, which the backend renames
-	 * along with the resource, so the reference moves with it. An arg pointing at
-	 * any other variable was set by the user and is left alone. */
+	 * along with the resource, so the reference moves with it. `<path>_<field>`
+	 * secrets are left as they are: the backend moves only those no other resource
+	 * references, and rewrites the saved value to match. */
 	function setPath(npath: string): void {
 		if (!current) return
 		const prev = current.path
@@ -652,20 +658,35 @@
 				const s = states[ws].draft!
 				const ini = initialStates[ws]
 				if (existedInitially[ws]) {
+					const fetched = fetchedResources[ws]
+					// An agent keeps the identity its value names, else the deployed one, since its draft
+					// never carries it: without the flag an admin's save would take it over. The backend
+					// resets it to the writer for anyone not allowed to keep it.
+					const agentObo =
+						fetched?.resource_type === 'ai_agent'
+							? (s.args?.on_behalf_of ?? (fetched.value as any)?.on_behalf_of)
+							: undefined
 					await ResourceService.updateResource({
 						workspace: ws,
 						path: ini.path,
 						requestBody: {
 							path: s.path,
-							value: s.args,
+							value: agentObo ? { ...s.args, on_behalf_of: agentObo } : s.args,
 							description: s.description,
 							labels: s.labels,
-							ws_specific: s.wsSpecific
+							ws_specific: s.wsSpecific,
+							preserve_on_behalf_of: agentObo ? true : undefined
 						}
 					})
-					const fetched = fetchedResources[ws]
 					if (fetched?.resource_type === 'json_schema') {
 						clearJsonSchemaResourceCache(ini.path, ws)
+					}
+					// A rename moves the resource's `<path>_<field>` secrets and rewrites their
+					// references server-side; without the saved value, the next save would write
+					// the old paths back.
+					if (s.path !== ini.path && fetched?.resource_type !== 'ai_agent') {
+						const saved = await ResourceService.getResource({ workspace: ws, path: s.path })
+						s.args = (saved.value as Record<string, any>) ?? s.args
 					}
 				} else {
 					await ResourceService.createResource({

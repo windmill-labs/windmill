@@ -15,6 +15,7 @@ export type Schema = {
 export interface SchemaProperty {
   type: string | undefined;
   description?: string;
+  deprecated?: boolean;
   pattern?: string;
   default?: any;
   enum?: EnumType;

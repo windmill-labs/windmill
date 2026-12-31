@@ -6,7 +6,6 @@
 		type Script,
 		type WorkflowStatus,
 		type NewScript,
-		ConcurrencyGroupsService,
 		MetricsService,
 		WorkerService,
 		type ScriptArgs
@@ -20,8 +19,10 @@
 		isHubFlowPath,
 		isFlowPreview,
 		isNotFlow,
-		isScriptPreview
+		isScriptPreview,
+		type Item
 	} from '$lib/utils'
+	import { isNewTabClick } from '$lib/navigation'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 
 	import {
@@ -41,7 +42,8 @@
 		Users,
 		Play,
 		SearchX,
-		ArrowRight
+		ArrowRight,
+		Eye
 	} from 'lucide-svelte'
 	import WorkspaceIcon from '$lib/components/workspace/WorkspaceIcon.svelte'
 	import { forLater } from '$lib/forLater'
@@ -56,7 +58,13 @@
 	import DbtRunGraph from '$lib/components/dbt/DbtRunGraph.svelte'
 	import DispatchEventsPanel from '$lib/components/runs/DispatchEventsPanel.svelte'
 	import UpstreamSnapshotsPanel from '$lib/components/runs/UpstreamSnapshotsPanel.svelte'
-	import { enterpriseLicense, initialArgsStore, superadmin, userWorkspaces } from '$lib/stores'
+	import {
+		enterpriseLicense,
+		initialArgsStore,
+		roleCapabilities,
+		superadmin,
+		userWorkspaces
+	} from '$lib/stores'
 	import FlowStatusViewer from '$lib/components/FlowStatusViewer.svelte'
 	import HighlightCode from '$lib/components/HighlightCode.svelte'
 	import JobLoader from '$lib/components/JobLoader.svelte'
@@ -65,8 +73,9 @@
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
 	import { pageHeader } from '$lib/components/pageHeaderRegistry.svelte'
 	import JobDetailHeader from '$lib/components/runs/JobDetailHeader.svelte'
+	import { useConcurrencyKeyStatus } from '$lib/components/runs/useConcurrencyKeyStatus.svelte'
 	import ScriptRetryChain from '$lib/components/runs/ScriptRetryChain.svelte'
-	import FlowExecutionStatus from '$lib/components/runs/FlowExecutionStatus.svelte'
+	import FlowApprovals from '$lib/components/runs/FlowApprovals.svelte'
 	import JobArgs from '$lib/components/JobArgs.svelte'
 	import FlowProgressBar from '$lib/components/flows/FlowProgressBar.svelte'
 	import JobProgressBar from '$lib/components/jobs/JobProgressBar.svelte'
@@ -89,7 +98,9 @@
 	import ExecutionDuration from '$lib/components/ExecutionDuration.svelte'
 	import { isWindmillTooBigObject } from '$lib/components/job_args'
 	import ScheduleEditor from '$lib/components/triggers/schedules/ScheduleEditor.svelte'
-	import OpenInSessionButton from '$lib/components/sessions/OpenInSessionButton.svelte'
+	import OpenInSessionButton, {
+		type OpenInSessionSource
+	} from '$lib/components/sessions/OpenInSessionButton.svelte'
 	import { onDestroy, setContext, untrack } from 'svelte'
 	import { getJobStatusKind, resetFavicon, setStatusFavicon } from '$lib/favicon'
 
@@ -121,7 +132,7 @@
 		useOperatingUser
 	} from '$lib/components/operatingWorkspace.svelte'
 	import { isCloudHosted } from '$lib/cloud'
-	import { useEditRights } from '$lib/operatorWriteRights'
+	import { useEditRights, useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { AGENT_STEP_ID } from '$lib/components/flows/conversations/agentEditorChat'
 
 	let {
@@ -153,6 +164,8 @@
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 	const editRights = useEditRights()
+	// A role without `run` is refused by every run route; `Run now` only advances a queued job.
+	const roleCaps = useRoleCapabilities()
 
 	// Protection rules are only kept loaded for the navigation workspace.
 	const foreignRulesets = resource(
@@ -189,6 +202,8 @@
 
 	let viewTab: 'logs' | 'code' | 'stats' | 'assets' | 'traces' = $state('logs')
 	let selectedJobStep: string | undefined = $state(undefined)
+	let graphEl: HTMLElement | undefined = $state(undefined)
+	let flowStatusViewer: FlowStatusViewer | undefined = $state(undefined)
 
 	// Mirror of the graph's per-module display state (selected iteration of each
 	// ForLoop, etc.). Drives both the iteration pre-fill and the iteration-count
@@ -207,8 +222,9 @@
 		expandedSubflows: () => expandedSubflows
 	})
 	// When the selection can't be restarted from (nothing clicked, Input/Result,
-	// a step inside a parallel loop), the button targets the top-level step that
-	// failed the run, so it is visible without hunting for it in a large graph.
+	// a step inside a parallel step nested in another container), the button
+	// targets the top-level step that failed the run, so it is visible without
+	// hunting for it in a large graph.
 	// A continue-on-error step keeps its `Failure` status on a run that succeeds,
 	// so only a failed run counts, and its last `Failure` is the one that ended it.
 	const failedTopLevelStep = $derived.by(() => {
@@ -226,10 +242,13 @@
 		selectedJobStep !== undefined &&
 			(selectedRestart.topLevelRestartable || selectedRestart.nestedRestartSupported)
 	)
-	const restartStep = $derived(selectionRestartable ? selectedJobStep : failedTopLevelStep)
+	const restartStep = $derived(
+		selectionRestartable ? selectedRestart.restartStepId : failedTopLevelStep
+	)
 	const restart = $derived(selectionRestartable ? selectedRestart : failedRestart)
 	function canRestart(state: ReturnType<typeof useNestedRestartState>) {
 		return (
+			$roleCaps.run &&
 			job?.type === 'CompletedJob' &&
 			job.job_kind === 'flow' &&
 			(state.topLevelRestartable || state.nestedRestartSupported)
@@ -251,19 +270,12 @@
 		(localStorage.getItem('hideExplicitProgressTip') ?? 'false') == 'false'
 	)
 
-	let lastJobId: string | undefined = $state(undefined)
-	let concurrencyKey: string | undefined = $state(undefined)
+	const concurrency = useConcurrencyKeyStatus(() => job)
 
 	setContext(
 		'FlowGraphAssetContext',
 		initFlowGraphAssetsCtx({ getModules: () => job?.raw_flow?.modules ?? [] })
 	)
-
-	async function getConcurrencyKey(job: Job | undefined) {
-		if (!job) return
-		lastJobId = job.id
-		concurrencyKey = await ConcurrencyGroupsService.getConcurrencyKey({ id: job.id })
-	}
 
 	// Share read link: if the URL carries a `view_token`, install it so every job
 	// read on this page (incl. flow steps, args, logs, SSE) is authorized by it.
@@ -484,8 +496,7 @@
 					sendUserToast('Could not determine the hub flow to fork', true)
 					return
 				}
-				$initialArgsStore = job?.args
-				window.open(`/flows/add?hub=${hubFlowId}`)
+				window.open(`/flows/add?hub=${encodeURIComponent(hubFlowId)}`)
 				return
 			}
 
@@ -502,7 +513,6 @@
 			}
 			window.open('/flows/add?fork=true')
 		} else {
-			$initialArgsStore = job?.args
 			let n: NewScript = {
 				path: job?.script_path + '_fork',
 				summary: 'Fork of preview of ' + job?.script_path,
@@ -608,7 +618,7 @@
 				// Offer to resolve this failure once the re-run succeeds. Captured here because the
 				// new job carries no back-pointer to the run it supersedes. An already-resolved
 				// failure needs no offer, and its note must not be restated as a supersession.
-				if (job && isJobResolvable(job) && !job.resolved && !actingUser?.operator) {
+				if (job && isJobResolvable(job) && !job.resolved && editRights.capabilities.code) {
 					rememberRerunOrigin({ originalId: job.id, rerunId: id, workspace: workspaceId! })
 				}
 				await onNavigate('/run/' + id + '?workspace=' + workspaceId)
@@ -635,7 +645,8 @@
 		const id = job?.id
 		const failed = job?.language === 'dbt' && job?.type === 'CompletedJob' && !job?.success
 		dbtResumable = false
-		if (!ws || !id || !failed) return
+		// Resuming starts a run, so every resume control keys off this.
+		if (!ws || !id || !failed || !$roleCaps.run) return
 		JobService.getDbtResumable({ workspace: ws, id })
 			.then((held) => {
 				// The page may have moved on, or the workspace changed, in flight.
@@ -691,9 +702,6 @@
 	}
 
 	$effect(() => {
-		job?.id && lastJobId !== job.id && untrack(() => getConcurrencyKey(job))
-	})
-	$effect(() => {
 		workspaceId && runId && untrack(() => onRunsPageChange())
 	})
 	$effect(() => {
@@ -714,10 +722,254 @@
 		onDestroy(resetFavicon)
 	}
 
-	// The bar shares its row with the breadcrumb, and this page's name is a uuid that gives way
-	// grudgingly, so the buttons drop their labels rather than push each other off the end.
-	// Embedded, the buttons have a row of their own that wraps.
-	const compactBar = $derived(!embedded && pageHeader.barWidth > 0 && pageHeader.barWidth < 1150)
+	// The bar folds these (`actionFolds` below) once its breadcrumb has given all it can: the plain
+	// actions go into one menu rather than losing their labels. Embedded, the buttons have a row
+	// of their own that wraps.
+	const actionsInMenu = $derived(!embedded && pageHeader.actionFold >= 1)
+
+	const isScriptJob = $derived(job?.job_kind === 'script')
+	const isRunnableJob = $derived(
+		job?.job_kind === 'script' || job?.job_kind === 'script_hub' || job?.job_kind === 'flow'
+	)
+	const isHubFlowPreview = $derived(isFlowPreview(job?.job_kind) && isHubFlowPath(job?.script_path))
+	const runsHref = $derived(`/runs/${job?.script_path}${!isScriptJob ? '?jobKind=flow' : ''}`)
+	const stem = $derived(job?.job_kind === 'script_hub' ? '/scripts' : `/${job?.job_kind}s`)
+	// A script is addressed by the hash this run executed. Embedded, that goes in the query: the
+	// host's tabs are keyed by an item's path, and a hash there would be a tab on no item.
+	const viewHref = $derived(
+		isScriptJob && embedded
+			? `/scripts/get/${job?.script_path}?version=${job?.script_hash}`
+			: `${stem}/get/${isScriptJob ? job?.script_hash : job?.script_path}`
+	)
+	const editHref = $derived(`${stem}/edit/${job?.script_path}?workspace=${workspaceId}`)
+	// The run's args reach the editor through the in-memory store, never the URL: they can hold
+	// secrets that must not land in history or access logs. A new tab can't read the store, so
+	// it opens the editor without them, and the store is left alone for this tab's next editor.
+	function seedEditArgs(e?: Event) {
+		if (e instanceof MouseEvent && isNewTabClick(e)) return
+		$initialArgsStore = job?.args
+	}
+	const forkPreviewLabel = $derived(
+		isHubFlowPreview
+			? 'Fork flow into workspace'
+			: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} preview`
+	)
+	const viewLabel = $derived(`View ${job?.job_kind === 'script_hub' ? 'script' : job?.job_kind}`)
+	const canDelete = $derived(
+		!!job && 'deleted' in job && !job?.deleted && ($superadmin || (actingUser?.is_admin ?? false))
+	)
+	const canCancel = $derived(
+		!!job && job?.type != 'CompletedJob' && (!job?.schedule_path || job?.['running'] == true)
+	)
+	const canDebug = $derived(
+		(job?.job_kind == 'flow' || isFlowPreview(job?.job_kind)) &&
+			!!job?.['running'] &&
+			job?.parent_job == undefined
+	)
+	const canEdit = $derived(
+		(job?.job_kind === 'script' || job?.job_kind === 'flow') &&
+			editRights.canEditItem(isScriptJob ? 'script' : 'flow', job?.script_path ?? '', {})
+	)
+	// Opens the deployed runnable at this job's path, like Edit — unlike "View script", which pins
+	// the hash this run executed. Not gated on edit rights: a session also reads and explains, and
+	// the server still refuses a deploy the user has no right to.
+	const sessionOpen: OpenInSessionSource | undefined = $derived(
+		(job?.job_kind === 'script' || job?.job_kind === 'flow') && job?.script_path
+			? {
+					target: { kind: isScriptJob ? 'script' : 'flow', path: job?.script_path ?? '' },
+					workspaceId: workspaceId ?? undefined
+				}
+			: undefined
+	)
+	const canEditInFork = $derived(
+		(job?.job_kind === 'script' || job?.job_kind === 'flow') &&
+			editRights.capabilities.code &&
+			!showEditButton &&
+			!isCloudHosted() &&
+			editInForkAllowed(workspaceId, $userWorkspaces)
+	)
+	/** Which actions the row has: they come and go as the job runs and completes, often while the
+	 *  row is folded into the menu, where the bar cannot see them change (`actionsVersion`). */
+	const actionsVersion = $derived(
+		[
+			canDelete,
+			canCancel,
+			forceCancel,
+			canDebug,
+			canRunNow,
+			canEdit,
+			canEditInFork,
+			dbtResumable,
+			!!job?.schedule_path,
+			persistentScriptDefinition !== undefined,
+			restartStep !== undefined && canRestart(restart)
+		]
+			.map(Number)
+			.join('')
+	)
+
+	async function runAgain() {
+		// The form this lands on rebuilds the whole project. When resuming THIS run is the cheaper
+		// thing to do, name it so the form can offer that in one click rather than leaving the
+		// reader to know.
+		const from = dbtResumable
+			? `${viewHref.includes('?') ? '&' : '?'}dbt_retry_from=${job?.id}`
+			: ''
+		onNavigate(
+			viewHref + from + `#${computeSharableHash(job?.args, await getRerunTagOverride(job?.args))}`
+		)
+	}
+
+	function cancel() {
+		if (!job?.id) return
+		cancelJob(job.id)
+		// The first cancel asks the job to stop; if it has not after three seconds, the same
+		// control offers to force it.
+		if (!forceCancel) setTimeout(() => (forceCancel = true), 3001)
+	}
+
+	// The run's life and a day after it: the audit filter on a run id has no index, so its cost
+	// grows with the time range it covers. Later entries are a widened range away on that page.
+	const auditLogsHref = $derived.by(() => {
+		if (!job) return undefined
+		const params = new URLSearchParams({ job_id: job.id })
+		if (job.created_at) {
+			params.set('after', new Date(new Date(job.created_at).getTime() - 1000).toISOString())
+		}
+		if (job.type === 'CompletedJob') {
+			const end = job.completed_at
+				? new Date(job.completed_at).getTime()
+				: new Date(job.started_at).getTime() + job.duration_ms
+			params.set('before', new Date(end + 24 * 3600 * 1000).toISOString())
+		}
+		return `/audit_logs?${params}`
+	})
+	const moreItems = $derived<Item[]>([
+		{
+			displayName: 'Audit logs',
+			icon: Eye,
+			href: auditLogsHref,
+			hide: !job || !$roleCapabilities.visibility.audit_logs
+		},
+		{
+			displayName: 'Show flow debug info',
+			icon: EllipsisVertical,
+			action: debugInfo,
+			hide: !canDebug
+		}
+	])
+	// The same actions as the row, most used first; the restart and session controls stay beside
+	// the menu, since each opens a popover of its own that a menu row cannot hold.
+	const menuItems = $derived.by((): Item[] => {
+		if (!job) return []
+		const kind = isScriptJob ? 'script' : 'flow'
+		return [
+			{ displayName: viewLabel, icon: Code2, href: viewHref, hide: !isRunnableJob },
+			{
+				displayName: 'Run again',
+				icon: RefreshCw,
+				action: runAgain,
+				hide: !isRunnableJob || !$roleCaps.run
+			},
+			{
+				displayName: 'dbt retry with same args',
+				icon: RefreshCw,
+				action: resumeDbtRun,
+				hide: !isRunnableJob || !dbtResumable
+			},
+			{
+				displayName: 'Run immediately with same args',
+				icon: RefreshCw,
+				action: () => runImmediately(),
+				hide: !isRunnableJob || !$roleCaps.run
+			},
+			{
+				displayName: 'Edit',
+				icon: Pen,
+				href: editHref,
+				action: seedEditArgs,
+				disabled: !showEditButton,
+				hide: !canEdit
+			},
+			{
+				displayName: editInForkLabel(workspaceId, $userWorkspaces),
+				icon: Pen,
+				href: buildForkEditUrl(kind, job.script_path ?? '', workspaceId),
+				action: (e) => editInFork(e, kind, job?.script_path ?? ''),
+				hide: !canEditInFork
+			},
+			{
+				displayName: 'Run now',
+				icon: Play,
+				action: () => job?.id && runJobNow(job.id),
+				hide: !canRunNow
+			},
+			{
+				displayName: 'Edit schedule',
+				icon: Calendar,
+				action: () =>
+					job?.schedule_path && scheduleEditor?.openEdit(job.schedule_path, job.job_kind == 'flow'),
+				hide: !job.schedule_path
+			},
+			{
+				displayName: forkPreviewLabel,
+				icon: GitBranch,
+				action: forkPreview,
+				hide: !(isFlowPreview(job.job_kind) || isScriptPreview(job.job_kind))
+			},
+			{
+				displayName: 'Current runs',
+				icon: Activity,
+				action: () => persistentScriptDrawer?.open?.(persistentScriptDefinition),
+				hide: persistentScriptDefinition === undefined
+			},
+			{
+				displayName: 'View runs',
+				icon: List,
+				href: runsHref,
+				hide: !canDelete || !(job.job_kind === 'script' || job.job_kind === 'flow')
+			},
+			{
+				displayName: 'Audit logs',
+				icon: Eye,
+				href: auditLogsHref,
+				hide: !$roleCapabilities.visibility.audit_logs
+			},
+			{
+				displayName: 'Copy link for members',
+				icon: Users,
+				action: () => job && shareReadLink(job.id),
+				separatorTop: true
+			},
+			{
+				displayName: 'Copy public link',
+				icon: Globe,
+				disabled: !canSharePublicly,
+				action: () => job && sharePublicLink(job.id)
+			},
+			{
+				displayName: 'Show flow debug info',
+				icon: EllipsisVertical,
+				action: debugInfo,
+				hide: !canDebug
+			},
+			{
+				displayName: forceCancel ? 'Force cancel' : 'Cancel',
+				icon: TimerOff,
+				type: 'delete',
+				action: cancel,
+				hide: !canCancel,
+				separatorTop: true
+			},
+			{
+				displayName: 'Delete result, logs and args (admin only)',
+				icon: Trash,
+				type: 'delete',
+				action: () => job?.id && deleteCompletedJob(job.id),
+				hide: !canDelete
+			}
+		]
+	})
 </script>
 
 <HighlightTheme />
@@ -778,6 +1030,8 @@
 			jobId={job.id}
 			selectedJobStep={step}
 			selectedJobStepType={state.selectedJobStepType}
+			parallelFailedCount={state.parallelFailedCount}
+			parallelUnit={state.parallelUnit}
 			restartBranchNames={state.restartBranchNames}
 			nestedPath={state.nestedRestartSupported ? state.nestedRestartPath : undefined}
 			nestedTopStepId={state.nestedRestartTopStepId}
@@ -890,14 +1144,43 @@
 			{@render runActions()}
 		</div>
 	{:else}
-		<PageHeaderContent section={{ label: `run/${runId}` }} actions={runActions} />
+		<PageHeaderContent
+			section={{ label: `run/${runId}` }}
+			actions={runActions}
+			sessionSource={sessionOpen}
+			actionFolds={1}
+			{actionsVersion}
+		/>
 	{/if}
 
 	{#snippet runActions()}
-		{@const isScript = job?.job_kind === 'script'}
-		{@const isHubFlowPreview = isFlowPreview(job?.job_kind) && isHubFlowPath(job?.script_path)}
-		{@const runsHref = `/runs/${job?.script_path}${!isScript ? '?jobKind=flow' : ''}`}
-		{#if job && 'deleted' in job && !job?.deleted && ($superadmin || (actingUser?.is_admin ?? false))}
+		{#if actionsInMenu}
+			{#if restartStep !== undefined && canRestart(restart)}
+				{@render flowRestartButton(restart, restartStep, 'button')}
+			{/if}
+			<Dropdown items={menuItems} customWidth={260}>
+				{#snippet buttonReplacement()}
+					<Button
+						nonCaptureEvent
+						variant="default"
+						unifiedSize="sm"
+						iconOnly
+						title="Run actions"
+						startIcon={{ icon: EllipsisVertical }}
+					/>
+				{/snippet}
+			</Dropdown>
+			<OpenInSessionButton source={sessionOpen} />
+		{:else}
+			{@render runActionsRow()}
+		{/if}
+	{/snippet}
+
+	{#snippet runActionsRow()}
+		{#if moreItems.some((i) => !i.hide)}
+			<Dropdown items={moreItems} size="sm" />
+		{/if}
+		{#if canDelete}
 			<Dropdown
 				items={[
 					{
@@ -918,7 +1201,6 @@
 					href={runsHref}
 					variant="default"
 					unifiedSize="sm"
-					iconOnly={compactBar}
 					title="View runs"
 					startIcon={{ icon: List }}
 				>
@@ -953,7 +1235,6 @@
 						nonCaptureEvent
 						variant="default"
 						unifiedSize="sm"
-						iconOnly={compactBar}
 						title="Share"
 						startIcon={{ icon: Share2 }}
 					>
@@ -962,41 +1243,10 @@
 				{/snippet}
 			</Dropdown>
 		{/if}
-		{@const stem = job?.job_kind === 'script_hub' ? '/scripts' : `/${job?.job_kind}s`}
-		<!-- A script is addressed by the hash this run executed. Embedded, that goes in the query:
-		     the host's tabs are keyed by an item's path, and a hash there would be a tab on no item. -->
-		{@const viewHref =
-			isScript && embedded
-				? `/scripts/get/${job?.script_path}?version=${job?.script_hash}`
-				: `${stem}/get/${isScript ? job?.script_hash : job?.script_path}`}
-		{#if (job?.job_kind == 'flow' || isFlowPreview(job?.job_kind)) && job?.['running'] && job?.parent_job == undefined}
-			<div class="inline">
-				<Dropdown
-					items={[
-						{
-							displayName: 'Show Flow Debug Info',
-							action: () => {
-								debugInfo()
-							}
-						}
-					]}
-					class="h-auto"
-				>
-					{#snippet buttonReplacement()}
-						<Button nonCaptureEvent unifiedSize="sm" variant="subtle">
-							<div class="flex flex-row items-center">
-								<EllipsisVertical size={14} />
-							</div>
-						</Button>
-					{/snippet}
-				</Dropdown>
-			</div>
-		{/if}
 		{#if isFlowPreview(job?.job_kind) || isScriptPreview(job?.job_kind)}
 			<Button
 				unifiedSize="sm"
 				variant="default"
-				iconOnly={compactBar}
 				title={isHubFlowPreview
 					? 'Fork flow into workspace'
 					: `Fork ${isFlowPreview(job?.job_kind) ? 'flow' : 'code'} preview`}
@@ -1012,7 +1262,6 @@
 			<Button
 				unifiedSize="sm"
 				variant="default"
-				iconOnly={compactBar}
 				title="Current runs"
 				startIcon={{ icon: Activity }}
 				on:click={() => {
@@ -1084,24 +1333,11 @@
 		{#if restartStep !== undefined && canRestart(restart)}
 			{@render flowRestartButton(restart, restartStep, 'button')}
 		{/if}
-		{#if job?.job_kind === 'script' || job?.job_kind === 'script_hub' || job?.job_kind === 'flow'}
+		{#if $roleCaps.run && (job?.job_kind === 'script' || job?.job_kind === 'script_hub' || job?.job_kind === 'flow')}
 			<Button
-				on:click={async () => {
-					// The form this lands on rebuilds the whole project. When resuming
-					// THIS run is the cheaper thing to do, name it so the form can
-					// offer that in one click rather than leaving the reader to know.
-					const from = dbtResumable
-						? `${viewHref.includes('?') ? '&' : '?'}dbt_retry_from=${job?.id}`
-						: ''
-					onNavigate(
-						viewHref +
-							from +
-							`#${computeSharableHash(job?.args, await getRerunTagOverride(job?.args))}`
-					)
-				}}
+				on:click={runAgain}
 				unifiedSize="sm"
 				variant="default"
-				iconOnly={compactBar}
 				title="Run again"
 				startIcon={{ icon: RefreshCw }}
 				loading={runImmediatelyLoading}
@@ -1121,56 +1357,43 @@
 			</Button>
 		{/if}
 		{#if job?.job_kind === 'script' || job?.job_kind === 'flow'}
-			{#if !actingUser?.operator}
-				{#if editRights.canEditItem(isScript ? 'script' : 'flow', job?.script_path ?? '', {})}
+			{#if canEdit || canEditInFork}
+				{#if editRights.canEditItem(isScriptJob ? 'script' : 'flow', job?.script_path ?? '', {})}
 					<Button
-						href={`${stem}/edit/${job?.script_path}?workspace=${workspaceId}`}
-						on:click={() => {
-							$initialArgsStore = job?.args
-						}}
+						href={editHref}
+						onClick={seedEditArgs}
 						unifiedSize="sm"
 						variant="default"
 						disabled={!showEditButton}
-						iconOnly={compactBar}
 						title="Edit"
 						startIcon={{ icon: Pen }}>Edit</Button
 					>
-					{#if showEditButton}
-						<!-- Opens the deployed runnable at this job's path, like Edit — unlike
-							     "View script", which pins the hash this run executed. Same gate as
-							     Edit: where direct deployment is off, the way in is "Edit in fork". -->
-						<OpenInSessionButton
-							source={{
-								target: { kind: isScript ? 'script' : 'flow', path: job?.script_path ?? '' },
-								workspaceId: workspaceId ?? undefined
-							}}
-							btnProps={{ unifiedSize: 'sm' }}
-						/>
-					{/if}
 				{/if}
-				{#if !showEditButton && !isCloudHosted() && editInForkAllowed(workspaceId, $userWorkspaces)}
+				{#if canEditInFork}
 					<Button
 						href={buildForkEditUrl(
-							isScript ? 'script' : 'flow',
+							isScriptJob ? 'script' : 'flow',
 							job?.script_path ?? '',
 							workspaceId
 						)}
-						onClick={(e) => editInFork(e, isScript ? 'script' : 'flow', job?.script_path ?? '')}
+						onClick={(e) => editInFork(e, isScriptJob ? 'script' : 'flow', job?.script_path ?? '')}
 						unifiedSize="sm"
 						variant="default"
-						iconOnly={compactBar}
 						title={editInForkLabel(workspaceId, $userWorkspaces)}
 						startIcon={{ icon: Pen }}>{editInForkLabel(workspaceId, $userWorkspaces)}</Button
 					>
 				{/if}
 			{/if}
 		{/if}
+		<OpenInSessionButton
+			source={sessionOpen}
+			btnProps={embedded ? { unifiedSize: 'sm' } : undefined}
+		/>
 		{#if job?.job_kind === 'script' || job?.job_kind === 'script_hub' || job?.job_kind === 'flow'}
 			<Button
 				href={viewHref}
 				unifiedSize="sm"
 				variant="accent"
-				iconOnly={compactBar}
 				title="View {job?.job_kind === 'script_hub' ? 'script' : job?.job_kind}"
 				startIcon={{
 					icon:
@@ -1192,12 +1415,18 @@
 			{#if job}
 				<JobDetailHeader
 					{job}
-					{scheduleEditor}
 					displayPersistentScriptDefinition={!!persistentScriptDefinition}
 					openPersistentScriptDrawer={() => {
 						persistentScriptDrawer?.open?.(persistentScriptDefinition)
 					}}
-					{concurrencyKey}
+					concurrencyKey={concurrency.key}
+					concurrencyDeferredFrom={concurrency.deferredFrom}
+					concurrencyReleasedAt={concurrency.releasedAt}
+					stepWaiting={job.type === 'QueuedJob'
+						? Object.values(graphModuleStates).find(
+								(s) => s.type === 'WaitingForExecutor' && s.waiting_reason
+							)?.waiting_reason
+						: undefined}
 				/>
 			{/if}
 		</div>
@@ -1220,6 +1449,8 @@
 					textPosition="bottom"
 					slim
 					showStepId
+					stepStates={graphModuleStates}
+					waitingNested={Object.keys(suspendStatus?.val ?? {}).length > 0}
 				>
 					{#snippet errorAction()}
 						<!-- A saved agent's run is its one step: naming it adds nothing. -->
@@ -1233,12 +1464,15 @@
 						{/if}
 					{/snippet}
 				</FlowProgressBar>
-				{#if suspendStatus}
-					<FlowExecutionStatus
+				{#if suspendStatus && job}
+					<FlowApprovals
 						{job}
 						{isOwner}
 						{suspendStatus}
-						innerModules={job?.flow_status?.modules}
+						onSelectStep={(stepId) => {
+							flowStatusViewer?.selectStep(stepId)
+							graphEl?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+						}}
 					/>
 				{/if}
 			</div>
@@ -1417,9 +1651,10 @@
 		{:else if !job?.['deleted']}
 			<div class="mt-10"></div>
 
-			<div class="w-full mt-10">
+			<div class="w-full mt-10" bind:this={graphEl}>
 				{#if job?.id}
 					<FlowStatusViewer
+						bind:this={flowStatusViewer}
 						jobId={job?.id ?? ''}
 						onJobsLoaded={({ job: newJob }) => {
 							job = newJob

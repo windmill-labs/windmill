@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { isMac } from '$lib/utils'
+	import { isNewTabClick } from '$lib/navigation'
 	import { onDestroy, onMount, untrack } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
 
@@ -28,7 +28,11 @@
 		hovered?: boolean
 		id: string
 		label?: string
+		/** Renders the item as a link, so ctrl/cmd-, middle- and right-click open it in a new tab. */
+		href?: string
 		icon?: any
+		/** Drawn in place of `icon`, for an icon that needs more than a size. */
+		iconSnippet?: import('svelte').Snippet
 		shortcutKey?: string | undefined
 		containerClass?: string | undefined
 		mouseMoved?: boolean
@@ -44,7 +48,9 @@
 		hovered = false,
 		id,
 		label = '',
+		href = undefined,
 		icon = undefined,
+		iconSnippet,
 		shortcutKey = undefined,
 		containerClass = undefined,
 		mouseMoved = $bindable(false),
@@ -57,23 +63,29 @@
 	}: Props = $props()
 
 	if (untrack(() => small)) {
-		kbdClass = twMerge(
-			kbdClass,
-			'!text-[10px]  px-1',
-			false && isMac() ? '!text-lg ' : 'text-xs',
-			'leading-none'
-		)
+		kbdClass = twMerge(kbdClass, '!text-[10px]  px-1', 'text-xs', 'leading-none')
 	} else {
 		kbdClass += ' !text-xs px-1.5'
 	}
 </script>
 
+<!-- Enter acts on the hovered item (window keydown), so the link stays out of the tab order:
+     a focused link that isn't the hovered one would show a ring on the wrong item. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
-<div
+<svelte:element
+	this={href ? 'a' : 'div'}
 	{id}
-	onclick={(e) => {
+	{href}
+	tabindex={href ? -1 : undefined}
+	onclickcapture={(e: MouseEvent) => {
 		e.stopImmediatePropagation()
+		// The link only serves clicks the browser opens elsewhere (modified, middle, right); a
+		// plain click still goes through onselect, which may select rather than navigate.
+		// Capture, not a delegated onclick: the palette is portalled outside the app root, where
+		// a delegated handler runs after SvelteKit's link handler has already followed the href.
+		if (href && isNewTabClick(e)) return
+		if (href) e.preventDefault()
 		onselect(e.shiftKey || e.ctrlKey)
 	}}
 	onmouseenter={() => {
@@ -83,7 +95,7 @@
 		mouseMoved = false
 	}}
 	class={twMerge(
-		`rounded-md w-full transition-all cursor-pointer ${hovered ? 'bg-surface-hover' : ''}`,
+		`block rounded-md w-full text-[color:inherit] transition-all cursor-pointer ${hovered ? 'bg-surface-hover' : ''}`,
 		containerClass
 	)}
 >
@@ -92,7 +104,9 @@
 	{:else}
 		<div class="flex flex-row gap-2 items-center px-2 py-1.5 rounded-md pr-6 text-sm">
 			<div class="w-4">
-				{#if icon}
+				{#if iconSnippet}
+					{@render iconSnippet()}
+				{:else if icon}
 					{@const SvelteComponent = icon}
 					<SvelteComponent size={16} />
 				{:else if shortcutKey != undefined}
@@ -123,4 +137,4 @@
 			{/if}
 		</div>
 	{/if}
-</div>
+</svelte:element>

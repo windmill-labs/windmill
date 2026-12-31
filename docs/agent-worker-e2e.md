@@ -66,8 +66,10 @@ reason only in the SERVER log:
 
 Pass the token **exactly as minted**. It looks like `jwt_agent_<jwt>` and the
 client appends its own hostname-derived suffix to form `jwt_agent_<suffix>_<jwt>`,
-which is what the server splits on. Adding a suffix yourself yields
-`Base64 error: Encoded text cannot have a 6-bit remainder`.
+which is what the server splits on. Don't add a suffix by hand: the server accepts it and
+still serves jobs by the token's tags, but the agent can't decode its own token, so it
+reports no tags in `worker_ping` and, unless `WORKER_GROUP` is set, takes its group to be
+`default`. To label a worker, set `WORKER_SUFFIX` instead.
 
 ## 4. Start the agent
 
@@ -110,6 +112,20 @@ AGENT_TOKEN and BASE_INTERNAL_URL`. The actual reason is in the server log, from
 curl -s -H "Authorization: Bearer $TOK" \
   "localhost:8420/api/w/<ws>/jobs_u/completed/get/<job>" | jq -r .worker
 ```
+
+## Flows on an agent's tag
+
+An agent never receives a flow job (a flow run with its tag, a subflow step whose
+`tag_override` names it, a loop or branch iteration below them): `pull` moves any flow job it
+finds through the agent endpoint's query onto the generic `flow` tag, so a regular worker
+drives the flow. The job keeps the agent's tag in `v2_job.tag`, which its steps inherit, so
+agents run them. A flow job's `worker` is therefore never `ag-`: check its leaf steps instead.
+An instance whose only workers are agents cannot run such a flow at all.
+
+Flows created for such a test on a dev box can come back as another worktree's flow: the
+flow version cache under `/tmp/windmill/cache_db` is shared unless the server runs with its
+own `WINDMILL_CACHE_PREFIX`. Compare the stored `flow.value` with what was sent before
+trusting a run.
 
 ## What dbt does on an agent worker
 

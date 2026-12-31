@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { goto } from '$lib/navigation'
+	import { isWorkspaceId } from '$lib/utils/workspaceId'
 	import { applyDarkModeVariant } from '$lib/darkModeVariant'
 	import { sendUserToast } from '$lib/toast'
 	import { onMount } from 'svelte'
@@ -9,26 +10,37 @@
 	import { userStore, usersWorkspaceStore, workspaceStore } from '$lib/stores'
 	import { getUserExt } from '$lib/user'
 	import { logoutWithRedirect } from '$lib/logoutKit'
-	import { isValidLogoutRedirect } from '$lib/logoutRedirect'
+	import { toRedirectTarget } from '$lib/logoutRedirect'
 	import { parseQueryParams } from '$lib/utils'
 	import { page } from '$app/state'
 	import { isCloudHosted } from '$lib/cloud'
 	import { getCookie } from '$lib/cookies'
+	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
+	import { usePreloadHome } from '$lib/preloadHome'
+	import NativeOAuthCallback from '$lib/components/triggers/native/NativeOAuthCallback.svelte'
+	import { decodeNativeOAuthState } from '$lib/components/triggers/native/utils'
 	// import { getAndDeleteCookie } from '$lib/cookies'
 
 	let error = page.url.searchParams.get('error')
 	let clientName = page.params.client_name ?? ''
 	let code = page.url.searchParams.get('code') ?? undefined
 	let state = page.url.searchParams.get('state') ?? undefined
+	// A provider that allows one redirect URI per client (Nextcloud) sends integration trigger
+	// connections made with an instance client registered for sign-in here too.
+	const nativeTrigger = !!state && !!decodeNativeOAuthState(state)
+
+	const closeUponLogin =
+		getCookie('close') == 'true' || localStorage.getItem('closeUponLogin') == 'true'
+	// Neither of these windows goes on to Home.
+	if (!nativeTrigger && !closeUponLogin) usePreloadHome()
 
 	onMount(async () => {
+		if (nativeTrigger) return
 		const rawRd = localStorage.getItem('rd')
 		if (rawRd) {
 			localStorage.removeItem('rd')
 		}
-		const rd = rawRd?.startsWith('http') && !isValidLogoutRedirect(rawRd) ? null : rawRd
-		const closeUponLogin =
-			getCookie('close') == 'true' || localStorage.getItem('closeUponLogin') == 'true'
+		const rd = toRedirectTarget(rawRd)
 		// "Finish account setup" sent a signed-in account with no credentials of its own to a
 		// provider. Whatever went wrong on the way back — the consent screen cancelled, an
 		// address mismatch, an unverified address, a domain rule — that session is the only
@@ -52,9 +64,9 @@
 				)
 				return
 			}
-			sendUserToast(`Error trying to login with ${clientName} ${error}`, true)
+			sendUserToast(`Error trying to log in with ${clientName} ${error}`, true)
 			if (closeUponLogin) {
-				closeUponLoginError(`Error trying to login with ${clientName} ${error}`)
+				closeUponLoginError(`Error trying to log in with ${clientName} ${error}`)
 				return
 			}
 			await logoutWithRedirect(rd ?? undefined)
@@ -75,6 +87,9 @@
 				sendUserToast(e.body ?? e.message, true)
 				return
 			}
+			// The session exists from here on. Confirm now: several of the redirects below land on
+			// pages that never fetch the user, and an unconfirmed method leaves an older one badged.
+			confirmPendingLoginMethod()
 
 			if (rd?.startsWith('http')) {
 				if (closeUponLogin) {
@@ -107,7 +122,7 @@
 				goto(rd ?? '/')
 			} else {
 				let workspaceTarget = parseQueryParams(rd ?? undefined)['workspace']
-				if (rd && workspaceTarget) {
+				if (rd && isWorkspaceId(workspaceTarget)) {
 					$workspaceStore = workspaceTarget
 					goto(rd)
 					return
@@ -186,4 +201,8 @@
 	}
 </script>
 
-<CenteredModal title="Login from {clientName}" loading={true}></CenteredModal>
+{#if nativeTrigger}
+	<NativeOAuthCallback />
+{:else}
+	<CenteredModal title="Login from {clientName}" loading={true}></CenteredModal>
+{/if}

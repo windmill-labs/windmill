@@ -10,10 +10,35 @@ import {
   mkdir,
 } from "node:fs/promises";
 import { existsSync, type Dirent } from "node:fs";
+import {
+  assertPlainTargetInside,
+  linkResolvesInside,
+} from "../../utils/checkout_paths.ts";
 import { colors } from "@cliffy/ansi/colors";
 import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import * as log from "../../core/log.ts";
+import {
+  comparableItems,
+  misplacedFlowSettings,
+  pushEffects,
+  type SyncedKind,
+  syncedKindOf,
+} from "../../core/synced_fields.ts";
+import {
+  ciTestBatchDeployed,
+  ciTestBatchItems,
+  ciTestBatchSkip,
+  closeCiTestBatch,
+  runCiTestBatch,
+  openCiTestBatch,
+} from "../../core/ci_test_batch.ts";
+import {
+  type Item as LockedItem,
+  type LockFailure,
+  waitForLocks,
+} from "../../core/deploy_locks.ts";
+import { RETIRED_SETTINGS, SETTINGS_MANAGED_ONLY_WHEN_PRESENT } from "../../core/settings.ts";
 import * as path from "node:path";
 import { sep as SEP } from "node:path";
 import {
@@ -43,7 +68,12 @@ import {
 } from "../../types.ts";
 import { downloadZip } from "./pull.ts";
 import { runLint, printReport, checkMissingLocks } from "../lint/lint.ts";
-import { diffSharedUi, pullSharedUi, pushSharedUi } from "../shared_ui.ts";
+import {
+  diffSharedUi,
+  pullSharedUi,
+  pushSharedUi,
+  rawAppsStaleOnSharedUi,
+} from "../shared_ui.ts";
 import {
   pushMigrationFromDisk,
   offerToRunNewMigrations,
@@ -60,6 +90,7 @@ import {
   removeExtensionToPath,
   filePathExtensionFromContentType,
   hasScriptExt,
+  isStandaloneScriptFile,
 } from "../script/script.ts";
 
 import { DbtPathCollisionError, handleFile } from "../script/script.ts";
@@ -78,6 +109,7 @@ import {
   getEffectiveSettings,
   inferWsNameFromProfile,
   inferWsNameFromForkBranch,
+  isOwnWorkspaceEntry,
   resolveWsNameForConfigFromFlags,
   mergeConfigWithConfigFile,
   parseSyncBehavior,
@@ -89,8 +121,11 @@ import {
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
   preCheckPermissionedAs,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
+import { dropEmptyHandlers, statesEmptyHandler } from "../schedule/schedule.ts";
 import {
   fromWorkspaceSpecificPath,
   toWorkspaceSpecificPath,
@@ -100,6 +135,7 @@ import {
   isCurrentWorkspaceFile,
   isItemTypeConfigured,
   isSpecificItem,
+  isCustomPathFile,
   SpecificItemsConfig,
 } from "../../core/specific_items.ts";
 import {
@@ -116,7 +152,12 @@ import {
 } from "../../utils/git.ts";
 import { Workspace } from "../workspace/workspace.ts";
 import { removePathPrefix } from "../../types.ts";
-import { listSyncCodebases, SyncCodebase } from "../../utils/codebase.ts";
+import {
+  isPerScriptDigest,
+  listSyncCodebases,
+  sameCodebaseDigest,
+  SyncCodebase,
+} from "../../utils/codebase.ts";
 import {
   beginLockfileBatch,
   flushLockfileBatch,
@@ -143,6 +184,7 @@ import {
   newPathAssigner,
   newRawAppPathAssigner,
   PathAssigner,
+  SupportedLanguage,
 } from "../../../windmill-utils-internal/src/path-utils/path-assigner.ts";
 import {
   extractInlineScripts as extractInlineScriptsForFlows,
@@ -223,11 +265,9 @@ export type SharedLockReaders = {
   unreadable: string[];
 };
 
-export async function collectSharedLockReaders(
-  json: boolean,
-): Promise<SharedLockReaders> {
-  const metaExt = json ? ".script.json" : ".script.yaml";
-  const modMeta = json ? "__mod/script.json" : "__mod/script.yaml";
+export async function collectSharedLockReaders(): Promise<SharedLockReaders> {
+  const metaExt = ".script.yaml";
+  const modMeta = "__mod/script.yaml";
   const readers: SharedLockReaders = { byRef: new Map(), unreadable: [] };
   const walk = async (dir: string): Promise<void> => {
     let entries: Dirent[];
@@ -250,10 +290,10 @@ export async function collectSharedLockReaders(
       if (!rel.endsWith(metaExt) && !rel.endsWith(modMeta)) continue;
       const content = await readTextFile(full);
       // The `lock` field, not the raw text: a folded line, a summary quoting
-      // the path, or a stale twin of the other format would each answer wrongly.
-      const ref = sharedLockRefOf(rel, content, json);
+      // the path, or a stale JSON twin would each answer wrongly.
+      const ref = sharedLockRefOf(rel, content, false);
       if (ref === undefined) {
-        if (metadataLockUnreadable(rel, content, json)) readers.unreadable.push(rel);
+        if (metadataLockUnreadable(rel, content, false)) readers.unreadable.push(rel);
         continue;
       }
       const existing = readers.byRef.get(ref);
@@ -271,14 +311,13 @@ export async function collectSharedLockReaders(
  * Whether the metadata beside a script lockfile still points at it. Read from
  * disk, after the pull has applied (or refused) every metadata change, because
  * that is the only moment the answer is settled - and from the `lock` field of
- * the twin this sync reads, not the raw text: a folded line, a summary quoting
- * the path, or a stale twin of the other format would each answer wrongly.
+ * the YAML metadata, not the raw text: a folded line, a summary quoting the
+ * path, or a stale JSON twin would each answer wrongly.
  *
  * Returns the reason it is kept, or undefined when nothing reads it.
  */
 async function lockStillReadBecause(
   lockPath: string,
-  json: boolean,
   sharedReaders: SharedLockReaders,
 ): Promise<string | undefined> {
   const n = lockPath.replaceAll(SEP, "/");
@@ -295,9 +334,8 @@ async function lockStillReadBecause(
     return undefined;
   }
   const metaPath = n.endsWith("__mod/script.lock")
-    ? n.slice(0, -".lock".length) + (json ? ".json" : ".yaml")
-    : n.slice(0, -".script.lock".length) +
-      (json ? ".script.json" : ".script.yaml");
+    ? n.slice(0, -".lock".length) + ".yaml"
+    : n.slice(0, -".script.lock".length) + ".script.yaml";
   let content: string;
   try {
     content = await readTextFile(metaPath.replaceAll("/", SEP));
@@ -305,9 +343,7 @@ async function lockStillReadBecause(
     return undefined; // no metadata: nothing reads it
   }
   try {
-    const parsed = json
-      ? JSON.parse(content)
-      : yamlParseContent(metaPath, content);
+    const parsed = yamlParseContent(metaPath, content);
     return parsed?.["lock"] === "!inline " + n
       ? `${metaPath} still references it`
       : undefined;
@@ -394,7 +430,7 @@ async function mergeWsSpecificFromServer(
     if (!merged[configKey]) {
       merged[configKey] = [];
     }
-    // Patterns are .yaml regardless of opts.json — isSpecificItem normalizes
+    // Patterns are .yaml — isSpecificItem normalizes
     // .json file paths to .yaml before matching, so a single .yaml pattern
     // covers both extensions for the same item.
     merged[configKey]!.push(`${item.path}.${item.item_kind}.yaml`);
@@ -497,6 +533,51 @@ function mergeCliWithEffectiveOptions<
   return Object.assign({}, effectiveOpts, cliOpts) as T;
 }
 
+export type GitDeployIncludeKey =
+  | "includeKey"
+  | "includeSettings"
+  | "includeUsers"
+  | "includeGroups";
+
+const GIT_DEPLOY_INCLUDE_LABELS: Record<GitDeployIncludeKey, string> = {
+  includeKey: "the workspace encryption key",
+  includeSettings: "workspace settings",
+  includeUsers: "users",
+  includeGroups: "groups",
+};
+
+/**
+ * In git-deploy mode under a server that states what the repository's git sync
+ * settings include (`allowed`), the checkout's wmill.yaml may narrow what the
+ * export carries but not widen it: an include it sets beyond `allowed`, and
+ * `plainSecrets`, are ignored with a warning. `forced` are the includes the
+ * deployed items themselves need. Every other option is left as merged.
+ */
+export function gitDeployRestrictedOptions(
+  merged: SyncOptions,
+  forced: Partial<Record<GitDeployIncludeKey, boolean>>,
+  allowed: Record<GitDeployIncludeKey, boolean>,
+): { options: Partial<SyncOptions>; ignored: string[] } {
+  const options: Partial<SyncOptions> = {};
+  const ignored: string[] = [];
+  for (const key of Object.keys(allowed) as GitDeployIncludeKey[]) {
+    if (forced[key]) continue;
+    if (merged[key] && !allowed[key]) {
+      options[key] = false;
+      ignored.push(
+        `Ignoring '${key}: true' from wmill.yaml: this repository's git sync settings do not include ${GIT_DEPLOY_INCLUDE_LABELS[key]}. Add it to the repository's git sync settings in Windmill to sync it.`,
+      );
+    }
+  }
+  if (merged.plainSecrets) {
+    options.plainSecrets = false;
+    ignored.push(
+      "Ignoring 'plainSecrets: true' from wmill.yaml: git sync deployments write secrets encrypted. Run 'wmill sync pull --plain-secrets' yourself to get them in plain text.",
+    );
+  }
+  return { options, ignored };
+}
+
 // Resolve effective sync options using workspace-based configuration
 async function resolveEffectiveSyncOptions(
   workspace: Workspace,
@@ -560,6 +641,61 @@ export function findCodebase(
   }
 }
 
+/** Computes the per-script codebase digests of every local codebase script in one
+ * esbuild pass, before the diff asks for them one script at a time. */
+async function primeCodebaseDigests(
+  codebases: SyncCodebase[],
+  ignore: (p: string, isDirectory: boolean) => boolean,
+): Promise<void> {
+  if (!codebases.some(isPerScriptDigest)) return;
+  const scripts = new Map<SyncCodebase, string[]>();
+  const walk = async (dir: string) => {
+    for (const e of await readdir(dir || ".", { withFileTypes: true })) {
+      const p = dir ? path.join(dir, e.name) : e.name;
+      if (e.isDirectory()) {
+        if (e.name != "node_modules" && !e.name.startsWith(".")) await walk(p);
+        continue;
+      }
+      if (!e.name.endsWith(".script.yaml") || ignore(p, false)) continue;
+      const ts = p.replace(/\.script\.yaml$/, ".ts");
+      const c = findCodebase(ts, codebases);
+      if (!c || !isPerScriptDigest(c)) continue;
+      if (!(await stat(ts).then((s) => s.isFile(), () => false))) continue;
+      scripts.set(c, [...(scripts.get(c) ?? []), ts]);
+    }
+  };
+  await walk("");
+  for (const [c, paths] of scripts) {
+    const start = performance.now();
+    await c.primeDigests(paths);
+    log.info(
+      `Codebase ${c.relative_path}: digested ${paths.length} scripts in ${((performance.now() - start) / 1000).toFixed(1)}s`,
+    );
+  }
+}
+
+/** The kind of item whose settings the file states, or undefined for its content. */
+function pushedKind(k: string): SyncedKind | undefined {
+  const kind = syncedKindOf(k);
+  if (!kind || isFilesetResource(k)) return undefined;
+  const type = getTypeStrFromPath(k);
+  return (type === "raw_app" ? "app" : type) === kind ? kind : undefined;
+}
+
+const isPlainObject = (x: unknown): boolean =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
+/** Script metadata that differs only by the `.tar` a multi-output bundle adds to the
+ * deployed codebase digest. */
+function sameScriptMetadataModuloTar(a: any, b: any): boolean {
+  if (!a || !b || typeof a != "object" || typeof b != "object") {
+    return false;
+  }
+  const { codebase: c1, ...rest1 } = a;
+  const { codebase: c2, ...rest2 } = b;
+  return sameCodebaseDigest(c1, c2) && deepEqual(rest1, rest2);
+}
+
 async function addCodebaseDigestIfRelevant(
   path: string,
   content: string,
@@ -596,7 +732,7 @@ async function addCodebaseDigestIfRelevant(
         if (ignoreCodebaseChanges) {
           parsed["codebase"] = undefined;
         } else {
-          parsed["codebase"] = await c.getDigest();
+          parsed["codebase"] = await c.getDigest(replacedPath);
         }
         parsed["lock"] = "";
         return yamlStringify(parsed, yamlOptions);
@@ -649,6 +785,15 @@ export async function FSFSElement(
         try {
           const entries = await readdir(localP, { withFileTypes: true });
           for (const e of entries) {
+            if (
+              e.isSymbolicLink() &&
+              !(await linkResolvesInside(p, path.join(localP, e.name)))
+            ) {
+              log.warn(
+                `Skipping ${path.join(localP, e.name)}: it is a symbolic link that does not resolve inside ${p} (outside its .git)`,
+              );
+              continue;
+            }
             yield _internal_element(
               path.join(localP, e.name),
               e.isDirectory(),
@@ -1066,7 +1211,7 @@ async function pushFilesetParentResource(
   if (cachedWsName && isWorkspaceSpecificFile(resourceFilePath)) {
     serverPath = fromWorkspaceSpecificPath(resourceFilePath, cachedWsName);
     wsSpecific = true;
-  } else if (specificItems && isSpecificItem(childPath, specificItems)) {
+  } else if (isSpecificItem(childPath, specificItems)) {
     wsSpecific = true;
   }
 
@@ -1107,9 +1252,32 @@ export function rawAppPathWithinFolder(
   return resolved;
 }
 
+/**
+ * Join a fileset key or script module name under `baseFolder`. Both are remote
+ * data written to disk on pull and read back with `/` joins on push, so only a
+ * plain relative `/`-separated path round-trips; anything else is refused.
+ */
+export function remoteKeyWithinFolder(
+  baseFolder: string,
+  key: string,
+): string {
+  const segments = key.split("/");
+  if (
+    key.includes("\0") ||
+    key.includes("\\") ||
+    key.startsWith("/") ||
+    /^[A-Za-z]:/.test(key) ||
+    segments.some((s) => s === "" || s === "." || s === "..")
+  ) {
+    throw new Error(
+      `path ${JSON.stringify(key)} must be a relative path inside ${baseFolder}`,
+    );
+  }
+  return rawAppPathWithinFolder(baseFolder, key);
+}
+
 export function ZipFSElement(
   zip: JSZip,
-  useYaml: boolean,
   defaultTs: "bun" | "deno",
   resourceTypeToFormatExtension: Record<string, string>,
   resourceTypeToIsFileset: Record<string, boolean>,
@@ -1119,10 +1287,9 @@ export function ZipFSElement(
   // `!inline` references (module id -> file). The export carries script
   // source, never a reference, so without a checkout to defer to every file
   // is named from the step summary, and a file the checkout names otherwise
-  // reads as a delete + add on every push while the resolved flows are equal.
-  localFlowInlineMapping?: (
-    flowDir: string,
-  ) => Promise<Record<string, string>>,
+  // reads as a delete + add on every push, and is renamed by every pull,
+  // while the resolved flows are equal.
+  localFlowInlineMapping?: (flowDir: string) => Promise<CheckoutInlineNames>,
 ): DynFSElement {
   // Pre-scan: find zip base paths of scripts that have modules.
   // These scripts use the folder layout: {basePath}__mod/script.{ext}
@@ -1188,7 +1355,7 @@ export function ZipFSElement(
       } else if (kind == "dependencies") {
         return p;
       } else {
-        return useYaml && isJson ? p.replaceAll(".json", ".yaml") : p;
+        return isJson ? p.replaceAll(".json", ".yaml") : p;
       }
     }
 
@@ -1276,9 +1443,38 @@ export function ZipFSElement(
                 }
                 return [f, scripts];
               };
-              const inlineMapping = localFlowInlineMapping
+              const checkout = localFlowInlineMapping
                 ? await localFlowInlineMapping(finalPath)
-                : {};
+                : undefined;
+              // Only a name of the shape sync itself writes is kept: one file
+              // in the flow folder ending in the extension its step's language
+              // gets, for a step whose language did not change. Any other name
+              // can fall to one of the differ's filename filters (extension,
+              // metadata format, item suffixes), hiding an edit on both sides.
+              const remoteLanguages = inlineStepLanguages(flow.value);
+              const shapeOf = newPathAssigner(defaultTs, {
+                skipInlineScriptSuffix: getNonDottedPaths(),
+              });
+              // `.inline_script.py`, or `.py` with non-dotted paths: the
+              // assigner's base name carries everything after its first dot.
+              const shapeSuffix = (language: string) => {
+                const [base, ext] = shapeOf.assignPath(
+                  "x",
+                  language as SupportedLanguage,
+                );
+                return base.slice(base.indexOf(".")) + ext;
+              };
+              const inlineMapping = Object.fromEntries(
+                Object.entries(checkout?.names ?? {}).filter(([id, ref]) => {
+                  const language = remoteLanguages[id];
+                  return (
+                    language !== undefined &&
+                    checkout!.languages[id] === language &&
+                    !/[\\/]/.test(ref) &&
+                    ref.endsWith(shapeSuffix(language))
+                  );
+                }),
+              );
               let rendered = render(flow, inlineMapping);
               // The assigner keeps the names it hands out unique, not the
               // checkout's: one of those equal to another step's
@@ -1366,6 +1562,8 @@ export function ZipFSElement(
             markAccessFromPolicy(app);
             markIsolationFromPolicy(app, false);
             app.policy = undefined;
+            // Rendered as its own workspace-specific file (see below).
+            delete app.custom_path;
             yield {
               isDirectory: false,
               path: path.join(finalPath, "app.yaml"),
@@ -1386,8 +1584,7 @@ export function ZipFSElement(
             markIsolationFromPolicy(rawApp, true);
             // console.log("rawApp", rawApp);
             rawApp.policy = undefined;
-            // custom_path is derived from the file path, don't store it
-            delete rawApp?.["custom_path"];
+            delete rawApp.custom_path;
             let inlineScripts;
             const value = rawApp?.["value"];
             const runnables = value?.["runnables"] ?? {};
@@ -1630,9 +1827,7 @@ export function ZipFSElement(
             }
             // Modules are stored as files in __mod/ folder, not in metadata
             delete parsed["modules"];
-            return useYaml
-              ? yamlStringify(parsed, yamlOptions)
-              : JSON.stringify(parsed, null, 2);
+            return yamlStringify(parsed, yamlOptions);
           }
 
           if (kind == "resource") {
@@ -1660,9 +1855,7 @@ export function ZipFSElement(
                 ".resource.file." +
                 formatExtension;
             }
-            return useYaml
-              ? yamlStringify(parsed, yamlOptions)
-              : JSON.stringify(parsed, null, 2);
+            return yamlStringify(parsed, yamlOptions);
           }
 
           if (isJson && kind != "dependencies") {
@@ -1688,9 +1881,7 @@ export function ZipFSElement(
                   delete parsed["edited_by"];
                 }
               }
-              return useYaml
-                ? yamlStringify(parsed, yamlOptions)
-                : JSON.stringify(parsed, null, 2);
+              return yamlStringify(parsed, yamlOptions);
             } catch (error) {
               log.error(`Failed to parse JSON content at path: ${p}`);
               throw error;
@@ -1719,7 +1910,7 @@ export function ZipFSElement(
       const isDbt = isDbtModules(scriptModules);
 
       // Compute base path and module folder
-      const metaExt = useYaml ? ".yaml" : ".json";
+      const metaExt = ".yaml";
       const scriptBasePath = removeSuffix(
         removeSuffix(finalPath, metaExt),
         ".script",
@@ -1756,7 +1947,7 @@ export function ZipFSElement(
               // Yield the module content file
               yield {
                 isDirectory: false,
-                path: path.join(moduleFolderPath, relPath),
+                path: remoteKeyWithinFolder(moduleFolderPath, relPath),
                 async *getChildren() {},
                 async getContentText() {
                   return mod.content;
@@ -1768,7 +1959,10 @@ export function ZipFSElement(
                 const baseName = relPath.replace(/\.[^.]+$/, "");
                 yield {
                   isDirectory: false,
-                  path: path.join(moduleFolderPath, baseName + ".lock"),
+                  path: remoteKeyWithinFolder(
+                    moduleFolderPath,
+                    baseName + ".lock",
+                  ),
                   async *getChildren() {},
                   async getContentText() {
                     return mod.lock!;
@@ -1814,7 +2008,7 @@ export function ZipFSElement(
               if (typeof fileContent === "string") {
                 yield {
                   isDirectory: false,
-                  path: path.join(filesetBasePath, relPath),
+                  path: remoteKeyWithinFolder(filesetBasePath, relPath),
                   async *getChildren() {},
                   async getContentText() {
                     return fileContent;
@@ -1842,6 +2036,22 @@ export function ZipFSElement(
             },
           });
         }
+      }
+    }
+    if (kind == "app" || kind == "raw_app") {
+      // Always workspace-specific: see isCustomPathFile.
+      const customPath = JSON.parse(await f.async("text"))?.custom_path;
+      if (customPath) {
+        const appPath = removeSuffix(p, kind == "app" ? ".app.json" : ".raw_app.json");
+        const obj = { custom_path: customPath };
+        r.push({
+          isDirectory: false,
+          path: appPath + ".custom_path.yaml",
+          async *getChildren() {},
+          async getContentText() {
+            return yamlStringify(obj, yamlOptions);
+          },
+        });
       }
     }
     return r;
@@ -1963,7 +2173,6 @@ type Change = Added | Deleted | Edit | WsSpecificFlag;
 export async function elementsToMap(
   els: DynFSElement,
   ignore: (path: string, isDirectory: boolean) => boolean,
-  json: boolean,
   skips: Skips,
   specificItems?: SpecificItemsConfig,
   branchOverride?: string,
@@ -2008,12 +2217,8 @@ export async function elementsToMap(
       !isRawAppFile(path) &&
       !isWorkspaceDependencies(path)
     ) {
-      // The metadata format decides which of the two metadata twins is read,
-      // and drops the other. A dbt descriptor is not metadata and is not
-      // reached here: it lives inside the project folder, so the module branch
-      // above already took it, in both modes.
-      if (json && path.endsWith(".yaml")) continue;
-      if (!json && path.endsWith(".json")) continue;
+      // Metadata is YAML: a JSON twin beside it is not read.
+      if (path.endsWith(".json")) continue;
 
       if (
         ![
@@ -2066,7 +2271,7 @@ export async function elementsToMap(
     )
       continue;
 
-    const ext = json ? ".json" : ".yaml";
+    const ext = ".yaml";
     if (!skips.includeSchedules && path.endsWith(".schedule" + ext)) continue;
     if (
       !skips.includeTriggers &&
@@ -2106,7 +2311,11 @@ export async function elementsToMap(
         continue;
       }
       if (skips.skipFlows && fileType === "flow") continue;
-      if (skips.skipApps && fileType === "app") continue;
+      if (
+        skips.skipApps &&
+        (fileType === "app" || fileType === "custom_path")
+      )
+        continue;
       if (skips.skipFolders && fileType === "folder") continue;
       if (
         skips.skipWorkspaceDependencies &&
@@ -2132,20 +2341,11 @@ export async function elementsToMap(
     if (skips.skipSecrets && path.endsWith(".variable" + ext)) {
       try {
         let o;
-        if (json) {
-          try {
-            o = JSON.parse(content);
-          } catch (error) {
-            log.error(`Failed to parse JSON variable content at path: ${path}`);
-            throw error;
-          }
-        } else {
-          try {
-            o = yamlParseContent(path, content);
-          } catch (error) {
-            log.error(`Failed to parse YAML variable content at path: ${path}`);
-            throw error;
-          }
+        try {
+          o = yamlParseContent(path, content);
+        } catch (error) {
+          log.error(`Failed to parse YAML variable content at path: ${path}`);
+          throw error;
         }
         if (o["is_secret"]) {
           continue;
@@ -2245,6 +2445,7 @@ export interface Skips {
   includeUsers?: boolean | undefined;
   includeGroups?: boolean | undefined;
   includeSettings?: boolean | undefined;
+  includeDatatablePermissions?: boolean | undefined;
   includeKey?: boolean | undefined;
 }
 
@@ -2571,11 +2772,134 @@ export function preservePendingScriptLocks(
 // applies its color and auto_invite.instance_groups only when the local file
 // carries them (see pushWorkspaceSettings), so on a push the fields it would not
 // apply must compare equal, or the row is listed on every run.
+const SETTINGS_FALSE_WHEN_UNSET = [
+  "mute_critical_alerts",
+  "add_admins_and_developers_to_forks",
+  "error_handler_fallback_to_instance_alerts",
+];
+/** The stored value of one of these stands when `operator_settings` leaves it out. */
+const OPERATOR_WRITE_RIGHTS = [
+  "builder_flows",
+  "builder_apps",
+  "manage_schedules",
+  "manage_triggers",
+];
 const isWorkspaceSettingsFile = (p: string) =>
   /^settings(\.[^./\\]+)?\.(yaml|json)$/.test(p);
-function stripUnappliedSettingsFields(local: any, remote: any) {
-  delete local?.name;
-  delete remote?.name;
+/** As the server compares a setting: `extra_args` keeps its nulls, which reach the handler. */
+function withoutNullMembers(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutNullMembers);
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as object)
+      .filter(([, member]) => member !== null)
+      .map(([key, member]) => [
+        key,
+        key === "extra_args" ? member : withoutNullMembers(member),
+      ]),
+  );
+}
+/**
+ * As the server stores it: `admin` is always a role, and is the default one unless the file
+ * says otherwise, with `default_role: null` for none. A role without tenants is granted to nobody.
+ */
+function normalizedDatatablePermissions(value: any): any {
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value as object)
+      .filter(([, entry]) => entry !== null)
+      .map(([name, entry]) => [
+        name,
+        isPlainObject(entry)
+          ? {
+            ...withoutNullMembers(entry),
+            default_role: entry.default_role === undefined ? "admin" : entry.default_role,
+            roles: {
+              admin: [],
+              ...Object.fromEntries(
+                Object.entries(entry.roles ?? {}).map(([role, tenants]) => [role, tenants ?? []]),
+              ),
+            },
+          }
+          : entry,
+      ]),
+  );
+}
+function stripUnappliedSettingsFields(
+  local: any,
+  remote: any,
+  includeDatatablePermissions: boolean | undefined,
+) {
+  if (!includeDatatablePermissions) {
+    delete local?.datatable_permissions;
+    delete remote?.datatable_permissions;
+  }
+  // Connecting Slack sets its two keys; no push writes them.
+  for (const key of ["name", "slack_team_id", "slack_name", ...RETIRED_SETTINGS]) {
+    delete local?.[key];
+    delete remote?.[key];
+  }
+  if (!isPlainObject(local) || !isPlainObject(remote)) return;
+  // The server clears an omitted setting only along with a change to a stated one, so on its
+  // own an omission is nothing to push.
+  const onlyWhenStated: readonly string[] = [
+    "operator_settings",
+    "color",
+    ...SETTINGS_MANAGED_ONLY_WHEN_PRESENT,
+  ];
+  const omitted = Object.keys(remote).filter((key) => local[key] === undefined);
+  // An omitted auto_invite leaves the instance groups alone, not the domain invite.
+  const isSet = (key: string) =>
+    key === "auto_invite"
+      ? remote.auto_invite?.enabled === true
+      : remote[key] != null && remote[key] !== false;
+  const keptSet = omitted.filter((key) => isSet(key) && !onlyWhenStated.includes(key));
+  if (keptSet.length > 0) {
+    log.warn(
+      `settings.yaml does not mention ${keptSet.join(", ")}, set in the workspace. A push clears them only along with a change to another setting; set them to null in the file to clear them.`,
+    );
+  }
+  for (const key of omitted) delete remote[key];
+  // The operator role's rights are applied through role_overrides when the file has them.
+  if (local.role_overrides !== undefined && remote.role_overrides !== undefined) {
+    delete local.operator_settings;
+    delete remote.operator_settings;
+    local.role_overrides ??= {};
+  }
+  if (local.operator_settings == null) {
+    delete local.operator_settings;
+    delete remote.operator_settings;
+  } else if (remote.operator_settings) {
+    for (const right of OPERATOR_WRITE_RIGHTS) {
+      if (local.operator_settings[right] === undefined) {
+        delete remote.operator_settings[right];
+      }
+    }
+  }
+  for (const settings of [local, remote]) {
+    for (const key of SETTINGS_FALSE_WHEN_UNSET) settings[key] ??= false;
+    const handler = settings.error_handler;
+    if (isPlainObject(handler)) {
+      handler.muted_on_cancel ??= false;
+      handler.muted_on_user_path ??= false;
+      if (!handler.muted_on_ui_runs) delete handler.muted_on_ui_runs;
+    }
+    if (isPlainObject(settings.variable_expiration_handler)) {
+      settings.variable_expiration_handler.muted_on_user_path ??= false;
+    }
+    // The export leaves some unset settings out and writes others as null, and the server
+    // reads a null member of one as absent.
+    if (settings.datatable_permissions === null) settings.datatable_permissions = {};
+    for (const [key, value] of Object.entries(settings)) {
+      if (value === null) {
+        delete settings[key];
+      } else if (key === "datatable_permissions") {
+        settings[key] = normalizedDatatablePermissions(value);
+      } else if (key !== "auto_invite") {
+        settings[key] = withoutNullMembers(value);
+      }
+    }
+  }
   if (local?.color == null) {
     delete local?.color;
     delete remote?.color;
@@ -2596,11 +2920,49 @@ function stripUnappliedSettingsFields(local: any, remote: any) {
   }
 }
 
+/**
+ * A checkout made before custom paths had their own file still carries one in
+ * its app file, and a push deploys it. It compares as the workspace's
+ * custom-path file it stands for, unless that file exists, so such a checkout
+ * neither lists its app file as edited nor drops the custom path.
+ */
+function liftInFileCustomPaths(
+  localMap: Record<string, string>,
+  ignore: (path: string, isDirectory: boolean) => boolean,
+): void {
+  for (const key of Object.keys(localMap)) {
+    const normalized = key.replaceAll(SEP, "/");
+    const type = isRawAppFolderMetadataFile(normalized)
+      ? "raw_app"
+      : isAppFolderMetadataFile(normalized)
+        ? "app"
+        : undefined;
+    if (!type || normalized.endsWith(".json")) continue;
+    const appPath = extractResourceName(normalized, type);
+    let obj: any;
+    try {
+      obj = yamlParseContent(key, localMap[key]);
+    } catch {
+      continue;
+    }
+    if (!appPath || !obj || typeof obj != "object" || !("custom_path" in obj)) {
+      continue;
+    }
+    const customPath = obj.custom_path;
+    delete obj.custom_path;
+    localMap[key] = yamlStringify(obj, yamlOptions);
+    const fileKey = appPath.replaceAll("/", SEP) + ".custom_path.yaml";
+    if (customPath && !(fileKey in localMap) && !ignore(fileKey, false)) {
+      const file = { custom_path: customPath };
+      localMap[fileKey] = yamlStringify(file, yamlOptions);
+    }
+  }
+}
+
 export async function compareDynFSElement(
   els1: DynFSElement,
   els2: DynFSElement | undefined,
   ignore: (path: string, isDirectory: boolean) => boolean,
-  json: boolean,
   skips: Skips & LockDedupOptions,
   ignoreMetadataDeletion: boolean,
   codebases: SyncCodebase[],
@@ -2610,7 +2972,8 @@ export async function compareDynFSElement(
   isEls1Remote?: boolean,
   caseInsensitiveFs?: boolean,
   // Which schedule files carry an `enabled` that is not the target's to set
-  // (see push's `parentOwnedScheduleEnabled`): those compare without it.
+  // (see push's `parentOwnedScheduleEnabled`): those compare without it. Set only
+  // when the target is a fork.
   parentOwnsScheduleEnabled?: (scheduleFilePath: string) => boolean,
 ): Promise<{ changes: Change[]; localMap: Record<string, string> }> {
   let [m1, m2] = els2
@@ -2618,7 +2981,6 @@ export async function compareDynFSElement(
         elementsToMap(
           els1,
           ignore,
-          json,
           skips,
           specificItems,
           branchOverride,
@@ -2627,7 +2989,6 @@ export async function compareDynFSElement(
         elementsToMap(
           els2,
           ignore,
-          json,
           skips,
           specificItems,
           branchOverride,
@@ -2638,7 +2999,6 @@ export async function compareDynFSElement(
         await elementsToMap(
           els1,
           ignore,
-          json,
           skips,
           specificItems,
           branchOverride,
@@ -2723,6 +3083,22 @@ export async function compareDynFSElement(
     );
   }
 
+  if (isEls1Remote === false) {
+    liftInFileCustomPaths(m1, ignore);
+    // `custom_path: ''` clears the deployed one, after which the export has
+    // no file to match it: an empty value with nothing deployed is in sync.
+    for (const [k, v] of Object.entries(m1)) {
+      if (!isCustomPathFile(k) || k in m2) continue;
+      let value: unknown;
+      try {
+        value = yamlParseContent(k, v)?.custom_path;
+      } catch {
+        continue;
+      }
+      if (!value) delete m1[k];
+    }
+  }
+
   const changes: Change[] = [];
 
   function parseYaml(k: string, v: string) {
@@ -2771,6 +3147,48 @@ export async function compareDynFSElement(
 
   const codebaseChanges: Record<string, string> = {};
 
+  // Sets aside what a push would not apply from a local schedule or trigger file.
+  const ignoredOwnerPaths: string[] = [];
+  function dropUnappliedLocalFields(k: string, local: any) {
+    if (isEls1Remote !== false) return;
+    const typ = getTypeStrFromPath(k);
+    if (typ !== "schedule" && !typ.endsWith("_trigger")) return;
+    if (dropIgnoredPermissionedAs(local)) ignoredOwnerPaths.push(k);
+    if (typ === "schedule") dropEmptyHandlers(local);
+  }
+
+  // A push lists what it would apply, so it compares the way the item's push does.
+  const misplacedFlowSettingsPaths: string[] = [];
+  const forkModePaths: string[] = [];
+  const deleteAfterUsePaths: string[] = [];
+  const baseEndpointPaths: string[] = [];
+  function comparable(k: string, local: any, remote: any): [any, any] {
+    const kind = isEls1Remote === false ? pushedKind(k) : undefined;
+    if (!kind || !isPlainObject(local) || !isPlainObject(remote)) {
+      return [local, remote];
+    }
+    if (kind === "script" && local.delete_after_use) deleteAfterUsePaths.push(k);
+    if (kind === "flow" && misplacedFlowSettings(local).length > 0) {
+      misplacedFlowSettingsPaths.push(k);
+    }
+    const [a, b] = comparableItems(kind, local, remote);
+    // The server never sets a fork trigger's mode from a push.
+    if (parentOwnsScheduleEnabled && kind.endsWith("_trigger")) {
+      if (a.mode !== b.mode) forkModePaths.push(k);
+      delete a.mode;
+      delete b.mode;
+    }
+    if (
+      ((kind === "gcp_trigger" && local.delivery_type === "push") ||
+        (kind === "azure_trigger" && local.azure_mode !== "namespace_pull")) &&
+      local.base_endpoint &&
+      deepEqual(a, b)
+    ) {
+      baseEndpointPaths.push(k);
+    }
+    return [a, b];
+  }
+
   for (let [k, v] of Object.entries(m1)) {
     const isScriptMetadata =
       k.endsWith(".script.yaml") || k.endsWith(".script.json");
@@ -2787,9 +3205,22 @@ export async function compareDynFSElement(
         }
         log.info(`Adding workspace dependencies file: ${k}`);
       }
+      if (isEls1Remote === false && /\.(schedule|\w+_trigger)\.(yaml|json)$/.test(k)) {
+        dropUnappliedLocalFields(
+          k,
+          k.endsWith(".json") ? JSON.parse(v) : parseYaml(k, v),
+        );
+      }
       changes.push({ name: "added", path: k, content: v });
     } else {
-      if (m2[k] == v) {
+      // An empty handler stored on both sides still has to be cleared remotely.
+      const clearsEmptyHandler =
+        isEls1Remote === false &&
+        /\.schedule\.(yaml|json)$/.test(k) &&
+        statesEmptyHandler(m2[k], (content) =>
+          k.endsWith(".json") ? JSON.parse(content) : parseYaml(k, content)
+        );
+      if (m2[k] == v && !clearsEmptyHandler) {
         continue;
       } else if (k.endsWith(".json") && !isWorkspaceDependencies(k)) {
         let parsedV, parsedM2;
@@ -2818,9 +3249,13 @@ export async function compareDynFSElement(
           delete parsedM2?.enabled;
         }
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
-          stripUnappliedSettingsFields(parsedV, parsedM2);
+          stripUnappliedSettingsFields(parsedV, parsedM2, skips.includeDatatablePermissions);
         }
-        if (deepEqual(parsedV, parsedM2)) {
+        dropUnappliedLocalFields(k, parsedV);
+        if (
+          !clearsEmptyHandler &&
+          deepEqual(...comparable(k, parsedV, parsedM2))
+        ) {
           continue;
         }
       } else if (k.endsWith(".yaml")) {
@@ -2835,9 +3270,15 @@ export async function compareDynFSElement(
           delete after?.enabled;
         }
         if (isEls1Remote === false && isWorkspaceSettingsFile(k)) {
-          stripUnappliedSettingsFields(after, before);
+          stripUnappliedSettingsFields(after, before, skips.includeDatatablePermissions);
         }
-        if (deepEqual(before, after)) {
+        dropUnappliedLocalFields(k, after);
+        const [local, remote] = comparable(k, after, before);
+        if (
+          !clearsEmptyHandler &&
+          (deepEqual(local, remote) ||
+            (isScriptMetadata && sameScriptMetadataModuloTar(local, remote)))
+        ) {
           continue;
         }
         if (!ignoreCodebaseChanges) {
@@ -2851,7 +3292,7 @@ export async function compareDynFSElement(
             delete after.codebase;
             v = yamlStringify(after, yamlOptions);
           }
-          if (beforeCodebase != afterCodebase) {
+          if (!sameCodebaseDigest(beforeCodebase, afterCodebase)) {
             codebaseChanges[k] = afterCodebase ?? beforeCodebase ?? "";
           }
         }
@@ -2869,9 +3310,38 @@ export async function compareDynFSElement(
     }
   }
 
+  warnIgnoredPermissionedAs(ignoredOwnerPaths);
+  if (forkModePaths.length > 0) {
+    log.warn(
+      `Ignoring mode in ${forkModePaths.length} trigger file(s), e.g. ${forkModePaths[0]}: a push into a fork leaves its triggers' mode as it is.`,
+    );
+  }
+  if (baseEndpointPaths.length > 0) {
+    log.warn(
+      `Not applying base_endpoint in ${baseEndpointPaths.length} trigger file(s), e.g. ${baseEndpointPaths[0]}: ` +
+        `the server does not return the deployed one to compare with, so it is only applied along with another change to the trigger.`,
+    );
+  }
+  if (deleteAfterUsePaths.length > 0) {
+    log.warn(
+      `Ignoring delete_after_use in ${deleteAfterUsePaths.length} script file(s), e.g. ${deleteAfterUsePaths[0]}: use delete_after_secs instead (0 deletes right after the run).`,
+    );
+  }
+  if (misplacedFlowSettingsPaths.length > 0) {
+    log.warn(
+      `Ignoring settings at the top level of ${misplacedFlowSettingsPaths.length} flow file(s), e.g. ${misplacedFlowSettingsPaths[0]}: ` +
+        `timeout, priority, cache_ttl and the concurrency settings of a flow belong under its 'value'.`,
+    );
+  }
+
   const remoteCodebase: Record<string, string> = {};
   for (const [k] of Object.entries(m2)) {
     if (m1[k] === undefined) {
+      // A workspace without its own custom-path file leaves the deployed one
+      // alone: a promotion never carries the target's custom path.
+      if (isEls1Remote === false && isCustomPathFile(k)) {
+        continue;
+      }
       if (
         !ignoreMetadataDeletion ||
         (!k?.endsWith(".script.yaml") && !k?.endsWith(".script.json"))
@@ -2898,7 +3368,7 @@ export async function compareDynFSElement(
         continue;
       }
       const c = findCodebase(tsFile, codebases);
-      if ((await c?.getDigest()) != v) {
+      if (!sameCodebaseDigest(await c?.getDigest(tsFile), v)) {
         changes.push({
           name: "edited",
           path: tsFile,
@@ -2946,6 +3416,8 @@ export async function compareDynFSElement(
   return { changes, localMap };
 }
 
+const SCHEDULE_ORDER = 14;
+
 function getOrderFromPath(p: string) {
   const typ = getTypeStrFromPath(p);
   // Order by dependencies: items that others depend on should be pushed first
@@ -2975,8 +3447,10 @@ function getOrderFromPath(p: string) {
     return 11;
   } else if (typ == "app") {
     return 12;
-  } else if (typ == "schedule") {
+  } else if (typ == "custom_path") {
     return 13;
+  } else if (typ == "schedule") {
+    return SCHEDULE_ORDER;
   } else if (
     typ == "http_trigger" ||
     typ == "websocket_trigger" ||
@@ -2991,9 +3465,9 @@ function getOrderFromPath(p: string) {
     typ == "email_trigger" ||
     typ == "native_trigger"
   ) {
-    return 14;
-  } else {
     return 15;
+  } else {
+    return 16;
   }
 }
 
@@ -3080,7 +3554,6 @@ export async function ignoreF(wmillconf: {
   skipResourceTypes?: boolean;
   skipWorkspaceDependencies?: boolean;
   skipDatatableMigrations?: boolean;
-  json?: boolean;
   includeUsers?: boolean;
   includeGroups?: boolean;
   includeSettings?: boolean;
@@ -3126,8 +3599,7 @@ export async function ignoreF(wmillconf: {
     ) {
       return true;
     }
-    const ext = wmillconf.json ? ".json" : ".yaml";
-    if (!isDirectory && p.endsWith(".resource-type" + ext)) {
+    if (!isDirectory && p.endsWith(".resource-type.yaml")) {
       return wmillconf.skipResourceTypes ?? false;
     }
 
@@ -3216,7 +3688,9 @@ export function untrackedDatatableMigrationDeletions<
     (c) =>
       c.name === "deleted" &&
       isDatatableMigrationPath(c.path) &&
-      !(recorded.kind === "known" && recorded.paths.has(c.path)),
+      // git reports `/`-separated paths; the sync diff uses the platform's.
+      !(recorded.kind === "known" &&
+        recorded.paths.has(c.path.replaceAll("\\", "/"))),
   );
 }
 
@@ -3602,6 +4076,21 @@ export async function pushParentScriptForModule(
   }
 }
 
+const REMOVED_JSON_FORMAT = "Removed: sync stores items as YAML";
+
+/**
+ * Still declared, so that a checkout made of JSON files is refused: read as YAML
+ * it is empty, and a push from it would delete what those files stand for.
+ */
+function refuseJsonFormat(opts: { json?: boolean }) {
+  if (!opts.json) return;
+  throw new Error(
+    "`wmill sync` no longer stores items as JSON (`--json`, or `json: true` in wmill.yaml), which never saved flows and apps. " +
+      "Remove the option and run `wmill sync pull` in a new folder to get every item as YAML. " +
+      "Do not push from a folder of JSON files without the option: its items would count as deleted.",
+  );
+}
+
 export async function pull(
   opts: GlobalOptions &
     SyncOptions & {
@@ -3631,6 +4120,7 @@ export async function pull(
     return merged;
   };
   opts = await withConfigFile();
+  refuseJsonFormat(opts);
 
   // Resolve workspace name for config lookups.
   // --branch resolves git branch → workspace name (deprecated but still supported).
@@ -3769,9 +4259,15 @@ export async function pull(
   // If wsNameForConfig wasn't set from flags, infer from the resolved profile,
   // then (for a fork) from the parent's entry
   if (!wsNameForConfig) {
-    wsNameForConfig =
-      inferWsNameFromProfile(opts, workspace) ??
-      inferWsNameFromForkBranch(opts, workspace.workspaceId);
+    wsNameForConfig = inferWsNameFromProfile(opts, workspace);
+  }
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
+  if (!wsNameForConfig) {
+    wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
 
   // Resolve effective sync options with workspace awareness
@@ -3800,6 +4296,17 @@ export async function pull(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
+  refuseJsonFormat(opts);
+  const allowedIncludes = (originalCliOpts as any).gitDeployAllowedIncludes;
+  if (allowedIncludes) {
+    const { options, ignored } = gitDeployRestrictedOptions(
+      opts,
+      (originalCliOpts as any).gitDeployForcedIncludes ?? {},
+      allowedIncludes,
+    );
+    Object.assign(opts, options);
+    for (const line of ignored) log.warn(line);
+  }
 
   if (opts.stateful) {
     await mkdir(path.join(process.cwd(), ".wmill"), { recursive: true });
@@ -3843,16 +4350,25 @@ export async function pull(
     opts.skipDatatableMigrations,
     opts.defaultTs,
     opts.syncBehavior,
+    opts.includeDatatablePermissions,
   );
+
+  // Not for a stateful pull: it diffs against `.wmill`, whose names are the
+  // summary-derived ones, so a checkout name would come back as an "added"
+  // row and overwrite the working-tree file with no conflict check.
+  const localFlowInlineMapping = opts.stateful
+    ? undefined
+    : (flowDir: string) =>
+        checkoutInlineNames(path.join(process.cwd(), flowDir, "flow.yaml"));
 
   const remote = ZipFSElement(
     zipFile!,
-    !opts.json,
     opts.defaultTs ?? "bun",
     resourceTypeToFormatExtension,
     resourceTypeToIsFileset,
     true,
     parseSyncBehavior(opts.syncBehavior) >= 1,
+    localFlowInlineMapping,
   );
 
   const local = !opts.stateful
@@ -3862,8 +4378,11 @@ export async function pull(
   const { changes, localMap } = await compareDynFSElement(
     remote,
     local,
-    await ignoreF(opts),
-    opts.json ?? false,
+    skipForkCustomPaths(
+      await ignoreF(opts),
+      workspace.workspaceId,
+      hasOwnEntry,
+    ),
     opts,
     false,
     codebases,
@@ -3913,7 +4432,7 @@ export async function pull(
         ...(change.name === "edited" && change.codebase
           ? { codebase_changed: true }
           : {}),
-        ...(specificItems && isSpecificItem(change.path, specificItems)
+        ...(isSpecificItem(change.path, specificItems)
           ? {
               workspace_specific: true,
               workspace_specific_path: getWorkspaceSpecificPath(
@@ -3962,7 +4481,7 @@ export async function pull(
       const change: Change = rawChange;
       // Determine if this file should be written to a workspace-specific path
       let targetPath = change.path;
-      if (specificItems && isSpecificItem(change.path, specificItems)) {
+      if (isSpecificItem(change.path, specificItems)) {
         const workspaceSpecificPath = getWorkspaceSpecificPath(
           change.path,
           specificItems,
@@ -3975,6 +4494,10 @@ export async function pull(
 
       const target = path.join(process.cwd(), targetPath);
       const stateTarget = path.join(process.cwd(), ".wmill", targetPath);
+      await assertPlainTargetInside(process.cwd(), target);
+      if (opts.stateful) {
+        await assertPlainTargetInside(process.cwd(), stateTarget);
+      }
       // ABSENCE is the state to reach, never an empty file: writing one would
       // put a Windmill file inside a project that has none. So both copies are
       // removed if present, and their being missing — a project pulled for the
@@ -4114,12 +4637,11 @@ export async function pull(
     const sharedReaders = deferredLockDeletions.some((d) =>
       isSharedLockPath(d.path),
     )
-      ? await collectSharedLockReaders(opts.json ?? false)
+      ? await collectSharedLockReaders()
       : { byRef: new Map(), unreadable: [] };
     for (const deferred of deferredLockDeletions) {
       const keptBecause = await lockStillReadBecause(
         deferred.path,
-        opts.json ?? false,
         sharedReaders,
       );
       if (keptBecause !== undefined) {
@@ -4155,62 +4677,69 @@ export async function pull(
     const rawWorkspaceDependencies: Record<string, string> =
       await getRawWorkspaceDependencies(true);
 
-    for (const change of tracker.scripts) {
-      await generateScriptMetadataInternal(
-        change,
-        workspace,
-        opts,
-        false,
-        true,
-        rawWorkspaceDependencies,
-        codebases,
-        true,
-      );
-    }
-    for (const change of tracker.flows) {
-      log.info(`Updating lock for flow ${change}`);
-      await generateFlowLockInternal(
-        change,
-        false,
-        workspace,
-        opts,
-        true,
-        false,
-      );
-    }
+    // Unbatched, every item rereads and rewrites the whole lockfile, which makes
+    // a large pull quadratic.
+    await beginLockfileBatch();
+    try {
+      for (const change of tracker.scripts) {
+        await generateScriptMetadataInternal(
+          change,
+          workspace,
+          opts,
+          false,
+          true,
+          rawWorkspaceDependencies,
+          codebases,
+          true,
+        );
+      }
+      for (const change of tracker.flows) {
+        log.info(`Updating lock for flow ${change}`);
+        await generateFlowLockInternal(
+          change,
+          false,
+          workspace,
+          opts,
+          true,
+          false,
+        );
+      }
 
-    if (tracker.apps.length > 0) {
-      log.info(
-        colors.gray(
-          `Apps ${tracker.apps.join(
-            ", ",
-          )} inline scripts were changed but ignoring metadata regeneration for now`,
-        ),
-      );
-    }
-    for (const change of tracker.rawApps) {
-      log.info(`Updating lock metadata for raw app ${change}`);
-      await generateAppLocksInternal(
-        change,
-        true,
-        false,
-        workspace,
-        opts,
-        true,
-        true,
-      );
-    }
-    for (const change of tracker.apps) {
-      log.info(`Updating lock metadata for app ${change}`);
-      await generateAppLocksInternal(
-        change,
-        false,
-        false,
-        workspace,
-        opts,
-        true,
-        true,
-      );
+      if (tracker.apps.length > 0) {
+        log.info(
+          colors.gray(
+            `Apps ${tracker.apps.join(
+              ", ",
+            )} inline scripts were changed but ignoring metadata regeneration for now`,
+          ),
+        );
+      }
+      for (const change of tracker.rawApps) {
+        log.info(`Updating lock metadata for raw app ${change}`);
+        await generateAppLocksInternal(
+          change,
+          true,
+          false,
+          workspace,
+          opts,
+          true,
+          true,
+        );
+      }
+      for (const change of tracker.apps) {
+        log.info(`Updating lock metadata for app ${change}`);
+        await generateAppLocksInternal(
+          change,
+          false,
+          false,
+          workspace,
+          opts,
+          true,
+          true,
+        );
+      }
+    } finally {
+      await flushLockfileBatch();
     }
 
     if (opts.jsonOutput) {
@@ -4223,7 +4752,7 @@ export async function pull(
           ...(change.name === "edited" && change.codebase
             ? { codebase_changed: true }
             : {}),
-          ...(specificItems && isSpecificItem(change.path, specificItems)
+          ...(isSpecificItem(change.path, specificItems)
             ? {
                 workspace_specific: true,
                 workspace_specific_path: getWorkspaceSpecificPath(
@@ -4362,10 +4891,11 @@ export async function dedupeLockfilesOnDisk(args: {
     failed = [],
     dryRun,
   } = args;
+  // The plan reads only locks, so codebase digests (a bundle pass per script
+  // under `per_script_digest`) are not computed for it.
   const map = await elementsToMap(
-    await FSFSElement(process.cwd(), codebases, false),
+    await FSFSElement(process.cwd(), codebases, true),
     ignore,
-    opts.json ?? false,
     opts,
   );
   const plan = computeSharedLockPlan(map, {
@@ -4457,6 +4987,22 @@ export async function gitDeploy(
   // script's regexFromPath + per-kind --include-* construction).
   const includes = deriveGitSyncDeployIncludes(items, useIndividualBranch);
 
+  // With --server-includes, the --include-* flags state what the repository's
+  // git sync settings include: they bound wmill.yaml instead of setting the
+  // includes, so they are taken out of the options pull merges.
+  const pullOpts: Record<string, unknown> = { ...opts };
+  let allowedIncludes: Record<GitDeployIncludeKey, boolean> | undefined;
+  if ((opts as any).serverIncludes) {
+    allowedIncludes = {
+      includeKey: !!opts.includeKey,
+      includeSettings: !!opts.includeSettings,
+      includeUsers: !!opts.includeUsers,
+      includeGroups: !!opts.includeGroups,
+    };
+    for (const key of Object.keys(allowedIncludes)) delete pullOpts[key];
+    delete pullOpts.serverIncludes;
+  }
+
   // Promotion: in individual-branch mode, apply promotionOverrides from the
   // base branch the repo was cloned on (read now, before `pull` checks out
   // the wm_deploy branch). Mirrors the hub script's `--promotion <branch>`.
@@ -4466,7 +5012,9 @@ export async function gitDeploy(
       : opts.promotion;
 
   await pull({
-    ...opts,
+    ...pullOpts,
+    gitDeployAllowedIncludes: allowedIncludes,
+    gitDeployForcedIncludes: includes.forcedIncludes,
     yes: true,
     skipBranchValidation: true,
     extraIncludes: [...(opts.extraIncludes ?? []), ...includes.extraIncludes],
@@ -4492,18 +5040,43 @@ function changeTypeLabel(p: string): string {
   return t === "datatable_migration" ? "" : `${t} `;
 }
 
+/** The effects of pushing `change` to call out beside its diff. */
+function changeEffects(
+  change: Change,
+  parentOwnsScheduleEnabled?: (scheduleFilePath: string) => boolean,
+): string[] {
+  if (change.name !== "edited") return [];
+  const kind = pushedKind(change.path);
+  if (!kind) return [];
+  const parse = (content: string) =>
+    change.path.endsWith(".json")
+      ? JSON.parse(content)
+      : yamlParseContent(change.path, content);
+  try {
+    const [local, remote] = [parse(change.after), parse(change.before)];
+    if (!isPlainObject(local) || !isPlainObject(remote)) return [];
+    const stateOwnedByParent = kind === "schedule"
+      ? parentOwnsScheduleEnabled?.(change.path)
+      : parentOwnsScheduleEnabled !== undefined;
+    return pushEffects(kind, local, remote, stateOwnedByParent);
+  } catch {
+    return [];
+  }
+}
+
 function prettyChanges(
   changes: Change[],
   specificItems?: SpecificItemsConfig,
   branchOverride?: string,
   folderDefaultAnnotations?: Map<string, string>,
+  effectsOf?: (change: Change) => string[],
 ) {
   for (const change of changes) {
     let displayPath = change.path;
     let wsNote = "";
 
     // Check if this will be written as a workspace-specific file
-    if (specificItems && isSpecificItem(change.path, specificItems)) {
+    if (isSpecificItem(change.path, specificItems)) {
       const workspaceSpecificPath = getWorkspaceSpecificPath(
         change.path,
         specificItems,
@@ -4547,6 +5120,9 @@ function prettyChanges(
             (change.codebase ? ` (codebase changed)` : ""),
         ),
       );
+      for (const effect of effectsOf?.(change) ?? []) {
+        log.warn(colors.yellow(`  ! ${effect}`));
+      }
       if (change.before != change.after) {
         // Shared UI files (ui/…) aren't wmill items; getTypeStrFromPath throws
         // on them, so fall back to a plain diff.
@@ -4632,20 +5208,88 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
   );
 }
 
-// A script pushed without a local lock queues a server-side dependency job; if
-// that job fails the script deploys broken (no lock/assets) with no CLI signal.
+/** The scripts and flows among the files of a sync folder. */
+export function lockedItemsOf(files: string[]): LockedItem[] {
+  const items = new Map<string, LockedItem>();
+  for (const file of files.map((f) => f.replaceAll(SEP, "/"))) {
+    if (isDatatableMigrationPath(file)) continue;
+    let item: LockedItem | undefined;
+    if (isFlowFolderMetadataFile(file)) {
+      item = { kind: "flow", path: extractResourceName(file, "flow")! };
+    } else if (
+      // `--includes` can select the source of a script without its metadata.
+      /\.script\.(yaml|json)$/.test(file) ||
+      isModuleEntryPoint(file) ||
+      isStandaloneScriptFile(file)
+    ) {
+      item = { kind: "script", path: scriptPathToRemotePath(file) };
+    }
+    if (item) items.set(`${item.kind}:${item.path}`, item);
+  }
+  return [...items.values()];
+}
+
+/**
+ * `--wait-locks`: wait for the locks of what was pushed, and of the rest of the
+ * folder. A push deploys nothing for an item that did not change, so pushing
+ * again after a failure would otherwise pass.
+ */
+function checkLocks(
+  workspaceId: string,
+  pushed: LockedItem[],
+  localFiles: string[],
+): Promise<LockFailure[]> {
+  const pushedKeys = new Set(pushed.map((i) => `${i.kind}:${i.path}`));
+  const unchanged = lockedItemsOf(localFiles).filter(
+    (i) => !pushedKeys.has(`${i.kind}:${i.path}`),
+  );
+  return waitForLocks(workspaceId, [
+    ...pushed,
+    ...unchanged.map((i) => ({ ...i, unchanged: true })),
+  ]);
+}
+
+function reportFailedLocks(failedLocks: LockFailure[]) {
+  if (failedLocks.length === 0) return;
+  for (const f of failedLocks) {
+    // The cause is at the end of the job's logs.
+    const cause = f.error.trimEnd().split("\n").slice(-10).join("\n  ");
+    log.error(
+      `✗ ${f.kind} ${f.path} is not locked${
+        f.unchanged ? " since an earlier deploy, and did not change" : ""
+      }:\n  ${cause}`,
+    );
+  }
+  log.error(
+    colors.bold.red(
+      `${failedLocks.length} deployed script(s) or flow(s) could not be locked`,
+    ),
+  );
+}
+
+/** From how long a push of one item at a time points to `--parallel`. */
+const SLOW_PUSH_SECONDS = 10;
+
+// A script or flow pushed without a local lock queues a server-side dependency job;
+// if that job fails it deploys broken (no lock/assets) with no CLI signal.
 // One-shot (no polling): report this push's already-failed + still-running
 // dependency jobs.
 async function checkServerLockJobs(
   workspaceId: string,
   sinceIso: string,
   changedPaths: string[],
-): Promise<{ pending: number; failed: { path: string; error?: string }[] }> {
-  // A dependency job's script_path has no file extension; changed paths do.
+): Promise<{
+  pending: number;
+  failed: { kind: "script" | "flow"; path: string; error?: string }[];
+}> {
+  // A dependency job's script_path has no file extension or folder suffix;
+  // changed paths do.
   const belongsToPush = (scriptPath?: string) =>
     !!scriptPath &&
     changedPaths.some(
-      (p) => p === scriptPath || p.startsWith(scriptPath + "."),
+      (p) =>
+        p.startsWith(scriptPath) &&
+        /^($|\.|__(flow|mod|dbt)\/)/.test(p.slice(scriptPath.length)),
     );
   // Raw fetch: the checked-in generated client predates the `created_after` /
   // `success` filters on the job list routes (see the `apiGet` note in
@@ -4662,18 +5306,24 @@ async function checkServerLockJobs(
     const since = encodeURIComponent(sinceIso);
     const [queued, completed] = await Promise.all([
       listJobs(
-        `/w/${workspaceId}/jobs/queue/list?job_kinds=dependencies&created_after=${since}`,
+        `/w/${workspaceId}/jobs/queue/list?job_kinds=dependencies,flowdependencies&created_after=${since}`,
       ),
       listJobs(
-        `/w/${workspaceId}/jobs/completed/list?job_kinds=dependencies&created_after=${since}&success=false`,
+        `/w/${workspaceId}/jobs/completed/list?job_kinds=dependencies,flowdependencies&created_after=${since}&success=false`,
       ),
     ]);
     const pending = (queued as { script_path?: string }[]).filter((j) =>
       belongsToPush(j.script_path),
     ).length;
-    const failed = (completed as { script_path?: string; result?: unknown }[])
+    const failed = (
+      completed as { job_kind?: string; script_path?: string; result?: unknown }[]
+    )
       .filter((j) => belongsToPush(j.script_path))
       .map((j) => ({
+        kind:
+          j.job_kind === "flowdependencies"
+            ? ("flow" as const)
+            : ("script" as const),
         path: j.script_path!,
         error: (j.result as { error?: { message?: string } } | undefined)?.error
           ?.message,
@@ -4685,17 +5335,44 @@ async function checkServerLockJobs(
   }
 }
 
-// The checkout's `!inline` references of one flow (module id -> file), as
-// `ZipFSElement`'s `localFlowInlineMapping` names the remote render. Empty
-// when the flow has no local flow.yaml.
+export type CheckoutInlineNames = {
+  names: Record<string, string>;
+  languages: Record<string, string>;
+};
+
+// Inline-script step id -> language, at any depth (loops, branches,
+// try/catch, AI agent tools).
+export function inlineStepLanguages(
+  node: unknown,
+  out: Record<string, string> = {},
+): Record<string, string> {
+  if (Array.isArray(node)) {
+    for (const n of node) inlineStepLanguages(n, out);
+  } else if (node && typeof node === "object") {
+    const o = node as any;
+    if (
+      typeof o.id === "string" &&
+      o.value?.type === "rawscript" &&
+      typeof o.value.language === "string"
+    ) {
+      out[o.id] = o.value.language;
+    }
+    for (const v of Object.values(o)) inlineStepLanguages(v, out);
+  }
+  return out;
+}
+
+// The checkout's `!inline` references of one flow (module id -> file) and
+// its steps' languages, as `ZipFSElement`'s `localFlowInlineMapping` names
+// the remote render. Empty when the flow has no local flow.yaml.
 export async function checkoutInlineNames(
   flowYamlPath: string,
-): Promise<Record<string, string>> {
+): Promise<CheckoutInlineNames> {
   let flow: any;
   try {
     flow = await yamlParseFile(flowYamlPath);
   } catch {
-    return {};
+    return { names: {}, languages: {} };
   }
   const mapping = extractCurrentMapping(
     flow?.value?.modules,
@@ -4710,7 +5387,20 @@ export async function checkoutInlineNames(
       delete mapping[id];
     }
   }
-  return mapping;
+  return { names: mapping, languages: inlineStepLanguages(flow?.value) };
+}
+
+// A `wm-fork-` fork without its own entry names its files after its parent,
+// but its custom path is never the parent's: leave the files out so it
+// neither rewrites nor deletes the parent's, and its own never reaches git.
+export function skipForkCustomPaths(
+  ignore: (path: string, isDirectory: boolean) => boolean,
+  workspaceId: string,
+  hasOwnEntry: boolean,
+): (path: string, isDirectory: boolean) => boolean {
+  if (hasOwnEntry || !isForkWorkspace(workspaceId)) return ignore;
+  return (p, isDirectory) =>
+    (!isDirectory && isCustomPathFile(p)) || ignore(p, isDirectory);
 }
 
 // For a path the parent also has, a fork's export writes the parent's
@@ -4772,6 +5462,8 @@ export async function push(
       branch?: string;
       keepDeleted?: boolean;
       acceptOverridingPermissionedAsWithSelf?: boolean;
+      waitCiTests?: boolean;
+      waitLocks?: boolean;
     },
 ) {
   if ((opts as any).jsonOutput) log.setSilent(true);
@@ -4786,6 +5478,7 @@ export async function push(
   if ((originalCliOpts as any).includeSecrets) {
     opts.skipSecrets = false;
   }
+  refuseJsonFormat(opts);
 
   // Resolve workspace name for config lookups (same logic as pull)
   const hasExplicitCredentials = !!opts.baseUrl;
@@ -4822,9 +5515,15 @@ export async function push(
   // If wsNameForConfig wasn't set from flags, infer from the resolved profile,
   // then (for a fork) from the parent's entry
   if (!wsNameForConfig) {
-    wsNameForConfig =
-      inferWsNameFromProfile(opts, workspace) ??
-      inferWsNameFromForkBranch(opts, workspace.workspaceId);
+    wsNameForConfig = inferWsNameFromProfile(opts, workspace);
+  }
+  const hasOwnEntry = isOwnWorkspaceEntry(
+    opts.workspaces,
+    wsNameForConfig,
+    workspace.workspaceId,
+  );
+  if (!wsNameForConfig) {
+    wsNameForConfig = inferWsNameFromForkBranch(opts, workspace.workspaceId);
   }
 
   // Resolve effective sync options with workspace awareness
@@ -4858,7 +5557,8 @@ export async function push(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
-  const parentOwnsScheduleEnabled = opts.includeSchedules
+  refuseJsonFormat(opts);
+  const parentOwnsScheduleEnabled = opts.includeSchedules || opts.includeTriggers
     ? await parentOwnedScheduleEnabled(workspace.workspaceId)
     : undefined;
 
@@ -4946,8 +5646,8 @@ export async function push(
       opts.skipDatatableMigrations,
       opts.defaultTs,
       opts.syncBehavior,
+      opts.includeDatatablePermissions,
     ))!,
-    !opts.json,
     opts.defaultTs ?? "bun",
     resourceTypeToFormatExtension,
     resourceTypeToIsFileset,
@@ -4956,6 +5656,9 @@ export async function push(
     localFlowInlineMapping,
   );
 
+  if (!opts.skipScripts) {
+    await primeCodebaseDigests(codebases, await ignoreF(opts));
+  }
   const local = await FSFSElement(
     path.join(process.cwd(), ""),
     codebases,
@@ -4964,8 +5667,11 @@ export async function push(
   const { changes, localMap } = await compareDynFSElement(
     local,
     remote,
-    await ignoreF(opts),
-    opts.json ?? false,
+    skipForkCustomPaths(
+      await ignoreF(opts),
+      workspace.workspaceId,
+      hasOwnEntry,
+    ),
     opts,
     true,
     codebases,
@@ -5033,7 +5739,7 @@ export async function push(
     const referrers = scriptsReferencingSharedLock(localMap, change.path);
     if (treeReaders === undefined) {
       try {
-        treeReaders = await collectSharedLockReaders(opts.json ?? false);
+        treeReaders = await collectSharedLockReaders();
       } catch (e) {
         // The walk is fail-loud because a deletion hangs on it. Nothing hangs
         // on an advisory, so an unreadable directory costs the advisory, not
@@ -5084,6 +5790,30 @@ export async function push(
     );
   }
 
+  // A raw app inlines ui/ into its bundle, so ui/ content its deployed bundle
+  // was not built from makes it stale with no file of its own changed.
+  try {
+    const pushedApps = new Set(
+      changes
+        .map((c) => extractResourceName(c.path, "raw_app"))
+        .filter((n): n is string => !!n),
+    );
+    for (const metaPath of await rawAppsStaleOnSharedUi(
+      workspace.workspaceId,
+      localMap,
+      pushedApps,
+    )) {
+      changes.push({
+        name: "edited",
+        path: metaPath,
+        before: localMap[metaPath],
+        after: localMap[metaPath],
+      });
+    }
+  } catch (e) {
+    log.warn(`Could not check raw apps against the shared UI folder: ${e}`);
+  }
+
   // After the shared-lock pass, which reads a shared lockfile's deletion as the
   // signal that this checkout is not deduplicated — an advisory about the local
   // tree that holds whether or not remote items are being kept.
@@ -5091,7 +5821,9 @@ export async function push(
     dropDeletions(changes, "remote");
   }
 
-  const autoRegenerate = !!(opts as any).autoMetadata;
+  // A dry run only reports: regenerating metadata uploads scripts and runs
+  // dependency jobs on the server, so it is left to the real push.
+  const autoRegenerate = !!(opts as any).autoMetadata && !opts.dryRun;
   const staleScripts: string[] = [];
   const staleFlows: string[] = [];
   const staleApps: string[] = [];
@@ -5564,6 +6296,9 @@ export async function push(
     }
   }
 
+  const effectsOf = (change: Change) =>
+    changeEffects(change, parentOwnsScheduleEnabled);
+
   // Handle JSON output for dry-run
   if (opts.dryRun && opts.jsonOutput) {
     const result = {
@@ -5571,10 +6306,13 @@ export async function push(
       changes: changes.map((change) => ({
         type: change.name,
         path: change.path,
+        ...(effectsOf(change).length > 0
+          ? { effects: effectsOf(change) }
+          : {}),
         ...(change.name === "edited" && change.codebase
           ? { codebase_changed: true }
           : {}),
-        ...(specificItems && isSpecificItem(change.path, specificItems)
+        ...(isSpecificItem(change.path, specificItems)
           ? {
               workspace_specific: true,
               workspace_specific_path: getWorkspaceSpecificPath(
@@ -5647,6 +6385,7 @@ export async function push(
         specificItems,
         wsNameForFiles,
         folderDefaultAnnotations,
+        effectsOf,
       );
     }
 
@@ -5744,8 +6483,12 @@ export async function push(
       // `alreadySynced`, and a push touching several files of one bundle then
       // deploys the script once per file: several versions in a row, of which
       // only the last is the one the asset graph ends up describing.
+      // An app's files and its custom-path file group under the app path in
+      // both folder layouts, so the custom path is applied after the app.
       const basePath =
         getScriptBasePathFromModulePath(change.path) ??
+        extractResourceName(change.path, "raw_app")?.replaceAll("/", SEP) ??
+        extractResourceName(change.path, "app")?.replaceAll("/", SEP) ??
         change.path.split(".")[0];
       if (!groupedChanges.has(basePath)) {
         groupedChanges.set(basePath, []);
@@ -5768,6 +6511,31 @@ export async function push(
       basePath.endsWith(`${SEP}folder`) || basePath === "folder";
     const folderMetaGroups = allGrouped.filter(isFolderMetaGroup);
     const groupedChangesArray = allGrouped.filter((g) => !isFolderMetaGroup(g));
+
+    // Each file of a removed flow or app folder asks for the item to be deleted,
+    // from groups that can run in parallel, and a second delete is a 404.
+    const deletedItems = new Set<string>();
+    // The folders of the items this push removes, which can outlive their files.
+    // A missing metadata file alone does not tell: `excludes` can leave it out.
+    const removedFolders = new Set<string>();
+    for (const c of changes) {
+      const file = c.path.replaceAll(SEP, "/");
+      if (
+        c.name === "deleted" &&
+        (isFlowFolderMetadataFile(file) || isAppFolderMetadataFile(file))
+      ) {
+        removedFolders.add(file.slice(0, file.lastIndexOf("/") + 1));
+      }
+    }
+    const deleteOnce = async (kind: "flow" | "app", path: string) => {
+      const key = `${kind}:${path}`;
+      if (deletedItems.has(key)) return;
+      deletedItems.add(key);
+      const target = { workspace: workspace.workspaceId, path };
+      await (kind === "flow"
+        ? wmill.deleteFlowByPath(target)
+        : wmill.deleteApp(target));
+    };
     log.info(
       `found changes for ${
         allGrouped.length
@@ -5784,12 +6552,18 @@ export async function push(
     // push. Reported at the end, and the push exits non-zero for them.
     const failedChanges: { path: string; error: string }[] = [];
 
+    openCiTestBatch();
     // Create a pool of workers that processes items as they become available
     const pool = new Set();
     // Process folder.meta groups first (sequentially), then items in parallel.
     // This ensures a newly-added default_permissioned_as rule is applied before
     // any item created under that folder in the same push.
     const queue = [...folderMetaGroups, ...groupedChangesArray];
+    // Schedules and triggers, which sort last, cannot be created before what they run.
+    const runsAnItem = ([_, groupChanges]: [string, typeof changes]) =>
+      getOrderFromPath(groupChanges[0].path) >= SCHEDULE_ORDER;
+    let runnablesDone = false;
+    let itemsStart = performance.now();
     let folderPhaseRemaining = folderMetaGroups.length;
     const effectiveParallelism = () =>
       folderPhaseRemaining > 0 ? 1 : parallelizationFactor;
@@ -5817,6 +6591,10 @@ export async function push(
       // During the folder-meta phase this is 1 (sequential) so no item change
       // starts before all folder.meta updates have been applied to the backend.
       while (pool.size < effectiveParallelism() && queue.length > 0) {
+        if (!runnablesDone && runsAnItem(queue[0])) {
+          if (pool.size > 0) break;
+          runnablesDone = true;
+        }
         const [groupBasePath, initialChanges] = queue.shift()!;
         let changes = initialChanges;
         const isFolderGroup =
@@ -5835,10 +6613,14 @@ export async function push(
               changes = [deleteRawApp];
             } else {
               // The app is one bundle, so a single change re-pushes all of it.
-              // That leaves the loop exactly one change: any skip it takes for
-              // a raw-app path drops the whole app from the push, and nothing
-              // downstream records that as a failure.
-              changes.splice(1, changes.length - 1);
+              // That leaves the loop exactly one raw-app change: any skip it
+              // takes for a raw-app path drops the whole app from the push, and
+              // nothing downstream records that as a failure. The custom path
+              // is not part of the bundle and is applied after it.
+              changes = [
+                changes[0],
+                ...changes.slice(1).filter((c) => isCustomPathFile(c.path)),
+              ];
             }
           }
 
@@ -5867,6 +6649,7 @@ export async function push(
               try {
                 stateTarget = path.join(process.cwd(), ".wmill", change.path);
                 await stat(stateTarget);
+                await assertPlainTargetInside(process.cwd(), stateTarget);
               } catch {
                 stateTarget = undefined;
               }
@@ -5952,6 +6735,7 @@ export async function push(
                     resourceFilePath,
                     isFileResWsSpecific ? true : undefined,
                     true,
+                    permissionedAsContext,
                   );
                 }
                 // Already-synced parents got the full content this run.
@@ -6020,7 +6804,7 @@ export async function push(
               // Check if this is a branch-specific item and get the original workspace-specific path
               let originalWorkspaceSpecificPath: string | undefined;
               const isWsSpecific =
-                specificItems && isSpecificItem(change.path, specificItems);
+                isSpecificItem(change.path, specificItems);
               if (isWsSpecific) {
                 originalWorkspaceSpecificPath = getWorkspaceSpecificPath(
                   change.path,
@@ -6049,6 +6833,7 @@ export async function push(
                       (opts.yes ?? false) || !process.stdin.isTTY,
                     skipReencrypt: opts.skipReencryptOnKeyChange,
                   },
+                  includeDatatablePermissions: opts.includeDatatablePermissions,
                   defaultTs: opts.defaultTs,
                 },
               );
@@ -6113,8 +6898,11 @@ export async function push(
                   // A `.lock` is the script's generated lockfile — except inside
                   // a dbt bundle, where the project may author one (`uv.lock`).
                   // Skipping it there would report the add on every push and
-                  // never apply it, because no state file is written either.
-                  (change.path.endsWith(".lock") && !isDbtModulePath(change.path)) ||
+                  // never apply it, because no state file is written either. An R
+                  // workspace dependencies file is also an authored `renv.lock`.
+                  (change.path.endsWith(".lock") &&
+                    !isDbtModulePath(change.path) &&
+                    !isWorkspaceDependencies(change.path)) ||
                   isFileResource(change.path))
               ) {
                 continue;
@@ -6155,7 +6943,7 @@ export async function push(
               // For branch-specific items, we read from workspace-specific files but push to base server paths
               let localFilePath = change.path;
               const isAddedWsSpecific =
-                specificItems && isSpecificItem(change.path, specificItems);
+                isSpecificItem(change.path, specificItems);
               if (isAddedWsSpecific) {
                 const workspaceSpecificPath = getWorkspaceSpecificPath(
                   change.path,
@@ -6187,6 +6975,7 @@ export async function push(
                       (opts.yes ?? false) || !process.stdin.isTTY,
                     skipReencrypt: opts.skipReencryptOnKeyChange,
                   },
+                  includeDatatablePermissions: opts.includeDatatablePermissions,
                   defaultTs: opts.defaultTs,
                 },
               );
@@ -6198,11 +6987,13 @@ export async function push(
               // Same as the added branch: a dbt project's own `.lock` is one of
               // its files, so deleting it has to reach the parent script. A raw
               // app's `.lock` is part of its bundle, and a raw-app group is
-              // collapsed to one change, so skipping it drops the whole app.
+              // collapsed to one change, so skipping it drops the whole app. An R
+              // workspace dependencies file is an `renv.lock`, authored, not generated.
               if (
                 !isRawAppFile(change.path) &&
                 change.path.endsWith(".lock") &&
-                !isDbtModulePath(change.path)
+                !isDbtModulePath(change.path) &&
+                !isWorkspaceDependencies(change.path)
               ) {
                 continue;
               }
@@ -6286,18 +7077,15 @@ export async function push(
                 case "flow":
                   if (isFlowFolderMetadataFile(target)) {
                     // Metadata file deleted — delete the entire flow
-                    await wmill.deleteFlowByPath({
-                      workspace: workspaceId,
-                      path: removeSuffix(
-                        target,
-                        getDeleteSuffix("flow", "json"),
-                      ),
-                    });
+                    await deleteOnce(
+                      "flow",
+                      removeSuffix(target, getDeleteSuffix("flow", "json")),
+                    );
                   } else {
                     // Inline script file deleted within flow folder
                     const flowFolder = extractFolderPath(target, "flow");
                     let flowFolderExists = false;
-                    if (flowFolder) {
+                    if (flowFolder && !removedFolders.has(flowFolder)) {
                       try {
                         await stat(flowFolder);
                         flowFolderExists = true;
@@ -6317,32 +7105,24 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // Flow folder doesn't exist locally — delete on server
+                      // Flow removed locally — delete on server
                       const remotePath = extractResourceName(target, "flow");
-                      if (remotePath) {
-                        await wmill.deleteFlowByPath({
-                          workspace: workspaceId,
-                          path: remotePath,
-                        });
-                      }
+                      if (remotePath) await deleteOnce("flow", remotePath);
                     }
                   }
                   break;
                 case "app":
                   if (isAppFolderMetadataFile(target)) {
                     // Metadata file deleted — delete the entire app
-                    await wmill.deleteApp({
-                      workspace: workspaceId,
-                      path: removeSuffix(
-                        target,
-                        getDeleteSuffix("app", "json"),
-                      ),
-                    });
+                    await deleteOnce(
+                      "app",
+                      removeSuffix(target, getDeleteSuffix("app", "json")),
+                    );
                   } else {
                     // Inline script file deleted within app folder
                     const appFolder = extractFolderPath(target, "app");
                     let appFolderExists = false;
-                    if (appFolder) {
+                    if (appFolder && !removedFolders.has(appFolder)) {
                       try {
                         await stat(appFolder);
                         appFolderExists = true;
@@ -6362,14 +7142,9 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // App folder doesn't exist locally — delete on server
+                      // App removed locally — delete on server
                       const remotePath = extractResourceName(target, "app");
-                      if (remotePath) {
-                        await wmill.deleteApp({
-                          workspace: workspaceId,
-                          path: remotePath,
-                        });
-                      }
+                      if (remotePath) await deleteOnce("app", remotePath);
                     }
                   }
                   break;
@@ -6551,15 +7326,21 @@ export async function push(
                   });
                   break;
                 }
-                case "group":
-                  await wmill.deleteGroup({
-                    workspace: workspaceId,
-                    name: removeSuffix(
-                      removePathPrefix(change.path, "groups"),
-                      ".group.json",
-                    ),
-                  });
+                case "group": {
+                  const name = removeSuffix(
+                    removePathPrefix(change.path, "groups"),
+                    ".group.json",
+                  );
+                  // Defined by Windmill in every workspace: the server refuses to delete it.
+                  if (name === "wm_deployers" || name === "wm_macros") {
+                    log.info(
+                      `Keeping group ${name}: it cannot be deleted, only emptied`,
+                    );
+                    break;
+                  }
+                  await wmill.deleteGroup({ workspace: workspaceId, name });
                   break;
+                }
                 case "workspace_dependencies":
                   const relativePath = removePathPrefix(
                     change.path,
@@ -6599,8 +7380,10 @@ export async function push(
                 await wmill.updateResource({
                   workspace: workspace.workspaceId,
                   path: removeType(target, "resource"),
+                  ...ciTestBatchSkip(),
                   requestBody: { ws_specific: change.wsSpecific },
                 });
+                ciTestBatchDeployed("resource", removeType(target, "resource"));
               } else if (change.kind === "variable") {
                 await wmill.updateVariable({
                   workspace: workspace.workspaceId,
@@ -6618,21 +7401,36 @@ export async function push(
 
         pool.add(promise);
         // Remove from pool when complete
-        promise.then(() => {
+        // Both outcomes: a rejection left unhandled here kills the process before the
+        // failure path below can close the CI test batch.
+        const done = () => {
           pool.delete(promise);
-          if (isFolderGroup) folderPhaseRemaining--;
-        });
+          if (isFolderGroup) {
+            folderPhaseRemaining--;
+            itemsStart = performance.now();
+          }
+        };
+        promise.then(done, done);
       }
 
       // Wait for at least one task to complete before continuing
       if (pool.size > 0) {
-        await Promise.race(pool);
+        try {
+          await Promise.race(pool);
+        } catch (e) {
+          // The items deployed before the failure held their tests back too.
+          await Promise.allSettled([...pool]);
+          await closeCiTestBatch(workspace.workspaceId);
+          throw e;
+        }
       }
     }
+    const itemsSeconds = Math.floor((performance.now() - itemsStart) / 1000);
     try {
       await pushSharedUi(workspace.workspaceId, opts.keepDeleted);
     } catch (e) {
-      log.warn(`Failed to push shared UI folder: ${e}`);
+      log.error(colors.red(`Failed to push shared UI folder: ${e}`));
+      failedChanges.push({ path: "ui/", error: String(e) });
     }
     try {
       await offerToRunNewMigrations(
@@ -6648,31 +7446,66 @@ export async function push(
         `Failed to run new datatable migrations: ${e?.body ?? e?.message ?? e}`,
       );
     }
+    const pushedItems = ciTestBatchItems();
+    // The server waits for the same locks: hand the tests over before waiting here.
+    if (!opts.waitCiTests) await closeCiTestBatch(workspace.workspaceId);
+    const failedLocks = opts.waitLocks
+      ? await checkLocks(
+          workspace.workspaceId,
+          pushedItems,
+          Object.keys(localMap),
+        )
+      : undefined;
     const lockJobs = await checkServerLockJobs(
       workspace.workspaceId,
       pushStartedAt,
       changes.map((c) => c.path.replaceAll(SEP, "/")),
     );
-    if (!opts.jsonOutput) {
+    const ciTests = opts.waitCiTests
+      ? await runCiTestBatch(workspace.workspaceId)
+      : undefined;
+    const locksFailed = (failedLocks?.length ?? 0) > 0;
+    const ciTestsFailed = (ciTests?.failed.length ?? 0) > 0;
+    // `--wait-locks` reports them itself, at the end.
+    if (!opts.jsonOutput && !failedLocks) {
       for (const f of lockJobs.failed) {
         log.warn(
-          `⚠ server-side lock generation FAILED for ${f.path} — the deployed script is broken until it locks.` +
+          `⚠ server-side lock generation FAILED for ${f.kind} ${f.path} — ${
+            f.kind === "flow"
+              ? "it already runs, and its steps without a lock may fail."
+              : "runs by path use its last version that locked, if any."
+          }` +
             (f.error ? `\n  ${f.error.split("\n")[0]}` : ""),
         );
       }
       if (lockJobs.pending > 0) {
         log.info(
           colors.gray(
-            `${lockJobs.pending} server-side lock job(s) still running — locks (and inferred assets) land when they finish; check the Runs page if a script stays broken.`,
+            `${lockJobs.pending} server-side lock job(s) still running — locks (and inferred assets) land when they finish; check the Runs page if a script or flow stays broken.`,
           ),
         );
       }
+      if (lockJobs.failed.length > 0) {
+        log.info(
+          "A push skips what did not change: fix what failed and push again, or deploy it again from its page",
+        );
+      }
+      if (lockJobs.failed.length > 0 || lockJobs.pending > 0) {
+        log.info(
+          "Use --wait-locks to wait for the locks of a push, and exit with an error if one fails",
+        );
+      }
     }
-    const pushedCount = changes.length - failedChanges.length;
+    // ui/ is pushed outside `changes`, so its failure is not one of them.
+    const pushedCount =
+      changes.length - failedChanges.filter((f) => f.path !== "ui/").length;
     if (opts.jsonOutput) {
       const result = {
-        success: failedChanges.length === 0,
+        success:
+          failedChanges.length === 0 && !ciTestsFailed && !locksFailed,
         lock_jobs: lockJobs,
+        ...(failedLocks ? { failed_locks: failedLocks } : {}),
+        ...(ciTests ? { ci_tests: ciTests } : {}),
         ...(failedChanges.length > 0 ? { failed: failedChanges } : {}),
         message:
           failedChanges.length > 0
@@ -6684,7 +7517,7 @@ export async function push(
           ...(change.name === "edited" && change.codebase
             ? { codebase_changed: true }
             : {}),
-          ...(specificItems && isSpecificItem(change.path, specificItems)
+          ...(isSpecificItem(change.path, specificItems)
             ? {
                 workspace_specific: true,
                 workspace_specific_path: getWorkspaceSpecificPath(
@@ -6720,6 +7553,17 @@ export async function push(
           )}ms)`,
         ),
       );
+      if (
+        opts.parallel === undefined &&
+        groupedChangesArray.length > 1 &&
+        itemsSeconds >= SLOW_PUSH_SECONDS &&
+        // Its push can wait for an answer.
+        !groupedChanges.has("encryption_key")
+      ) {
+        log.info(
+          `Items were pushed one at a time, in ${itemsSeconds}s: set \`parallel: 10\` in wmill.yaml, or pass --parallel 10 to \`wmill sync push\`, to push several at once`,
+        );
+      }
     }
     // Both delete handlers move the item to the workspace trashbin first; without
     // this the CLI is the only surface that never says so, and the deletion reads
@@ -6737,7 +7581,15 @@ export async function push(
         ),
       );
     }
-    if (failedChanges.length > 0) {
+    if (failedLocks) reportFailedLocks(failedLocks);
+    if (ciTests && ciTestsFailed) {
+      log.error(
+        colors.bold.red(
+          `The changes are deployed, but ${ciTests.failed.length} CI test(s) failed or could not run`,
+        ),
+      );
+    }
+    if (failedChanges.length > 0 || ciTestsFailed || locksFailed) {
       // Not process.exit: under Node a piped stdout write is async, so exiting
       // here would truncate the JSON result mid-object for CI consumers.
       process.exitCode = 1;
@@ -6746,6 +7598,7 @@ export async function push(
     // Dry-run with no changes reaches here (a ui/ diff would have made changes
     // non-empty and returned above); never mutate the remote in that case.
     let sharedUiPushed = false;
+    let sharedUiError: string | undefined;
     if (!opts.dryRun) {
       try {
         sharedUiPushed = await pushSharedUi(
@@ -6753,8 +7606,18 @@ export async function push(
           opts.keepDeleted,
         );
       } catch (e) {
-        log.warn(`Failed to push shared UI folder: ${e}`);
+        sharedUiError = String(e);
+        log.error(colors.red(`Failed to push shared UI folder: ${e}`));
+        process.exitCode = 1;
       }
+    }
+    const failedLocks =
+      opts.waitLocks && !opts.dryRun
+        ? await checkLocks(workspace.workspaceId, [], Object.keys(localMap))
+        : undefined;
+    if (failedLocks?.length) {
+      reportFailedLocks(failedLocks);
+      process.exitCode = 1;
     }
     // No changes pushed, so no new datatable migrations to run.
     if (opts.jsonOutput) {
@@ -6763,10 +7626,16 @@ export async function push(
       console.log(
         JSON.stringify(
           {
-            success: true,
-            message: sharedUiPushed
+            success: sharedUiError === undefined && !failedLocks?.length,
+            ...(failedLocks ? { failed_locks: failedLocks } : {}),
+            message: sharedUiError !== undefined
+              ? "Failed to push shared UI changes"
+              : sharedUiPushed
               ? "Pushed shared UI changes"
               : "No changes to push",
+            ...(sharedUiError !== undefined
+              ? { failed: [{ path: "ui/", error: sharedUiError }] }
+              : {}),
             total: 0,
           },
           null,
@@ -6792,7 +7661,7 @@ const command = new Command()
     "Show changes that would be pulled without actually pushing",
   )
   .option("--plain-secrets", "Pull secrets as plain text")
-  .option("--json", "Use JSON instead of YAML")
+  .option("--json", REMOVED_JSON_FORMAT, { hidden: true })
   .option("--skip-variables", "Skip syncing variables (including secrets)")
   .option("--skip-secrets", "Skip syncing only secrets variables")
   .option(
@@ -6815,6 +7684,10 @@ const command = new Command()
   .option("--include-users", "Include syncing users")
   .option("--include-groups", "Include syncing groups")
   .option("--include-settings", "Include syncing workspace settings")
+  .option(
+    "--include-datatable-permissions",
+    "With --include-settings, also sync who may connect to each data table as which role",
+  )
   .option("--include-key", "Include workspace encryption key")
   .option(
     "--keep-deleted",
@@ -6855,7 +7728,7 @@ const command = new Command()
     "Show changes that would be pushed without actually pushing",
   )
   .option("--plain-secrets", "Push secrets as plain text")
-  .option("--json", "Use JSON instead of YAML")
+  .option("--json", REMOVED_JSON_FORMAT, { hidden: true })
   .option("--skip-variables", "Skip syncing variables (including secrets)")
   .option("--skip-secrets", "Skip syncing only secrets variables")
   .option(
@@ -6878,6 +7751,10 @@ const command = new Command()
   .option("--include-users", "Include syncing users")
   .option("--include-groups", "Include syncing groups")
   .option("--include-settings", "Include syncing workspace settings")
+  .option(
+    "--include-datatable-permissions",
+    "With --include-settings, also sync who may connect to each data table as which role",
+  )
   .option("--include-key", "Include workspace encryption key")
   .option(
     "--skip-reencrypt-on-key-change",
@@ -6927,6 +7804,14 @@ const command = new Command()
     "--accept-overriding-permissioned-as-with-self",
     "Accept that items with a different permissioned_as will be updated with your own user",
   )
+  .option(
+    "--wait-locks",
+    "Wait for the pushed scripts and flows to be locked, and exit with an error if one of the folder's scripts or flows could not be. The changes stay deployed",
+  )
+  .option(
+    "--wait-ci-tests",
+    "Wait for the CI tests of the pushed changes to finish, and exit with an error if one fails or cannot run. The changes stay deployed",
+  )
   .action(push as any)
   // Internal: invoked only by the git-sync hub script. Hidden from help and
   // the generated agent system prompts (see system_prompts/generate.py).
@@ -6968,6 +7853,20 @@ const command = new Command()
     "Environment label of the parent dev workspace; roots a fork-of-dev branch on it",
   )
   .option("--skip-secrets", "Skip syncing only secrets variables")
+  .option("--include-users", "Include users, as the repository's settings do")
+  .option("--include-groups", "Include groups, as the repository's settings do")
+  .option(
+    "--include-settings",
+    "Include workspace settings, as the repository's settings do",
+  )
+  .option(
+    "--include-key",
+    "Include the workspace encryption key, as the repository's settings do",
+  )
+  .option(
+    "--server-includes",
+    "The --include-* flags state the repository's git sync settings: wmill.yaml may narrow them but not widen them, and its plainSecrets is ignored",
+  )
   .option(
     "--git-committer-email <email:string>",
     "Committer email for the deploy commit (GPG-signed repos pass the GPG key email; defaults to WM_EMAIL)",

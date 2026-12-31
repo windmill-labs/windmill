@@ -100,7 +100,7 @@ pub fn accumulate_runnable_job_stats(
     );
     STATS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .entry(key)
         .or_default()
         .add_job(duration_ms, mem_peak, cpu_time_ms);
@@ -124,7 +124,7 @@ pub fn accumulate_runnable_round(
         stats_path(kind, runnable_path).to_string(),
         worker_group.to_string(),
     );
-    let mut stats = STATS.lock().unwrap();
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
     let entry = stats.entry(key).or_default();
     entry.total_duration_ms += duration_ms;
     entry.total_cpu_ms += cpu_time_ms.unwrap_or(0).max(0);
@@ -132,7 +132,7 @@ pub fn accumulate_runnable_round(
 
 pub async fn flush_runnable_job_stats(db: &Pool<Postgres>) -> Result<(), sqlx::Error> {
     let drained: Vec<(StatsKey, RunnableStats)> = {
-        let mut stats = STATS.lock().unwrap();
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
         if stats.is_empty() {
             return Ok(());
         }
@@ -202,7 +202,7 @@ pub async fn flush_runnable_job_stats(db: &Pool<Postgres>) -> Result<(), sqlx::E
     .await;
 
     if let Err(e) = res {
-        let mut stats = STATS.lock().unwrap();
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
         for (key, s) in drained {
             stats.entry(key).or_default().merge(&s);
         }

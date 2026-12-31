@@ -114,7 +114,8 @@ impl SchemaValidationRule {
                     let is_resource = val
                         .get("format")
                         .and_then(|f| f.as_str())
-                        .map(|f| f.starts_with("resource"))
+                        // A script's `AiProvider` input holds a resource's contents too.
+                        .map(|f| f.starts_with("resource") || f == "ai-script-provider")
                         .unwrap_or(false);
                     if !is_resource {
                         return Err(anyhow!(
@@ -365,15 +366,19 @@ pub struct CiTestedItem {
 /// ```
 /// // test: script/u/admin/my_script
 /// ```
+///
+/// Either format may start with `test once:` instead (see `ci_test_runs_once`).
 pub fn parse_ci_test_annotation(code: &str, comment_prefix: &str) -> Option<Vec<CiTestedItem>> {
-    let test_marker = format!("{comment_prefix} test:");
     let mut lines = code.lines();
 
     let first = lines.next()?;
     let first_trimmed = first.trim_end();
-    if !first_trimmed.starts_with(&test_marker) {
-        return None;
-    }
+    let test_marker = [
+        format!("{comment_prefix} test:"),
+        format!("{comment_prefix} test once:"),
+    ]
+    .into_iter()
+    .find(|m| first_trimmed.starts_with(m.as_str()))?;
 
     let mut items = Vec::new();
 
@@ -406,6 +411,15 @@ pub fn parse_ci_test_annotation(code: &str, comment_prefix: &str) -> Option<Vec<
     } else {
         Some(items)
     }
+}
+
+/// Whether a CI test's header is `test once:`: the test checks its items together, so a
+/// change to any of them queues one run of it, with an empty `WM_TESTED_RUNNABLE`, rather
+/// than one run per item.
+pub fn ci_test_runs_once(code: &str, comment_prefix: &str) -> bool {
+    code.lines()
+        .next()
+        .is_some_and(|l| l.starts_with(&format!("{comment_prefix} test once:")))
 }
 
 fn parse_ci_test_item(s: &str) -> Option<CiTestedItem> {
@@ -762,6 +776,18 @@ mod tests {
         validator
             .validate(&value_to_rawvalue_map(args).unwrap())
             .expect("Validation should work for this");
+    }
+
+    #[test]
+    fn ai_provider_input_gets_a_validator() {
+        let schema = r#"{"$schema": "https://json-schema.org/draft/2020-12/schema", "properties": {"llm": {"type": "object", "format": "ai-script-provider"}}, "required": ["llm"]}"#;
+        let validator =
+            SchemaValidator::from_schema(schema).expect("an AiProvider input is accepted");
+        let args =
+            json!({"llm": {"kind": "openai", "resource": "$ai_settings", "model": "gpt-4o"}});
+        validator
+            .validate(&value_to_rawvalue_map(args).unwrap())
+            .unwrap();
     }
 
     #[test]

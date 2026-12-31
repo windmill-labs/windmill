@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO ai_token_usage (workspace_id, email, source, provider, model, session_id, step, agent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, reported_cost_nano_usd, requests)\n         SELECT $1, $2, $3, * FROM UNNEST($4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[], $14::bigint[])\n         ON CONFLICT (workspace_id, day, email, provider, model, session_id, source, step, agent)\n         DO UPDATE SET\n            input_tokens = ai_token_usage.input_tokens + EXCLUDED.input_tokens,\n            cache_read_tokens = ai_token_usage.cache_read_tokens + EXCLUDED.cache_read_tokens,\n            cache_write_tokens = ai_token_usage.cache_write_tokens + EXCLUDED.cache_write_tokens,\n            output_tokens = ai_token_usage.output_tokens + EXCLUDED.output_tokens,\n            reported_cost_nano_usd = CASE\n                WHEN EXCLUDED.reported_cost_nano_usd IS NULL\n                    THEN ai_token_usage.reported_cost_nano_usd\n                ELSE COALESCE(ai_token_usage.reported_cost_nano_usd, 0)\n                    + EXCLUDED.reported_cost_nano_usd\n            END,\n            requests = ai_token_usage.requests + EXCLUDED.requests,\n            updated_at = now()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Varchar",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f87f60a5f7f5ec93e970860bd267339210ed6c355307d9b45e64fd80ba040c1"
+}

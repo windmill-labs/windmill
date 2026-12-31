@@ -1,4 +1,4 @@
-# Windmill Utils Internal
+# @windmill-labs/utils-internal
 
 Internal TypeScript utility package for Windmill development tools and scripts.
 
@@ -32,7 +32,9 @@ npm run build
 
 ### Publishing
 
-To publish the package:
+The CLI and the frontend build from this source, so a change here needs no publish. npm only serves code outside this repo. When that needs a change, bump the version in `package.json` and `package-lock.json`: the next Windmill release publishes it (`.github/workflows/npm_on_release.yml`), and releases without a bump skip it.
+
+To publish without waiting for a release, as a maintainer of the npm org:
 
 ```bash
 ./publish.sh

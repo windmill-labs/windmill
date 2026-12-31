@@ -22,7 +22,11 @@ export async function logoutWithRedirect(rd?: string): Promise<void> {
 }
 
 export async function logout(): Promise<void> {
-	await clearUser()
+	const providerLogout = await clearUser()
+	if (providerLogout) {
+		window.location.href = providerLogout
+		return
+	}
 	goto(`/user/login`)
 	sendUserToast('you have been logged out')
 }

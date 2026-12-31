@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings SET slack_connection_notice =\n             'Slack commands and messages from ''' || COALESCE(slack_name, slack_team_id) ||\n             ''' come through another Slack app than the one this workspace is connected with, so they do not reach it. Reconnect Slack to connect through that app.'\n         WHERE workspace_id = ANY($1) AND slack_connection_notice IS NULL\n         RETURNING workspace_id, slack_connection_notice AS \"notice!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "notice!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "7846bd5d03cd310e3c7f3371253f7c86cd7c15c77898f14ec4c7b8ea9e19bf55"
+}

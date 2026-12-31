@@ -54,9 +54,14 @@ fn parameters<'a>(
     (!parameters.is_empty()).then_some(parameters)
 }
 
-/// A setting is recorded by name, with its value only when that is a boolean or a number.
-/// Any other shape can carry a credential (a registry URL, a webhook, a header map), and no
-/// list of secret-bearing settings stays complete as settings are added.
+/// Settings whose whole value is recorded: their shape is fixed and holds no credential.
+const RECORDED_IN_FULL: &[&str] =
+    &[windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING];
+
+/// A setting is recorded by name, with its value only when that is a boolean or a number, or
+/// the setting is in [`RECORDED_IN_FULL`]. Any other shape can carry a credential (a registry
+/// URL, a webhook, a header map), and no list of secret-bearing settings stays complete as
+/// settings are added.
 ///
 /// AUTHORIZATION: records a write, checks nothing. The caller must have established that
 /// `author` may change instance settings before performing the write this records.
@@ -76,6 +81,7 @@ pub async fn audit_setting_write(
         Some(v @ (serde_json::Value::Bool(_) | serde_json::Value::Number(_))) => {
             Some(v.to_string())
         }
+        Some(v) if !deleted && RECORDED_IN_FULL.contains(&key) => Some(v.to_string()),
         _ => None,
     };
     audit_log(

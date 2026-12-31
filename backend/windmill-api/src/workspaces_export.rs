@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::db::ApiAuthed;
 
-use crate::{apps::AppWithLastVersion, db::DB, folders::Folder};
+use crate::{app_icon::WHOLE_ICON_SQL, apps::AppWithLastVersion, db::DB, folders::Folder};
 
 use windmill_api_auth::check_scopes;
 
@@ -359,6 +359,9 @@ pub(crate) struct ArchiveQueryParams {
     include_users: Option<bool>,
     include_groups: Option<bool>,
     include_settings: Option<bool>,
+    /// Opt-in, with `settings_version=v2`: state the data tables' roles in settings.json. Their
+    /// tenants name this workspace's users and groups, and their roles this instance's catalog.
+    include_datatable_permissions: Option<bool>,
     include_key: Option<bool>,
     include_workspace_dependencies: Option<bool>,
     /// Default `false`: data table migrations ship in the tarball unless the repo
@@ -367,7 +370,7 @@ pub(crate) struct ArchiveQueryParams {
     default_ts: Option<String>,
     /// Settings format version: "v1" (default) returns legacy flat format, "v2" returns grouped format
     settings_version: Option<String>,
-    /// Opt-in: include `extra_perms` on script / flow / app / variable rows. Default `false`
+    /// Opt-in: include `extra_perms` on script / flow / app / variable / resource rows. Default `false`
     /// so cross-workspace tarball imports do not carry over ACLs referring to
     /// identities that may not exist in the target workspace. `wmill sync pull`
     /// passes `true` to surface ACLs in the git-tracked yaml.
@@ -386,8 +389,8 @@ pub(crate) struct ArchiveQueryParams {
 ///                      pre-existing serialization for folders and groups so
 ///                      no customer sees a one-time noisy diff on upgrade.
 /// * `KeepIfNonEmpty` — keep when there is at least one entry, drop when `{}`
-///                      or null. New surface for script / flow / app / variable,
-///                      which never carried ACLs in source before this change.
+///                      or null. New surface for script / flow / app / variable /
+///                      resource, which never carried ACLs in source before this change.
 #[derive(Clone, Copy)]
 pub enum ExtraPermsBehavior {
     Drop,
@@ -513,49 +516,6 @@ struct SimplifiedGroup {
     admins: Vec<String>,
 }
 
-// V2 format: New grouped format
-#[derive(Serialize)]
-struct SimplifiedSettings {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auto_invite: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    webhook: Option<String>,
-    // Always serialize (including as `null`) so that `wmill sync pull` emits
-    // these fields in settings.yaml unconditionally. Makes round-trip
-    // bijective: YAML is the source of truth, absence/null = "clear remote",
-    // mirroring every other workspace setting.
-    error_handler: Option<Value>,
-    success_handler: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ai_config: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    large_file_storage: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    git_sync: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    default_app: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    default_scripts: Option<Value>,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mute_critical_alerts: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    color: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operator_settings: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    datatable: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slack_team_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slack_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slack_command_script: Option<String>,
-    // Always serialize (see note above on error_handler / success_handler).
-    slack_oauth_client_id: Option<String>,
-    slack_oauth_client_secret: Option<String>,
-}
-
 // V1 format: Legacy flat format for backward compatibility (matches main branch exactly)
 #[derive(Serialize)]
 struct SimplifiedSettingsLegacy {
@@ -602,7 +562,6 @@ struct SettingsRow {
     auto_invite: Option<Value>,
     webhook: Option<String>,
     error_handler: Option<Value>,
-    success_handler: Option<Value>,
     ai_config: Option<serde_json::Value>,
     large_file_storage: Option<Value>,
     git_sync: Option<Value>,
@@ -616,8 +575,123 @@ struct SettingsRow {
     slack_team_id: Option<String>,
     slack_name: Option<String>,
     slack_command_script: Option<String>,
-    slack_oauth_client_id: Option<String>,
-    slack_oauth_client_secret: Option<String>,
+}
+
+/// The kinds a git sync job's export may include: those of its repository's git
+/// sync settings on the server, whatever the job's checkout (its `wmill.yaml`)
+/// asks for. `None` when the caller is not a git sync job.
+async fn git_sync_job_include_types(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+) -> Result<Option<Vec<windmill_common::workspaces::ObjectType>>> {
+    let job: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT kind::text, args->>'repo_url_resource_path' FROM v2_job \
+         WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(job_id)
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(("deploymentcallback", Some(repo))) =
+        job.as_ref().map(|(k, r)| (k.as_str(), r.clone()))
+    else {
+        return Ok(None);
+    };
+    let git_sync: Option<Value> =
+        sqlx::query_scalar("SELECT git_sync FROM workspace_settings WHERE workspace_id = $1")
+            .bind(w_id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    Ok(Some(
+        git_sync
+            .and_then(|v| {
+                serde_json::from_value::<windmill_common::workspaces::WorkspaceGitSyncSettings>(v)
+                    .ok()
+            })
+            .map(|settings| settings.repo_include_types(&repo))
+            .unwrap_or_default(),
+    ))
+}
+
+/// Narrows a git sync job's export to its repository's settings, and tells the
+/// job's log about each option it ignores, so a checkout asking for more keeps
+/// syncing what the settings allow.
+async fn narrow_git_sync_job_export(
+    db: &DB,
+    w_id: &str,
+    job_id: uuid::Uuid,
+    include_key: &mut Option<bool>,
+    include_users: &mut Option<bool>,
+    include_groups: &mut Option<bool>,
+    include_settings: &mut Option<bool>,
+    plain_secrets: &mut Option<bool>,
+) -> Result<()> {
+    use windmill_common::workspaces::ObjectType;
+    let Some(allowed) = git_sync_job_include_types(db, w_id, job_id).await? else {
+        return Ok(());
+    };
+    let mut ignored = vec![];
+    for (flag, ty, key, label) in [
+        (
+            include_key,
+            ObjectType::Key,
+            "includeKey",
+            "the workspace encryption key",
+        ),
+        (include_users, ObjectType::User, "includeUsers", "users"),
+        (include_groups, ObjectType::Group, "includeGroups", "groups"),
+        (
+            include_settings,
+            ObjectType::Settings,
+            "includeSettings",
+            "workspace settings",
+        ),
+    ] {
+        if flag.unwrap_or(false) && !allowed.contains(&ty) {
+            *flag = Some(false);
+            ignored.push(format!(
+                "Ignoring '{key}: true': this repository's git sync settings do not include \
+                 {label}. Add it to the repository's git sync settings in Windmill to sync it.\n"
+            ));
+        }
+    }
+    if plain_secrets.unwrap_or(false) {
+        *plain_secrets = Some(false);
+        ignored.push(
+            "Ignoring 'plainSecrets: true': git sync deployments write secrets encrypted. Run \
+             'wmill sync pull --plain-secrets' yourself to get them in plain text.\n"
+                .to_string(),
+        );
+    }
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    // A sync can ask for the export more than once; say each line once.
+    let logged: String =
+        sqlx::query_scalar("SELECT coalesce(logs, '') FROM job_logs WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_optional(db)
+            .await?
+            .unwrap_or_default();
+    ignored.retain(|line| !logged.contains(line.as_str()));
+    if ignored.is_empty() {
+        return Ok(());
+    }
+    let start = if logged.is_empty() || logged.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    windmill_queue::append_logs(
+        &job_id,
+        w_id,
+        format!("{start}{}", ignored.concat()),
+        &windmill_common::worker::Connection::Sql(db.clone()),
+    )
+    .await;
+    Ok(())
 }
 
 pub(crate) async fn tarball_workspace(
@@ -638,6 +712,7 @@ pub(crate) async fn tarball_workspace(
         include_users,
         include_groups,
         include_settings,
+        include_datatable_permissions,
         include_key,
         include_workspace_dependencies,
         skip_datatable_migrations,
@@ -654,6 +729,23 @@ pub(crate) async fn tarball_workspace(
         skip_variables,
         skip_resources
     );
+
+    let (mut include_key, mut include_users, mut include_groups, mut include_settings) =
+        (include_key, include_users, include_groups, include_settings);
+    let mut plain_secrets = plain_secret.or(plain_secrets);
+    if let Some(job_id) = authed.job_id {
+        narrow_git_sync_job_export(
+            &db,
+            &w_id,
+            job_id,
+            &mut include_key,
+            &mut include_users,
+            &mut include_groups,
+            &mut include_settings,
+            &mut plain_secrets,
+        )
+        .await?;
+    }
 
     // The workspace key decrypts every secret offline, so it takes an admin *and* an
     // unscoped token. Checked before the item scopes below so that a scoped token
@@ -686,7 +778,7 @@ pub(crate) async fn tarball_workspace(
         check_scopes(&authed, || "variables:read".to_string())?;
     }
 
-    // Opt-in behavior for surfacing per-resource ACLs on script/flow/app/variable rows.
+    // Opt-in behavior for surfacing granular ACLs on script/flow/app/variable/resource rows.
     // Folder and group rows have always carried `extra_perms` in source and
     // continue to do so unconditionally (`KeepEvenEmpty`) so existing
     // customer git repos see no one-time noisy diff.
@@ -730,9 +822,17 @@ pub(crate) async fn tarball_workspace(
         Some(t) => Err(Error::BadRequest(format!("Invalid Archive Type {t}"))),
     }?;
 
-    let export_plain_secrets = plain_secret.or(plain_secrets).unwrap_or(false)
+    let export_plain_secrets = plain_secrets.unwrap_or(false)
         && !skip_secrets.unwrap_or(false)
         && !skip_variables.unwrap_or(false);
+    if export_plain_secrets
+        && !windmill_store::variables::caller_may_load_secrets(&db, &w_id, &authed).await?
+    {
+        return Err(Error::PermissionDenied(
+            "Your role cannot load secret values in this workspace: export without plain_secrets"
+                .to_string(),
+        ));
+    }
 
     // Record what the export is about to disclose, once nothing left can reject the
     // request: an entry written before the gates above would claim a disclosure that
@@ -936,9 +1036,16 @@ pub(crate) async fn tarball_workspace(
          .fetch_all(&mut *tx)
          .await?;
 
-        for resource in resources {
+        for mut resource in resources {
+            // An agent's identity belongs to this workspace, and whoever writes it elsewhere gets
+            // their own, as `to_string_without_metadata` leaves out a flow's.
+            if resource.resource_type == "ai_agent" {
+                if let Some(obj) = resource.value.as_mut().and_then(|v| v.as_object_mut()) {
+                    obj.remove("on_behalf_of");
+                }
+            }
             let resource_str =
-                &to_string_without_metadata(&resource, ExtraPermsBehavior::Drop, None).unwrap();
+                &to_string_without_metadata(&resource, new_kinds_extra_perms, None).unwrap();
             archive
                 .write_to_archive(&resource_str, &format!("{}.resource.json", resource.path))
                 .await?;
@@ -948,7 +1055,7 @@ pub(crate) async fn tarball_workspace(
     if !skip_resource_types.unwrap_or(false) {
         let resource_types = sqlx::query_as!(
             ResourceType,
-            "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name FROM resource_type WHERE workspace_id = $1",
+            "SELECT workspace_id, name, schema, description, created_by, edited_at, format_extension, is_fileset, display_name, deprecated FROM resource_type WHERE workspace_id = $1",
             &w_id
         )
         .fetch_all(&mut *tx)
@@ -1003,11 +1110,13 @@ pub(crate) async fn tarball_workspace(
     }
 
     if !skip_variables.unwrap_or(false) {
+        // `account` is left out: the variable endpoints ignore it, so a pushed spec carrying it
+        // would never match the variable it created and every sync would report it changed.
         let variables =
              sqlx::query_as::<_, ExportableListableVariable>(if !skip_secrets.unwrap_or(false) {
-                 "SELECT workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, labels FROM variable WHERE workspace_id = $1 AND expires_at IS NULL"
+                 "SELECT workspace_id, path, value::text AS value, is_secret, description, extra_perms, NULL::int AS account, is_oauth, expires_at, value_valid_until, labels FROM variable WHERE workspace_id = $1 AND expires_at IS NULL"
              } else {
-                 "SELECT workspace_id, path, value, is_secret, description, extra_perms, account, is_oauth, expires_at, labels FROM variable WHERE workspace_id = $1 AND is_secret = false AND expires_at IS NULL"
+                 "SELECT workspace_id, path, value::text AS value, is_secret, description, extra_perms, NULL::int AS account, is_oauth, expires_at, value_valid_until, labels FROM variable WHERE workspace_id = $1 AND is_secret = false AND expires_at IS NULL"
              })
              .bind(&w_id)
              .fetch_all(&mut *tx)
@@ -1016,9 +1125,13 @@ pub(crate) async fn tarball_workspace(
         let mc = build_crypt(&db, &w_id).await?;
 
         for mut var in variables {
-            if plain_secret.or(plain_secrets).unwrap_or(false)
+            if plain_secrets.unwrap_or(false)
                 && var.value.is_some()
                 && var.is_secret
+                && !var
+                    .value
+                    .as_deref()
+                    .is_some_and(windmill_common::secret_backend::is_external_ref_value)
             {
                 var.value = Some(decrypt(&mc, var.value.unwrap()).map_err(|e| {
                     Error::internal_err(format!("Error decrypting variable {}: {}", var.path, e))
@@ -1033,10 +1146,14 @@ pub(crate) async fn tarball_workspace(
 
     {
         let apps = sqlx::query_as::<_, AppWithLastVersion>(
-             "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
+             const_format::concatcp!(
+            "SELECT app.id, app.path, app.summary, app.versions, app.policy, app.custom_path,
              app.extra_perms, app_version.value,
-             app_version.created_at, app_version.created_by, app_version.raw_app, app.labels from app, app_version
-             WHERE app.workspace_id = $1 AND app_version.id = app.versions[array_upper(app.versions, 1)]",
+             app_version.created_at, app_version.created_by, app_version.raw_app, app.labels,
+            ", WHOLE_ICON_SQL, " AS icon
+             from app, app_version
+             WHERE app.workspace_id = $1 AND app_version.id = app.versions[array_upper(app.versions, 1)]"
+        ),
          )
          .bind(&w_id)
          .fetch_all(&mut *tx)
@@ -1495,26 +1612,26 @@ pub(crate) async fn tarball_workspace(
     }
 
     if include_users.unwrap_or(false) {
-        let users = sqlx::query!(
-            "SELECT workspace_id, username, email, is_admin, created_at, operator, disabled, role, added_via FROM usr
+        // `role` is the member's workspace role by name, so a custom role survives the round trip.
+        // Admin is a flag on top of the role and is written as `admin`, as it always was.
+        let users = sqlx::query_as::<_, (String, String, bool, bool, bool, Option<String>)>(
+            "SELECT username, email, is_admin, operator, disabled, workspace_role FROM usr
              WHERE workspace_id = $1",
-            &w_id
         )
+        .bind(&w_id)
         .fetch_all(&mut *tx)
         .await?;
 
-        for user in users {
+        for (username, email, is_admin, operator, disabled, workspace_role) in users {
             let user = SimplifiedUser {
-                username: user.username,
-                role: if user.is_admin {
+                username,
+                role: if is_admin {
                     "admin".to_string()
-                } else if user.operator {
-                    "operator".to_string()
                 } else {
-                    "developer".to_string()
+                    windmill_common::roles::resolve_role_name(workspace_role, operator)
                 },
-                disabled: user.disabled,
-                email: user.email,
+                disabled,
+                email,
             };
             let user_str =
                 &to_string_without_metadata(&user, ExtraPermsBehavior::Drop, Some(vec!["email"]))
@@ -1593,7 +1710,6 @@ pub(crate) async fn tarball_workspace(
                  auto_invite,
                  webhook,
                  error_handler,
-                 success_handler,
                  ai_config,
                  large_file_storage,
                  git_sync,
@@ -1606,9 +1722,7 @@ pub(crate) async fn tarball_workspace(
                  datatable,
                  slack_team_id,
                  slack_name,
-                 slack_command_script,
-                 slack_oauth_client_id,
-                 slack_oauth_client_secret
+                 slack_command_script
              FROM workspace_settings
              LEFT JOIN workspace ON workspace.id = workspace_settings.workspace_id
              WHERE workspace_id = $1"#,
@@ -1617,73 +1731,23 @@ pub(crate) async fn tarball_workspace(
         .fetch_one(&mut *tx)
         .await?;
 
-        // Use v2 format only if explicitly requested, otherwise use v1 (legacy) for backward compatibility
-        // Server-owned state (the HMAC webhook secret + hook id/error, the
-        // synced-sha / last-pull status, the admin automatic pulls run as, and what
-        // the credential check observed) must never leave the server: keep it out of
-        // export archives and synced repos, and don't let a re-imported workspace
-        // inherit another install's hook/sync state or pull identity.
-        fn redact_git_sync_for_export(git_sync: Option<Value>) -> Option<Value> {
-            let mut git_sync = git_sync?;
-            if let Some(repos) = git_sync
-                .get_mut("repositories")
-                .and_then(|r| r.as_array_mut())
-            {
-                for repo in repos {
-                    if let Some(auto_pull) =
-                        repo.get_mut("auto_pull").and_then(|a| a.as_object_mut())
-                    {
-                        for field in [
-                            "webhook_secret",
-                            "webhook_id",
-                            "webhook_error",
-                            "last_synced_sha",
-                            "last_pull_status",
-                            "enabled_by",
-                        ] {
-                            auto_pull.remove(field);
-                        }
-                    }
-                    // What this install observed about its own credential: a token
-                    // id and expiry, and a `checked_at` that moves on its own.
-                    // None of it describes the workspace, and in a git-synced
-                    // `wmill.yaml` it would churn the file for no reason.
-                    if let Some(repo) = repo.as_object_mut() {
-                        repo.remove("credential");
-                    }
-                }
-            }
-            Some(git_sync)
-        }
-
         let settings_str = if settings_version.as_deref() == Some("v2") {
-            let settings = SimplifiedSettings {
-                auto_invite: row.auto_invite,
-                webhook: row.webhook,
-                error_handler: row.error_handler,
-                success_handler: row.success_handler,
-                ai_config: row.ai_config,
-                large_file_storage: row.large_file_storage,
-                git_sync: redact_git_sync_for_export(row.git_sync),
-                default_app: row.default_app,
-                default_scripts: row.default_scripts,
-                name: row.name.clone().unwrap_or_default(),
-                mute_critical_alerts: row.mute_critical_alerts,
-                color: row.color.clone(),
-                operator_settings: row.operator_settings.clone(),
-                datatable: windmill_common::workspaces::strip_datatable_permissions(
-                    row.datatable.clone(),
-                ),
-                slack_team_id: row.slack_team_id.clone(),
-                slack_name: row.slack_name.clone(),
-                slack_command_script: row.slack_command_script.clone(),
-                slack_oauth_client_id: row.slack_oauth_client_id.clone(),
-                slack_oauth_client_secret: row.slack_oauth_client_secret.clone(),
+            let secrets = if export_plain_secrets {
+                crate::workspace_settings_document::SecretMode::Plain
+            } else {
+                crate::workspace_settings_document::SecretMode::Encrypted
             };
-            serde_json::to_value(settings)
-                .map(|v| serde_json::to_string_pretty(&v).ok())
-                .ok()
-                .flatten()
+            let mut doc = crate::workspace_settings_document::load_settings_document(
+                &mut *tx, &db, &w_id, secrets,
+            )
+            .await?;
+            // A repo syncs its rules through protection-rules.yaml, so settings.yaml leaving
+            // them out keeps one writer for them.
+            doc.remove("protection_rules");
+            if !include_datatable_permissions.unwrap_or(false) {
+                doc.remove("datatable_permissions");
+            }
+            serde_json::to_string_pretty(&doc).ok()
         } else {
             // V1 (legacy) format: convert JSONB to flat fields (matches main branch exactly)
             let (auto_invite_enabled, auto_invite_as, auto_invite_mode) =
@@ -1730,7 +1794,7 @@ pub(crate) async fn tarball_workspace(
                 error_handler_muted_on_cancel,
                 ai_config: row.ai_config,
                 large_file_storage: row.large_file_storage,
-                git_sync: redact_git_sync_for_export(row.git_sync),
+                git_sync: crate::workspace_settings_document::redact_git_sync(row.git_sync),
                 default_app: row.default_app,
                 default_scripts: row.default_scripts,
                 name: row.name.unwrap_or_default(),

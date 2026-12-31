@@ -20,6 +20,8 @@ export type EnumType = string[] | { value: string; label: string }[] | undefined
 export interface SchemaProperty {
 	type: string | undefined
 	description?: string
+	/** JSON Schema's own keyword: the field still works but is kept only for existing values. */
+	deprecated?: boolean
 	pattern?: string
 	default?: any
 	enum?: EnumType

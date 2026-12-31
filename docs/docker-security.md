@@ -7,19 +7,23 @@ build time, instead of staying frozen at whatever versions the base tag shipped.
 
 ## Where the upgrade lives
 
-`apt-get upgrade -y` is applied in the first apt block of the three stages that
-establish a runtime Debian layer:
+`apt-get upgrade -y` is applied in the first apt block of the two stages of
+`Dockerfile` that establish a runtime Debian layer:
 
-- `Dockerfile` (the primary `windmill` / `windmill-ee` image)
-- `docker/DockerfileSlim` (`windmill-slim`)
-- `docker/DockerfileSlimEe` (`windmill-ee-slim`)
+- `runtime` (the primary `windmill` / `windmill-ee` image, and the base of
+  `full_runtime` and `full_ee_runtime`, the `windmill-full` / `windmill-ee-full`
+  images)
+- `slim_runtime` (`windmill-slim` / `windmill-ee-slim`)
 
 Every other runtime image inherits its base OS from one of these transitively,
 so patching here is sufficient:
 
-- `DockerfileFull`, `DockerfileFullEe`, `DockerfileCuda` build `FROM` the primary
-  `windmill` / `windmill-ee` image.
+- `DockerfileCuda` builds `FROM` the primary `windmill-ee` image.
 - `DockerfileExtra` builds `FROM windmill-ee-slim`.
+
+The full images' own apt installs (Java, Ruby, R, ...) sit on `runtime`, so the
+build cache keeps them until `runtime` changes: bumping `APT_REFRESH` refreshes
+them too.
 
 The nsjail *builder* stages are throwaway (only the compiled `nsjail` binary is
 copied out), so they are intentionally not upgraded. The CLI, Caddy-L4,
@@ -65,12 +69,12 @@ base-OS finding count stays low.
 
 # Verifying image signatures, SBOMs and provenance
 
-Release images are signed and attested at publish time:
+Release and `main` images are signed and attested at publish time:
 
 - **cosign keyless signature** on the pushed manifest digest (index and
   per-arch manifests), via GitHub OIDC — no long-lived signing key exists
   (`.github/actions/sign-attest-image`).
-- **SBOMs** are generated at build time (`sbom: true` on the depot build
+- **SBOMs** (release images only) are generated at build time (`sbom: true` on the depot build
   step) and embedded in the image index as BuildKit attestation manifests —
   one SPDX document per platform. They are part of the signed index digest,
   so the cosign signature covers them. They are not sent to a transparency
@@ -81,16 +85,18 @@ Release images are signed and attested at publish time:
 
 ## What is covered
 
-Only images published from a release tag (`v*`) are signed: `windmill`,
-`windmill-ee`, `windmill-ee-cuda`, `windmill-slim`, `windmill-ee-slim`,
-`windmill-full`, `windmill-ee-full` (`.github/workflows/docker-image.yml`),
-`windmill-cli` (`build_cli_image.yml`) and `windmill-extra`
-(`publish_extra.yml`). The `:latest` and `:main` tags are repointed on
-every `main` push as well as on releases, so they resolve to a signed
-digest only until the next `main` build lands — verify a version tag or a
-digest, not `:latest`. Development images (`:dev`, branch builds,
-`windmill-test`), the dispatch-only RHEL/rpi images and the `caddy-l4`
-image are not signed.
+- **Releases** (`v*` tags): `windmill`, `windmill-ee`, `windmill-ee-cuda`,
+  `windmill-slim`, `windmill-ee-slim`, `windmill-full`, `windmill-ee-full`
+  (`.github/workflows/docker-image.yml`), `windmill-cli`
+  (`build_cli_image.yml`) and `windmill-extra` (`publish_extra.yml`).
+  `:latest` always points to a release, so it verifies the same way.
+- **`main` builds**: the `:main` tag of `windmill`, `windmill-ee` and
+  `windmill-ee-slim`, and `caddy-l4`, signed with the `main` branch as
+  identity instead of a tag. A signing outage does not block these builds, so
+  one can occasionally be unsigned.
+
+Development images (`:dev` between `main` builds, branch builds,
+`windmill-test`) and the dispatch-only RHEL/rpi images are not signed.
 
 ## How to verify
 
@@ -103,6 +109,16 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github.com/windmill-labs/windmill/\.github/workflows/(docker-image|publish_extra|build_cli_image)\.yml@refs/tags/v' \
   ghcr.io/windmill-labs/windmill:<version>
+```
+
+For `caddy-l4` and the `:main` tags, which are built from the `main` branch
+(replace the image name):
+
+```bash
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github.com/windmill-labs/windmill/\.github/workflows/(docker-image|build-caddy-l4-image)\.yml@refs/(heads/main$|tags/v)' \
+  ghcr.io/windmill-labs/windmill:main
 ```
 
 Extract the embedded SBOM (per platform; verify the signature first — it

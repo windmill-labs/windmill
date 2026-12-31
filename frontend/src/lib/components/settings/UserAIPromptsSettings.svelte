@@ -1,90 +1,86 @@
 <script lang="ts">
-	import { storeLocalSetting } from '$lib/utils'
 	import Button from '../common/button/Button.svelte'
 	import { sendUserToast } from '$lib/toast'
-	import { getUserCustomPrompts } from '$lib/aiStore'
-	import Label from '../Label.svelte'
-	import AIPromptsModal from './AIPromptsModal.svelte'
-	import { ExternalLink, Settings } from 'lucide-svelte'
+	import {
+		DEFAULT_AI_FIX_REQUEST,
+		getUserCustomPrompts,
+		setUserAiFixRequest,
+		setUserCustomPrompts,
+		userAiFixRequest
+	} from '$lib/aiStore'
+	import { get } from 'svelte/store'
+	import CustomPromptField from './CustomPromptField.svelte'
+	import SettingCard from '../instanceSettings/SettingCard.svelte'
+	import { ExternalLink } from 'lucide-svelte'
 	import { useOperatingUser } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingUser = useOperatingUser()
 	const actingUser = $derived(operatingUser.current)
 
-	const USER_CUSTOM_PROMPTS_KEY = 'userCustomAIPrompts'
+	const storedPrompt = getUserCustomPrompts().global ?? ''
+	let initialPrompt = $state(storedPrompt)
+	let prompt = $state(storedPrompt)
+	let initialFixRequest = $state(get(userAiFixRequest))
+	let fixRequest = $state(get(userAiFixRequest))
 
-	const userCustomPrompts = getUserCustomPrompts()
-
-	let initialPrompts = $state({ ...userCustomPrompts })
-	let customPrompts = $state<Record<string, string>>({ ...userCustomPrompts })
-	let modalOpen = $state(false)
-
-	function save() {
-		storeLocalSetting(USER_CUSTOM_PROMPTS_KEY, JSON.stringify(customPrompts))
-		initialPrompts = { ...customPrompts }
-		sendUserToast('User AI prompts saved')
+	function savePrompt() {
+		if (!setUserCustomPrompts({ global: prompt })) {
+			sendUserToast('Could not save: your account is still loading', true)
+			return
+		}
+		initialPrompt = prompt
+		sendUserToast('Custom system prompt saved')
 	}
 
-	function reset() {
-		customPrompts = { ...initialPrompts }
-		sendUserToast('Reset to last saved state')
+	function saveFixRequest() {
+		setUserAiFixRequest(fixRequest)
+		fixRequest = fixRequest.trim()
+		initialFixRequest = fixRequest
+		sendUserToast('AI Fix request saved')
 	}
-
-	let hasPrompts = $derived(Object.values(customPrompts).some((p) => p?.trim().length > 0))
-
-	let promptCount = $derived(
-		Object.values(customPrompts).filter((p) => p?.trim().length > 0).length
-	)
-
-	let hasChanges = $derived(
-		Array.from(new Set([...Object.keys(customPrompts), ...Object.keys(initialPrompts)])).some(
-			(key) => {
-				const currentValue = customPrompts[key] || ''
-				const initialValue = initialPrompts[key] || ''
-				return currentValue !== initialValue
-			}
-		)
-	)
 </script>
 
-<div class="mt-4">
-	<Label label="Custom system prompts">
-		<div class="flex flex-col gap-4">
-			<p class="text-xs text-secondary">
-				Customize AI behavior with system prompts. These are stored locally in your browser and
-				apply in addition to {#if actingUser?.is_admin || actingUser?.is_super_admin}<a
-						href="/workspace_settings?tab=ai"
-						>workspace-level prompts <ExternalLink size={12} class="inline-block" /></a
-					>{:else}workspace-level prompts{/if}.
-			</p>
+{#snippet actions(changed: boolean, discard: () => void, save: () => void)}
+	<div class="flex gap-2 shrink-0">
+		{#if changed}
+			<Button unifiedSize="sm" variant="default" onclick={discard}>Discard</Button>
+		{/if}
+		<Button unifiedSize="sm" variant="accent" disabled={!changed} onclick={save}>Save</Button>
+	</div>
+{/snippet}
 
-			<div class="flex justify-between items-center">
-				<div class="flex items-center gap-2">
-					<Button
-						onclick={() => (modalOpen = true)}
-						variant="default"
-						unifiedSize="sm"
-						startIcon={{ icon: Settings }}
-					>
-						Configure AI prompts
-					</Button>
-					{#if hasPrompts}
-						<span class="text-xs text-secondary">({promptCount} configured)</span>
-					{/if}
-				</div>
+<div class="mt-6 flex flex-col gap-4">
+	<SettingCard label="Your custom system prompt">
+		{#snippet headerAction()}
+			{@render actions(prompt !== initialPrompt, () => (prompt = initialPrompt), savePrompt)}
+		{/snippet}
+		<p class="text-xs text-secondary">
+			Customize AI behavior with a system prompt. It applies in addition to the {#if actingUser?.is_admin || actingUser?.is_super_admin}<a
+					href="/workspace_settings?tab=ai"
+					>workspace-level prompt <ExternalLink size={12} class="inline-block" /></a
+				>{:else}workspace-level prompt{/if}. Stored locally in your browser.
+		</p>
+		<CustomPromptField bind:prompt />
+	</SettingCard>
 
-				{#if hasChanges}
-					<span class="text-xs text-yellow-600 dark:text-yellow-400"> Unsaved changes </span>
-				{/if}
-			</div>
-		</div>
-	</Label>
+	<SettingCard label="AI Fix request">
+		{#snippet headerAction()}
+			{@render actions(
+				fixRequest.trim() !== initialFixRequest,
+				() => (fixRequest = initialFixRequest),
+				saveFixRequest
+			)}
+		{/snippet}
+		<p class="text-xs text-secondary">
+			What the AI Fix button asks for after a failed run. It is sent as your own message, so it
+			takes precedence over the system prompt above. Leave empty for the default.
+		</p>
+		<CustomPromptField
+			bind:prompt={fixRequest}
+			label="AI Fix request"
+			placeholder={DEFAULT_AI_FIX_REQUEST}
+			maxLength={2000}
+			rows={2}
+		/>
+	</SettingCard>
 </div>
-
-<AIPromptsModal
-	bind:open={modalOpen}
-	bind:customPrompts
-	onSave={save}
-	onReset={reset}
-	{hasChanges}
-/>

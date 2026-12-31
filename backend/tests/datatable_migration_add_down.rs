@@ -1,10 +1,10 @@
 //! A migration that has already run may still gain the down it was missing.
 //!
-//! Rewriting an applied migration is refused because its `_wm_migrations` record
-//! would no longer match its SQL. Filling in an absent `code_down` is the one
-//! edit that keeps that record true — and the only way to make an already-run
-//! migration revertable — so it must stay allowed while every other edit stays
-//! refused.
+//! Rewriting an applied migration is refused where `_wm_migrations` cannot record
+//! which SQL ran, as here, where the data table's role may not add the columns
+//! that hold it. Filling in an absent `code_down` leaves the up that ran untouched,
+//! and is the only way to make an already-run migration revertable, so it must
+//! stay allowed while every other edit stays refused.
 
 use serde_json::json;
 use sqlx::{Pool, Postgres};
@@ -120,7 +120,7 @@ async fn test_add_down_to_an_applied_migration(db: Pool<Postgres>) -> anyhow::Re
     assert_eq!(resp.status(), 400);
     assert!(
         resp.text().await?.contains("has already been applied"),
-        "rewriting the up of an applied migration must stay refused"
+        "rewriting the up of an applied migration must stay refused without checksums"
     );
 
     // And so is a down that has already been recorded — only the absent-to-present
@@ -153,6 +153,37 @@ async fn test_add_down_to_a_migration_whose_comment_predates_role_annotations(
     initialize_tracing().await;
     setup_applied_migration_without_down(&db).await?;
     let code_up = format!("-- Role table for widgets\n{CODE_UP}");
+    sqlx::query("UPDATE datatable_migrations SET code_up = $1 WHERE workspace_id = 'dtmig-ws'")
+        .bind(&code_up)
+        .execute(&db)
+        .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let resp = authed(reqwest::Client::new().post(format!(
+        "http://localhost:{}/api/w/dtmig-ws/workspaces/upsert_datatable_migration/main",
+        server.addr.port()
+    )))
+    .json(&json!({
+        "timestamp": VERSION,
+        "name": "create_widgets",
+        "code_up": code_up,
+        "code_down": CODE_DOWN,
+    }))
+    .send()
+    .await?;
+    assert_eq!(resp.status(), 200, "{}", resp.text().await?);
+    Ok(())
+}
+
+/// Likewise for `-- schemas`: the scope annotation is held only to up SQL being written, so a
+/// definition whose stored up opens with prose starting with the word still accepts its down.
+#[sqlx::test(fixtures("datatable_migrations_grants"))]
+async fn test_add_down_to_a_migration_whose_comment_predates_scope_annotations(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    setup_applied_migration_without_down(&db).await?;
+    let code_up = format!("-- Schemas: changes for the widgets feature\n{CODE_UP}");
     sqlx::query("UPDATE datatable_migrations SET code_up = $1 WHERE workspace_id = 'dtmig-ws'")
         .bind(&code_up)
         .execute(&db)

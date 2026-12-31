@@ -6,10 +6,10 @@ import { requireLogin } from "../../core/auth.ts";
 import { resolveWorkspace, validatePath } from "../../core/context.ts";
 import {
   GlobalOptions,
-  isSuperset,
   parseFromFile,
   removeType,
 } from "../../types.ts";
+import { isUpToDate, withResets } from "../../core/synced_fields.ts";
 import { Command } from "@cliffy/command";
 import { Table } from "@cliffy/table";
 import { colors } from "@cliffy/ansi/colors";
@@ -98,6 +98,7 @@ export interface VariableFile {
   description: string;
   account?: number;
   is_oauth?: boolean;
+  value_valid_until?: string;
   extra_perms?: Record<string, boolean>;
 }
 
@@ -110,14 +111,17 @@ export interface VariableFile {
  * ciphertext (AES-256-GCM or legacy AES-256-CBC, base64) is standard base64
  * decoding to a non-zero
  * multiple of the 16-byte block size. External secret-backend markers
- * ($vault:/$aws_sm:/$azure_kv:) are stored verbatim too, so they count as
- * already-encrypted. This is a shape check only — it never decrypts.
+ * ($vault:/$aws_sm:/$azure_kv:/$http_store:) and `$external:` references to a secret in
+ * an external store are stored verbatim too, so they count as already-encrypted.
+ * This is a shape check only — it never decrypts.
  */
 export function looksLikeWorkspaceCiphertext(value: string): boolean {
   if (
     value.startsWith("$vault:") ||
     value.startsWith("$aws_sm:") ||
-    value.startsWith("$azure_kv:")
+    value.startsWith("$azure_kv:") ||
+    value.startsWith("$http_store:") ||
+    value.startsWith("$external:")
   ) {
     return true;
   }
@@ -162,7 +166,7 @@ export async function pushVariable(
   const { extra_perms: localPerms, ...localVariableBody } = localVariable;
 
   if (variable) {
-    if (isSuperset(localVariableBody, variable)) {
+    if (isUpToDate("variable", localVariableBody, variable)) {
       log.debug(`Variable ${remotePath} is up-to-date`);
     } else {
       log.debug(`Variable ${remotePath} is not up-to-date, updating`);
@@ -185,7 +189,7 @@ export async function pushVariable(
         path: remotePath.replaceAll(SEP, "/"),
         alreadyEncrypted: !plainSecrets,
         requestBody: {
-          ...localVariableBody,
+          ...withResets("variable", localVariableBody, variable),
           is_secret: nextIsSecret,
           ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
         },
@@ -198,7 +202,7 @@ export async function pushVariable(
       alreadyEncrypted: !plainSecrets,
       requestBody: {
         path: remotePath.replaceAll(SEP, "/"),
-        ...localVariableBody,
+        ...withResets("variable", localVariableBody),
         ...(wsSpecific !== undefined ? { ws_specific: wsSpecific } : {}),
       },
     });

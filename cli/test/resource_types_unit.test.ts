@@ -86,3 +86,16 @@ test("nested object and array property names are quoted too", () => {
   expect(out).toContain('"inner-key": string');
   expect(out).toContain('"arr-field": string[]');
 });
+
+test("deprecated fields carry @deprecated in their JSDoc", () => {
+  const out = compileResourceTypeToTsType(
+    schema({
+      email: { type: "string", description: "Account email", deprecated: true },
+      key: { type: "string", deprecated: true },
+      token: { type: "string", description: "API token" },
+    })
+  );
+  expect(out).toContain("  /**\n   * Account email\n   * @deprecated\n   */\n  email: string");
+  expect(out).toContain("  /**\n   * @deprecated\n   */\n  key: string");
+  expect(out).not.toContain("API token");
+});

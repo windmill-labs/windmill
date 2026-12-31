@@ -1,0 +1,428 @@
+//! What a member's workspace role lets an MCP connection do. See `roles::McpRoleSetting`.
+
+use std::collections::HashMap;
+
+use axum::{
+    extract::{Path, Query},
+    Extension, Json,
+};
+use serde::{Deserialize, Serialize};
+use windmill_api_auth::ApiAuthed;
+use windmill_common::{
+    db::UserDB,
+    error::{Error, JsonResult},
+    roles::{self, McpRoleAccess, McpRoleSetting, RoleCapabilities},
+    workspaces::{check_deploy_rules, ProtectionRules, RuleCheckResult},
+    DB,
+};
+use windmill_mcp::server::{
+    session_in, workspace_mcp_url, BackendResult, ErrorData, McpLimit, PathFilter, SessionAccess,
+    WorkspaceInfo,
+};
+
+use super::utils::count_items;
+
+fn limit_of(setting: &McpRoleSetting) -> Option<McpLimit> {
+    match setting.access {
+        McpRoleAccess::FollowRole => None,
+        McpRoleAccess::ReadRun => Some(McpLimit::ReadAndRun),
+        McpRoleAccess::ReadOnly => Some(McpLimit::ReadOnly),
+        McpRoleAccess::Runnables => Some(McpLimit::Runnables {
+            scripts: setting.scripts.clone(),
+            flows: setting.flows.clone(),
+            instructions: setting.instructions.clone(),
+        }),
+        McpRoleAccess::Off => Some(McpLimit::Off),
+    }
+}
+
+/// Refuses on an error, unlike `can_run`: an unread limit is one the admin still relies on.
+pub(super) async fn mcp_limit(
+    db: &DB,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+) -> BackendResult<Option<McpLimit>> {
+    roles::caller_mcp_limit(db, workspace_id, authed)
+        .await
+        .map(|s| s.as_ref().and_then(limit_of))
+        .map_err(|e| {
+            tracing::error!("reading the MCP access of a role in {workspace_id}: {e:#}");
+            ErrorData::internal_error(
+                format!(
+                    "The MCP access of your role in '{workspace_id}' could not be read. Try again."
+                ),
+                None,
+            )
+        })
+}
+
+/// What a connection gets in one workspace, once its member's role and the workspace's rules have
+/// narrowed the access it was granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMcpAccess {
+    BuildAndRun,
+    /// A role that authors no script, flow or app still edits what it may: schedules, triggers,
+    /// resources.
+    RunAndEdit,
+    ReadAndRun,
+    ReadOnly,
+    Runnables,
+    Off,
+}
+
+struct MemberAccess {
+    access: WorkspaceMcpAccess,
+    /// The role's own limit there.
+    limit: Option<McpLimit>,
+    username: Option<String>,
+    can_run: bool,
+    /// With `RunAndEdit`, what the role edits.
+    edits: Vec<&'static str>,
+    /// With `BuildAndRun`, whether the role still authors only some kinds, or the deploy rules
+    /// block the member.
+    restricted: bool,
+    is_admin: bool,
+}
+
+/// What a connection with `access` gets in each workspace, for `list_workspaces`.
+pub(super) async fn workspace_accesses(
+    db: &DB,
+    email: &str,
+    workspaces: &[WorkspaceInfo],
+    access: SessionAccess,
+    admin: bool,
+) -> BackendResult<HashMap<String, String>> {
+    let ids = workspaces.iter().map(|w| w.id.clone()).collect();
+    Ok(accesses(db, email, ids, access, false, admin)
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+        .into_iter()
+        .map(|(id, m)| {
+            let text = match m.access {
+                WorkspaceMcpAccess::BuildAndRun => "build and run".to_string(),
+                WorkspaceMcpAccess::RunAndEdit => {
+                    format!("read and run, edit {}", m.edits.join(", "))
+                }
+                WorkspaceMcpAccess::ReadAndRun => "read and run".to_string(),
+                WorkspaceMcpAccess::ReadOnly => "read only".to_string(),
+                WorkspaceMcpAccess::Runnables => {
+                    format!("scripts and flows as tools, on {}", workspace_mcp_url(&id))
+                }
+                WorkspaceMcpAccess::Off => "off".to_string(),
+            };
+            (id, text)
+        })
+        .collect())
+}
+
+/// `super_admin`: the connection carries its owner's superadmin rights; `admin`: its workspace
+/// admin rights, without which the deploy rules hold an admin member as any member. In three queries however many workspaces there are.
+async fn accesses(
+    db: &DB,
+    email: &str,
+    ids: Vec<String>,
+    access: SessionAccess,
+    super_admin: bool,
+    admin: bool,
+) -> windmill_common::error::Result<HashMap<String, MemberAccess>> {
+    let members = sqlx::query!(
+        "SELECT workspace_id, username, is_admin, operator, workspace_role FROM usr
+         WHERE email = $1 AND workspace_id = ANY($2) AND disabled = false",
+        email,
+        &ids
+    )
+    .fetch_all(db)
+    .await?;
+    let mut overrides: HashMap<String, Option<roles::RoleOverrides>> = sqlx::query!(
+        "SELECT workspace_id, role_overrides FROM workspace_settings
+         WHERE workspace_id = ANY($1) AND role_overrides IS NOT NULL",
+        &ids
+    )
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|r| {
+        let overrides = serde_json::from_value(r.role_overrides.unwrap_or_default()).ok();
+        (r.workspace_id, overrides)
+    })
+    .collect();
+    let locked: Vec<String> = sqlx::query_scalar!(
+        "SELECT DISTINCT workspace_id FROM workspace_protection_rule
+         WHERE workspace_id = ANY($1) AND rules & $2 <> 0",
+        &ids,
+        ProtectionRules::DISABLE_DIRECT_DEPLOYMENT.bits()
+    )
+    .fetch_all(db)
+    .await?;
+    let deployers_only: Vec<String> = sqlx::query_scalar!(
+        "SELECT DISTINCT workspace_id FROM workspace_protection_rule
+         WHERE workspace_id = ANY($1) AND rules & $2 <> 0",
+        &ids,
+        ProtectionRules::RESTRICT_DEPLOY_TO_DEPLOYERS.bits()
+    )
+    .fetch_all(db)
+    .await?;
+    let instance = roles::instance_roles(db).await?;
+
+    let mut out = HashMap::with_capacity(ids.len());
+    for id in ids {
+        let mut can_run = true;
+        let mut builds = true;
+        let mut restricted = false;
+        let mut limit = None;
+        let mut edits = vec![];
+        let member = members.iter().find(|m| m.workspace_id == id);
+        if let Some(m) = member {
+            // Roles that cannot be read refuse every call there, as `caller_mcp_limit` does.
+            let roles = overrides
+                .remove(&id)
+                .unwrap_or_else(|| Some(Default::default()))
+                .and_then(|o| roles::effective_roles(&instance, &o).ok());
+            let name = roles::resolve_role_name(m.workspace_role.clone(), m.operator);
+            let role = roles.iter().flatten().find(|r| r.name == name);
+            limit = match (&roles, role) {
+                (Some(_), Some(role)) => role.mcp_limit().and_then(limit_of),
+                (Some(roles), None) => roles
+                    .iter()
+                    .any(|r| r.mcp_limit().is_some())
+                    .then_some(McpLimit::Off),
+                (None, _) => Some(McpLimit::Off),
+            };
+            // A credential without its owner's admin rights is no operator either: `is_operator`
+            // reads the membership, so an admin member's role capabilities never bind it.
+            if !m.is_admin && !super_admin {
+                let caps = role.map_or(RoleCapabilities::NONE, |r| r.capabilities);
+                can_run = caps.run;
+                builds = caps.is_author();
+                restricted = !caps.code
+                    || caps.flows == roles::AuthorLevel::None
+                    || caps.apps == roles::AuthorLevel::None;
+                // Folder rights, not the role, gate these two.
+                edits.extend(["resources", "variables"]);
+                if caps.manage_schedules {
+                    edits.push("schedules");
+                }
+                if caps.manage_triggers {
+                    edits.push("triggers");
+                }
+            }
+        }
+        let session = session_in(&id, access, limit.as_ref(), locked.contains(&id), can_run);
+        let access = match (&limit, session) {
+            (Some(McpLimit::Runnables { .. }), Err(_)) => WorkspaceMcpAccess::Runnables,
+            (_, Err(_)) => WorkspaceMcpAccess::Off,
+            (_, Ok(SessionAccess::ReadOnly)) => WorkspaceMcpAccess::ReadOnly,
+            (_, Ok(SessionAccess::ReadAndRun)) => WorkspaceMcpAccess::ReadAndRun,
+            (_, Ok(SessionAccess::Full)) if !builds => WorkspaceMcpAccess::RunAndEdit,
+            (_, Ok(SessionAccess::Full)) => WorkspaceMcpAccess::BuildAndRun,
+        };
+        // Checked per member, only where a rule keeps deploying to deployers.
+        if let Some(m) = member.filter(|_| {
+            access == WorkspaceMcpAccess::BuildAndRun && !restricted && deployers_only.contains(&id)
+        }) {
+            let groups =
+                windmill_common::auth::get_groups_for_user(&id, &m.username, email, db).await?;
+            restricted = matches!(
+                check_deploy_rules(
+                    &id,
+                    &m.username,
+                    &groups,
+                    (m.is_admin && admin) || super_admin,
+                    db
+                )
+                .await?,
+                RuleCheckResult::Blocked(_)
+            );
+        }
+        let restricted = restricted && access == WorkspaceMcpAccess::BuildAndRun;
+        let username = member.map(|m| m.username.clone());
+        out.insert(
+            id,
+            MemberAccess {
+                access,
+                limit,
+                username,
+                can_run,
+                edits,
+                restricted,
+                is_admin: member.is_some_and(|m| m.is_admin),
+            },
+        );
+    }
+    Ok(out)
+}
+
+#[derive(Serialize)]
+pub struct WorkspaceAccessEntry {
+    id: String,
+    name: String,
+    access: WorkspaceMcpAccess,
+    /// With `runnables`, how many scripts and flows the caller would be offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runnables: Option<usize>,
+    /// With `build_and_run`, whether the role still authors only some kinds, or the deploy rules
+    /// block the caller.
+    restricted: bool,
+    /// The caller is an admin of this workspace, rights a connection may carry or not.
+    admin: bool,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceAccessQuery {
+    /// As a connection carrying the caller's superadmin rights: every workspace of the instance.
+    #[serde(default)]
+    super_admin: bool,
+    /// As a connection carrying the caller's workspace admin rights.
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    with_counts: bool,
+}
+
+/// GET /api/mcp/gateway/oauth/server/workspace_access: what an MCP connection gets in each
+/// workspace the caller is a member of, for the consent page to show.
+pub async fn list_workspace_access(
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    authed: ApiAuthed,
+    Query(query): Query<WorkspaceAccessQuery>,
+) -> JsonResult<Vec<WorkspaceAccessEntry>> {
+    // A token confined to some workspaces or routes must not learn of its owner's other ones.
+    if authed
+        .scopes
+        .as_deref()
+        .is_some_and(|s| s.iter().any(|x| !x.starts_with("if_jobs:filter_tags:")))
+    {
+        return Err(Error::NotAuthorized(
+            "A scope-restricted token cannot list its owner's workspaces".to_string(),
+        ));
+    }
+    if query.super_admin {
+        windmill_api_auth::require_super_admin(&db, &authed).await?;
+    }
+    let workspaces = sqlx::query!(
+        "SELECT id, name FROM workspace
+         WHERE deleted = false AND ($2 OR EXISTS (
+             SELECT 1 FROM usr WHERE workspace_id = workspace.id AND email = $1 AND disabled = false
+         ))
+         ORDER BY name",
+        authed.email,
+        query.super_admin
+    )
+    .fetch_all(&db)
+    .await?;
+    let ids = workspaces.iter().map(|w| w.id.clone()).collect();
+    let found = accesses(
+        &db,
+        &authed.email,
+        ids,
+        SessionAccess::Full,
+        query.super_admin,
+        query.admin,
+    )
+    .await?;
+    // Counted as the owner, who as a superadmin sees more than a connection without those rights.
+    let owner_is_super_admin =
+        windmill_common::auth::is_super_admin_email(&db, &authed.email).await?;
+    let mut out = Vec::with_capacity(workspaces.len());
+    for w in workspaces {
+        let Some(member) = found.get(&w.id) else {
+            continue;
+        };
+        let runnables = match (&member.limit, &member.username) {
+            // A role that cannot run is offered none of them.
+            (Some(McpLimit::Runnables { .. }), _) if !member.can_run => Some(0),
+            (Some(McpLimit::Runnables { scripts, flows, .. }), Some(username))
+                if query.with_counts && !owner_is_super_admin =>
+            {
+                count_runnables(
+                    &db,
+                    &user_db,
+                    &authed.email,
+                    username,
+                    &w.id,
+                    scripts,
+                    flows,
+                )
+                .await
+                .ok()
+            }
+            _ => None,
+        };
+        out.push(WorkspaceAccessEntry {
+            access: member.access,
+            runnables,
+            restricted: member.restricted,
+            admin: member.is_admin,
+            id: w.id,
+            name: w.name,
+        });
+    }
+    Ok(Json(out))
+}
+
+/// Mounted at /api/w/{workspace}/mcp/runnable_tools.
+pub fn runnable_tools_service() -> axum::Router {
+    axum::Router::new().route("/", axum::routing::get(list_runnable_tools))
+}
+
+/// GET /api/w/{workspace}/mcp/runnable_tools: the scripts and flows a sign-in bound to the
+/// workspace would list where the caller's role offers them as tools, with their arguments. The
+/// caller is authenticated in that workspace, holding there only the rights its credential carries.
+async fn list_runnable_tools(
+    Extension(db): Extension<DB>,
+    Extension(user_db): Extension<UserDB>,
+    Extension(auth_cache): Extension<std::sync::Arc<crate::auth::AuthCache>>,
+    Path(w_id): Path<String>,
+    authed: ApiAuthed,
+) -> JsonResult<Vec<super::core::ToolsetEntry>> {
+    if authed
+        .scopes
+        .as_deref()
+        .is_some_and(|s| s.iter().any(|x| !x.starts_with("if_jobs:filter_tags:")))
+    {
+        return Err(Error::NotAuthorized(
+            "A scope-restricted token cannot list its owner's tools".to_string(),
+        ));
+    }
+    // Listing reads the database only, so no internal URL is needed.
+    let runner = windmill_mcp::server::Runner::new(super::core::WindmillBackend::new(
+        db,
+        user_db,
+        String::new(),
+        auth_cache,
+    ));
+    let tools = runner
+        .role_runnable_tools(&authed, &w_id)
+        .await
+        .map_err(|e| Error::internal_err(e.message.into_owned()))?;
+    Ok(Json(tools.tools.into_iter().map(Into::into).collect()))
+}
+
+async fn count_runnables(
+    db: &DB,
+    user_db: &UserDB,
+    email: &str,
+    username: &str,
+    w_id: &str,
+    scripts: &[String],
+    flows: &[String],
+) -> windmill_common::error::Result<usize> {
+    let there: ApiAuthed = windmill_common::auth::fetch_authed_from_permissioned_as(
+        &format!("u/{username}"),
+        email,
+        w_id,
+        db,
+    )
+    .await?
+    .into();
+    let mut count = 0;
+    for (kind, patterns) in [("script", scripts), ("flow", flows)] {
+        let filter = Some(PathFilter::Patterns(patterns));
+        count += count_items(user_db, &there, w_id, kind, filter)
+            .await
+            .map_err(|e| Error::internal_err(e.message.into_owned()))?;
+    }
+    Ok(count)
+}

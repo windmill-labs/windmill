@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { encodePathParam } from '$lib/apiPathParams'
 	import Label from '$lib/components/Label.svelte'
 	import CopyableCodeBlock from '$lib/components/details/CopyableCodeBlock.svelte'
 	import { bash } from 'svelte-highlight/languages'
@@ -35,13 +36,17 @@
 	const wsId = $derived($operatingWorkspace)
 
 	let captureURL = $derived(
-		`${location.origin}/api/w/${wsId}/capture_u/http/${
+		`${location.origin}/api/w/${encodePathParam('workspace', wsId ?? '')}/capture_u/http/${
 			captureInfo?.isFlow ? 'flow' : 'script'
 		}/${captureInfo?.path.replaceAll('/', '.')}/${route_path ?? ''}`
 	)
 	let cleanedRunnableArgs = $derived(
-		isObject(runnableArgs) && 'wm_trigger' in runnableArgs
-			? Object.fromEntries(Object.entries(runnableArgs).filter(([key]) => key !== 'wm_trigger'))
+		isObject(runnableArgs)
+			? Object.fromEntries(
+					Object.entries(runnableArgs).filter(
+						([key]) => key !== 'wm_trigger' && key !== 'wm_event_meta'
+					)
+				)
 			: runnableArgs
 	)
 </script>

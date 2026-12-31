@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { createContextMenu, melt } from '@melt-ui/svelte'
-	import { overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
+	import { overlayPortalTarget, overlayShown } from '$lib/components/common/overlayHost.svelte'
 	import { fly } from 'svelte/transition'
 	import { twMerge } from 'tailwind-merge'
 	import { untrack, type Snippet } from 'svelte'
@@ -22,7 +22,7 @@
 		disabled?: boolean
 		onClick?: () => void
 		divider?: boolean
-		type?: 'action' | 'delete'
+		type?: 'action' | 'delete' | 'ai'
 		shortcut?: string
 	}
 
@@ -49,6 +49,7 @@
 
 	// Overlays belong to the enclosing pane when there is one — see overlayHost.
 	const hostPortal = overlayPortalTarget('body')
+	const shown = overlayShown()
 
 	const {
 		elements: { menu: menuElement, item, trigger },
@@ -111,7 +112,7 @@
 	{@render children?.()}
 </div>
 
-{#if $open}
+{#if $open && shown()}
 	<div
 		class="{getContextMenuContainerClass(zIndex)} {CONTEXT_MENU_ANIMATION_CLASSES}"
 		use:melt={$menuElement}
@@ -129,7 +130,8 @@
 							? CONTEXT_MENU_ITEM_DISABLED_CLASS
 							: menuItem.type === 'delete'
 								? CONTEXT_MENU_ITEM_DELETE_CLASS
-								: CONTEXT_MENU_ITEM_HOVER_MELT_CLASS
+								: CONTEXT_MENU_ITEM_HOVER_MELT_CLASS,
+						menuItem.type === 'ai' && !menuItem.disabled && 'text-ai'
 					)}
 					use:melt={$item}
 					onclick={() => handleItemClick(menuItem)}

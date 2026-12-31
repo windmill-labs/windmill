@@ -2,16 +2,14 @@
 	import { stopPropagation } from 'svelte/legacy'
 
 	import type { AppViewerContext, ContextPanelContext } from '$lib/components/apps/types'
-	import { processSubcomponents } from '$lib/components/apps/utils'
 	import { classNames } from '$lib/utils'
 	import { ChevronDown, ChevronUp, Pointer } from 'lucide-svelte'
 	import { getContext } from 'svelte'
 	import { allsubIds } from '../../appUtils'
 	import IdEditor from './IdEditor.svelte'
-	import type { AppComponent } from '../../component'
-	import { isRunnableByName, type Runnable } from '$lib/components/apps/inputType'
 	import DocLink from '../../settingsPanel/DocLink.svelte'
-	import { findGridItem, allItems } from '../../appUtilsCore'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import { planAppComponentRename, renameAppComponent, type RenameChange } from '../../appRename'
 
 	interface Props {
 		id: string
@@ -75,105 +73,73 @@
 		indigo: 'bg-indigo-500 text-white'
 	}
 
+	let pendingRename: { oldId: string; newId: string; changes: RenameChange[] } | undefined =
+		$state(undefined)
+
+	let pendingByComponent = $derived.by(() => {
+		// A Map, not an object: component IDs like `toString` would hit Object.prototype.
+		const groups = new Map<string, RenameChange[]>()
+		for (const c of pendingRename?.changes ?? []) {
+			groups.set(c.componentId, [...(groups.get(c.componentId) ?? []), c])
+		}
+		return [...groups.entries()]
+	})
+
 	function renameId(oldId: string, newId: string): void {
-		const item = findGridItem($app, id)
-
-		if (!item) {
-			return
+		const changes = planAppComponentRename($app, oldId, newId)
+		if (changes.length > 0) {
+			pendingRename = { oldId, newId, changes }
+		} else {
+			applyRename(oldId, newId)
 		}
-		item.data.id = newId
-		item.id = newId
+	}
 
-		const oldSubgrids = Object.keys($app.subgrids ?? {}).filter((subgrid) =>
-			subgrid.startsWith(oldId + '-')
-		)
-
-		oldSubgrids.forEach((subgrid) => {
-			if ($app.subgrids) {
-				$app.subgrids[subgrid.replace(oldId, newId)] = $app.subgrids[subgrid]
-				delete $app.subgrids[subgrid]
-			}
-		})
-
-		function propagateRename(from: string, to: string) {
-			allItems($app.grid, $app.subgrids).forEach((item) => {
-				renameComponent(from, to, item.data)
-			})
-
-			$app.hiddenInlineScripts?.forEach((x) => {
-				processRunnable(from, to, x)
-			})
-		}
-		propagateRename(oldId, newId)
-		processSubcomponents(item.data, (c) => {
-			let old = c.id
-			c.id = c.id.replace(oldId + '_', newId + '_')
-			propagateRename(old, c.id)
-		})
-
+	function applyRename(oldId: string, newId: string): void {
+		renameAppComponent($app, oldId, newId)
 		$app = $app
 		$selectedComponent = [newId]
-
-		delete $worldStore.outputsById[id]
-	}
-
-	function renameComponent(from: string, to: string, data: AppComponent) {
-		processSubcomponents(data, (c) => {
-			renameComponent(from, to, c)
-		})
-
-		let componentInput = data.componentInput
-		if (componentInput?.type == 'connected') {
-			if (componentInput.connection?.componentId === from) {
-				componentInput.connection.componentId = to
-			}
-		} else if (componentInput?.type == 'runnable') {
-			processRunnable(from, to, componentInput.runnable)
-			Object.values(componentInput.fields).forEach((field) => {
-				if (field.type == 'connected') {
-					if (field.connection?.componentId === from) {
-						field.connection.componentId = to
-					}
-				}
-			})
-		}
-
-		Object.values(data.configuration ?? {}).forEach((config) => {
-			if (config.type === 'connected') {
-				if (config.connection?.componentId === from) {
-					config.connection.componentId = to
-				}
-			} else if (config.type == 'oneOf') {
-				Object.values(config.configuration ?? {}).forEach((choices) => {
-					Object.values(choices).forEach((c) => {
-						if (c.type === 'connected') {
-							if (c.connection?.componentId === id) {
-								c.connection.componentId = to
-							}
-						}
-					})
-				})
-			}
-		})
-	}
-
-	function processRunnable(from: string, to: string, runnable: Runnable) {
-		if (
-			isRunnableByName(runnable) &&
-			runnable?.inlineScript?.refreshOn?.find((x) => x.id === from)
-		) {
-			runnable.inlineScript.refreshOn = runnable.inlineScript.refreshOn.map((x) => {
-				if (x.id === from) {
-					return {
-						id: to,
-						key: x.key
-					}
-				}
-				return x
-			})
-		}
+		delete $worldStore.outputsById[oldId]
 	}
 </script>
+
+<ConfirmationModal
+	open={!!pendingRename}
+	type="info"
+	alwaysPortal
+	title="Update references to {pendingRename?.oldId}?"
+	confirmationText={`Rename and update ${pendingRename?.changes.length} ${
+		pendingRename?.changes.length === 1 ? 'reference' : 'references'
+	}`}
+	onConfirmed={() => {
+		if (pendingRename) applyRename(pendingRename.oldId, pendingRename.newId)
+		pendingRename = undefined
+	}}
+	onCanceled={() => (pendingRename = undefined)}
+>
+	<div class="flex flex-col gap-4 text-xs text-primary">
+		<p>
+			Renaming <span class="font-mono">{pendingRename?.oldId}</span> to
+			<span class="font-mono">{pendingRename?.newId}</span> rewrites these references to it. Check each
+			one: a local variable with the same name is renamed too.
+		</p>
+		<div class="flex flex-col gap-3 max-h-80 overflow-y-auto">
+			{#each pendingByComponent as [componentId, changes] (componentId)}
+				<div class="flex flex-col gap-1">
+					<div class="text-xs font-semibold text-emphasis">{componentId}</div>
+					{#each changes as change, i (i)}
+						<div class="flex flex-col gap-0.5 pl-2 border-l">
+							<div class="text-2xs text-secondary">{change.where}</div>
+							<div class="font-mono text-2xs break-all text-secondary line-through"
+								>{change.before}</div
+							>
+							<div class="font-mono text-2xs break-all">{change.after}</div>
+						</div>
+					{/each}
+				</div>
+			{/each}
+		</div>
+	</div>
+</ConfirmationModal>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <div class={render && ($search == '' || inSearch) ? '' : 'invisible h-0 overflow-hidden'}>

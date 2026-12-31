@@ -12,7 +12,7 @@
  * draft, so discarding deletes the whole item (mirrors `common/table/*Row.svelte`);
  * a draft on an already-deployed item just deletes the draft row.
  */
-import { get, writable } from 'svelte/store'
+import { writable } from 'svelte/store'
 import {
 	DraftService,
 	ScriptService,
@@ -32,20 +32,31 @@ import {
 	GcpTriggerService,
 	AzureTriggerService,
 	EmailTriggerService,
+	type Policy,
 	type UserDraftItemKind
 } from '$lib/gen'
+import type { App } from '$lib/components/apps/types'
 import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 import type { DeployResult } from '$lib/utils_workspace_deploy'
 import { TRIGGER_RUNTIME_IGNORE } from '$lib/utils_deployable'
 import { deployRawAppDraft } from '$lib/rawAppDeploy'
 import { canonicalRawAppDiffValue } from '$lib/components/raw_apps/utils'
 import { classicAppDraftParts } from '$lib/appDiffSides'
+import { asAppIcon, draftIcon, iconField } from '$lib/components/apps/appIcon'
+import {
+	appDraftSettings,
+	draftOrDeployedSettings,
+	policySettings,
+	withDraftPolicySettings,
+	withoutSharedPolicySettings
+} from '$lib/components/apps/editor/appDraftSettings'
 import { invalidateWorkspaceDrafts } from '$lib/workspaceDrafts.svelte'
 import { invalidateWorkspaceComparison } from '$lib/workspaceComparison'
 import { setLocalDraftHint } from '$lib/localDraftHints.svelte'
-import { userStore } from '$lib/stores'
+import { isAdminIn } from '$lib/user'
 import { deployTriggers, type Trigger } from '$lib/components/triggers/utils'
 import { saveScheduleFromCfg } from '$lib/components/flows/scheduleUtils'
+import { dropStaleStepLocks } from '$lib/components/flows/staleStepLocks'
 import { saveHttpRouteFromCfg } from '$lib/components/triggers/http/utils'
 import { saveWebsocketTriggerFromCfg } from '$lib/components/triggers/websocket/utils'
 import { savePostgresTriggerFromCfg } from '$lib/components/triggers/postgres/utils'
@@ -57,6 +68,7 @@ import { saveSqsTriggerFromCfg } from '$lib/components/triggers/sqs/utils'
 import { saveGcpTriggerFromCfg } from '$lib/components/triggers/gcp/utils'
 import { saveAzureTriggerFromCfg } from '$lib/components/triggers/azure/utils'
 import { saveEmailTriggerFromCfg } from '$lib/components/triggers/email/utils'
+import { markAgentWritten } from '$lib/components/flows/agentEditorStore.svelte'
 
 export type DraftKind = UserDraftItemKind
 
@@ -186,7 +198,13 @@ export function canonicalDraftSideValue(kind: DraftKind, value: unknown): unknow
 	if (kind === 'raw_app') return canonicalRawAppDiffValue((value ?? {}) as Record<string, any>)
 	if (kind === 'app') {
 		const parts = classicAppDraftParts(value)
-		return { summary: parts.summary ?? '', value: parts.value }
+		return {
+			summary: parts.summary ?? '',
+			value: parts.value,
+			...(parts.policy ? { policy: policySettings(parts.policy) } : {}),
+			...(parts.labels ? { labels: parts.labels } : {}),
+			...(parts.icon !== undefined ? { icon: asAppIcon(parts.icon) ?? null } : {})
+		}
 	}
 	if (kind === 'flow' && value !== null && typeof value === 'object') {
 		const { version_id: _v, ...rest } = value as Record<string, unknown>
@@ -218,14 +236,15 @@ function stripScheduleTriggerRuntime(row: any): Record<string, unknown> {
 function canonicalizeDraftDiffValue(kind: DraftKind, raw: any, isDraft: boolean): unknown {
 	if (!raw || typeof raw !== 'object') return raw ?? {}
 	if (kind === 'variable') {
-		// draft: { variable: { value, is_secret, description }, labels, wsSpecific }
-		// deployed row: { value, is_secret, description, labels, ws_specific }
+		// draft: { variable: { value, is_secret, description }, value_valid_until, labels, wsSpecific }
+		// deployed row: { value, is_secret, description, value_valid_until, labels, ws_specific }
 		const v = isDraft ? (raw.variable ?? {}) : raw
 		const is_secret = !!v.is_secret
 		return {
 			value: is_secret ? '<secret>' : (v.value ?? ''),
 			is_secret,
 			description: v.description ?? '',
+			value_valid_until: raw.value_valid_until ?? undefined,
 			labels: raw.labels ?? undefined,
 			ws_specific: (isDraft ? raw.wsSpecific : raw.ws_specific) ?? undefined
 		}
@@ -233,8 +252,14 @@ function canonicalizeDraftDiffValue(kind: DraftKind, raw: any, isDraft: boolean)
 	if (kind === 'resource') {
 		// draft: { args, description, resource_type, labels, wsSpecific }
 		// deployed row: { value, description, resource_type, labels, ws_specific }
+		// An agent's identity is in its deployed value and never in a draft, which is not an edit.
+		let value = (isDraft ? raw.args : raw.value) ?? {}
+		if (raw.resource_type === 'ai_agent') {
+			const { on_behalf_of: _, ...rest } = value
+			value = rest
+		}
 		return {
-			value: (isDraft ? raw.args : raw.value) ?? {},
+			value,
 			description: raw.description ?? '',
 			resource_type: raw.resource_type ?? undefined,
 			labels: raw.labels ?? undefined,
@@ -244,6 +269,11 @@ function canonicalizeDraftDiffValue(kind: DraftKind, raw: any, isDraft: boolean)
 	// schedule + triggers: same field names on both sides — drop runtime noise.
 	return stripScheduleTriggerRuntime(raw)
 }
+
+/** What a draft-only app deploys with when its draft carries no policy, as a draft saved before
+ *  drafts carried one does: a new app's sandboxed policy, since an empty one deploys it
+ *  unsandboxed. The diff shows the same, or it would show a policy the deploy does not store. */
+const DRAFT_ONLY_APP_POLICY: Policy = { execution_mode: 'publisher', sandbox: true }
 
 /**
  * Fetch the deployed value and the draft value for an item, for the DiffDrawer
@@ -322,11 +352,16 @@ export async function getDraftDiffValues(
 			// A staged rename (`draft_path`) changes where deploy lands the app —
 			// compare it as `path` on both sides so a rename-only draft diffs.
 			const rawDraftPath = (r.draft?.draft_path as string | undefined) ?? r.path
+			// Who can open a deployed app is set from the Share dialog, never drafted.
+			const shared = (v: Record<string, any>) =>
+				draftOnly ? v : { ...v, policy: withoutSharedPolicySettings(v.policy) }
+			const draftSide = canonicalRawAppDiffValue(r.draft ?? r)
+			if (r.draft) draftSide.icon = draftIcon(r.draft, r.icon) ?? null
 			return {
 				deployed: draftOnly
 					? canonicalRawAppDiffValue({})
-					: { ...canonicalRawAppDiffValue(r), path: r.path },
-				draft: { ...canonicalRawAppDiffValue(r.draft ?? r), path: rawDraftPath },
+					: shared({ ...canonicalRawAppDiffValue(r), path: r.path }),
+				draft: shared({ ...draftSide, path: rawDraftPath }),
 				hasDraft: r.draft != null,
 				noDeployed: r.no_deployed === true
 			}
@@ -336,15 +371,23 @@ export async function getDraftDiffValues(
 		// `value`. Both sides reduce to `{ summary, value }` with the metadata
 		// extracted from the grid, so a summary edit diffs as a summary edit and
 		// the grid never diffs against draft-only markers.
+		// The settings are compared too, or a settings-only draft reads as equal to the deployed
+		// app and the auto-prune drops it.
 		const deployedParts = classicAppDraftParts(r.value)
 		const draftParts = r.draft != null ? classicAppDraftParts(r.draft) : deployedParts
-		const deployed = { summary: r.summary ?? '', value: deployedParts.value, path: r.path }
+		const deployed = {
+			summary: r.summary ?? '',
+			value: deployedParts.value,
+			path: r.path,
+			...appDraftSettings(r)
+		}
 		return {
 			deployed: draftOnly ? EMPTY_DEPLOYED.app!(undefined) : deployed,
 			draft: {
 				summary: draftParts.summary ?? r.summary ?? '',
 				value: draftParts.value,
-				path: draftParts.draftPath ?? r.path
+				path: draftParts.draftPath ?? r.path,
+				...draftOrDeployedSettings(draftParts, draftOnly ? { policy: DRAFT_ONLY_APP_POLICY } : r)
 			},
 			hasDraft: r.draft != null,
 			noDeployed: r.no_deployed === true
@@ -360,9 +403,14 @@ export async function getDraftDiffValues(
 			throw new Error(`Draft diff not supported for kind ${kind}`)
 		}
 		const { deployed, draft, hasDraft, noDeployed } = splitOverlay(await getter(workspace, path))
+		// The agent editor's draft of a deployed agent omits its type, which deploying keeps.
+		const draftWithType =
+			kind === 'resource' && draft && !draft.resource_type && deployed?.resource_type
+				? { ...draft, resource_type: deployed.resource_type }
+				: draft
 		return {
 			deployed: draftOnly ? {} : canonicalizeDraftDiffValue(kind, deployed, false),
-			draft: canonicalizeDraftDiffValue(kind, draft, true),
+			draft: canonicalizeDraftDiffValue(kind, draftWithType, true),
 			hasDraft,
 			noDeployed
 		}
@@ -435,8 +483,12 @@ async function deployDraftTriggers(
 ): Promise<void> {
 	const triggers = (draftTriggers ?? []).filter((t) => t?.draftConfig)
 	if (triggers.length === 0) return
-	const isAdmin = !!(get(userStore)?.is_admin || get(userStore)?.is_super_admin)
+	const isAdmin = await isAdminIn(workspace)
 	await deployTriggers(triggers, workspace, isAdmin, writable<string[]>([]), path, isNew)
+}
+
+function timeOf(date: string | null | undefined): number | undefined {
+	return date ? new Date(date).getTime() : undefined
 }
 
 /**
@@ -449,9 +501,22 @@ export async function deployDraft(
 	kind: DraftKind,
 	path: string,
 	workspace: string,
-	opts: { draftOnly?: boolean; rawApp?: boolean; deploymentMessage?: string } = {}
+	opts: {
+		draftOnly?: boolean
+		rawApp?: boolean
+		deploymentMessage?: string
+		/** Scripts and flows: deploy with this user instead of the draft's; both unset runs the
+		 *  item as whoever starts each run. */
+		onBehalfOf?: { email: string | undefined; permissionedAs: string | undefined }
+		/** Scripts and flows never deployed: create at this path instead of the draft's. */
+		deployPath?: string
+	} = {}
 ): Promise<DeployResult & { noop?: boolean }> {
-	const { draftOnly = false, rawApp = false, deploymentMessage } = opts
+	const { draftOnly = false, rawApp = false, deploymentMessage, onBehalfOf, deployPath } = opts
+	const identityOf = (d: { on_behalf_of_email?: string; on_behalf_of?: string }) =>
+		onBehalfOf
+			? { on_behalf_of_email: onBehalfOf.email, on_behalf_of: onBehalfOf.permissionedAs }
+			: { on_behalf_of_email: d.on_behalf_of_email, on_behalf_of: d.on_behalf_of }
 	// Set when the branch found nothing to promote and wrote nothing. Success, because the item is
 	// already at the value a deploy would have left it at and its stale draft state still wants
 	// clearing — but a caller deploying one specific draft it showed the user has to be able to tell
@@ -469,20 +534,33 @@ export async function deployDraft(
 			const r = (await ScriptService.getScriptByPath({ workspace, path, getDraft: true })) as any
 			const d = r.draft ?? r
 			// Drop editor-only / server-managed keys; deploy as a real (non-draft) version.
-			const { draft_triggers: draftTriggers, draft_only: _o, ...rest } = d
-			const scriptPath = d.path ?? path
+			// A draft seeded from the deployed script carries its `lock`, and the backend skips
+			// the dependency job whenever `lock` is set, so the new content would keep the old lock.
+			const {
+				draft_triggers: draftTriggers,
+				draft_only: _o,
+				lock: _lock,
+				lock_error_logs: _lockErrorLogs,
+				...rest
+			} = d
+			const scriptPath = deployPath ?? d.path ?? path
 			// Deploy at the draft's path so a rename in the draft is honored (same as
 			// the editor: createScript at the new path with parent_hash links lineage).
 			await ScriptService.createScript({
 				workspace,
 				requestBody: {
 					...rest,
+					...identityOf(rest),
 					path: scriptPath,
 					parent_hash: r.hash,
+					// The deployed script's: muting applies to it at once, so a draft's copy is stale.
+					// Before the first deploy the draft's is the only one.
+					ws_error_handler_muted:
+						draftOnly || r.no_deployed ? rest.ws_error_handler_muted : r.ws_error_handler_muted,
 					deployment_message: deploymentMessage,
 					// Deploy the draft's on-behalf-of as-is; the backend resets it to the
 					// deploying user without this flag, gated by can_preserve_on_behalf_of.
-					preserve_on_behalf_of: rest.on_behalf_of_email ? true : undefined
+					preserve_on_behalf_of: identityOf(rest).on_behalf_of_email ? true : undefined
 				}
 			})
 			// Then deploy any draft trigger edits, so they aren't dropped with the draft.
@@ -490,25 +568,30 @@ export async function deployDraft(
 		} else if (kind === 'flow') {
 			const r = (await FlowService.getFlowByPath({ workspace, path, getDraft: true })) as any
 			const d = r.draft ?? r
+			const value = d.value ? structuredClone(d.value) : d.value
+			// With nothing deployed the server fills `r.value` from the draft itself.
+			if (value) dropStaleStepLocks(value, draftOnly || r.no_deployed ? undefined : r.value)
 			const requestBody = {
 				// Deploy at the draft's intended path: flow/app/raw-app drafts keep the
 				// user-typed path in `draft_path` (a never-deployed item is parked at a
 				// synthetic `u/{user}/draft_{uuid}` storage key). The URL `path` stays
 				// that storage key.
-				path: d.draft_path ?? d.path ?? path,
+				path: deployPath ?? d.draft_path ?? d.path ?? path,
 				summary: d.summary ?? '',
 				description: d.description ?? '',
-				value: d.value,
+				value,
 				schema: d.schema,
 				tag: d.tag,
 				dedicated_worker: d.dedicated_worker,
-				ws_error_handler_muted: d.ws_error_handler_muted,
+				// The deployed flow's: muting applies to it at once, so a draft's copy is stale.
+				// Before the first deploy the draft's is the only one.
+				ws_error_handler_muted:
+					draftOnly || r.no_deployed ? d.ws_error_handler_muted : r.ws_error_handler_muted,
 				visible_to_runner_only: d.visible_to_runner_only,
-				on_behalf_of_email: d.on_behalf_of_email,
-				on_behalf_of: d.on_behalf_of,
+				...identityOf(d),
 				// Same as scripts and apps: the backend resets on_behalf_of_email to the
 				// deploying user without this flag, gated by can_preserve_on_behalf_of.
-				preserve_on_behalf_of: d.on_behalf_of_email ? true : undefined,
+				preserve_on_behalf_of: identityOf(d).on_behalf_of_email ? true : undefined,
 				labels: d.labels,
 				job_token_scopes: d.job_token_scopes,
 				deployment_message: deploymentMessage
@@ -525,7 +608,7 @@ export async function deployDraft(
 			await deployDraftTriggers(
 				d.draft_triggers,
 				workspace,
-				d.draft_path ?? d.path ?? path,
+				deployPath ?? d.draft_path ?? d.path ?? path,
 				draftOnly
 			)
 		} else if (kind === 'app') {
@@ -535,48 +618,57 @@ export async function deployDraft(
 			// plus a `draft_path` when the path was renamed) — NOT wrapped in
 			// { value, summary, policy } like script/flow drafts. So the deploy value
 			// is the draft object itself; fall back to the deployed value when there's
-			// no draft. `draft_path` and `summary` are draft-only fields mirrored onto
-			// the App value (the editor drops them on deploy), so strip them from the
-			// value and apply them as the deploy path / summary column.
-			// `parent_version` is the draft's stale-check base, never deployed.
-			const draft = r.draft as Record<string, any> | undefined
-			const {
-				draft_path: draftPath,
-				summary: draftSummary,
-				parent_version: _pv,
-				...appValue
-			} = draft ?? r.value ?? {}
-			// Policy isn't carried in the app draft, so it comes from the deployed app
-			// (or a default). custom_path requires admin on update; non-admins send
-			// undefined so the backend preserves the existing route. The draft has no
-			// custom_path, so admins fall back to the deployed route (`''` when none).
-			const isAdmin = !!(get(userStore)?.is_admin || get(userStore)?.is_super_admin)
-			const policy = r.policy ?? { execution_mode: 'publisher' }
+			// no draft. The draft-only fields mirrored onto the App value (staged path,
+			// summary, settings, fork base) are stripped from it and applied as the
+			// app row's columns.
+			const parts = classicAppDraftParts(r.draft ?? r.value ?? {})
+			const appValue = parts.value as App
+			const deployedPolicy = draftOnly ? DRAFT_ONLY_APP_POLICY : (r.policy as Policy)
+			const settings = draftOrDeployedSettings(parts, draftOnly ? { policy: deployedPolicy } : r)
+			// The runnable whitelist is rebuilt from the value being deployed: the deployed
+			// policy's whitelist describes the previous value. Loaded lazily, as it pulls in the
+			// app component tree.
+			const { updatePolicy } = await import('$lib/components/apps/editor/appPolicy')
+			const policy = await updatePolicy(
+				appValue,
+				withDraftPolicySettings(deployedPolicy, settings.policy)
+			)
 			const requestBody = {
 				value: appValue,
-				summary: draftSummary ?? r.summary ?? '',
-				policy,
+				summary: parts.summary ?? r.summary ?? '',
+				// An update states no mode: the Share dialog sets it, and the server keeps the
+				// deployed one.
+				policy: draftOnly ? policy : withoutSharedPolicySettings(policy),
 				// Honor the draft's intended path; `draft_path` holds the user-typed path
 				// for a never-deployed app parked at a `u/{user}/draft_{uuid}` storage key.
-				path: draftPath ?? r.path ?? path,
-				custom_path: isAdmin ? (r.custom_path ?? '') : undefined,
+				path: parts.draftPath ?? r.path ?? path,
+				// A deploy never writes the custom URL: the Share dialog sets it, and an update
+				// without one keeps it.
+				custom_path: undefined,
+				labels: settings.labels,
 				deployment_message: deploymentMessage,
-				// The draft carries no on-behalf-of selector — the policy comes straight
-				// from the deployed app. Preserve its on_behalf_of (the backend resets it
-				// to the deploying user without this flag, gated by can_preserve_on_behalf_of).
+				// Preserve the drafted on_behalf_of (the backend resets it to the deploying
+				// user without this flag, gated by can_preserve_on_behalf_of).
 				preserve_on_behalf_of: policy?.on_behalf_of ? true : undefined
 			}
 			// Same as flows: draft-only apps have no app row → create;
 			// drafts on a deployed app update it.
 			if (draftOnly) {
-				await AppService.createApp({ workspace, requestBody })
+				await AppService.createApp({
+					workspace,
+					requestBody: { ...requestBody, ...iconField(settings.icon, false) }
+				})
 			} else {
-				await AppService.updateApp({ workspace, path, requestBody })
+				await AppService.updateApp({
+					workspace,
+					path,
+					requestBody: { ...requestBody, ...iconField(settings.icon, true) }
+				})
 			}
 		} else if (kind === 'variable') {
 			const { deployed, draft: d } = splitOverlay(await OVERLAY_GETTERS.variable!(workspace, path))
 			// VariableEditor's `VariableState` draft shape:
-			// { path, variable: { value, is_secret, description }, labels?, wsSpecific }
+			// { path, variable: { value, is_secret, description }, value_valid_until?, labels?, wsSpecific }
 			if (draftOnly) {
 				await VariableService.createVariable({
 					workspace,
@@ -585,6 +677,7 @@ export async function deployDraft(
 						value: d.variable?.value ?? '',
 						is_secret: !!d.variable?.is_secret,
 						description: d.variable?.description ?? '',
+						value_valid_until: d.value_valid_until,
 						labels: d.labels,
 						ws_specific: d.wsSpecific
 					}
@@ -599,12 +692,17 @@ export async function deployDraft(
 						value: d.variable?.value === '' ? undefined : d.variable?.value,
 						is_secret: d.variable?.is_secret,
 						description: d.variable?.description,
+						// `null` clears, absent keeps. Diffed against the deployed row by moment, since
+						// an absent date in the draft means "no expiry", not "unchanged".
+						value_valid_until:
+							timeOf(deployed.value_valid_until) !== timeOf(d.value_valid_until)
+								? (d.value_valid_until ?? null)
+								: undefined,
 						labels: d.labels,
 						ws_specific: d.wsSpecific
 					}
 				})
 			}
-			void deployed
 		} else if (kind === 'resource') {
 			const overlay = await OVERLAY_GETTERS.resource!(workspace, path)
 			// Adopt the row this promote is based on as the baseline for the delete below. Without one
@@ -646,18 +744,27 @@ export async function deployDraft(
 					}
 				})
 			} else {
+				// As for an app: an agent draft carries no identity, so the deployed one is kept (the
+				// backend resets it to the deploying user without the flag, gated by
+				// can_preserve_on_behalf_of).
+				const agentObo =
+					deployed.resource_type === 'ai_agent' ? deployed.value?.on_behalf_of : undefined
 				await ResourceService.updateResource({
 					workspace,
 					path,
 					requestBody: {
 						path: d.path ?? path,
-						value: d.args ?? {},
+						value: agentObo ? { ...(d.args ?? {}), on_behalf_of: agentObo } : (d.args ?? {}),
+						preserve_on_behalf_of: agentObo ? true : undefined,
 						description: d.description ?? '',
 						labels: d.labels,
 						ws_specific: d.wsSpecific
 					}
 				})
 			}
+			// What shows a deployed agent reads it again on this, wherever the deploy came from.
+			if (!noop && (d.resource_type ?? deployed?.resource_type) === 'ai_agent')
+				markAgentWritten(workspace, d.path ?? path)
 		} else if (kind === 'trigger_schedule') {
 			const { draft: d } = splitOverlay(await OVERLAY_GETTERS.trigger_schedule!(workspace, path))
 			// The schedule editor's draft IS the cfg shape `saveScheduleFromCfg`
@@ -669,7 +776,7 @@ export async function deployDraft(
 		} else if (kind in TRIGGER_SAVERS) {
 			const getter = OVERLAY_GETTERS[kind]!
 			const { draft: d } = splitOverlay(await getter(workspace, path))
-			const isAdmin = !!(get(userStore)?.is_admin || get(userStore)?.is_super_admin)
+			const isAdmin = await isAdminIn(workspace)
 			const ok = await TRIGGER_SAVERS[kind]!(
 				path,
 				{ ...d, path: d.path ?? path },

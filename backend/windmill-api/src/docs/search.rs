@@ -116,6 +116,15 @@ fn flush_page(pages: &mut Vec<DocsFullPage>, url: &Option<String>, buffer: &[&st
     let Some(url) = url else {
         return;
     };
+    // llms-full.txt now also lists non-docs pages (blog, compare, use-cases,
+    // solutions); the corpus is docs-only, as parse_docs_index already enforces for
+    // the index, so keep only pages under /docs/.
+    if url
+        .strip_prefix(DOCS_ORIGIN)
+        .is_none_or(|path| !path.starts_with("/docs/"))
+    {
+        return;
+    }
     let joined = buffer.join("\n");
     let body = TRAILING_LEAD_IN_RE.replace(&joined, "");
     let body = body.trim();

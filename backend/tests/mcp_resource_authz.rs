@@ -28,6 +28,7 @@ fn config(resource_path: &str) -> Vec<McpResourceConfig> {
         resource_path: resource_path.to_string(),
         include_tools: None,
         exclude_tools: None,
+        passed: None,
     }]
 }
 
@@ -74,7 +75,7 @@ async fn test_mcp_resource_not_loaded_without_authorization(
     )
     .await;
     assert!(
-        msg.contains("don't have access"),
+        msg.contains("nothing grants you access"),
         "denial should come from the resource-RLS gate, not a connection error: {msg}"
     );
     // An unauthorized caller must be blocked before MCP client creation, so no
@@ -99,7 +100,7 @@ async fn test_mcp_resource_not_loaded_without_authorization(
     )
     .await;
     assert!(
-        !msg.contains("don't have access"),
+        !msg.contains("nothing grants you access"),
         "admin must clear the resource-RLS gate, not be denied: {msg}"
     );
     assert!(

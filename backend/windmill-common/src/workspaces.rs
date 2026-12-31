@@ -7,9 +7,12 @@ use strum::AsRefStr;
 
 use crate::{
     datatable_roles::{ADMIN_DATATABLE_ROLE, CUSTOM_INSTANCE_USER},
+    db::Authable,
     error::{self, to_anyhow, Error, Result},
     get_database_url,
-    secret_backend::{get_secret_value, is_external_stored_value},
+    pg_params::typed,
+    roles::{caller_capabilities, AuthorLevel, RoleCapabilities},
+    secret_backend::{get_secret_value, resolves_externally},
     utils::{get_custom_pg_instance_password, get_custom_pg_instance_replication_password},
     variables::{build_crypt, decrypt},
     PgDatabase, DB,
@@ -61,6 +64,144 @@ pub struct ProtectionRuleset {
     pub rules: ProtectionRules,
     pub bypass_groups: Vec<String>,
     pub bypass_users: Vec<String>,
+    /// Role a member of the workspace gets in a fork of it, keyed by the role it holds here.
+    /// Unmapped roles carry over unchanged.
+    pub fork_role_mapping: ForkRoleMapping,
+    /// Who else passes the ruleset's deploy rules, for some kinds of item only. Every row has
+    /// `kinds`; the bypassers of every kind are `bypass_groups` and `bypass_users`.
+    pub kind_bypassers: KindBypassers,
+}
+
+pub type ForkRoleMapping = sqlx::types::Json<std::collections::BTreeMap<String, String>>;
+
+pub type KindBypassers = sqlx::types::Json<Vec<Bypassers>>;
+
+/// Groups and users exempt from a ruleset, for every kind of item unless `kinds` names some
+/// ([`UserDraftItemKind::bypass_kind`](crate::user_drafts::UserDraftItemKind::bypass_kind)).
+/// A misspelt, blank or empty `kinds` is refused: read as absent, it would exempt from everything.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Bypassers {
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub users: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_kinds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kinds: Option<Vec<String>>,
+}
+
+fn present_kinds<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+/// A ruleset's bypassers as its columns hold them.
+#[derive(Debug, Default)]
+pub struct StoredBypassers {
+    pub groups: Vec<String>,
+    pub users: Vec<String>,
+    /// `None` when the request states only the two lists above, as a client that predates
+    /// `bypassers` does: the stored rows are then left alone.
+    pub by_kind: Option<Vec<Bypassers>>,
+}
+
+impl StoredBypassers {
+    /// From `bypassers`, or from the `bypass_groups` and `bypass_users` it supersedes. Stated
+    /// together they must agree, so that an edit of either is never dropped.
+    pub fn from_request(
+        bypassers: Option<Vec<Bypassers>>,
+        groups: Option<Vec<String>>,
+        users: Option<Vec<String>>,
+    ) -> Result<Self> {
+        let Some(rows) = bypassers else {
+            let (Some(groups), Some(users)) = (groups, users) else {
+                return Err(Error::BadRequest(
+                    "state `bypassers`, or both `bypass_groups` and `bypass_users`".to_string(),
+                ));
+            };
+            return Ok(Self { groups, users, by_kind: None });
+        };
+        let known = || {
+            crate::user_drafts::UserDraftItemKind::ALL
+                .iter()
+                .filter_map(|k| k.bypass_kind())
+        };
+        let (mut all_groups, mut all_users, mut by_kind) = (vec![], vec![], vec![]);
+        for row in rows {
+            let Some(kinds) = &row.kinds else {
+                all_groups.extend(row.groups);
+                all_users.extend(row.users);
+                continue;
+            };
+            if kinds.is_empty() {
+                return Err(Error::BadRequest(
+                    "bypassers: `kinds` is empty, omit it to bypass every kind".to_string(),
+                ));
+            }
+            if let Some(kind) = kinds.iter().find(|k| !known().any(|known| known == *k)) {
+                return Err(Error::BadRequest(format!(
+                    "bypassers: unknown kind `{kind}`, expected one of {}",
+                    known().collect::<Vec<_>>().join(", ")
+                )));
+            }
+            if !row.groups.is_empty() || !row.users.is_empty() {
+                by_kind.push(row);
+            }
+        }
+        let set = |v: &[String]| v.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        for (name, stated, all) in [
+            ("bypass_groups", groups, &all_groups),
+            ("bypass_users", users, &all_users),
+        ] {
+            if stated.is_some_and(|stated| set(&stated) != set(all)) {
+                return Err(Error::BadRequest(format!(
+                    "`{name}` and `bypassers` disagree: list who bypasses every kind in a \
+                     `bypassers` row without `kinds`, and omit `{name}`"
+                )));
+            }
+        }
+        Ok(Self { groups: all_groups, users: all_users, by_kind: Some(by_kind) })
+    }
+}
+
+/// The columns of a ruleset as one list, the inverse of [`StoredBypassers::from_request`].
+pub fn list_bypassers(
+    groups: Vec<String>,
+    users: Vec<String>,
+    by_kind: Vec<Bypassers>,
+) -> Vec<Bypassers> {
+    let all = Bypassers { groups, users, kinds: None };
+    std::iter::once(all)
+        .filter(|b| !b.groups.is_empty() || !b.users.is_empty())
+        .chain(by_kind)
+        .collect()
+}
+
+impl ProtectionRuleset {
+    /// Whether the caller is exempt from the ruleset: for every kind of item or, given `kind`,
+    /// for that one.
+    fn bypassed_by(
+        &self,
+        username: &str,
+        user_groups: &[String],
+        kind: Option<crate::user_drafts::UserDraftItemKind>,
+    ) -> bool {
+        let listed = |users: &[String], groups: &[String]| {
+            users.iter().any(|u| u == username) || groups.iter().any(|g| user_groups.contains(g))
+        };
+        listed(&self.bypass_users, &self.bypass_groups)
+            || kind.and_then(|k| k.bypass_kind()).is_some_and(|kind| {
+                self.kind_bypassers
+                    .iter()
+                    .filter(|b| b.kinds.iter().flatten().any(|k| k == kind))
+                    .any(|b| listed(&b.users, &b.groups))
+            })
+    }
 }
 
 bitflags::bitflags! {
@@ -73,6 +214,8 @@ bitflags::bitflags! {
         const RESTRICT_ANONYMOUS_APP_DEPLOYMENT =   1 << 3;
         const RESTRICT_PUBLIC_RUN_SHARING =         1 << 4;
         const RESTRICT_GUEST_APP_DEPLOYMENT =       1 << 5;
+        const REQUIRE_ISOLATED_FORKS =              1 << 6;
+        const REQUIRE_SSO =                         1 << 7;
     }
 }
 
@@ -86,6 +229,8 @@ pub enum ProtectionRuleKind {
     RestrictAnonymousAppDeployment,
     RestrictPublicRunSharing,
     RestrictGuestAppDeployment,
+    RequireIsolatedForks,
+    RequireSso,
 }
 
 impl ProtectionRuleKind {
@@ -109,6 +254,8 @@ impl ProtectionRuleKind {
             ProtectionRuleKind::RestrictGuestAppDeployment => {
                 ProtectionRules::RESTRICT_GUEST_APP_DEPLOYMENT
             }
+            ProtectionRuleKind::RequireIsolatedForks => ProtectionRules::REQUIRE_ISOLATED_FORKS,
+            ProtectionRuleKind::RequireSso => ProtectionRules::REQUIRE_SSO,
         }
     }
 
@@ -130,6 +277,12 @@ impl ProtectionRuleKind {
             ProtectionRuleKind::RestrictGuestAppDeployment => {
                 "Opening an app to guests (anyone who can sign in) is restricted in this workspace"
             }
+            ProtectionRuleKind::RequireIsolatedForks => {
+                "Forks of this workspace must isolate its data: no shared object storage or ducklake, and every data table cloned"
+            }
+            ProtectionRuleKind::RequireSso => {
+                "Every member of this workspace other than a service account must sign in with SSO"
+            }
         }
     }
 }
@@ -144,6 +297,15 @@ impl From<&Vec<ProtectionRuleKind>> for ProtectionRules {
     }
 }
 
+impl ProtectionRules {
+    /// The rules set, in declaration order.
+    pub fn kinds(self) -> Vec<ProtectionRuleKind> {
+        <ProtectionRuleKind as strum::IntoEnumIterator>::iter()
+            .filter(|k| self.contains(k.flag()))
+            .collect()
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct WorkspaceGitSyncSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +317,27 @@ pub struct WorkspaceGitSyncSettings {
     pub exclude_path: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_include_path: Option<Vec<String>>,
+}
+
+impl WorkspaceGitSyncSettings {
+    /// The object types the repository at `resource_path` (with or without its
+    /// `$res:` prefix) syncs: its own include types, else the workspace's. Empty
+    /// for a repository these settings do not list.
+    pub fn repo_include_types(&self, resource_path: &str) -> Vec<ObjectType> {
+        let wanted = resource_path.strip_prefix("$res:").unwrap_or(resource_path);
+        let Some(repo) = self.repositories.iter().find(|r| {
+            r.git_repo_resource_path
+                .strip_prefix("$res:")
+                .unwrap_or(&r.git_repo_resource_path)
+                == wanted
+        }) else {
+            return vec![];
+        };
+        match repo.settings.as_ref() {
+            Some(s) if !s.include_type.is_empty() => s.include_type.clone(),
+            _ => self.include_type.clone().unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -184,7 +367,7 @@ pub enum ObjectType {
     DatatableMigration,
 }
 
-pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/29151/sync-script-to-git-repo-windmill";
+pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/31021/sync-script-to-git-repo-windmill";
 
 /// Hub script that applies a repository's state back into a workspace
 /// (the repo → Windmill / "pull" direction). Same script the UI runs from
@@ -192,7 +375,12 @@ pub const LATEST_GIT_SYNC_SCRIPT_PATH: &str = "hub/29151/sync-script-to-git-repo
 /// ignores the slug, so the slug is kept free of characters that would be
 /// percent-encoded into the run URL (a `:` becomes `%3A`, which some hardened
 /// reverse proxies reject as double-encoding when the client re-encodes it).
-pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/29150/git-sync-init-repository-windmill";
+pub const GIT_SYNC_PULL_SCRIPT_PATH: &str = "hub/31018/git-sync-init-repository-windmill";
+
+/// Hub script that reviews a pull request with the workspace's AI (`ai_review_prs`): clones
+/// the base branch, fetches the pull request's head and runs `wmill review --json` from the
+/// `windmill-cli` it pins. The server posts what it returns.
+pub const GIT_SYNC_REVIEW_SCRIPT_PATH: &str = "hub/31020/git-sync-review-pull-request-windmill";
 
 /// Prefix used to identify fork workspaces. A workspace whose id starts with this string is a
 /// fork of another workspace.
@@ -230,6 +418,18 @@ pub fn parse_fork_branch(branch: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((base, suffix))
+}
+
+/// The branch a fork or dev workspace deploys to when not in promotion mode: a dev
+/// workspace's environment-label branch, else `wm-fork/<base>/<suffix>`, where a
+/// generated fork drops its `wm-fork-` id prefix. Must agree with the hub script's
+/// `forkBranchName`, which pushes the branch this names.
+pub fn fork_deploy_branch(w_id: &str, base: &str, dev_workspace_label: Option<&str>) -> String {
+    if let Some(label) = dev_workspace_label {
+        return dev_workspace_branch(Some(label));
+    }
+    let suffix = w_id.strip_prefix(WM_FORK_PREFIX).unwrap_or(w_id);
+    format!("wm-fork/{base}/{suffix}")
 }
 
 /// Workspace ids that could own a fork branch with this suffix: a generated fork
@@ -356,6 +556,17 @@ pub struct GitRepositorySettings {
     /// deploy callback reads this from the parent). Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fork_open_prs: bool,
+    /// Review every pull request against the tracked branch with the workspace's AI and post
+    /// the findings on it (`wmill review`, run by `GIT_SYNC_REVIEW_SCRIPT_PATH`). Arrives on
+    /// the pull request webhook, so it needs a credential the server holds. Parent-owned like
+    /// `fork_open_prs`; off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ai_review_prs: bool,
+    /// Conclude the "Windmill CI tests" check as `failure` instead of `skipped` on a pull
+    /// request whose head branch maps to no live fork or dev workspace. GitHub App
+    /// repositories only, like the check. Parent-owned like `fork_open_prs`; off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fail_ci_tests_check_without_workspace: bool,
     /// Server-owned: the last failure opening a PR for a deploy branch of this
     /// repo (e.g. the GitHub App installation hasn't approved the pull-request
     /// permission). Written by the deploy completion hook, cleared on the next
@@ -375,25 +586,86 @@ impl GitRepositorySettings {
             .unwrap_or(LATEST_GIT_SYNC_SCRIPT_PATH)
     }
 
+    /// The path a deployment callback job is queued with.
+    pub fn callback_path(&self) -> String {
+        sync_callback_path(self.script_path.as_deref())
+    }
+
     pub fn is_script_meets_min_version(&self, min_version: u32) -> error::Result<bool> {
-        let path = self.effective_script_path();
-        // example: "hub/28102/sync-script-to-git-repo-windmill"
-        let current = path
-            .split("/") // -> ["hub" "28102" "sync-script-to-git-repo-windmill"]
-            .skip(1) // omit "hub"
-            .next() // get numeric id
-            .ok_or(Error::InternalErr(format!(
-                "cannot get script version id from: {}",
-                path
-            )))?
-            .parse()
-            .unwrap_or_else(|e| {
-                tracing::warn!("cannot get script version id from: {}. e: {e}", path);
+        Ok(sync_script_meets_min_version(
+            &self.callback_path(),
+            min_version,
+        ))
+    }
+}
 
-                u32::MAX
-            });
+/// The path a git sync script (`None` for the latest one) is queued with: parsed when it
+/// parses. A setting that doesn't parse is kept as written, so its callback is still queued and
+/// fails visibly in the workspace's runs instead of the repository silently not syncing.
+pub fn sync_callback_path(script_path: Option<&str>) -> String {
+    let raw = script_path.unwrap_or(LATEST_GIT_SYNC_SCRIPT_PATH);
+    crate::runnable_ref::RunnableRef::from_path(raw, false)
+        .map_or_else(|_| raw.to_string(), |script| script.path().to_string())
+}
 
-        Ok(current >= min_version) // this works on assumption that all scripts in hub have sequential ids
+/// Whether the git sync script queued at `path` (from [`sync_callback_path`]) is at least
+/// `min_version`. Never fails, so one repository's setting cannot stop the others' dispatch.
+pub fn sync_script_meets_min_version(path: &str, min_version: u32) -> bool {
+    // Reading the queued path makes `/hub/28102/…` hub 28102. Not `hub_id()`: a workspace path
+    // keeps its second segment as version (`f/28000/…`).
+    let current = path
+        .split('/')
+        .nth(1)
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| {
+            tracing::warn!("cannot get script version id from: {}", path);
+
+            u32::MAX
+        });
+
+    current >= min_version // this works on assumption that all scripts in hub have sequential ids
+}
+
+/// First hub version of each git sync script that runs git with argument lists
+/// instead of `sh` command lines, by slug. Earlier versions and workspace scripts
+/// get the stricter input checks they need. Every review script version does.
+const GIT_SYNC_ARGUMENT_LISTS_HUB_VERSIONS: [(&str, u32); 3] = [
+    ("sync-script-to-git-repo-windmill", 30879),
+    ("git-sync-init-repository-windmill", 30864),
+    ("git-sync-review-pull-request-windmill", 0),
+];
+
+/// Whether the git sync script queued at `path` passes its inputs to git as
+/// separate arguments, never through a shell command line.
+pub fn git_sync_script_takes_argument_lists(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let (Some("hub"), Some(id), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    GIT_SYNC_ARGUMENT_LISTS_HUB_VERSIONS
+        .iter()
+        .any(|(slug, min)| *slug == name && id.parse::<u32>().is_ok_and(|id| id >= *min))
+}
+
+#[cfg(test)]
+mod git_sync_script_version_tests {
+    use super::git_sync_script_takes_argument_lists as argument_lists;
+
+    #[test]
+    fn hub_sync_scripts_from_their_argument_list_version_on() {
+        let sync = |id: u32| format!("hub/{id}/sync-script-to-git-repo-windmill");
+        assert!(argument_lists(&sync(30879)));
+        assert!(argument_lists(&sync(30880)));
+        assert!(!argument_lists(&sync(30878)));
+        let init = |id: u32| format!("hub/{id}/git-sync-init-repository-windmill");
+        assert!(argument_lists(&init(30864)));
+        assert!(!argument_lists(&init(30863)));
+        assert!(argument_lists("hub/30452/git-sync-review-pull-request-windmill"));
+        assert!(!argument_lists("hub/40000/some-other-script"));
+        assert!(!argument_lists("f/40000/sync-script-to-git-repo-windmill"));
+        assert!(!argument_lists("f/sync/new_sync"));
     }
 }
 
@@ -510,6 +782,12 @@ pub struct AutoPullSettings {
     /// webhook is live or the repo is polling-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_error: Option<String>,
+    /// The `webhook_id` a delivery from the host last arrived for. Creating a hook
+    /// only proves Windmill reaches the host, not the reverse, so polling relaxes
+    /// only once this matches `webhook_id`; a poll finding a head no delivery
+    /// brought clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_verified_id: Option<i64>,
     /// Last synced commit sha per tracked git ref (e.g. `refs/heads/main`).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub last_synced_sha: std::collections::HashMap<String, String>,
@@ -538,6 +816,7 @@ impl std::fmt::Debug for AutoPullSettings {
             )
             .field("webhook_url", &self.webhook_url)
             .field("webhook_error", &self.webhook_error)
+            .field("webhook_verified_id", &self.webhook_verified_id)
             .field("last_synced_sha", &self.last_synced_sha)
             .field("last_pull_status", &self.last_pull_status)
             .finish()
@@ -551,11 +830,16 @@ pub const DEFAULT_AUTO_PULL_POLL_INTERVAL_S: u32 = 60;
 pub const WEBHOOK_AUTO_PULL_POLL_INTERVAL_S: u32 = 600;
 
 impl AutoPullSettings {
+    /// Whether the registered hook has been seen delivering to this instance.
+    pub fn webhook_verified(&self) -> bool {
+        self.webhook_id.is_some() && self.webhook_verified_id == self.webhook_id
+    }
+
     /// Effective polling interval in seconds, honouring the explicit override and
-    /// relaxing to `WEBHOOK_AUTO_PULL_POLL_INTERVAL_S` when a webhook is live.
+    /// relaxing to `WEBHOOK_AUTO_PULL_POLL_INTERVAL_S` once the webhook delivers.
     pub fn effective_poll_interval_s(&self) -> u32 {
         self.poll_interval_s.unwrap_or_else(|| {
-            if self.webhook_id.is_some() {
+            if self.webhook_verified() {
                 WEBHOOK_AUTO_PULL_POLL_INTERVAL_S
             } else {
                 DEFAULT_AUTO_PULL_POLL_INTERVAL_S
@@ -568,11 +852,50 @@ impl AutoPullSettings {
     /// A trigger (poll or webhook) is only a hint: we pull when auto-pull is
     /// enabled and the observed head differs from the last sha we pulled for
     /// that ref. Re-observing the same head (a redundant poll) is a no-op. A
-    /// commit our own deploy pushed is not: pushes never write here, so the pull
-    /// it triggers picks up anything pushed under it.
+    /// commit our own deploy pushed is skipped only when it sits directly on the
+    /// synced head (`advance_synced_sha_past_own_push`); pushed on anything else,
+    /// it moves nothing here, so the pull picks up the commits under it.
     pub fn should_pull(&self, git_ref: &str, head_sha: &str) -> bool {
         self.enabled && self.last_synced_sha.get(git_ref).map(String::as_str) != Some(head_sha)
     }
+}
+
+/// Record the hook a delivery arrived for (`Some`), or that a poll found a head no
+/// delivery brought (`None`), on one repository of `workspace_settings.git_sync`
+/// without touching the rest of it. Authorizes nothing: callers pass a workspace
+/// and repository they resolved themselves, the receiver only after verifying the
+/// delivery against that repository's own secret, never ids taken from a request.
+pub async fn set_auto_pull_webhook_verified_id(
+    db: &crate::DB,
+    w_id: &str,
+    repo_resource_path: &str,
+    hook_id: Option<i64>,
+) -> Result<()> {
+    // COALESCE: `jsonb_set` with a NULL value returns NULL, which would wipe git_sync.
+    sqlx::query!(
+        r#"
+        UPDATE workspace_settings
+        SET git_sync = jsonb_set(
+            git_sync,
+            '{repositories}',
+            (SELECT jsonb_agg(
+                CASE WHEN elem->>'git_repo_resource_path' = $2 AND elem ? 'auto_pull'
+                    THEN jsonb_set(elem, '{auto_pull,webhook_verified_id}',
+                                   COALESCE(to_jsonb($3::bigint), 'null'::jsonb), true)
+                    ELSE elem END)
+             FROM jsonb_array_elements(git_sync->'repositories') AS elem)
+        )
+        WHERE workspace_id = $1
+          AND jsonb_typeof(git_sync->'repositories') = 'array'
+          AND jsonb_array_length(git_sync->'repositories') > 0
+        "#,
+        w_id,
+        repo_resource_path,
+        hook_id,
+    )
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -742,6 +1065,10 @@ pub async fn fork_subtree_height(db: &crate::DB, w_id: &str) -> Result<i64> {
 /// a narrow membership right over the fork; the callers own the exact bounds of that grant (see
 /// `add_user` in `windmill-api-workspaces`).
 ///
+/// The grant holds only while the creator is still an enabled developer (or admin) of the fork,
+/// read from the database rather than the session: a creator whom an admin of the fork restricted,
+/// or who left it, must not be able to seat developers, themselves included.
+///
 /// Unauthenticated helper: reads workspace hierarchy for any `w_id`, so callers must already be
 /// authorized for that workspace (or run in trusted server-side code). Takes any executor so that a
 /// caller can run it inside the transaction whose writes the grant authorizes.
@@ -750,16 +1077,22 @@ pub async fn fork_owned_by<'e, E: sqlx::Executor<'e, Database = sqlx::Postgres>>
     w_id: &str,
     email: &str,
 ) -> Result<Option<String>> {
-    let parent = sqlx::query_scalar!(
-        "SELECT parent_workspace_id FROM workspace
-         WHERE id = $1 AND owner = $2 AND parent_workspace_id IS NOT NULL AND NOT deleted",
-        w_id,
-        email
+    let row = sqlx::query_as::<_, (Option<String>, bool, Option<String>, bool)>(
+        "SELECT w.parent_workspace_id, u.is_admin, u.workspace_role, u.operator
+         FROM workspace w
+         JOIN usr u ON u.workspace_id = w.id AND u.email = w.owner AND NOT u.disabled
+         WHERE w.id = $1 AND w.owner = $2 AND w.parent_workspace_id IS NOT NULL AND NOT w.deleted",
     )
+    .bind(w_id)
+    .bind(email)
     .fetch_optional(db)
     .await
     .map_err(|e| Error::internal_err(format!("checking fork ownership of {w_id}: {e:#}")))?;
-    Ok(parent.flatten())
+    let Some((parent, is_admin, workspace_role, operator)) = row else {
+        return Ok(None);
+    };
+    let role = crate::roles::resolve_role_name(workspace_role, operator);
+    Ok(parent.filter(|_| is_admin || role == crate::roles::DEVELOPER_ROLE))
 }
 
 /// Ids of every fork/dev workspace anywhere under `w_id` (excludes `w_id` itself), including live
@@ -873,12 +1206,8 @@ pub async fn guest_count_in_window<'c, E: sqlx::Executor<'c, Database = sqlx::Po
 #[derive(Clone, Debug, Serialize)]
 pub struct GuestUsage {
     /// Whether this deployment can admit guests at all ([`instance_supports_guests`]).
-    /// Off, every other field is moot and no switch below can turn guests on.
+    /// Off, every other field is moot and an app in `guest` mode admits members only.
     pub available: bool,
-    /// The superadmin switch (`GUEST_ACCESS_DISABLED_SETTING`), which every workspace
-    /// switch sits under. Reported as stored, so a superadmin sees what they set even
-    /// where `available` overrules it.
-    pub instance_enabled: bool,
     /// Distinct guest emails over the trailing `window_days`.
     pub guest_count: i64,
     pub window_days: i32,
@@ -898,8 +1227,8 @@ pub const GUESTS_UNAVAILABLE_MESSAGE: &str =
 /// Whether guests can exist on this deployment at all. They cannot on the shared cloud:
 /// a guest is an identity Windmill itself never vouched for, admitted on the say-so of
 /// whoever runs the instance, which is not a call a multi-tenant deployment can make for
-/// its tenants. Folded into every guest gate below, so a workspace switch or an app
-/// policy left saying `guest` is inert rather than honored.
+/// its tenants. Folded into every guest gate below, so an app policy left saying `guest`
+/// is inert rather than honored.
 pub fn instance_supports_guests() -> bool {
     !*crate::worker::CLOUD_HOSTED
 }
@@ -914,31 +1243,7 @@ pub fn require_guest_support() -> Result<()> {
     }
 }
 
-/// SQL for the superadmin switch alone, absent meaning on. The setting is read as text
-/// before the cast so `true` and `"true"` both count.
-fn instance_switch_sql() -> String {
-    format!(
-        "NOT COALESCE((SELECT (value #>> '{{}}')::boolean FROM global_settings \
-         WHERE name = '{}'), false)",
-        crate::global_settings::GUEST_ACCESS_DISABLED_SETTING
-    )
-}
-
-/// SQL for "the instance admits guests": the superadmin switch, under
-/// [`instance_supports_guests`].
-fn instance_admits_guests_sql() -> String {
-    if !instance_supports_guests() {
-        return "false".to_string();
-    }
-    instance_switch_sql()
-}
-
 pub async fn guest_usage(db: &crate::DB) -> Result<GuestUsage> {
-    let instance_switch = instance_switch_sql();
-    let instance_enabled: bool = sqlx::query_scalar(&format!("SELECT {instance_switch}"))
-        .fetch_one(db)
-        .await
-        .map_err(|e| Error::internal_err(format!("reading the instance guest switch: {e:#}")))?;
     let guest_count = guest_count_in_window(db).await?;
     let metered = guests_are_metered().await;
     let billable_guests = if metered {
@@ -948,7 +1253,6 @@ pub async fn guest_usage(db: &crate::DB) -> Result<GuestUsage> {
     };
     Ok(GuestUsage {
         available: instance_supports_guests(),
-        instance_enabled,
         guest_count,
         window_days: GUEST_WINDOW_DAYS,
         free_allowance: FREE_GUESTS_PER_WINDOW,
@@ -992,19 +1296,19 @@ pub async fn guest_admission(conn: &mut sqlx::PgConnection, email: &str) -> Resu
     )))
 }
 
-/// Whether a guest session for `email` in `w_id` still stands: the instance and the
-/// workspace admit guests, and the email still has no account. Read at the auth door on
-/// every guest request, so turning either switch off, or an account provisioned after
-/// the mint (or racing it), ends the session on its next request.
+/// Whether a guest session for `email` in `w_id` still stands: the deployment admits
+/// guests, and the email still has no account. Read at the auth door on every guest
+/// request, so an account provisioned after the mint (or racing it) ends the session on
+/// its next request. Whether its app still admits guests is the on-behalf resolver's call.
 pub async fn guest_session_stands(db: &crate::DB, w_id: &str, email: &str) -> Result<bool> {
-    let instance_admits = instance_admits_guests_sql();
-    let stands: Option<bool> = sqlx::query_scalar(&format!(
-        "SELECT guest_access_enabled
-            AND {instance_admits}
-            AND NOT EXISTS(SELECT 1 FROM password WHERE email = $2)
+    if !instance_supports_guests() {
+        return Ok(false);
+    }
+    let stands: Option<bool> = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM password WHERE email = $2)
             AND NOT EXISTS(SELECT 1 FROM usr WHERE email = $2)
-         FROM workspace_settings WHERE workspace_id = $1"
-    ))
+         FROM workspace_settings WHERE workspace_id = $1",
+    )
     .bind(w_id)
     .bind(email)
     .fetch_optional(db)
@@ -1013,27 +1317,23 @@ pub async fn guest_session_stands(db: &crate::DB, w_id: &str, email: &str) -> Re
     Ok(stands.unwrap_or(false))
 }
 
-/// Every switch at once: the instance's, the workspace's, and `app_path` being in
-/// `guest` execution mode. The single answer to "may a guest session be minted for this
-/// app", used by the mint itself and by the sign-in branch that decides whether to call
-/// it. A missing app or a policy with no stated mode reads as "no". The allowance is
-/// `guest_admission`.
+/// Whether the deployment admits guests and `app_path` is in `guest` execution mode.
+/// The single answer to "may a guest session be minted for this app", used by the mint
+/// itself and by the sign-in branch that decides whether to call it. A missing app or a
+/// policy with no stated mode reads as "no". The allowance is `guest_admission`.
 pub async fn guest_app_admits<'c, E: sqlx::Executor<'c, Database = sqlx::Postgres>>(
     executor: E,
     w_id: &str,
     app_path: &str,
 ) -> Result<bool> {
     // The mint refuses a path it cannot scope, so discovery must not advertise one.
-    if !crate::auth::is_scope_literal_path(app_path) {
+    if !instance_supports_guests() || !crate::auth::is_scope_literal_path(app_path) {
         return Ok(false);
     }
-    let instance_admits = instance_admits_guests_sql();
-    let admits: Option<bool> = sqlx::query_scalar(&format!(
-        "SELECT COALESCE(ws.guest_access_enabled AND app.policy->>'execution_mode' = 'guest', false)
-            AND {instance_admits}
-         FROM app JOIN workspace_settings ws ON ws.workspace_id = app.workspace_id
-         WHERE app.workspace_id = $1 AND app.path = $2"
-    ))
+    let admits: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(policy->>'execution_mode' = 'guest', false)
+         FROM app WHERE workspace_id = $1 AND path = $2",
+    )
     .bind(w_id)
     .bind(app_path)
     .fetch_optional(executor)
@@ -1045,9 +1345,9 @@ pub async fn guest_app_admits<'c, E: sqlx::Executor<'c, Database = sqlx::Postgre
 }
 
 /// Billable members of `w_id` and the seats they cost, as
-/// `ceil(developers + (operators + service_accounts)/2)`. A service account is half a seat whatever
-/// its role; a disabled member is not billed. In a workspace that granted operators builder rights,
-/// every operator counts as a developer.
+/// `ceil(authors + (non_authors + service_accounts)/2)`. A service account is half a seat whatever
+/// its role; a disabled member is not billed. A member is an author when its role writes or
+/// composes scripts, flows or apps (`crate::roles::AUTHOR_SEAT_SQL`).
 ///
 /// The workspace is invoiced by a job outside this codebase that counts the same rows with its own
 /// SQL. The two must be changed together: this rule disagreeing with that one is what bills a
@@ -1056,28 +1356,23 @@ pub async fn guest_app_admits<'c, E: sqlx::Executor<'c, Database = sqlx::Postgre
 /// Unauthenticated metering helper: reads member counts for any `w_id`, so callers must already be
 /// authorized for that workspace (or run in trusted server-side code).
 pub async fn billable_seats(db: &crate::DB, w_id: &str) -> Result<BillableSeats> {
-    let row = sqlx::query!(
-        r#"SELECT
-            COUNT(*) FILTER (WHERE NOT operator AND NOT disabled AND NOT is_service_account) AS "developers!",
-            COUNT(*) FILTER (WHERE operator AND NOT disabled AND NOT is_service_account) AS "operators!",
-            COUNT(*) FILTER (WHERE is_service_account AND NOT disabled) AS "service_accounts!"
-        FROM usr WHERE workspace_id = $1"#,
-        w_id
-    )
+    let (developers, operators, service_accounts): (i64, i64, i64) = sqlx::query_as(&format!(
+        "SELECT
+            COUNT(*) FILTER (WHERE ({author}) AND NOT disabled AND NOT is_service_account),
+            COUNT(*) FILTER (WHERE NOT ({author}) AND NOT disabled AND NOT is_service_account),
+            COUNT(*) FILTER (WHERE is_service_account AND NOT disabled)
+        FROM usr t WHERE workspace_id = $1",
+        author = crate::roles::AUTHOR_SEAT_SQL
+    ))
+    .bind(w_id)
     .fetch_one(db)
     .await
     .map_err(|e| Error::internal_err(format!("counting billable seats of {w_id}: {e:#}")))?;
-    let (developers, operators) = if operator_builder_rights(db, w_id).await?.any() {
-        (row.developers + row.operators, 0)
-    } else {
-        (row.developers, row.operators)
-    };
     Ok(BillableSeats {
         developers,
         operators,
-        service_accounts: row.service_accounts,
-        seats: ((developers as f64) + 0.5 * ((operators + row.service_accounts) as f64)).ceil()
-            as i64,
+        service_accounts,
+        seats: ((developers as f64) + 0.5 * ((operators + service_accounts) as f64)).ceil() as i64,
     })
 }
 
@@ -1085,6 +1380,18 @@ pub async fn billable_seats(db: &crate::DB, w_id: &str) -> Result<BillableSeats>
 #[cfg(feature = "cloud")]
 pub async fn count_paid_seats(db: &crate::DB, w_id: &str) -> Result<i64> {
     Ok(billable_seats(db, w_id).await?.seats)
+}
+
+/// Whether a workspace may use what Windmill Cloud reserves for paid plans (public apps, HTML
+/// and redirect job responses). Resolved through the fork/dev root; always true off the cloud.
+/// Reads billing state on the unrestricted pool: callers must already have authorized the
+/// request for `w_id`.
+pub async fn paid_features_allowed(_db: &crate::DB, _w_id: &str) -> Result<bool> {
+    #[cfg(feature = "cloud")]
+    if *crate::worker::CLOUD_HOSTED {
+        return Ok(get_team_plan_status(_db, _w_id).await?.premium);
+    }
+    Ok(true)
 }
 
 #[cfg(feature = "cloud")]
@@ -1173,7 +1480,9 @@ pub async fn get_protection_rules(
                 name,
                 rules as "rules: ProtectionRules",
                 bypass_groups,
-                bypass_users
+                bypass_users,
+                fork_role_mapping as "fork_role_mapping: ForkRoleMapping",
+                kind_bypassers as "kind_bypassers: KindBypassers"
             FROM workspace_protection_rule
             WHERE workspace_id = $1
             ORDER BY name
@@ -1197,25 +1506,10 @@ pub fn invalidate_protection_rules_cache(workspace_id: &str) {
     PROTECTION_RULES_CACHE.remove(workspace_id);
 }
 
-// Operator rights cache
+// Role rights. What a restricted caller may author or manage comes from its role; see
+// `crate::roles`. The gates below keep the operator vocabulary of the call sites that predate roles.
 
-lazy_static::lazy_static! {
-    static ref OPERATOR_RIGHTS_CACHE: Cache<String, (OperatorRights, i64)> = Cache::new(1000);
-}
-
-/// Every operator right of a workspace, read and cached together because they share one
-/// `operator_settings` column and one invalidation. The two groups have opposite polarity:
-/// the builder rights are granted on request and cost a seat, the `manage` rights are held by
-/// default and cost nothing.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct OperatorRights {
-    pub builder: OperatorBuilderRights,
-    pub manage: OperatorManageRights,
-}
-
-/// The two things a workspace can let its operators compose. Granted independently: composing a
-/// flow is fully checked server-side, while a full-code app is a browser-built bundle no check can
-/// read, so an admin may reasonably want the first without the second.
+/// What a caller may compose or author, per kind, at least at the `Compose` level.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct OperatorBuilderRights {
     pub flows: bool,
@@ -1223,8 +1517,8 @@ pub struct OperatorBuilderRights {
 }
 
 /// Which capability a gate needs. Naming a kind at each call site is what keeps the two rights
-/// from collapsing back into one: a gate that takes "either" authorizes an app write on a
-/// flows-only workspace.
+/// from collapsing back into one: a gate that takes "either" authorizes an app write for a role
+/// that may only compose flows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BuilderKind {
     Flows,
@@ -1232,8 +1526,8 @@ pub enum BuilderKind {
 }
 
 impl OperatorBuilderRights {
-    /// Whether either right is granted. Only for surfaces that are genuinely not per-kind: the
-    /// seat a membership costs, and listing drafts.
+    /// Whether either right is granted. Only for surfaces that are genuinely not per-kind, such
+    /// as listing drafts.
     pub fn any(&self) -> bool {
         self.flows || self.apps
     }
@@ -1244,23 +1538,9 @@ impl OperatorBuilderRights {
             BuilderKind::Apps => self.apps,
         }
     }
-}
 
-/// Writes an operator may perform unless the workspace withdraws them. Unlike the visibility
-/// flags beside them in `operator_settings`, these are enforced; unlike a right a workspace
-/// grants, they are held by default and cost no seat.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct OperatorManageRights {
-    pub schedules: bool,
-    pub triggers: bool,
-}
-
-/// Granted unless explicitly withdrawn. Every path that materializes these rights without a
-/// stored setting - a workspace with no `workspace_settings` row included - has to land here, or
-/// an upgrade silently revokes what operators could do the day before.
-impl Default for OperatorManageRights {
-    fn default() -> Self {
-        Self { schedules: true, triggers: true }
+    pub fn from_capabilities(caps: &RoleCapabilities) -> Self {
+        Self { flows: caps.flows != AuthorLevel::None, apps: caps.apps != AuthorLevel::None }
     }
 }
 
@@ -1291,121 +1571,151 @@ impl ManageKind {
     }
 }
 
-impl OperatorManageRights {
-    pub fn has(&self, kind: ManageKind) -> bool {
-        match kind {
-            ManageKind::Schedules => self.schedules,
-            ManageKind::Triggers => self.triggers,
-        }
-    }
-}
-
-/// What operators of this workspace may still write. Per workspace, not per user.
-///
-/// Read on every gated write, so it is cached with a 60s TTL. This gates writes, so a withdrawal
-/// cannot wait out that TTL on the rest of the fleet: an `AFTER UPDATE OF operator_settings`
-/// trigger publishes `notify_operator_settings_change` and every server drops its entry through
-/// `process_notify_event`. [`invalidate_operator_rights_cache`] is the local half of that, and
-/// what a test flipping the setting directly has to call itself.
-///
-/// Call it before opening an RLS transaction: it takes a connection from the root pool, and a
-/// second pooled connection held alongside a transaction self-deadlocks on a one-connection pool.
-async fn operator_rights(db: &DB, workspace_id: &str) -> Result<OperatorRights> {
-    let now = chrono::Utc::now().timestamp();
-
-    if let Some((rights, expiry)) = OPERATOR_RIGHTS_CACHE.get(workspace_id) {
-        if expiry > now {
-            return Ok(rights);
-        }
-    }
-
-    // The builder key defaults to false, a right the workspace has to grant; the manage keys to
-    // true, rights it has to withdraw. An absent key means "never configured" for both, so the
-    // defaults have to differ here rather than at the call sites.
-    let row = sqlx::query!(
-        "SELECT COALESCE((operator_settings->>'builder_flows')::boolean, false) AS \"flows!\",
-                COALESCE((operator_settings->>'builder_apps')::boolean, false) AS \"apps!\",
-                COALESCE((operator_settings->>'manage_schedules')::boolean, true) AS \"schedules!\",
-                COALESCE((operator_settings->>'manage_triggers')::boolean, true) AS \"triggers!\"
-         FROM workspace_settings WHERE workspace_id = $1",
-        workspace_id
-    )
-    .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        Error::internal_err(format!(
-            "Failed to fetch operator settings for {workspace_id}: {e:#}"
-        ))
-    })?;
-
-    let rights = row
-        .map(|r| OperatorRights {
-            builder: OperatorBuilderRights { flows: r.flows, apps: r.apps },
-            manage: OperatorManageRights { schedules: r.schedules, triggers: r.triggers },
-        })
-        .unwrap_or_default();
-
-    OPERATOR_RIGHTS_CACHE.insert(workspace_id.to_string(), (rights, now + 60));
-
-    Ok(rights)
-}
-
-/// What operators of this workspace may compose out of already-deployed runnables. Per workspace,
-/// not per user: every operator gets whatever is granted, and consumes a full seat for it.
-pub async fn operator_builder_rights(db: &DB, workspace_id: &str) -> Result<OperatorBuilderRights> {
-    Ok(operator_rights(db, workspace_id).await?.builder)
-}
-
-/// Gate for a write only a workspace that granted the builder right covering `kind` lets operators
-/// perform. `action` completes "Operators cannot {action} for security reasons".
-pub async fn check_operator_can_build(
+/// What the caller may compose or author, per kind. Everything for an unrestricted caller.
+pub async fn operator_builder_rights<A: Authable + ?Sized>(
     db: &DB,
     workspace_id: &str,
-    is_operator: bool,
+    authed: &A,
+) -> Result<OperatorBuilderRights> {
+    Ok(OperatorBuilderRights::from_capabilities(
+        &caller_capabilities(db, workspace_id, authed).await?,
+    ))
+}
+
+/// Whether the caller may save a draft of `kind`: one they could deploy. A resource or variable
+/// always, since their routes do not gate roles; a flow or full-code app at the `Compose` level or
+/// above, a low-code app at `Full`, a schedule or trigger under the matching manage right, a
+/// script or data pipeline with `code`.
+pub async fn operator_can_draft<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+    kind: crate::user_drafts::UserDraftItemKind,
+) -> Result<bool> {
+    use crate::user_drafts::UserDraftItemKind;
+    if matches!(
+        kind,
+        UserDraftItemKind::Resource | UserDraftItemKind::Variable
+    ) {
+        return Ok(true);
+    }
+    let caps = caller_capabilities(db, workspace_id, authed).await?;
+    // Exhaustive on purpose: a new kind must pick the capability it needs, or every non-admin
+    // (unrestricted developers included) is refused its drafts.
+    Ok(match kind {
+        UserDraftItemKind::Flow => caps.flows != AuthorLevel::None,
+        UserDraftItemKind::RawApp => caps.apps != AuthorLevel::None,
+        UserDraftItemKind::Script | UserDraftItemKind::DataPipeline => caps.code,
+        UserDraftItemKind::App => caps.apps == AuthorLevel::Full,
+        UserDraftItemKind::Resource | UserDraftItemKind::Variable => true,
+        UserDraftItemKind::TriggerSchedule
+        | UserDraftItemKind::TriggerWebhook
+        | UserDraftItemKind::TriggerDefaultEmail
+        | UserDraftItemKind::TriggerEmail
+        | UserDraftItemKind::TriggerHttp
+        | UserDraftItemKind::TriggerWebsocket
+        | UserDraftItemKind::TriggerPostgres
+        | UserDraftItemKind::TriggerKafka
+        | UserDraftItemKind::TriggerNats
+        | UserDraftItemKind::TriggerMqtt
+        | UserDraftItemKind::TriggerAmqp
+        | UserDraftItemKind::TriggerSqs
+        | UserDraftItemKind::TriggerGcp
+        | UserDraftItemKind::TriggerAzure
+        | UserDraftItemKind::TriggerPoll
+        | UserDraftItemKind::TriggerCli
+        | UserDraftItemKind::TriggerNextcloud
+        | UserDraftItemKind::TriggerGoogle
+        | UserDraftItemKind::TriggerGithub => {
+            kind.manage_kind().is_some_and(|m| caps.has_manage(m))
+        }
+    })
+}
+
+/// Gate for a flow or app write. Refuses a caller whose role holds no right on `kind`, and returns
+/// the level it does hold: at `Compose` the caller MUST then run the composition-only checks, and
+/// only at `Full` may skip them. `action` completes "Your role cannot {action}".
+pub async fn check_operator_can_build<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
     kind: BuilderKind,
     action: &str,
-) -> Result<()> {
-    if is_operator && !operator_builder_rights(db, workspace_id).await?.has(kind) {
+) -> Result<AuthorLevel> {
+    let level = caller_capabilities(db, workspace_id, authed)
+        .await?
+        .level(kind);
+    if level == AuthorLevel::None {
         return Err(Error::PermissionDenied(format!(
-            "Operators cannot {action} for security reasons"
+            "Your role cannot {action} in this workspace"
+        )));
+    }
+    Ok(level)
+}
+
+/// Gate for a write that runs or stores code of the caller's own on a worker: scripts, previews,
+/// dependency jobs, dynamic selects. `action` completes "Your role cannot {action}".
+pub async fn check_role_can_code<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+    action: &str,
+) -> Result<()> {
+    if !caller_capabilities(db, workspace_id, authed).await?.code {
+        return Err(Error::PermissionDenied(format!(
+            "Your role cannot {action} in this workspace"
         )));
     }
     Ok(())
 }
 
-/// Whether a membership consumes an operator (half) seat rather than an author seat. Either
-/// builder right makes an operator an author of deployable artifacts, so both weigh the same full
-/// seat: there is no half-author.
+/// Gate for starting a run on the caller's behalf. 403 rather than 401, which the frontend reads as
+/// a dead session.
+pub async fn check_role_can_run<A: Authable + ?Sized>(
+    db: &DB,
+    workspace_id: &str,
+    authed: &A,
+) -> Result<()> {
+    if !caller_capabilities(db, workspace_id, authed).await?.run {
+        return Err(Error::PermissionDenied(
+            "Your role cannot run scripts, flows or AI agents in this workspace".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a member holding role `role` in `workspace_id` consumes an operator (half) seat rather
+/// than an author seat: a role that composes counts as an author, there is no half-author.
 pub async fn consumes_operator_seat(
     db: &DB,
     workspace_id: &str,
-    is_operator: bool,
+    is_admin: bool,
+    role: &str,
 ) -> Result<bool> {
-    Ok(is_operator && !operator_builder_rights(db, workspace_id).await?.any())
+    Ok(!is_admin
+        && !crate::roles::role_capabilities_by_name(db, workspace_id, role)
+            .await?
+            .is_author())
 }
 
-/// Invalidate the operator rights cache for a workspace
-pub fn invalidate_operator_rights_cache(workspace_id: &str) {
-    OPERATOR_RIGHTS_CACHE.remove(workspace_id);
-}
-
-/// Gate for a write operators may perform unless the workspace withdrew it. Prefer layering
+/// Gate for a write a role may perform unless its configuration withdraws it. Prefer layering
 /// `gate_operator_writes` on a whole router over calling this per handler; see
-/// `docs/operator-write-rights.md`. Both `workspace_id` and `is_operator` MUST come from the
-/// authenticated request (the route's workspace, `ApiAuthed::is_operator`): passing `false` skips
-/// the check, and another workspace's id checks the wrong settings.
-pub async fn check_operator_can_manage(
+/// `docs/operator-write-rights.md`. `workspace_id` MUST be the route's workspace.
+pub async fn check_operator_can_manage<A: Authable + ?Sized>(
     db: &DB,
     workspace_id: &str,
-    is_operator: bool,
+    authed: &A,
     kind: ManageKind,
 ) -> Result<()> {
-    if is_operator && !operator_rights(db, workspace_id).await?.manage.has(kind) {
+    if !caller_capabilities(db, workspace_id, authed)
+        .await?
+        .has_manage(kind)
+    {
         // 403, not 401: the caller is authenticated and simply lacks the right. The frontend reads
         // an uncaught 401 as a dead session and logs the user out, so `NotAuthorized` here would
-        // eject an operator from the app instead of telling them why.
+        // eject the user from the app instead of telling them why.
         return Err(Error::PermissionDenied(format!(
-            "Operators cannot manage {} in this workspace",
+            "Your role cannot manage {} in this workspace",
             kind.noun()
         )));
     }
@@ -1441,6 +1751,27 @@ pub async fn check_user_against_rule(
     is_admin: bool,
     db: &DB,
 ) -> Result<RuleCheckResult> {
+    check_user_against_rule_for(
+        workspace_id,
+        rule,
+        username,
+        user_groups,
+        is_admin,
+        None,
+        db,
+    )
+    .await
+}
+
+async fn check_user_against_rule_for(
+    workspace_id: &str,
+    rule: &ProtectionRuleKind,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: Option<crate::user_drafts::UserDraftItemKind>,
+    db: &DB,
+) -> Result<RuleCheckResult> {
     if is_admin {
         return Ok(RuleCheckResult::Allowed);
     }
@@ -1457,12 +1788,7 @@ pub async fn check_user_against_rule(
 
     for ruleset in rulesets.iter() {
         if ruleset.rules.contains(rule.flag()) {
-            if ruleset.bypass_users.iter().any(|u| u == username)
-                || ruleset
-                    .bypass_groups
-                    .iter()
-                    .any(|g| user_groups.contains(g))
-            {
+            if ruleset.bypassed_by(username, user_groups, kind) {
                 continue;
             }
             return Ok(RuleCheckResult::Blocked(format!(
@@ -1475,6 +1801,130 @@ pub async fn check_user_against_rule(
     }
 
     Ok(RuleCheckResult::Allowed)
+}
+
+struct SsoRuleset {
+    name: String,
+    bypass_users: Vec<String>,
+    bypass_groups: Vec<String>,
+}
+
+/// `workspace_id`'s `RequireSso` rulesets, read uncached so a rule just turned on already
+/// refuses the next join.
+async fn sso_rulesets(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+) -> Result<Vec<SsoRuleset>> {
+    Ok(sqlx::query_as!(
+        SsoRuleset,
+        "SELECT name, bypass_users, bypass_groups FROM workspace_protection_rule
+         WHERE workspace_id = $1 AND (rules & $2) <> 0 ORDER BY name",
+        workspace_id,
+        ProtectionRules::REQUIRE_SSO.bits(),
+    )
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The first of `rulesets` that holds a member named `username` in `groups`.
+fn sso_ruleset_holding<'a>(
+    rulesets: &'a [SsoRuleset],
+    username: Option<&str>,
+    groups: &[String],
+) -> Option<&'a str> {
+    rulesets
+        .iter()
+        .find(|r| {
+            !(username.is_some_and(|u| r.bypass_users.iter().any(|b| b == u))
+                || r.bypass_groups.iter().any(|g| groups.contains(g)))
+        })
+        .map(|r| r.name.as_str())
+}
+
+/// Refuses seating `email` in `workspace_id` while a `RequireSso` rule there holds them and their
+/// account signs in with a password. `pending_oauth` passes: it can only become a password
+/// account through [`check_password_login_allowed`]. An email with no account yet passes too, for
+/// the same reason. `username` is the one they get in the workspace; without it their instance
+/// username is what bypass lists are matched against. A new member is in `all` and nothing else.
+///
+/// This and [`check_password_login_allowed`] each read what the other writes without locking, so
+/// a join and a password switch of the same account committing at the same instant can both pass.
+/// A lock shared by both would have to be taken in one order with the invite, membership and
+/// `password` row locks of every member path, bulk joins included, or it deadlocks them.
+pub async fn check_new_member_sso(
+    conn: &mut sqlx::PgConnection,
+    workspace_id: &str,
+    email: &str,
+    username: Option<&str>,
+) -> Result<()> {
+    let rulesets = sso_rulesets(conn, workspace_id).await?;
+    if rulesets.is_empty() {
+        return Ok(());
+    }
+    let account = sqlx::query!(
+        "SELECT login_type, username FROM password WHERE email = $1",
+        email
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(account) = account.filter(|a| a.login_type == "password") else {
+        return Ok(());
+    };
+    let username = username.or(account.username.as_deref());
+    let groups = ["all".to_string()];
+    if let Some(ruleset) = sso_ruleset_holding(&rulesets, username, &groups) {
+        return Err(Error::BadRequest(format!(
+            "Ruleset {ruleset} of {workspace_id} requires SSO: {email} signs in with a password, \
+             so it cannot join this workspace"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses giving `email` a password login while a `RequireSso` rule of a workspace they are a
+/// non-service-account member of holds them.
+pub async fn check_password_login_allowed(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+) -> Result<()> {
+    let memberships = sqlx::query!(
+        r#"SELECT u.workspace_id, u.username,
+                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS "groups!"
+           FROM usr u
+           WHERE u.email = $1 AND NOT u.is_service_account
+             AND EXISTS (SELECT 1 FROM workspace_protection_rule r
+                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)"#,
+        email,
+        ProtectionRules::REQUIRE_SSO.bits(),
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for m in memberships {
+        let rulesets = sso_rulesets(conn, &m.workspace_id).await?;
+        if let Some(ruleset) = sso_ruleset_holding(&rulesets, Some(&m.username), &m.groups) {
+            return Err(Error::BadRequest(format!(
+                "Ruleset {ruleset} of {} requires SSO for its members, so {email} cannot sign in \
+                 with a password",
+                m.workspace_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The roles members of `workspace_id` get in a fork of it, merged across its rulesets: where two
+/// rulesets map the same role, the first by name wins. Unmapped roles carry over unchanged.
+pub async fn fork_role_mapping(
+    workspace_id: &str,
+    db: &DB,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut mapping = std::collections::BTreeMap::new();
+    for ruleset in get_protection_rules(workspace_id, db).await?.iter() {
+        for (from, to) in ruleset.fork_role_mapping.iter() {
+            mapping.entry(from.clone()).or_insert_with(|| to.clone());
+        }
+    }
+    Ok(mapping)
 }
 
 /// Check all deploy-gating protection rules at once.
@@ -1492,17 +1942,75 @@ pub async fn check_deploy_rules(
     is_admin: bool,
     db: &DB,
 ) -> Result<RuleCheckResult> {
+    check_deploy_rules_for(workspace_id, username, user_groups, is_admin, None, db).await
+}
+
+async fn check_deploy_rules_for(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: Option<crate::user_drafts::UserDraftItemKind>,
+    db: &DB,
+) -> Result<RuleCheckResult> {
     for rule in [
         ProtectionRuleKind::DisableDirectDeployment,
         ProtectionRuleKind::RestrictDeployToDeployers,
     ] {
-        let res = check_user_against_rule(workspace_id, &rule, username, user_groups, is_admin, db)
-            .await?;
+        let res = check_user_against_rule_for(
+            workspace_id,
+            &rule,
+            username,
+            user_groups,
+            is_admin,
+            kind,
+            db,
+        )
+        .await?;
         if matches!(res, RuleCheckResult::Blocked(_)) {
             return Ok(res);
         }
     }
     Ok(RuleCheckResult::Allowed)
+}
+
+/// [`check_deploy_rules`] as a `PermissionDenied` error when a rule blocks the caller.
+pub async fn require_deploy_allowed(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    db: &DB,
+) -> Result<()> {
+    match check_deploy_rules(workspace_id, username, user_groups, is_admin, db).await? {
+        RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
+        RuleCheckResult::Allowed => Ok(()),
+    }
+}
+
+/// [`require_deploy_allowed`] for a write to an item of `kind`, which a ruleset's
+/// `kind_bypassers` may open to more callers.
+pub async fn require_deploy_of_kind_allowed(
+    workspace_id: &str,
+    username: &str,
+    user_groups: &[String],
+    is_admin: bool,
+    kind: crate::user_drafts::UserDraftItemKind,
+    db: &DB,
+) -> Result<()> {
+    match check_deploy_rules_for(
+        workspace_id,
+        username,
+        user_groups,
+        is_admin,
+        Some(kind),
+        db,
+    )
+    .await?
+    {
+        RuleCheckResult::Blocked(msg) => Err(Error::PermissionDenied(msg)),
+        RuleCheckResult::Allowed => Ok(()),
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq)]
@@ -1547,11 +2055,32 @@ pub struct DataTable {
     /// which is how data tables behaved before roles existed. Only meaningful on a terminal entry;
     /// a pointer is governed by what it points at.
     ///
-    /// Never leaves the instance: stripped from the workspace export and ignored on import, since
-    /// tenants are workspace-scoped names and syncing them would make repo write access a second
-    /// door onto the access decision.
+    /// Stripped from the `datatable` setting wherever it is read or written as a whole. It leaves
+    /// the instance only as the settings document's `datatable_permissions`, which `wmill sync`
+    /// carries only when the repo opts in: tenants are workspace-scoped names, and syncing them
+    /// makes repo write access a second door onto the access decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<DataTablePermissions>,
+    /// Tables a copy with data copies without their rows, as `[schema.]name` patterns where `*`
+    /// matches any characters and an unqualified name matches in every schema. Read from the entry
+    /// that owns the database, when a fork copies it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema_only_tables: Vec<String>,
+}
+
+/// A `schema_only_tables` pattern as the `LIKE` patterns its schema and name match: `*` is any
+/// characters, and the rest is taken literally.
+pub fn schema_only_table_like(pattern: &str) -> (String, String) {
+    let like = |part: &str| {
+        part.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+            .replace('*', "%")
+    };
+    match pattern.split_once('.') {
+        Some((schema, name)) => (like(schema), like(name)),
+        None => ("%".to_string(), like(pattern)),
+    }
 }
 
 /// A pointer at another workspace's data table entry.
@@ -1599,6 +2128,15 @@ const DATATABLE_REFERENCE_MAX_DEPTH: usize = 20;
 /// `permissions` beside it. Called wherever an entry is persisted, so nothing downstream has to
 /// handle an entry that is both or neither, or a clone with a decision of its own.
 pub fn validate_datatable_shape(name: &str, dt: &DataTable) -> Result<()> {
+    for pattern in &dt.schema_only_tables {
+        let parts: Vec<&str> = pattern.split('.').collect();
+        if parts.len() > 2 || parts.iter().any(|p| p.is_empty() || p.trim() != *p) {
+            return Err(Error::BadRequest(format!(
+                "Data table '{name}': schema-only table pattern '{pattern}' must be a table name or \
+                 schema.table, where * matches any characters"
+            )));
+        }
+    }
     if dt.governed_by.is_some() && (dt.database.is_none() || dt.permissions.is_some()) {
         return Err(Error::BadRequest(format!(
             "Data table '{name}' is a clone, which owns a database and takes its roles from the \
@@ -1775,7 +2313,23 @@ pub async fn managed_database_uses(
     dbname: &str,
     exempt: Option<(&str, &str)>,
 ) -> Result<Vec<String>> {
-    let (exempt_workspace, exempt_name) = exempt.unzip();
+    match exempt {
+        Some((workspace_id, name)) => {
+            managed_database_uses_except(conn, kind, dbname, workspace_id, &[name]).await
+        }
+        None => managed_database_uses_except(conn, kind, dbname, "", &[]).await,
+    }
+}
+
+/// [`managed_database_uses`], exempting every entry of `workspace_id` in `names`: the data tables
+/// of a fork that share one copy stop using it together.
+pub async fn managed_database_uses_except(
+    conn: &mut sqlx::PgConnection,
+    kind: DataTableCatalogResourceType,
+    dbname: &str,
+    workspace_id: &str,
+    names: &[&str],
+) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar::<_, String>(
         "WITH entries AS (
              SELECT ws.workspace_id::text AS workspace_id, dt.key AS name, dt.value
@@ -1789,7 +2343,7 @@ pub async fn managed_database_uses(
                AND value->'database'->>'resource_path' = $2
          )
          SELECT format('data table ''%s'' in workspace ''%s''', name, workspace_id) FROM naming
-         WHERE $3::text IS NULL OR NOT (workspace_id = $3 AND name = $4)
+         WHERE NOT (workspace_id = $3 AND name = ANY($4))
          UNION ALL
          SELECT format('data table ''%s'' in workspace ''%s'', which points at the one in ''%s''',
                        e.name, e.workspace_id, n.workspace_id)
@@ -1812,8 +2366,8 @@ pub async fn managed_database_uses(
     )
     .bind(kind.as_ref())
     .bind(dbname)
-    .bind(exempt_workspace)
-    .bind(exempt_name)
+    .bind(workspace_id)
+    .bind(names)
     .fetch_all(&mut *conn)
     .await?)
 }
@@ -2036,6 +2590,18 @@ pub async fn resolve_workspace_governing_datatables(
         .collect())
 }
 
+/// Replication connections resolve unqualified names in `pg_catalog` only, never in the
+/// database's `public` schema, whose objects the workspace manages. A startup option outranks
+/// `ALTER ROLE/DATABASE ... SET`, and the last `-c` wins over one already in the options of
+/// `DATABASE_URL`.
+fn pin_replication_search_path(pg_creds: &mut PgDatabase) {
+    const PIN: &str = "-c search_path=pg_catalog";
+    pg_creds.options = Some(match pg_creds.non_empty_options() {
+        Some(options) => format!("{options} {PIN}"),
+        None => PIN.to_string(),
+    });
+}
+
 /// Build the `admin` connection for a governing entry: `custom_instance_user` for an instance
 /// database, on Windmill's cluster or the external one; the user's own resource for a BYO-postgres
 /// one.
@@ -2050,12 +2616,15 @@ async fn resolve_datatable_connection_unchecked(
         .as_ref()
         .expect("a governing entry owns a database");
     if database.resource_type == DataTableCatalogResourceType::ExternalInstance {
-        let pg_creds = crate::external_instance_pg::external_instance_connection_unchecked(
+        let mut pg_creds = crate::external_instance_pg::external_instance_connection_unchecked(
             db,
             &database.resource_path,
             replication,
         )
         .await?;
+        if replication {
+            pin_replication_search_path(&mut pg_creds);
+        }
         serde_json::to_value(&pg_creds)
             .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))
     } else if database.resource_type == DataTableCatalogResourceType::Instance {
@@ -2074,6 +2643,7 @@ async fn resolve_datatable_connection_unchecked(
         if replication {
             pg_creds.user = Some("custom_instance_replication_user".to_string());
             pg_creds.password = Some(get_custom_pg_instance_replication_password(&db).await?);
+            pin_replication_search_path(&mut pg_creds);
         } else {
             pg_creds.user = Some(CUSTOM_INSTANCE_USER.to_string());
             pg_creds.password = Some(get_custom_pg_instance_password(&db).await?);
@@ -2083,7 +2653,7 @@ async fn resolve_datatable_connection_unchecked(
     } else {
         // Name the data table too: the caller asked for one by name, and a bare
         // "resource f/x/y does not exist" leaves them to work out which one points at it.
-        transform_json_unchecked(
+        transform_json_value_unchecked(
             &serde_json::Value::String(format!("$res:{}", database.resource_path)),
             &governing.workspace_id,
             db,
@@ -2162,17 +2732,36 @@ pub enum DatatableAccess<'a> {
     PermissionedAs {
         permissioned_as: &'a str,
         email: &'a str,
-        /// The job's viewer: MUST be what the server recorded in `job_perms.end_user_email`,
-        /// never an argument or anything else the job or its caller can set.
-        end_user_email: Option<&'a str>,
+        connect_as: DatatableConnectAs<'a>,
     },
-    /// A job identified by id; its owner is read from `v2_job` and its viewer from `job_perms`.
-    /// For agent workers and anything else that authenticates as infrastructure rather than as
-    /// the job's user.
+    /// A job identified by id; its owner is read from `v2_job` and how it connects from
+    /// `job_perms`. For agent workers and anything else that authenticates as infrastructure
+    /// rather than as the job's user.
     Job(uuid::Uuid),
     /// No identity established. Unpermissioned data tables resolve as before; permissioned ones
     /// are refused, so a caller predating this feature fails closed.
     NoIdentity,
+}
+
+/// Whose roles a job's connection that names no role holds.
+#[derive(Clone, Copy, Debug)]
+pub enum DatatableConnectAs<'a> {
+    /// The job's own identity, `permissioned_as`.
+    Job,
+    /// The job's viewer, for a job whose `job_perms.viewer_data_access` is set. MUST be what
+    /// the server recorded in `job_perms.end_user_email`, never anything the job or its caller
+    /// can set; `None` when it recorded none, which refuses the connection.
+    Viewer(Option<&'a str>),
+}
+
+impl<'a> DatatableConnectAs<'a> {
+    pub fn from_job_perms(as_viewer: bool, end_user_email: Option<&'a str>) -> Self {
+        if as_viewer {
+            Self::Viewer(end_user_email)
+        } else {
+            Self::Job
+        }
+    }
 }
 
 /// Does one tenant list cover this identity? Admins of the governing workspace pass everything —
@@ -2218,11 +2807,11 @@ pub async fn can_use_datatable_role_in_governing_workspace(
 /// back to admin.
 ///
 /// A default role other than `admin` is a floor rather than the whole connection: a resolution
-/// naming no role holds it when the job's own identity may use it, plus the roles whose tenant
-/// lists name the job's viewer, as one login that is a member of each. With no role at all it is
-/// refused. Being an admin adds none of the viewer's and `admin` is never among them, so a viewer
-/// cannot be handed the connection that owns the tables and bypasses row-level security. A named
-/// role is that role alone.
+/// naming no role holds it when its identity may use it, plus the roles whose tenant lists name
+/// that identity, as one login that is a member of each. The identity is the job's own unless
+/// it connects as its viewer ([`DatatableConnectAs`]). With no role at all it is refused. Being
+/// an admin adds no role and `admin` is never among them, so nobody is handed the connection that
+/// owns the tables and bypasses row-level security. A named role is that role alone.
 pub async fn get_datatable_resource_from_db(
     db: &DB,
     w_id: &str,
@@ -2782,9 +3371,87 @@ pub fn fork_ducklake_ancestor_alias(lake_name: &str, ancestor_w_id: &str) -> Str
     )
 }
 
+/// The byte length of the string literal or quoted identifier starting at byte `i` of `sql`
+/// ('…', "…", $tag$…$tag$, or E'…' with backslash escapes), if one starts there. An
+/// unterminated one runs to the end.
+pub fn sql_literal_len(sql: &str, i: usize) -> Option<usize> {
+    let rest = &sql[i..];
+    let after_ident = sql[..i]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    match rest.as_bytes()[0] {
+        b'E' | b'e' if !after_ident && rest[1..].starts_with('\'') => {
+            let bytes = rest.as_bytes();
+            let mut j = 2;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => j += 2,
+                    b'\'' if bytes.get(j + 1) == Some(&b'\'') => j += 2,
+                    b'\'' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            Some(rest.len())
+        }
+        q @ (b'\'' | b'"') => Some(rest[1..].find(q as char).map_or(rest.len(), |e| e + 2)),
+        b'$' => rest[1..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|&n| rest[1 + n..].starts_with('$'))
+            .map(|n| {
+                let delim = &rest[..n + 2];
+                rest[n + 2..]
+                    .find(delim)
+                    .map_or(rest.len(), |e| n + 2 + e + delim.len())
+            }),
+        _ => None,
+    }
+}
+
+/// Replaces each SQL comment outside string literals ([`sql_literal_len`]) with a space,
+/// following DuckDB: `--` runs to the end of the line and `/* */` nests. An unterminated block
+/// comment is kept as is, so the statement it ends up in fails to parse rather than silently
+/// losing what follows.
+pub fn strip_sql_comments(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < sql.len() {
+        let rest = &sql[i..];
+        if let Some(len) = sql_literal_len(sql, i) {
+            out.push_str(&rest[..len]);
+            i += len;
+        } else if rest.starts_with("--") {
+            i += rest.find('\n').unwrap_or(rest.len());
+            out.push(' ');
+        } else if rest.starts_with("/*") {
+            let (mut depth, mut j) = (1usize, 2);
+            while depth > 0 && j < rest.len() {
+                if rest[j..].starts_with("/*") {
+                    (depth, j) = (depth + 1, j + 2);
+                } else if rest[j..].starts_with("*/") {
+                    (depth, j) = (depth - 1, j + 2);
+                } else {
+                    j += rest[j..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            if depth > 0 {
+                out.push_str(rest);
+                break;
+            }
+            out.push(' ');
+            i += j;
+        } else {
+            let c = rest.chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
 /// Strip `METADATA_SCHEMA` / `DATA_PATH` / `OVERRIDE_DATA_PATH` tokens from ducklake ATTACH
 /// extra args. In a fork these options are injected by the fork resolution; a user- or
-/// settings-supplied duplicate silently wins (DuckDB keeps the last occurrence) and would
+/// settings-supplied duplicate silently wins (the worker keeps the last occurrence) and would
 /// escape the fork namespace back to the parent's, so they are removed rather than overridden.
 pub fn strip_fork_reserved_attach_args(extra_args: &str) -> String {
     lazy_static::lazy_static! {
@@ -2793,8 +3460,10 @@ pub fn strip_fork_reserved_attach_args(extra_args: &str) -> String {
         )
         .unwrap();
     }
+    // Comments go first: the fork-owned options are appended after these args, and a trailing
+    // `-- …` would otherwise comment them out of the ATTACH.
     RESERVED
-        .replace_all(extra_args, "")
+        .replace_all(&strip_sql_comments(extra_args), "")
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2932,6 +3601,8 @@ lazy_static::lazy_static! {
     /// broadcasts on `FORK_LINEAGE_CHANGE_CHANNEL`. A process that receives no broadcast — an agent
     /// worker polls no notify events — has only the TTL, and takes the shorter one.
     static ref ROOT_WORKSPACE_CACHE: Cache<String, (String, i64)> = Cache::new(5000);
+    /// workspace id -> ((dev or fork, dev lineage), expiry ts), swept with the cache above.
+    static ref DEV_LINEAGE_CACHE: Cache<String, ((bool, bool), i64)> = Cache::new(5000);
 }
 
 const ROOT_WORKSPACE_CACHE_TTL_S: i64 = 300;
@@ -2950,12 +3621,59 @@ const ROOT_WORKSPACE_UNRESOLVED_CACHE_TTL_S: i64 = 30;
 /// `windmill_queue::tags::invalidate_fork_parent_cache`.
 pub fn invalidate_root_workspace_cache(w_id: &str) {
     ROOT_WORKSPACE_CACHE.remove(w_id);
+    DEV_LINEAGE_CACHE.remove(w_id);
 }
 
 /// Drop every cached root workspace: the answer depends on the whole ancestor chain, so a mutation
 /// that reshapes the tree moves an unbounded set of descendants.
 pub fn clear_root_workspace_cache() {
     ROOT_WORKSPACE_CACHE.clear();
+    DEV_LINEAGE_CACHE.clear();
+}
+
+/// Whether `w_id` has a parent or a generated fork id, and whether a dev workspace is on its
+/// ancestor chain: the inputs of `worker::is_isolated_workspace`, as `windmill_queue::tags` reads
+/// them, for callers outside that crate. `None` when the lookup failed, which is not cached.
+pub async fn dev_lineage(db: &crate::DB, w_id: &str) -> Option<(bool, bool)> {
+    let now = chrono::Utc::now().timestamp();
+    if let Some((lineage, expiry)) = DEV_LINEAGE_CACHE.get(w_id) {
+        if expiry > now {
+            return Some(lineage);
+        }
+    }
+    let (has_parent, in_dev_lineage) = sqlx::query_as::<_, (Option<bool>, Option<bool>)>(
+        r#"
+            WITH RECURSIVE chain AS (
+                SELECT id, parent_workspace_id, is_dev_workspace, deleted, 0 AS depth
+                FROM workspace WHERE id = $1
+                UNION ALL
+                SELECT w.id, w.parent_workspace_id, w.is_dev_workspace, w.deleted, chain.depth + 1
+                FROM workspace w
+                JOIN chain ON w.id = chain.parent_workspace_id
+                WHERE chain.depth < 20
+            )
+            SELECT
+                (SELECT parent_workspace_id IS NOT NULL FROM chain WHERE depth = 0),
+                (SELECT bool_or(is_dev_workspace
+                                OR (parent_workspace_id IS NULL AND id LIKE 'wm-fork-%')
+                                OR (deleted AND parent_workspace_id IS NOT NULL))
+                 FROM chain)
+        "#,
+    )
+    .bind(w_id)
+    .fetch_one(db)
+    .await
+    .map_err(|e| tracing::warn!("failed to resolve the dev lineage of {w_id}: {e:#}"))
+    .ok()?;
+    let lineage = (
+        w_id.starts_with(WM_FORK_PREFIX) || has_parent == Some(true),
+        in_dev_lineage != Some(false),
+    );
+    DEV_LINEAGE_CACHE.insert(
+        w_id.to_string(),
+        (lineage, now + ROOT_WORKSPACE_CACHE_TTL_S),
+    );
+    Some(lineage)
 }
 
 /// Nearest ancestor-or-self of `w_id` that is an environment of its own: a root ("prod") workspace
@@ -3194,7 +3912,7 @@ async fn ducklake_conn_data(
             serde_json::to_value(&pg_creds)
                 .map_err(|e| Error::internal_err(format!("Error serializing pg creds: {}", e)))?
         } else {
-            transform_json_unchecked(
+            transform_json_value_unchecked(
                 &serde_json::Value::String(format!("$res:{}", ducklake.catalog.resource_path)),
                 w_id,
                 db,
@@ -3403,10 +4121,10 @@ async fn inspect_fork_catalog(
         schemas: Vec<String>,
     ) -> std::result::Result<Vec<String>, tokio_postgres::Error> {
         client
-            .query(
+            .query_typed(
                 "SELECT schema_name::text FROM information_schema.schemata
                  WHERE schema_name = ANY($1)",
-                &[&schemas],
+                &[typed(&schemas)],
             )
             .await
             .map(|rows| rows.iter().map(|r| r.get::<_, String>(0)).collect())
@@ -3435,7 +4153,7 @@ async fn inspect_fork_catalog(
            WHERE v.end_snapshot IS NULL"#,
         ms = metadata_schema.replace('"', "\"\"")
     );
-    let view_rows = client.query(&q, &[]).await;
+    let view_rows = client.query_typed(&q, &[]).await;
     // Live TABLES in the fork's namespace, same name shape as the views — the defer list is
     // filtered against them: `CREATE VIEW IF NOT EXISTS` silently yields to an existing
     // table, so emitting a defer view over one would leave reads on the fork table while
@@ -3449,7 +4167,7 @@ async fn inspect_fork_catalog(
            WHERE t.end_snapshot IS NULL"#,
         ms = metadata_schema.replace('"', "\"\"")
     );
-    let table_rows = client.query(&qt, &[]).await;
+    let table_rows = client.query_typed(&qt, &[]).await;
     drop(client);
     let _ = crate::shutdown_pg_connection(join_handle).await;
 
@@ -3676,7 +4394,188 @@ pub async fn transform_json_value_unchecked(
     w_id: &str,
     db: &DB,
 ) -> Result<serde_json::Value> {
-    transform_json_unchecked(value, w_id, db).await
+    transform_json_unchecked(value, w_id, db, 0, &InterpolationBudget::new()).await
+}
+
+/// Most object/array levels plus `$res:`/`$var:` indirections one interpolation may go
+/// through. Every resolver counts against it, so a circular `$res:` reference ends in
+/// an error instead of recursing forever.
+pub const MAX_RESOURCE_INTERPOLATION_DEPTH: u8 = 50;
+
+pub fn interpolation_depth_exceeded() -> Error {
+    Error::internal_err(format!(
+        "Maximum resource/variable interpolation depth ({MAX_RESOURCE_INTERPOLATION_DEPTH}) \
+         exceeded; this usually indicates a circular `$res:` or `$var:` reference"
+    ))
+}
+
+pub const MAX_INTERPOLATION_LOOKUPS_ENV: &str = "RESOURCE_INTERPOLATION_MAX_REFERENCES";
+pub const MAX_INTERPOLATED_REPEAT_MB_ENV: &str = "RESOURCE_INTERPOLATION_MAX_REPEATED_MB";
+
+lazy_static::lazy_static! {
+    /// Most `$res:`/`$var:`/`$jsonvar:` references one interpolation resolves, repeats
+    /// included. A resource value typically holds a handful of references.
+    pub static ref MAX_INTERPOLATION_LOOKUPS: u32 = std::env::var(MAX_INTERPOLATION_LOOKUPS_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
+    /// Most bytes one interpolation copies from resources and variables it already resolved
+    /// once. Content resolved for the first time is not counted: it is bounded by what is
+    /// stored, while repeats are what let a chain of resources each referencing the next N
+    /// times expand to N^depth copies.
+    pub static ref MAX_INTERPOLATED_REPEAT_BYTES: usize = std::env::var(MAX_INTERPOLATED_REPEAT_MB_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(64)
+        .saturating_mul(1024 * 1024);
+}
+
+/// The work one top-level interpolation may do, shared down its recursion, and the
+/// resources it already resolved, so a resource referenced many times is fetched once.
+/// A cached value is returned only after the caller ran its per-reference checks.
+#[derive(Default)]
+pub struct InterpolationBudget {
+    lookups: std::sync::atomic::AtomicU32,
+    bytes: std::sync::atomic::AtomicUsize,
+    resolved: std::sync::Mutex<std::collections::HashMap<String, (serde_json::Value, usize)>>,
+    resolving: std::sync::Mutex<std::collections::HashSet<String>>,
+    variables_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    refuse_secrets: bool,
+}
+
+impl InterpolationBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// For an interpolation whose result goes back to a caller who may not load secrets: a
+    /// secret variable it references fails it, rather than resolving.
+    pub fn refusing_secrets() -> Self {
+        Self { refuse_secrets: true, ..Self::default() }
+    }
+
+    pub fn refuses_secrets(&self) -> bool {
+        self.refuse_secrets
+    }
+
+    /// Counts one reference.
+    pub fn lookup(&self) -> Result<()> {
+        let n = self
+            .lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let limit = *MAX_INTERPOLATION_LOOKUPS;
+        if n > limit {
+            return Err(Error::BadRequest(format!(
+                "Resource/variable interpolation resolves more than {limit} `$res:`/`$var:` \
+                 references. The limit is set by the environment variable \
+                 {MAX_INTERPOLATION_LOOKUPS_ENV} on servers and workers."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Counts `n` bytes of already resolved content copied again into the output.
+    fn charge_repeat(&self, n: usize) -> Result<()> {
+        let total = self
+            .bytes
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed)
+            + n;
+        let limit = *MAX_INTERPOLATED_REPEAT_BYTES;
+        if total > limit {
+            return Err(Error::BadRequest(format!(
+                "Resource/variable interpolation copies more than {} MiB of resources and \
+                 variables it references more than once ({total} bytes so far). The limit is \
+                 set in MiB by the environment variable {MAX_INTERPOLATED_REPEAT_MB_ENV} on \
+                 servers and workers.",
+                limit / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Counts a variable value of `len` bytes, when this interpolation already resolved
+    /// variable `path`.
+    pub fn charge_variable(&self, path: &str, len: usize) -> Result<()> {
+        let first = self
+            .variables_seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string());
+        if first {
+            Ok(())
+        } else {
+            self.charge_repeat(len)
+        }
+    }
+
+    /// The resolved value of resource `path`, if this interpolation resolved it before;
+    /// its size is charged again, since it is copied again.
+    pub fn cached(&self, path: &str) -> Result<Option<serde_json::Value>> {
+        let hit = self
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .map(|(v, size)| (v.clone(), *size));
+        match hit {
+            Some((v, size)) => {
+                self.charge_repeat(size)?;
+                Ok(Some(v))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Marks resource `path` as being resolved. Reaching it again before `remember` means its
+    /// value references itself: that ends here, since each level of the recursion costs tens
+    /// of KB of stack and the depth bound alone is reached only after the stack runs out.
+    /// A failed resolution leaves the mark, which is harmless as the error ends the
+    /// interpolation that owns this budget.
+    pub fn enter(&self, path: &str) -> Result<()> {
+        let new = self
+            .resolving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string());
+        if !new {
+            return Err(Error::BadRequest(format!(
+                "{path} references itself through its `$res:` references. Point one of them \
+                 at another resource."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records the resolved value of resource `path` and ends its `enter`.
+    pub fn remember(&self, path: &str, v: &serde_json::Value) {
+        self.resolving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        let size = json_size(v);
+        self.resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_string(), (v.clone(), size));
+    }
+}
+
+/// Length of `v` serialized as JSON, without building the string.
+fn json_size(v: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    let _ = serde_json::to_writer(&mut c, v);
+    c.0
 }
 
 // This does not check for any permission. Should never be displayed to a user.
@@ -3685,21 +4584,28 @@ async fn transform_json_unchecked(
     value: &serde_json::Value,
     w_id: &str,
     db: &DB,
+    depth: u8,
+    budget: &InterpolationBudget,
 ) -> Result<serde_json::Value> {
+    if depth >= MAX_RESOURCE_INTERPOLATION_DEPTH {
+        return Err(interpolation_depth_exceeded());
+    }
     let value = match value {
         serde_json::Value::Object(map) => {
             let mut transformed_map = serde_json::Map::new();
             for (key, val) in map {
-                let transformed_val = transform_json_unchecked(val, w_id, db).await?;
-                transformed_map.insert(key.clone(), serde_json::to_value(transformed_val)?);
+                let transformed_val =
+                    transform_json_unchecked(val, w_id, db, depth + 1, budget).await?;
+                transformed_map.insert(key.clone(), transformed_val);
             }
             serde_json::Value::Object(transformed_map)
         }
         serde_json::Value::Array(arr) => {
             let mut transformed_array = Vec::new();
             for val in arr {
-                let transformed_val = transform_json_unchecked(val, w_id, db).await?;
-                transformed_array.push(serde_json::to_value(transformed_val)?);
+                let transformed_val =
+                    transform_json_unchecked(val, w_id, db, depth + 1, budget).await?;
+                transformed_array.push(transformed_val);
             }
             serde_json::Value::Array(transformed_array)
         }
@@ -3708,6 +4614,11 @@ async fn transform_json_unchecked(
             // `fetch_one` reports it as "no rows returned by a query that expected to
             // return at least one row" -- which names neither what was missing nor where.
             let path = &s[5..];
+            budget.lookup()?;
+            if let Some(v) = budget.cached(path)? {
+                return Ok(v);
+            }
+            budget.enter(path)?;
             let resource = sqlx::query_scalar!(
                 "SELECT value AS \"value!: _\" FROM resource WHERE workspace_id = $1 AND path = $2",
                 &w_id,
@@ -3717,12 +4628,15 @@ async fn transform_json_unchecked(
             .await
             .map_err(to_anyhow)?
             .ok_or_else(|| Error::NotFound(format!("resource {path} does not exist")))?;
-            transform_json_unchecked(&resource, w_id, db).await?
+            let resolved = transform_json_unchecked(&resource, w_id, db, depth + 1, budget).await?;
+            budget.remember(path, &resolved);
+            resolved
         }
         serde_json::Value::String(s) if s.starts_with("$var:") => {
             let path = &s[5..];
+            budget.lookup()?;
             let (value, is_secret): (String, bool) = sqlx::query_as(
-                "SELECT value, is_secret FROM variable WHERE workspace_id = $1 AND path = $2",
+                "SELECT value::text, is_secret FROM variable WHERE workspace_id = $1 AND path = $2",
             )
             .bind(&w_id)
             .bind(path)
@@ -3731,7 +4645,7 @@ async fn transform_json_unchecked(
             .map_err(to_anyhow)?
             .ok_or_else(|| Error::NotFound(format!("variable {path} does not exist")))?;
             let value = if is_secret {
-                if is_external_stored_value(&value) {
+                if resolves_externally(&value) {
                     get_secret_value(db, w_id, &s[5..], &value).await?
                 } else {
                     let mc = build_crypt(&db, &w_id).await?;
@@ -3742,6 +4656,7 @@ async fn transform_json_unchecked(
             } else {
                 value
             };
+            budget.charge_variable(path, value.len())?;
             serde_json::Value::String(value)
         }
         s @ serde_json::Value::String(_) => s.clone(),
@@ -3751,12 +4666,132 @@ async fn transform_json_unchecked(
     Ok(value)
 }
 
+/// The columns still narrower than an email can be. Not migrated: changing a column's length
+/// fails every statement a live process prepared returning it, until its connection closes, so
+/// every query returning one of them must select it as `::text`. `capture_config.owner` holds a
+/// username and is widened only so that every owner column has one width.
+const EMAIL_COLUMNS: [(&str, &str); 4] = [
+    ("workspace", "owner"),
+    ("capture_config", "owner"),
+    ("workspace_settings", "slack_email"),
+    ("usage", "id"),
+];
+const EMAIL_COLUMN_WIDTH: i32 = 255;
+static EMAIL_COLUMNS_WIDENED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn email_columns_widen_pending() -> bool {
+    !EMAIL_COLUMNS_WIDENED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The [`EMAIL_COLUMNS`] narrower than [`EMAIL_COLUMN_WIDTH`].
+pub async fn narrow_email_columns<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
+) -> Result<Vec<(String, String)>> {
+    let (tables, columns): (Vec<&str>, Vec<&str>) = EMAIL_COLUMNS.iter().copied().unzip();
+    // varchar's typmod is its length + 4, -1 when unbounded.
+    Ok(sqlx::query_as(
+        "SELECT c.table_name, c.column_name FROM UNNEST($1::text[], $2::text[]) AS c(table_name, column_name)
+         JOIN pg_attribute a ON a.attrelid = c.table_name::regclass AND a.attname = c.column_name
+         WHERE a.atttypmod >= 0 AND a.atttypmod - 4 < $3",
+    )
+    .bind(&tables)
+    .bind(&columns)
+    .bind(EMAIL_COLUMN_WIDTH)
+    .fetch_all(db)
+    .await?)
+}
+
+/// Widen the [`EMAIL_COLUMNS`] once every live process reads them as text.
+pub async fn widen_email_columns(db: &DB) -> Result<()> {
+    if !email_columns_widen_pending()
+        || !crate::min_version::MIN_VERSION_SUPPORTS_EMAIL_COLUMN_WIDENING.met_conservatively()
+        || crate::db::process_uptime() < crate::db::PREVIOUS_RELEASE_ROLLOUT_UPTIME
+    {
+        return Ok(());
+    }
+    let narrow = narrow_email_columns(db).await?;
+    if !narrow.is_empty() {
+        tracing::info!("widening {narrow:?} to VARCHAR({EMAIL_COLUMN_WIDTH})");
+        // One transaction per column: a shared one would keep the tables already altered locked
+        // while it waits for the next. Queued behind a long transaction, an ALTER blocks every
+        // read of its table meanwhile, hence the lock timeout.
+        let mut widened_any = false;
+        let mut result = Ok(());
+        for (table, column) in &narrow {
+            let altered: Result<()> = async {
+                let mut tx = db.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '3s'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ALTER COLUMN {column} TYPE VARCHAR({EMAIL_COLUMN_WIDTH})"
+                ))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            match altered {
+                Ok(()) => widened_any = true,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if widened_any {
+            crate::db::retire_connections_opened_before_now();
+        }
+        result?;
+    }
+    EMAIL_COLUMNS_WIDENED.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tenants(list: &[&str]) -> DataTableRoleTenants {
         DataTableRoleTenants { tenants: list.iter().map(|t| t.to_string()).collect() }
+    }
+
+    #[test]
+    fn replication_search_path_is_pinned_after_the_url_options() {
+        let mut creds = PgDatabase::parse_uri("postgres://u@h/db").unwrap();
+        pin_replication_search_path(&mut creds);
+        assert_eq!(creds.options.as_deref(), Some("-c search_path=pg_catalog"));
+
+        let mut creds =
+            PgDatabase::parse_uri("postgres://u@h/db?options=-c+search_path%3Dpublic").unwrap();
+        pin_replication_search_path(&mut creds);
+        assert_eq!(
+            creds.options.as_deref(),
+            Some("-c search_path=public -c search_path=pg_catalog")
+        );
+    }
+
+    #[test]
+    fn sync_script_version_is_the_second_segment_of_the_queued_path() {
+        let meets = |p, min| sync_script_meets_min_version(&sync_callback_path(p), min);
+        assert!(meets(None, 28956));
+        assert!(!meets(Some("hub/28102/sync"), 28103));
+        assert!(!meets(Some("/hub/28102/sync"), 28103));
+        assert!(meets(Some("/hub/28103/sync"), 28103));
+        assert!(!meets(Some("f/28000/sync"), 28103));
+        assert!(meets(Some("u/admin/sync"), 28103));
+        assert!(meets(Some("sync"), 28103));
+        assert!(meets(Some("//hub/28102/sync"), 28103));
+        assert_eq!(
+            sync_callback_path(Some("/hub/28102/sync")),
+            "hub/28102/sync"
+        );
+        assert_eq!(
+            sync_callback_path(Some("//hub/28102/sync")),
+            "//hub/28102/sync"
+        );
     }
 
     #[cfg(all(feature = "private", feature = "enterprise"))]
@@ -3777,6 +4812,7 @@ mod tests {
             folders: &folders,
             scopes: &scopes,
             token_prefix: &token_prefix,
+            capabilities: Some(crate::roles::RoleCapabilities::FULL),
         };
 
         assert!(can_use_datatable_role(&tenants(&["u/alice"]), &authed));
@@ -3815,6 +4851,7 @@ mod tests {
             folders: &folders,
             scopes: &scopes,
             token_prefix: &token_prefix,
+            capabilities: Some(crate::roles::RoleCapabilities::FULL),
         };
         assert!(!can_use_datatable_role(&tenants(&["*"]), &admin));
         assert!(!can_use_datatable_role(&tenants(&["u/alice"]), &admin));
@@ -3849,6 +4886,17 @@ mod tests {
     }
 
     #[test]
+    fn schema_only_table_patterns_take_only_star_as_a_wildcard() {
+        let like = |p: &str| {
+            let (schema, name) = schema_only_table_like(p);
+            format!("{schema}|{name}")
+        };
+        assert_eq!(like("history_*"), "%|history\\_%");
+        assert_eq!(like("archive.*"), "archive|%");
+        assert_eq!(like("a%b\\c"), "%|a\\%b\\\\c");
+    }
+
+    #[test]
     fn an_entry_owns_a_database_or_points_at_one_but_never_both() {
         let terminal = DataTable {
             database: Some(DataTableDatabase {
@@ -3860,6 +4908,7 @@ mod tests {
             forked_from: None,
             migrations_enabled: None,
             permissions: None,
+            schema_only_tables: vec![],
         };
         assert!(validate_datatable_shape("main", &terminal).is_ok());
 
@@ -3898,6 +4947,22 @@ mod tests {
         assert_eq!(parse_fork_branch("wm-fork/main/"), None);
         assert_eq!(parse_fork_branch("wm-fork//abc"), None);
         assert_eq!(parse_fork_branch("wm_deploy/main/abc"), None);
+    }
+
+    #[test]
+    fn test_fork_deploy_branch_round_trips() {
+        let b = fork_deploy_branch("wm-fork-abc", "release/v2", None);
+        assert_eq!(b, "wm-fork/release/v2/abc");
+        assert_eq!(parse_fork_branch(&b), Some(("release/v2", "abc")));
+        assert_eq!(
+            fork_deploy_branch("mydev", "main", None),
+            "wm-fork/main/mydev"
+        );
+        assert_eq!(
+            fork_deploy_branch("mydev", "main", Some("staging")),
+            "staging"
+        );
+        assert_eq!(fork_deploy_branch("mydev", "main", Some("")), "dev");
     }
 
     #[test]
@@ -3995,6 +5060,7 @@ mod tests {
             webhook_secret: None,
             webhook_url: None,
             webhook_error: None,
+            webhook_verified_id: None,
             enabled_by: None,
             last_synced_sha: synced
                 .iter()
@@ -4031,9 +5097,21 @@ mod tests {
         // explicit override wins
         s.poll_interval_s = Some(15);
         assert_eq!(s.effective_poll_interval_s(), 15);
-        // with a live webhook and no override, relax to the webhook interval
+        // a registered hook nothing has delivered from keeps polling every minute
         s.poll_interval_s = None;
         s.webhook_id = Some(42);
+        assert_eq!(
+            s.effective_poll_interval_s(),
+            DEFAULT_AUTO_PULL_POLL_INTERVAL_S
+        );
+        // a delivery for an older hook does not count for its replacement
+        s.webhook_verified_id = Some(41);
+        assert_eq!(
+            s.effective_poll_interval_s(),
+            DEFAULT_AUTO_PULL_POLL_INTERVAL_S
+        );
+        // once it delivers, relax to the webhook interval
+        s.webhook_verified_id = Some(42);
         assert_eq!(
             s.effective_poll_interval_s(),
             WEBHOOK_AUTO_PULL_POLL_INTERVAL_S
@@ -4197,6 +5275,19 @@ mod tests {
         assert_eq!(
             strip_fork_reserved_attach_args("METADATA_SCHEMA 'wm_fork_evil'"),
             ""
+        );
+        // A trailing comment must not survive to comment out the fork options appended after.
+        assert_eq!(
+            strip_fork_reserved_attach_args("READ_ONLY false -- why, '/*'"),
+            "READ_ONLY false"
+        );
+        assert_eq!(
+            strip_sql_comments("a /* x /* y */ x */ b '--' $q$/*$q$ -- c\nd /* open"),
+            "a   b '--' $q$/*$q$  \nd /* open"
+        );
+        assert_eq!(
+            strip_sql_comments(r"x E'a\'/* k */\'b' /* d */ e'c''/*'"),
+            r"x E'a\'/* k */\'b'   e'c''/*'"
         );
     }
 

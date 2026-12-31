@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte'
+	import { MediaQuery } from 'svelte/reactivity'
 	import { page } from '$app/stores'
 	import {
 		AzureTriggerService,
@@ -21,9 +22,10 @@
 		storeLocalSetting
 	} from '$lib/utils'
 	import { withForkConflictRetry } from '$lib/utils/forkConflict'
+	import { latestRequest } from '$lib/utils/latestRequest'
 	import { getLocalDraftHint } from '$lib/localDraftHints.svelte'
-	import { enterpriseLicense, usedTriggerKinds, userWorkspaces, workspaceStore } from '$lib/stores'
-	import { goto, setQuery } from '$lib/navigation'
+	import { enterpriseLicense, usedTriggerKinds, workspaceStore } from '$lib/stores'
+	import { isNewTabClick, setQuery } from '$lib/navigation'
 	import { isCloudHosted } from '$lib/cloud'
 	import { ALL_DEPLOYABLE, isDeployable } from '$lib/utils_deployable'
 	import {
@@ -33,19 +35,22 @@
 		Database,
 		Eye,
 		FileUp,
+		List,
 		Mail,
 		Pause,
 		Pen,
 		Plus,
 		Route,
-		Shield,
+		Tag,
 		Trash,
-		Unplug
+		Unplug,
+		UserPlus
 	} from 'lucide-svelte'
 	import CenteredPage from '$lib/components/CenteredPage.svelte'
-	import { Alert, Badge, Button, EmptyState, Skeleton } from '$lib/components/common'
+	import { Alert, Button, EmptyState, Skeleton } from '$lib/components/common'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
 	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import LabelBadge from '$lib/components/common/badge/LabelBadge.svelte'
 	import TreeViewRoot from '$lib/components/home/TreeViewRoot.svelte'
 	import { twMerge } from 'tailwind-merge'
 	import TreeViewControls from '$lib/components/home/TreeViewControls.svelte'
@@ -59,6 +64,7 @@
 	import ListFilters from '$lib/components/home/ListFilters.svelte'
 	import NoItemFound from '$lib/components/home/NoItemFound.svelte'
 	import PageHeader from '$lib/components/PageHeader.svelte'
+	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import Popover from '$lib/components/Popover.svelte'
 	import SearchItems from '$lib/components/SearchItems.svelte'
 	import SharedBadge from '$lib/components/SharedBadge.svelte'
@@ -73,7 +79,7 @@
 	import NatsIcon from '$lib/components/icons/NatsIcon.svelte'
 	import TriggerModeToggle from './TriggerModeToggle.svelte'
 	import { useEditRights, useTriggerLock } from '$lib/operatorWriteRights'
-	import { getHttpRoute } from './http/utils'
+	import { getHttpRoute, httpRouteOrigin } from './http/utils'
 	import { getEmailAddress, getEmailDomain } from './email/utils'
 	import { TRIGGER_LIST_CONFIG, type TriggerRow } from './triggerListConfig'
 	import type { TriggerKind } from '$lib/components/sessions/previewPaths'
@@ -92,6 +98,13 @@
 	const hosted = useHostedPage()
 
 	const config = $derived(TRIGGER_LIST_CONFIG[triggerKind])
+	// The row's buttons show from md up; their menu entries are there for narrower screens.
+	const wide = new MediaQuery('min-width: 768px')
+	// The runnable's path is what lets the runs query use an index: `trigger` has none, so a
+	// trigger with no runs would otherwise scan every job of the workspace. The cost: runs made
+	// before the trigger was pointed at its current script or flow are not listed.
+	const runsHref = (path: string, runnablePath: string) =>
+		`/runs?trigger_path=${encodeURIComponent(path)}&job_trigger_kind=${triggerKind}&path=${encodeURIComponent(runnablePath)}`
 	const isAdmin = $derived(
 		!!(operatingUser.current?.is_admin || operatingUser.current?.is_super_admin)
 	)
@@ -129,9 +142,7 @@
 	}
 	const Icon = $derived(ICONS[triggerKind])
 
-	type TriggerW = TriggerRow & { canWrite: boolean }
-
-	let triggers: TriggerW[] = $state([])
+	let triggers: TriggerRow[] = $state([])
 	let loading = $state(true)
 	let editor: EditorHandle | undefined = $state()
 	let shareModal: ShareModal | undefined = $state()
@@ -145,11 +156,6 @@
 	function openEdit(path: string, isFlow: boolean) {
 		if (hosted) hosted.openItem(path)
 		else editor?.openEdit(path, isFlow)
-	}
-
-	function openLink(href: string) {
-		if (hosted) hosted.openLink(href)
-		else goto(href)
 	}
 
 	async function getDeployUiSettings() {
@@ -168,13 +174,14 @@
 			.catch(() => (globalHttpWorkspacedRoute = false))
 	}
 
+	const triggerLoads = latestRequest()
+
 	async function loadTriggers(): Promise<void> {
+		const isLatest = triggerLoads.start()
 		const workspace = $operatingWorkspace!
 		const listed = await config.list({ workspace, includeDraftOnly: true })
-		triggers = listed.map((x) => ({
-			canWrite: canWrite(x.path, x.extra_perms!, operatingUser.current),
-			...x
-		}))
+		if (!isLatest()) return
+		triggers = listed
 		// The nav rail lists the trigger kinds of the navigation workspace only.
 		if (workspace === $workspaceStore) {
 			$usedTriggerKinds = removeTriggerKindIfUnused(
@@ -184,11 +191,12 @@
 			)
 		}
 		if (triggerKind === 'email') emailDomain = await getEmailDomain()
+		if (!isLatest()) return
 		loading = false
 	}
 
 	$effect(() => {
-		if ($operatingWorkspace && operatingUser.current) {
+		if ($operatingWorkspace) {
 			untrack(() => loadTriggers())
 		}
 	})
@@ -196,7 +204,10 @@
 	let interval: ReturnType<typeof setInterval> | undefined = untrack(() => config.status)
 		? setInterval(async () => {
 				try {
+					// Peeks, so that a refresh never drops the reply of a full list in flight.
+					const isLatestLoad = triggerLoads.peek()
 					const newTriggers = await config.list({ workspace: $operatingWorkspace! })
+					if (!isLatestLoad()) return
 					for (let i = 0; i < triggers.length; i++) {
 						const newTrigger = newTriggers.find((x) => x.path === triggers[i].path)
 						if (newTrigger) {
@@ -253,7 +264,7 @@
 		return committed
 	}
 
-	async function deleteTrigger(row: TriggerW) {
+	async function deleteTrigger(row: TriggerRow) {
 		const workspace = $operatingWorkspace ?? ''
 		if (triggerKind === 'postgres' || triggerKind === 'gcp' || triggerKind === 'azure') {
 			isDeleting = false
@@ -280,7 +291,7 @@
 
 	// Kinds whose trigger owns an external subscription (a replication slot and publication, a
 	// cloud subscription) confirm the delete, offering to drop those too.
-	let pendingDelete: TriggerW | undefined = $state(undefined)
+	let pendingDelete: TriggerRow | undefined = $state(undefined)
 	let isDeleting = $state(false)
 	let deleteA = $state(false)
 	let deleteB = $state(false)
@@ -370,7 +381,7 @@
 		}
 	})
 
-	let filteredItems: (TriggerW & { marked?: any })[] | undefined = $state([])
+	let filteredItems: (TriggerRow & { marked?: any })[] | undefined = $state([])
 	let filter = $state('')
 	let ownerFilter: string | undefined = $state(undefined)
 	let nbDisplayed = $state(15)
@@ -428,23 +439,20 @@
 		})
 	})
 
-	function filterItemsPathsBaseOnUserFilters(item: TriggerW) {
+	function filterItemsPathsBaseOnUserFilters(item: TriggerRow) {
 		if ($operatingWorkspace == 'admins') return true
 		if (!filterUserFolders) return true
 		const path = selectedFilterKind === 'trigger' ? item.path : item.script_path
 		return !path.startsWith('u/') || path.startsWith('u/' + operatingUser.current?.username + '/')
 	}
 
-	const preFilteredItems = $derived(
-		triggers.filter(
-			(x) =>
-				(ownerFilter == undefined ||
-					(selectedFilterKind === 'trigger' ? x.path : x.script_path).startsWith(
-						ownerFilter + '/'
-					)) &&
-				filterItemsPathsBaseOnUserFilters(x)
-		)
-	)
+	function ownerPath(item: TriggerRow) {
+		return selectedFilterKind === 'trigger' ? item.path : item.script_path
+	}
+
+	// The owner filter applies last: the chips are how you switch owners, so the rows they are
+	// built from must not be narrowed to the selected one.
+	const preFilteredItems = $derived(triggers.filter((x) => filterItemsPathsBaseOnUserFilters(x)))
 
 	let lastWorkspace = untrack(() => $operatingWorkspace)
 	$effect.pre(() => {
@@ -458,14 +466,18 @@
 		Array.from(
 			new Set(
 				(filteredItems ?? [])
-					.map((x) => (selectedFilterKind === 'trigger' ? x.path : x.script_path))
+					.map(ownerPath)
 					.filter(Boolean)
 					.map((p) => p.split('/').slice(0, 2).join('/'))
 			)
 		).sort()
 	)
 
-	const items = $derived(filter !== '' ? filteredItems : preFilteredItems)
+	const items = $derived(
+		(filter !== '' ? filteredItems : preFilteredItems)?.filter(
+			(x) => ownerFilter == undefined || ownerPath(x).startsWith(ownerFilter + '/')
+		)
+	)
 
 	// A push delivery has no connection to report and no consumer to suspend: it is an endpoint.
 	function isLive(row: TriggerRow): boolean {
@@ -483,7 +495,8 @@
 						'r',
 						row.route_path,
 						(row.workspaced_route ?? false) || globalHttpWorkspacedRoute,
-						row.workspace_id!
+						row.workspace_id!,
+						httpRouteOrigin(row.authentication_method)
 					)
 				}
 			case 'gcp':
@@ -495,7 +508,7 @@
 							value: getHttpRoute(`${triggerKind}/w`, row.path, true, row.workspace_id!)
 						}
 			case 'email':
-				return { label: 'Copy email address', value: emailAddress(row) }
+				return emailDomain ? { label: 'Copy email address', value: emailAddress(row) } : undefined
 			default:
 				return undefined
 		}
@@ -506,8 +519,37 @@
 			row.local_part,
 			row.workspaced_local_part ?? false,
 			row.workspace_id!,
-			emailDomain ?? ''
+			emailDomain
 		)
+	}
+
+	// What a row's title shows besides its summary, so the search finds a trigger by it too.
+	function address(row: TriggerRow): string {
+		switch (triggerKind) {
+			case 'http':
+				return httpRoute(row)
+			case 'websocket': {
+				const url = row.url ?? ''
+				const label = websocketUrl(url)
+				return label === url ? url : `${label} ${url}`
+			}
+			case 'kafka':
+				return `${row.kafka_resource_path} - ${row.topics?.join(', ')}`
+			case 'nats':
+				return `${row.nats_resource_path} - ${row.subjects?.join(', ')}`
+			case 'email':
+				return emailAddress(row)
+			default:
+				return ''
+		}
+	}
+
+	function httpRoute(row: TriggerRow) {
+		return `${row.http_method?.toUpperCase()} /${
+			isCloudHosted() || row.workspaced_route || globalHttpWorkspacedRoute
+				? row.workspace_id + '/' + row.route_path
+				: row.route_path
+		}`
 	}
 
 	function websocketUrl(url: string) {
@@ -519,15 +561,13 @@
 	}
 
 	const operatorBlocked = $derived(
-		config.operatorGate &&
-			!!operatingUser.current?.operator &&
-			!!$operatingWorkspace &&
-			!$userWorkspaces.find((_) => _.id === $operatingWorkspace)?.operator_settings?.triggers
+		config.operatorGate && !!$operatingWorkspace && !editRights.capabilities.visibility.triggers
 	)
-	const canCreate = $derived(!config.adminOnly || isAdmin)
+	let canDirectDeploy = $state(false)
+	const canCreate = $derived((!config.adminOnly || isAdmin) && canDirectDeploy)
 </script>
 
-{#snippet rowTitle(row: TriggerW & { marked?: any }, hasDraft: boolean | undefined)}
+{#snippet rowTitle(row: TriggerRow & { marked?: any }, hasDraft: boolean | undefined)}
 	{@const marked = ['http', 'websocket', 'kafka', 'nats', 'email'].includes(triggerKind)
 		? row.marked
 		: undefined}
@@ -540,10 +580,7 @@
 			{#if row.summary}
 				{row.summary}
 			{:else}
-				{row.http_method!.toUpperCase()}
-				/{isCloudHosted() || row.workspaced_route || globalHttpWorkspacedRoute
-					? row.workspace_id + '/' + row.route_path
-					: row.route_path}
+				{httpRoute(row)}
 			{/if}
 		{:else if triggerKind === 'websocket'}
 			{websocketUrl(row.url!)}
@@ -579,7 +616,7 @@
 	</div>
 {/snippet}
 
-{#snippet statusDot(row: TriggerW)}
+{#snippet statusDot(row: TriggerRow)}
 	{@const status = config.status}
 	{#if status}
 		{@const ping = status.pings
@@ -590,7 +627,9 @@
 		{@const pinging = ping && ping.getTime() > new Date().getTime() - 15 * 1000}
 		{@const effectiveMode = row.draft_only ? 'disabled' : row.mode}
 		{@const enabled = effectiveMode === 'enabled' || effectiveMode === 'suspended'}
-		<div class="w-10">
+		<!-- Below md an empty status column is dropped, so a draft-only row's badge and toggle
+		     still fit beside the title. -->
+		<div class="w-4 md:w-10 shrink-0 max-md:[&:not(:has(*))]:hidden">
 			{#if (enabled && (!pinging || row.error)) || (!enabled && row.error) || (enabled && !row.server_id)}
 				<Popover notClickable>
 					<span class="flex h-4 w-4">
@@ -675,7 +714,7 @@
 	</div>
 </ConfirmationModal>
 
-{#snippet triggerRow(row: TriggerW & { marked?: any }, inTree: boolean, depth: number)}
+{#snippet triggerRow(row: TriggerRow & { marked?: any }, inTree: boolean, depth: number)}
 	{@const {
 		path,
 		edited_by,
@@ -683,7 +722,6 @@
 		script_path,
 		is_flow,
 		extra_perms,
-		canWrite,
 		mode,
 		retry,
 		error_handler_path,
@@ -708,25 +746,34 @@
 		)}
 		style={depth > 0 ? `padding-left: ${(depth + 1) * 16}px;` : ''}
 	>
-		<div class="w-full flex gap-5 items-center">
+		<div class="w-full flex flex-wrap xl:flex-nowrap gap-x-3 md:gap-x-5 gap-y-2 items-center">
 			<RowIcon kind={is_flow ? 'flow' : 'script'} />
 
 			<a
 				href="#{path}"
 				onclick={(e) => {
+					if (!hosted && isNewTabClick(e)) return
 					if (hosted) e.preventDefault()
 					openEdit(path, is_flow)
 				}}
-				class="min-w-0 grow hover:underline decoration-gray-400"
+				class="min-w-0 md:min-w-[8rem] basis-0 xl:basis-auto grow hover:underline decoration-gray-400"
 			>
 				{@render rowTitle(row, hasDraft)}
 			</a>
 
-			<div class="hidden lg:flex flex-row gap-1 items-center">
-				<SharedBadge {canWrite} extraPerms={extra_perms} />
+			<!-- Below xl this group wraps onto its own line under the title, so the title keeps its
+			     width. Hidden when it holds no badge, so such a row gains no blank line: `empty:` misses
+			     it because Svelte leaves comment and text nodes behind. -->
+			<div
+				class="order-last basis-full pl-7 md:pl-9 xl:order-none xl:basis-auto xl:pl-0 flex flex-wrap gap-1 items-center min-w-0 [&:not(:has(*))]:hidden"
+			>
+				<SharedBadge
+					canWrite={canWrite(path, extra_perms!, operatingUser.current)}
+					extraPerms={extra_perms}
+				/>
 				{#if triggerKind !== 'http' && triggerKind !== 'azure' && labels?.length}
-					{#each labels as label}
-						<Badge color="blue" small class="px-1" title="Label: {label}">{label}</Badge>
+					{#each labels as label (label)}
+						<LabelBadge icon={Tag} title="Label: {label}">{label}</LabelBadge>
 					{/each}
 				{/if}
 			</div>
@@ -735,7 +782,7 @@
 				{@render statusDot(row)}
 			{/if}
 
-			<div class="flex items-center justify-end gap-2 shrink-0 min-w-[8rem]">
+			<div class="flex items-center justify-end gap-2 shrink-0 xl:min-w-[8rem]">
 				<DraftBadge {draft_only} is_draft={hasDraft} />
 				{#if live}
 					<TriggerModeToggle
@@ -766,13 +813,24 @@
 				{/if}
 			</div>
 
-			<div class="flex gap-2 items-center justify-end">
+			<div class="flex gap-2 items-center justify-end shrink-0">
+				<Button
+					href={runsHref(path, script_path)}
+					disabled={draft_only}
+					unifiedSize="md"
+					startIcon={{ icon: List }}
+					variant="subtle"
+					wrapperClasses="max-md:hidden"
+				>
+					Runs
+				</Button>
 				{#if copy}
 					<Button
 						on:click={() => copyToClipboard(copy.value)}
 						variant="subtle"
 						unifiedSize="md"
 						startIcon={{ icon: ClipboardCopy }}
+						wrapperClasses="max-md:hidden"
 					>
 						{copy.label}
 					</Button>
@@ -782,6 +840,7 @@
 					unifiedSize="md"
 					startIcon={canEdit ? { icon: Pen } : { icon: Eye }}
 					variant="subtle"
+					wrapperClasses="max-md:hidden"
 				>
 					{canEdit ? 'Edit' : 'View'}
 				</Button>
@@ -790,8 +849,18 @@
 						{
 							displayName: `View ${is_flow ? 'Flow' : 'Script'}`,
 							icon: Eye,
-							action: () => openLink(href)
+							...(hosted ? { action: () => hosted.openLink(href) } : { href })
 						},
+						...(copy
+							? [
+									{
+										displayName: copy.label,
+										icon: ClipboardCopy,
+										hide: wide.current,
+										action: () => copyToClipboard(copy.value)
+									}
+								]
+							: []),
 						...(canEdit && !draft_only && mode !== 'suspended'
 							? [
 									{
@@ -806,7 +875,15 @@
 						{
 							displayName: canEdit ? 'Edit' : 'View',
 							icon: canEdit ? Pen : Eye,
+							hide: wide.current,
 							action: () => openEdit(path, is_flow)
+						},
+						{
+							displayName: 'View runs',
+							icon: List,
+							disabled: draft_only,
+							hide: wide.current,
+							href: runsHref(path, script_path)
 						},
 						...(isDeployable('trigger', path, deployUiSettings)
 							? [
@@ -827,8 +904,8 @@
 							href: `/audit_logs?resource=${path}`
 						},
 						{
-							displayName: 'Permissions',
-							icon: Shield,
+							displayName: 'Share',
+							icon: UserPlus,
 							action: () => {
 								shareModal?.openDrawer(path, config.shareKind as any)
 							}
@@ -857,7 +934,7 @@
 {/snippet}
 
 {#snippet treeLeaf(item: ItemType, depth: number)}
-	{@render triggerRow(item as unknown as TriggerW & { marked?: any }, true, depth)}
+	{@render triggerRow(item as unknown as TriggerRow & { marked?: any }, true, depth)}
 {/snippet}
 
 <DeployWorkspaceDrawer bind:this={deploymentDrawer} />
@@ -877,13 +954,13 @@
 	{filter}
 	items={preFilteredItems}
 	bind:filteredItems
-	f={(x) => (x.summary ?? '') + ' ' + x.path + ' (' + x.script_path + ')'}
+	f={(x) => (x.summary ?? '') + ' ' + address(x) + ' ' + x.path + ' (' + x.script_path + ')'}
 />
 
 {#if operatorBlocked}
 	<div class="bg-red-100 border-l-4 border-red-600 text-orange-700 p-4 m-4 mt-12" role="alert">
 		<p class="font-bold">Unauthorized</p>
-		<p>Page not available for operators</p>
+		<p>Page not available for your role</p>
 	</div>
 {:else}
 	<CenteredPage>
@@ -892,18 +969,20 @@
 			tooltip={config.tooltip}
 			documentationLink={config.documentationLink}
 		>
-			<div class="flex flex-row gap-2">
+			<div class="flex flex-row flex-wrap gap-2">
 				{#if triggerKind === 'http'}
-					<Button
-						unifiedSize="md"
-						variant="default"
-						startIcon={{ icon: Plus }}
-						disabled={!!$triggerLock}
-						title={$triggerLock}
-						on:click={() => routesGenerator?.openDrawer()}
-					>
-						From OpenAPI spec
-					</Button>
+					{#if canDirectDeploy}
+						<Button
+							unifiedSize="md"
+							variant="default"
+							startIcon={{ icon: Plus }}
+							disabled={!!$triggerLock}
+							title={$triggerLock}
+							on:click={() => routesGenerator?.openDrawer()}
+						>
+							From OpenAPI spec
+						</Button>
+					{/if}
 					<Button
 						unifiedSize="md"
 						variant="default"
@@ -927,6 +1006,11 @@
 				{/if}
 			</div>
 		</PageHeader>
+		<NoDirectDeployAlert
+			kind="trigger"
+			bypassKind={triggerKind}
+			onUpdateCanEditStatus={(v) => (canDirectDeploy = v)}
+		/>
 
 		{#if config.cloudDisabled && isCloudHosted()}
 			<Alert title="Not compatible with multi-tenant cloud" type="warning">
@@ -942,9 +1026,9 @@
 					bind:value={filter}
 					class="search-item"
 				/>
-				<div class="flex flex-row items-center gap-2 mt-2">
+				<div class="flex flex-row flex-wrap items-center gap-2 mt-2">
 					<div class="text-xs font-semibold text-emphasis shrink-0"> Filter by path of </div>
-					<ToggleButtonGroup bind:selected={selectedFilterKind}>
+					<ToggleButtonGroup bind:selected={selectedFilterKind} noWFull>
 						{#snippet children({ item })}
 							<ToggleButton value="trigger" label={config.filterLabel} icon={Icon} {item} />
 							<ToggleButton value="script_flow" label="Script/Flow" icon={Code} {item} />
@@ -953,7 +1037,7 @@
 				</div>
 				<ListFilters syncQuery bind:selectedFilter={ownerFilter} filters={owners} />
 
-				<div class="flex flex-row items-center justify-end gap-4">
+				<div class="flex flex-row flex-wrap items-center justify-end gap-x-4 gap-y-2 mt-2">
 					<TreeViewControls {tree} forceExpanded={treeForceExpanded} class="mr-auto" />
 					{#if operatingUser.current?.is_super_admin && operatingUser.current.username.includes('@')}
 						<Toggle size="xs" bind:checked={filterUserFolders} options={{ right: 'Only f/*' }} />
@@ -981,9 +1065,7 @@
 								icon: Plus,
 								onClick: () => editor?.openNew(false),
 								disabled: !!$triggerLock,
-								title: $triggerLock,
-								aiId: config.empty.aiId,
-								aiDescription: config.empty.aiDescription
+								title: $triggerLock
 							}
 						: undefined}
 				/>

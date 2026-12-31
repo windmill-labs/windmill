@@ -12,13 +12,17 @@
 		usersWorkspaceStore,
 		workspaceStore
 	} from '$lib/stores'
-	import { getUserExt } from '$lib/user'
+	import { getUserExt, recheckUserExt } from '$lib/user'
+	import { isChunkLoadError } from '$lib/chunkLoadError'
 	import { sendUserToast } from '$lib/toast'
+	import { loginErrorDetail, TOTP_SETUP_REQUIRED } from '$lib/loginError'
+	import { USER_SETTINGS_HASH } from '$lib/components/sidebar/settings'
 	import { switchWorkspace } from '$lib/storeUtils'
 	import { forgetForkParent, getRememberedForkParent } from '$lib/forkParentMemory'
 	import { onDestroy, onMount } from 'svelte'
 
 	import { refreshSuperadmin } from '$lib/refreshUser'
+	import { isInstanceRoute } from '$lib/instanceRoutes'
 	// import EditorTheme from '$lib/components/EditorTheme.svelte'
 	import { computeDrift } from '$lib/forLater'
 	import { setLicense } from '$lib/enterpriseUtils'
@@ -30,13 +34,6 @@
 
 	let { children }: Props = $props()
 
-	// A lazy chunk that failed to load: Chromium, Firefox, Safari, then Vite's CSS preload.
-	const chunkLoadErrors = [
-		'Failed to fetch dynamically imported',
-		'error loading dynamically imported module',
-		'Importing a module script failed',
-		'Unable to preload CSS'
-	]
 	// One failed component rejects once per chunk and stylesheet it needed: one toast per
 	// page, keyed on the path since this layout outlives client-side navigation.
 	let chunkLoadToastPath: string | undefined = undefined
@@ -155,7 +152,8 @@
 			// The hub import wizard asks for the destination itself, and may end in a
 			// workspace that does not exist yet — bouncing it to the picker would
 			// force the very choice it exists to make.
-			!page.url.pathname.startsWith('/projects/import')
+			!page.url.pathname.startsWith('/projects/import') &&
+			!((user.devops || user.super_admin) && isInstanceRoute(page.url.pathname))
 		) {
 			goto(`/user/workspaces?rd=${encodeURIComponent(page.url.href.replace(page.url.origin, ''))}`)
 		}
@@ -204,6 +202,26 @@
 		}
 	}
 
+	// The instance now requires two-factor authentication and this account has none: the
+	// session is no longer renewed. Said once per page, with the way to keep it.
+	let totpSetupWarned = false
+	async function refreshSession(): Promise<void> {
+		try {
+			await UserService.refreshUserToken({ ifExpiringInLessThanS: 30 * 60 })
+		} catch (e) {
+			if (loginErrorDetail(e) !== TOTP_SETUP_REQUIRED) throw e
+			if (totpSetupWarned) return
+			totpSetupWarned = true
+			sendUserToast(
+				'This instance now requires two-factor authentication. Set it up to stay logged in: your session ends within 30 minutes otherwise.',
+				'warning',
+				[{ label: 'Set up', callback: () => (location.hash = USER_SETTINGS_HASH) }],
+				undefined,
+				30000
+			)
+		}
+	}
+
 	let interval: number | undefined = undefined
 	onMount(() => {
 		window.onunhandledrejection = (event: PromiseRejectionEvent) => {
@@ -214,7 +232,7 @@
 
 				// A chunk gone from the server, typically a tab left open across an upgrade: a
 				// component loaded on demand would otherwise silently never appear.
-				if (chunkLoadErrors.some((m) => message.startsWith(m))) {
+				if (isChunkLoadError(message)) {
 					console.warn(message)
 					// In dev nothing is ever stale: this is a compile error, already on Vite's overlay.
 					if (!import.meta.env.PROD || chunkLoadToastPath === location.pathname) return
@@ -281,7 +299,7 @@
 		if (page.url.pathname != '/user/login') {
 			setUserWorkspaceStore().catch((e) => console.error('could not load workspace list', e))
 			loadUser()
-			UserService.refreshUserToken({ ifExpiringInLessThanS: 30 * 60 })
+			refreshSession()
 		}
 
 		let i = 0
@@ -293,7 +311,7 @@
 				if (i % 3 == 0) {
 					console.debug('Refreshing user token')
 					// every 15 minutes check if session token is expiring in less than 30min
-					await UserService.refreshUserToken({ ifExpiringInLessThanS: 30 * 60 })
+					await refreshSession()
 				}
 
 				try {
@@ -301,11 +319,19 @@
 					const user = $userStore
 
 					if (workspace && user) {
-						const newUser = await getUserExt(workspace)
+						const recheck = await recheckUserExt(workspace)
+						const newUser = recheck.kind === 'user' ? recheck.user : undefined
 						// Refreshes the workspace that was active when the tick started; a
 						// switch mid-flight makes this answer describe the one we left.
 						if ($workspaceStore !== workspace) {
 							console.debug('workspace changed during user refresh, dropping')
+						} else if (recheck.kind === 'signed_out') {
+							const url = page.url
+							if (url.pathname != '/user/logout') {
+								await logoutWithRedirect(url.href.replace(url.origin, ''))
+							}
+						} else if (recheck.kind === 'failed') {
+							console.warn('Could not refresh user, keeping the current one')
 						} else if (!deepEqual(newUser, $userStore)) {
 							userStore.set(newUser)
 							console.info('refreshed user')

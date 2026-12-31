@@ -20,7 +20,7 @@
 	let {
 		isFlow = false,
 		path,
-		emailDomain = null,
+		emailDomain,
 		captureInfo = undefined,
 		hasPreprocessor = false,
 		captureLoading = false
@@ -65,8 +65,10 @@
 				</p>
 			{/if}
 		{/snippet}
-		<Label label="Test email address" disabled={!captureInfo.active}>
-			<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
-		</Label>
+		{#if emailDomain !== null}
+			<Label label="Test email address" disabled={!captureInfo.active}>
+				<ClipboardPanel content={captureEmail} disabled={!captureInfo.active} />
+			</Label>
+		{/if}
 	</CaptureSection>
 {/if}

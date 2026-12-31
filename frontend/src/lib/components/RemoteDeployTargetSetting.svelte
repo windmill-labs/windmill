@@ -6,6 +6,7 @@
 	import { Button } from './common'
 	import Alert from './common/alert/Alert.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
+	import { settingCardProps } from './workspaceSettings/workspaceSettings'
 	import TextInput from './text_input/TextInput.svelte'
 
 	let baseUrl = $state('')
@@ -57,11 +58,7 @@
 	}
 </script>
 
-<SettingCard
-	label="Workspace on another instance"
-	description="Deploy the same items to a workspace on a different Windmill instance. Each person deploying connects with their own token for that instance, from the deploy drawer."
-	class="mt-6"
->
+<SettingCard {...settingCardProps('remote_deploy_target')} class="mt-6">
 	{#if !$enterpriseLicense}
 		<Alert type="warning" title="Enterprise license required">
 			Deploying to another instance from the web UI is only available with an enterprise license

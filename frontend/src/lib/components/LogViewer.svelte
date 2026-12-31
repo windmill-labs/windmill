@@ -17,6 +17,7 @@
 	import { withExternalDomain } from '$lib/externalDomain'
 	import { downloadViaClient, shouldDownloadViaClient } from '$lib/utils/downloadFile'
 	import { appendViewToken } from '$lib/viewToken'
+	import { apiPath } from '$lib/apiPathParams'
 	import { AnsiUp } from 'ansi_up'
 	import NoWorkerWithTagWarning from './runs/NoWorkerWithTagWarning.svelte'
 	import { JobService } from '$lib/gen'
@@ -160,7 +161,20 @@
 		const startOfPath = position + prefix.length
 		const endOfLine = truncateContent.indexOf('\n', startOfPath)
 
-		return truncateContent.substring(startOfPath, endOfLine === -1 ? undefined : endOfLine)
+		const path = truncateContent.substring(startOfPath, endOfLine === -1 ? undefined : endOfLine)
+		return isOwnLogFile(path.trim()) ? path.trim() : undefined
+	}
+
+	// The marker line is ordinary log text, which the job itself can print: only a file of this
+	// job's own log directory is fetched.
+	function isOwnLogFile(path: string): boolean {
+		if (!jobId) return false
+		const [dir, file, ...rest] = path.split('/')
+		return (
+			rest.length === 0 &&
+			dir?.toLowerCase() === jobId.toLowerCase() &&
+			/^[\w-]+(\.[\w-]+)*\.txt$/.test(file ?? '')
+		)
 	}
 
 	function splitAtWindmillLine(
@@ -251,7 +265,9 @@
 			fetchedSkippedJobId = undefined
 		}
 	})
-	let logsApiPath = $derived(appendViewToken(`/w/${$operatingWorkspace}/jobs_u/get_logs/${jobId}`))
+	let logsApiPath = $derived(
+		appendViewToken(apiPath`/w/${$operatingWorkspace}/jobs_u/get_logs/${jobId}`)
+	)
 	let downloadHref = $derived(withExternalDomain(`/api${logsApiPath}`))
 	let downloadName = $derived(`windmill_logs_${jobId}.txt`)
 	let truncatedContent = $derived(

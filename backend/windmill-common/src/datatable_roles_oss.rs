@@ -24,13 +24,14 @@ pub fn datatable_roles_unavailable() -> Error {
 #[cfg(all(feature = "private", feature = "enterprise"))]
 pub(crate) use crate::datatable_roles_ee::{
     can_use_datatable_role, can_use_datatable_role_in_governing_workspace, converge_connect_grants,
-    converge_connect_grants_with, create_datatable_role, delete_role_catalog_entry,
+    converge_connect_grants_everywhere, create_datatable_role, delete_role_catalog_entry,
     drop_datatable_role, ensure_can_use_datatable_role, ensure_datatable_admin_access,
     ensure_instance_db_grant_options_unchecked, forget_datatable_role_everywhere,
     insert_role_catalog_entry, read_role_catalog, read_role_catalog_tx,
-    registered_instance_databases, rename_datatable_role, resolve_datatable_role_connection,
-    role_cluster, set_datatable_role_login, sweep_unused_role_set_logins,
-    update_role_catalog_entry,
+    reconverge_connect_for_login, registered_instance_databases, rename_datatable_role,
+    resolve_datatable_role_connection, restore_changed_login_passwords,
+    restore_datatable_login_password, role_cluster, set_datatable_role_login,
+    sweep_unused_role_set_logins, update_role_catalog_entry,
 };
 
 #[cfg(not(all(feature = "private", feature = "enterprise")))]
@@ -106,16 +107,6 @@ mod ce {
         _db: &DB,
         _cluster: DatatableRoleCluster,
         _dbname: &str,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    /// As [`converge_connect_grants`].
-    pub(crate) async fn converge_connect_grants_with(
-        _db: &DB,
-        _cluster: DatatableRoleCluster,
-        _dbname: &str,
-        _catalog: &DatatableRoleCatalog,
     ) -> Result<()> {
         Ok(())
     }
@@ -239,6 +230,35 @@ mod ce {
     /// No roles, so no set login to sweep.
     pub(crate) async fn sweep_unused_role_set_logins(_db: &DB) -> Result<()> {
         Ok(())
+    }
+
+    /// As [`converge_connect_grants`].
+    pub(crate) async fn converge_connect_grants_everywhere(_db: &DB) -> Result<()> {
+        Ok(())
+    }
+
+    /// No roles, so no data table login to let connect.
+    pub(crate) async fn reconverge_connect_for_login(
+        _db: &DB,
+        _user: &str,
+        _password: &str,
+        _dbname: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// As [`restore_datatable_login_password`].
+    pub(crate) async fn restore_changed_login_passwords(_db: &DB) -> Result<()> {
+        Ok(())
+    }
+
+    /// No roles, so no stored login password to restore.
+    pub(crate) async fn restore_datatable_login_password(
+        _db: &DB,
+        _user: &str,
+        _password: &str,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     pub(crate) async fn forget_datatable_role_everywhere(

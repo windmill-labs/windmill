@@ -30,6 +30,8 @@ use crate::{
 /// - the `update_token_label` editability guard (SQL `WHERE`) in
 ///   windmill-api-users/src/users.rs
 /// - `isUserToken` in frontend/src/lib/components/settings/TokensTable.svelte
+/// - `self_managed` in the `token_risk` view (a migration), for a label the server also expires or
+///   renews on its own
 pub fn is_user_token(label: Option<&str>) -> bool {
     match label {
         None => true,
@@ -82,6 +84,24 @@ pub const CLI_LOGIN_TOKEN_LABEL_PREFIX: &str = "cli-login:";
 /// alert here points at the wrong place. Not in [`is_server_minted_label`], since the page mints it
 /// through `/users/tokens/create`.
 pub const REMOTE_DEPLOY_TOKEN_LABEL_PREFIX: &str = "remote-deploy:";
+
+/// Shared while issuing an MCP OAuth grant, exclusive while revoking: no grant outlives a revoke.
+/// The lock is the user's `password` row because every path that changes a user locks that row
+/// before their tokens, the order a refresh takes them in (this row, then its access-token row,
+/// then its grant). A separate lock taken anywhere in that sequence would deadlock with some path.
+pub async fn lock_mcp_oauth_grants(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+    exclusive: bool,
+) -> std::result::Result<(), sqlx::Error> {
+    let q = if exclusive {
+        "SELECT 1 FROM password WHERE email = $1 FOR UPDATE"
+    } else {
+        "SELECT 1 FROM password WHERE email = $1 FOR SHARE"
+    };
+    sqlx::query(q).bind(email).execute(conn).await?;
+    Ok(())
+}
 
 /// Whether `label` belongs to a namespace only the server mints, and which therefore must be
 /// rejected by `create_token`. Narrower than [`is_user_token`], which also drives label
@@ -324,6 +344,17 @@ pub struct JWTAuthClaims {
     pub job_id: Option<String>,
     pub scopes: Option<Vec<String>>,
     pub audit_span: Option<String>,
+    /// [`Authed::mcp_client`], so a request the caller's tools make on its behalf still
+    /// records the client on the runs it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_client: Option<String>,
+    /// The rights the credential this JWT was minted from withholds from its owner (a token's
+    /// `admin` / `super_admin`), which `is_admin` alone cannot carry: superadmin gates key off
+    /// the email, and `tokens/create` would otherwise mint them back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub admin_withheld: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub super_admin_withheld: bool,
 }
 
 impl JWTAuthClaims {
@@ -353,7 +384,7 @@ impl JWTAuthClaims {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Debug, Clone)]
 pub struct JobPerms {
     pub email: String,
     pub username: String,
@@ -366,6 +397,13 @@ pub struct JobPerms {
     /// token.
     #[serde(default)]
     pub job_token_scopes: Option<Vec<String>>,
+    /// Whether the job reads data as `end_user_email`: its data table connections that name no
+    /// role, and the object storage advanced permission rules it is checked against.
+    #[serde(default)]
+    pub viewer_data_access: bool,
+    /// The OAuth client of an external issuer the root run was started through.
+    #[serde(default)]
+    pub mcp_client: Option<String>,
 }
 
 impl From<JobPerms> for Authed {
@@ -383,6 +421,8 @@ impl From<JobPerms> for Authed {
                 .collect(),
             scopes: None,
             token_prefix: None,
+            mcp_client: value.mcp_client,
+            capabilities: None,
         }
     }
 }
@@ -399,6 +439,14 @@ pub async fn is_super_admin_email<'c>(db: impl sqlx::PgExecutor<'c>, email: &str
         .unwrap_or(false);
 
     Ok(is_admin)
+}
+
+/// Whether a job's run identity lifts its tag restrictions: only for the reserved internal
+/// identities. A workspace admin can make a flow, schedule or script run as a superadmin (and can
+/// add that superadmin to the workspace), so a superadmin run identity says nothing about who
+/// chose the tag. A superadmin starting a job directly is exempt at the API, from their session.
+pub fn run_identity_lifts_tag_restrictions(email: &str) -> bool {
+    email == SUPERADMIN_SECRET_EMAIL || email == SUPERADMIN_NOTIFICATION_EMAIL
 }
 
 /// The three reserved internal identities that grant instance-superadmin at
@@ -471,6 +519,31 @@ pub fn permissioned_as_to_username(permissioned_as: &str) -> String {
     }
 }
 
+/// Whether `authed` may deploy at `path`, by the rules `require_is_writer` applies to a request:
+/// an admin, the owner of a `u/` path, a writer of an `f/` path's folder, or a writer through
+/// `extra_perms`, the item's own permissions.
+pub fn is_writer_of_path<T: crate::db::Authable>(
+    authed: &T,
+    path: &str,
+    extra_perms: Option<&serde_json::Value>,
+) -> bool {
+    let writer_in = |perms: &serde_json::Value| {
+        std::iter::once(format!("u/{}", authed.username()))
+            .chain(authed.groups().iter().map(|g| format!("g/{g}")))
+            .any(|k| perms.get(&k).and_then(|v| v.as_bool()) == Some(true))
+    };
+    authed.is_admin()
+        || match path.split('/').collect::<Vec<_>>().as_slice() {
+            ["u", user, _, ..] => *user == authed.username(),
+            ["f", folder, _, ..] => authed
+                .folders()
+                .iter()
+                .any(|(f, write, owner)| f == folder && (*write || *owner)),
+            _ => false,
+        }
+        || extra_perms.is_some_and(writer_in)
+}
+
 pub fn fetch_authed_from_permissioned_as<'a, A>(
     permissioned_as: &'a str,
     email: &'a str,
@@ -505,7 +578,7 @@ async fn fetch_authed_from_permissioned_as_inner(
     let member = match permissioned_as.split_once('/') {
         Some(("u", name)) => {
             sqlx::query!(
-                "SELECT is_admin, operator, email FROM usr where username = $1 AND \
+                "SELECT is_admin, operator, workspace_role, email FROM usr where username = $1 AND \
                                          workspace_id = $2 AND disabled = false",
                 name,
                 &w_id
@@ -534,21 +607,48 @@ async fn fetch_authed_from_permissioned_as_inner(
         },
     };
 
-    let is_super_admin = permissioned_as == SUPERADMIN_SYNC_EMAIL
+    let is_super_admin = if permissioned_as == SUPERADMIN_SYNC_EMAIL
         || email == SUPERADMIN_SECRET_EMAIL
         || email == SUPERADMIN_NOTIFICATION_EMAIL
-        || sqlx::query_scalar!("SELECT super_admin FROM password WHERE email = $1", email)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(|e| Error::internal_err(format!("fetching super admin: {e:#}")))?
-            .unwrap_or(false);
+    {
+        true
+    } else {
+        let account = sqlx::query!(
+            "SELECT super_admin, disabled FROM password WHERE email = $1",
+            email
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| Error::internal_err(format!("fetching super admin: {e:#}")))?;
+        // Disabling an account on the instance leaves its `usr` rows enabled, so this is what
+        // stops its background runs. Groups are exempt: theirs is a synthetic address, which an
+        // unrelated account may hold.
+        if account.as_ref().is_some_and(|a| a.disabled)
+            && !permissioned_as.starts_with(crate::users::PERMISSIONED_AS_GROUP_PREFIX)
+        {
+            return Err(Error::NotFound(format!(
+                "user {} is disabled on this instance",
+                permissioned_as
+                    .strip_prefix(crate::users::PERMISSIONED_AS_USER_PREFIX)
+                    .unwrap_or(permissioned_as)
+            )));
+        }
+        account.is_some_and(|a| a.super_admin)
+    };
 
     if let Some((prefix, name)) = permissioned_as.split_once('/') {
         if prefix == "u" {
             let (is_admin, is_operator) = if is_super_admin {
                 (true, false)
             } else if let Some(m) = member.as_ref() {
-                (m.is_admin, m.operator)
+                let restricted = crate::roles::member_is_restricted(
+                    &mut *conn,
+                    w_id,
+                    m.workspace_role.clone(),
+                    m.operator,
+                )
+                .await?;
+                (m.is_admin, restricted && !m.is_admin)
             } else {
                 return Err(Error::NotFound(format!(
                     "user {name} not found in workspace {w_id}"
@@ -568,6 +668,8 @@ async fn fetch_authed_from_permissioned_as_inner(
                 folders,
                 scopes: None,
                 token_prefix: None,
+                mcp_client: None,
+                capabilities: None,
             })
         } else {
             let groups = vec![name.to_string()];
@@ -581,6 +683,8 @@ async fn fetch_authed_from_permissioned_as_inner(
                 folders,
                 scopes: None,
                 token_prefix: None,
+                mcp_client: None,
+                capabilities: None,
             })
         }
     } else {
@@ -602,6 +706,8 @@ async fn fetch_authed_from_permissioned_as_inner(
             folders: vec![],
             scopes: None,
             token_prefix: None,
+            mcp_client: None,
+            capabilities: None,
         })
     }
 }
@@ -639,9 +745,9 @@ pub async fn get_groups_for_user<'e, E: sqlx::PgExecutor<'e>>(
     db: E,
 ) -> Result<Vec<String>> {
     let groups = sqlx::query_scalar!(
-        "SELECT group_ FROM usr_to_group where usr = $1 AND workspace_id = $2 UNION ALL SELECT igroup FROM email_to_igroup WHERE email = $3",
-        username,
+        "SELECT g FROM user_groups($1, $2, $3) g",
         w_id,
+        username,
         email
     )
     .fetch_all(db)
@@ -659,7 +765,7 @@ pub async fn get_job_perms<'a, E: sqlx::PgExecutor<'a>>(
     sqlx::query_as!(
         JobPerms,
         "SELECT email, username, is_admin, is_operator, groups, folders, end_user_email,
-            job_token_scopes
+            job_token_scopes, viewer_data_access, mcp_client
         FROM job_perms WHERE job_id = $1 AND workspace_id = $2",
         job_id,
         w_id
@@ -798,6 +904,31 @@ pub async fn create_jwt_token(
     audit_span: Option<String>,
     scopes: Option<Vec<String>>,
 ) -> crate::error::Result<String> {
+    create_jwt_token_withholding(
+        authed,
+        workspace_id,
+        expires_in_seconds,
+        job_id,
+        label,
+        audit_span,
+        scopes,
+        (false, false),
+    )
+    .await
+}
+
+/// [`create_jwt_token`] for a JWT minted from a caller's credential, carrying the
+/// `(admin, super_admin)` rights that credential withholds.
+pub async fn create_jwt_token_withholding(
+    authed: Authed,
+    workspace_id: &str,
+    expires_in_seconds: u64,
+    job_id: Option<Uuid>,
+    label: Option<String>,
+    audit_span: Option<String>,
+    scopes: Option<Vec<String>>,
+    (admin_withheld, super_admin_withheld): (bool, bool),
+) -> crate::error::Result<String> {
     let payload = JWTAuthClaims {
         email: authed.email.clone(),
         username: authed.username.clone(),
@@ -813,6 +944,9 @@ pub async fn create_jwt_token(
         job_id: job_id.map(|id| id.to_string()),
         scopes,
         audit_span,
+        mcp_client: authed.mcp_client.clone(),
+        admin_withheld,
+        super_admin_withheld,
     };
 
     let token = jwt::encode_with_internal_secret(&payload)
@@ -951,6 +1085,9 @@ mod tests {
             job_id: None,
             scopes: None,
             audit_span: None,
+            mcp_client: None,
+            admin_withheld: false,
+            super_admin_withheld: false,
         };
         // Signature is irrelevant — the gate decodes without verifying — so any key works.
         let token = jsonwebtoken::encode(

@@ -312,9 +312,9 @@ pub async fn registered_instance_databases(
     crate::datatable_roles_oss::registered_instance_databases(db, cluster).await
 }
 
-/// `CONNECT` on `dbname` for every enabled role of `cluster`, and none for `PUBLIC`. Run at role
-/// creation, at database creation, and lazily whenever a managed data table is administered, so a
-/// database provisioned before a role existed is repaired rather than left silently unreachable.
+/// `CONNECT` on `dbname` for exactly the enabled roles of `cluster` that a data table on it lists,
+/// revoked from its other roles and from `PUBLIC`. Run whenever the roles, the lists or the
+/// databases they are on change, and periodically.
 ///
 /// Authorization: rewrites a database's ACL with the server's own credentials and checks nothing.
 /// Callers MUST have authorized administration of `dbname` — superadmin, or an admin of the
@@ -325,17 +325,6 @@ pub async fn converge_connect_grants(
     dbname: &str,
 ) -> Result<()> {
     crate::datatable_roles_oss::converge_connect_grants(db, cluster, dbname).await
-}
-
-/// As [`converge_connect_grants`], with the catalog of `cluster` the caller already read. Same
-/// contract.
-pub async fn converge_connect_grants_with(
-    db: &DB,
-    cluster: DatatableRoleCluster,
-    dbname: &str,
-    catalog: &DatatableRoleCatalog,
-) -> Result<()> {
-    crate::datatable_roles_oss::converge_connect_grants_with(db, cluster, dbname, catalog).await
 }
 
 /// `CREATE ROLE <name> LOGIN PASSWORD ...; GRANT <name> TO custom_instance_user` on `cluster`. No
@@ -429,6 +418,43 @@ pub async fn drop_datatable_role(
 /// exist. Safe to call from any server at any time: it serializes on the role catalog lock.
 pub async fn sweep_unused_role_set_logins(db: &DB) -> Result<()> {
     crate::datatable_roles_oss::sweep_unused_role_set_logins(db).await
+}
+
+/// [`converge_connect_grants`] on every managed database of both clusters. Safe to call from any
+/// server at any time: each database converges under its own lock.
+pub async fn converge_connect_grants_everywhere(db: &DB) -> Result<()> {
+    crate::datatable_roles_oss::converge_connect_grants_everywhere(db).await
+}
+
+/// Converge `CONNECT` on `dbname` once more when data table login `user`, presenting its stored
+/// `password`, was refused it. Returns whether it did, for the caller to retry once.
+///
+/// Authorization: applies the role lists Windmill already holds, so whoever calls it can only make
+/// the grants match them. Does nothing without the stored password.
+pub async fn reconverge_connect_for_login(
+    db: &DB,
+    user: &str,
+    password: &str,
+    dbname: &str,
+) -> Result<bool> {
+    crate::datatable_roles_oss::reconverge_connect_for_login(db, user, password, dbname).await
+}
+
+/// Put back the stored password of every data table login whose password no longer matches it.
+/// Safe to call from any server at any time: each login is restored under the role catalog lock.
+pub async fn restore_changed_login_passwords(db: &DB) -> Result<()> {
+    crate::datatable_roles_oss::restore_changed_login_passwords(db).await
+}
+
+/// Set data table login `user` back to its stored password when `password` is that stored
+/// password and the cluster refuses it, ending the sessions it has open. Returns whether the
+/// stored password is in place, for the caller to retry once.
+///
+/// Authorization: rewrites a cluster role's password with the server's credentials. Safe to call
+/// with any input: only the stored password itself, which Windmill hands to resolved connections
+/// alone, makes it do anything.
+pub async fn restore_datatable_login_password(db: &DB, user: &str, password: &str) -> Result<bool> {
+    crate::datatable_roles_oss::restore_datatable_login_password(db, user, password).await
 }
 
 #[cfg(test)]

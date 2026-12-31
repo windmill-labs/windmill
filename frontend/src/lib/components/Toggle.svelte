@@ -6,7 +6,6 @@
 	import { createEventDispatcher, untrack } from 'svelte'
 	import { twMerge } from 'tailwind-merge'
 	import Tooltip from './Tooltip.svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import { inputBorderClass } from './text_input/TextInput.svelte'
 	import EEOnly from './EEOnly.svelte'
 
@@ -27,8 +26,6 @@
 		id?: any
 		lightMode?: boolean
 		eeOnly?: boolean
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		class?: string | undefined
 		size?: '2xs' | 'xs' | 'sm' | 'md'
 		textDisabled?: boolean
@@ -47,8 +44,6 @@
 		id = (Math.random() + 1).toString(36).substring(10),
 		lightMode = false,
 		eeOnly = false,
-		aiId = undefined,
-		aiDescription = undefined,
 		class: className = undefined,
 		size = 'sm',
 		textDisabled = false,
@@ -98,17 +93,7 @@
 		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<!-- Keeps the sr-only checkbox's absolute box on the toggle; it does not size the knob,
 		     which resolves against the track. -->
-		<div
-			class="relative"
-			onclick={stopPropagation(bubble('click'))}
-			use:triggerableByAI={{
-				id: aiId,
-				description: aiDescription,
-				callback: () => {
-					checked = !checked
-				}
-			}}
-		>
+		<div class="relative" onclick={stopPropagation(bubble('click'))}>
 			<input
 				onfocus={bubble('focus')}
 				onclick={bubble('click')}

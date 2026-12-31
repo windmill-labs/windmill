@@ -18,6 +18,7 @@ import {
 	WebsocketTriggerService
 } from '$lib/gen'
 import { itemHref as offboardingItemHref } from '$lib/components/offboarding-utils'
+import { asAppIcon, type AppIcon } from '$lib/components/apps/appIcon'
 import { findAndReplace } from 'mdast-util-find-and-replace'
 import { visit } from 'unist-util-visit'
 import type { Root, InlineCode, Link } from 'mdast'
@@ -31,6 +32,8 @@ export type WindmillItemKind =
 	| 'app'
 	| 'variable'
 	| 'resource'
+	/** An `ai_agent` resource, which has its own pages. */
+	| 'agent'
 	| 'schedule'
 	| 'http_trigger'
 	| 'websocket_trigger'
@@ -51,6 +54,8 @@ export interface WorkspaceItemEntry {
 	/** Apps only. Both kinds share the `app` kind and the same `/apps/get/<path>` route,
 	 * so this flag is all that tells them apart downstream. */
 	rawApp?: boolean
+	/** A deployed app's icon, as the app list returns it. */
+	icon?: AppIcon
 	/** Scripts, flows and apps that exist only as the viewer's draft: no deployed version,
 	 * so only their editor can open them. */
 	draftOnly?: boolean
@@ -90,8 +95,12 @@ function workspaceItemTriggerKind(kind: WindmillItemKind): CreatedResourceAction
  */
 export function itemHref(entry: WorkspaceItemEntry, workspace?: string): string {
 	const raw =
-		(entry.draftOnly && draftEditHref(entry)) || offboardingItemHref(entry.kind, entry.path) || '#'
+		(entry.draftOnly && draftEditHref(entry)) ||
+		(entry.kind === 'agent' ? agentEditHref(entry.path) : undefined) ||
+		offboardingItemHref(entry.kind, entry.path) ||
+		'#'
 	if (!workspace) return raw
+	workspace = encodeURIComponent(workspace)
 	const hashIdx = raw.indexOf('#')
 	if (hashIdx === -1) {
 		return raw.includes('?') ? `${raw}&workspace=${workspace}` : `${raw}?workspace=${workspace}`
@@ -100,6 +109,11 @@ export function itemHref(entry: WorkspaceItemEntry, workspace?: string): string 
 	const hashPart = raw.slice(hashIdx)
 	const sep = pathPart.includes('?') ? '&' : '?'
 	return `${pathPart}${sep}workspace=${workspace}${hashPart}`
+}
+
+/** The agent editor, which shows the user's draft of the agent when there is one. */
+export function agentEditHref(path: string): string {
+	return `/agents/edit/${path}`
 }
 
 function draftEditHref(entry: WorkspaceItemEntry): string | undefined {
@@ -117,10 +131,12 @@ function draftEditHref(entry: WorkspaceItemEntry): string | undefined {
 
 type WorkspaceItemListResult = Array<{
 	path: string
+	icon?: unknown
 	is_flow?: boolean | null
 	raw_app?: boolean | null
 	draft_only?: boolean | null
 	draft_path?: string | null
+	resource_type?: string
 }>
 
 const workspaceItemLoaders: Array<{
@@ -193,11 +209,12 @@ class WorkspaceItemRegistry {
 			for (const it of items) {
 				if (!map.has(it.path)) {
 					map.set(it.path, {
-						kind,
+						kind: kind === 'resource' && it.resource_type === 'ai_agent' ? 'agent' : kind,
 						path: it.path,
 						targetKind:
 							typeof it.is_flow === 'boolean' ? (it.is_flow ? 'flow' : 'script') : undefined,
 						rawApp: kind === 'app' ? it.raw_app === true : undefined,
+						icon: kind === 'app' ? asAppIcon(it.icon) : undefined,
 						draftOnly: it.draft_only === true || undefined
 					})
 				}
@@ -292,7 +309,7 @@ export function workspaceItemAction(
 		path
 	}
 
-	if (kind === 'resource' || kind === 'variable') {
+	if (kind === 'resource' || kind === 'agent' || kind === 'variable') {
 		return { ...base, resource: kind }
 	}
 
@@ -320,6 +337,9 @@ function buildPathLinkNode(
 	}
 	if (entry.rawApp) {
 		hProperties['data-wm-raw-app'] = 'true'
+	}
+	if (workspace) {
+		hProperties['data-wm-workspace'] = workspace
 	}
 
 	return {

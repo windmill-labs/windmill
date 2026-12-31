@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO usr (workspace_id, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via) SELECT $1, username, email, is_admin, created_at, operator, disabled, role, workspace_role, added_via FROM usr WHERE workspace_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fa1d2588c907eb96af2f8b748d7d3d09a6e56a7629fdbe89b5ab668fb215ca7c"
+}

@@ -19,6 +19,7 @@ import type {
 	VerticalAlignment
 } from './types'
 import { allItems, BG_PREFIX } from './editor/appUtilsCore'
+import { isOpaqueOrigin } from './markupTrust'
 
 /**
  * Same-window navigation for app code (frontend-script `goto`, button
@@ -34,7 +35,7 @@ import { allItems, BG_PREFIX } from './editor/appUtilsCore'
 export function appNavigateSameWindow(url: string) {
 	try {
 		const params = new URLSearchParams(window.location.search)
-		if (window.parent !== window && params.get('wm_embed') === '1') {
+		if (window.parent !== window && params.get('wm_embed') === '1' && isOpaqueOrigin()) {
 			window.parent.postMessage(
 				{ type: 'wm_embed_navigate', href: url },
 				params.get('wm_embedder_origin') ?? '*'

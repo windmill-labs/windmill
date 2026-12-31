@@ -59,6 +59,8 @@ import {
 	jsonBytes,
 	operationsOf,
 	planSessionPush,
+	chatFromBackup,
+	sessionFromHead,
 	splitEntry,
 	storageName,
 	type ChatSnapshot,
@@ -66,6 +68,26 @@ import {
 	type PlannedPush,
 	type PushBody
 } from './sessionMirrorPlan'
+
+/** A session preview tab loads the app in a frame of the app itself. Its storage is the
+ * page's, so the backup is left to the page: the frame only writes marks and asks the page to
+ * flush them, since its own restore would hold the user's lock against the page's flushes, and
+ * Firefox rejects a lock request from a frame's document while it is being removed. A frame
+ * under another origin (the app embedded in another site) keeps its own backup: no top-level
+ * page of the app reads its storage. */
+const inAppFrame = BROWSER && window.self !== window.top && sameOriginTop()
+
+/** Sent to the top page, not signalled through `storage` events: those reach every tab of
+ * the user, and each would flush a mark the page already uploads. */
+const FRAME_FLUSH_MESSAGE = 'wm-session-mirror-flush'
+
+function sameOriginTop(): boolean {
+	try {
+		return window.top?.location.origin === window.location.origin
+	} catch {
+		return false
+	}
+}
 
 /** A flush waits for the marks to go quiet this long. */
 const QUIET_MS = 15_000
@@ -352,12 +374,17 @@ function clearTimers(): void {
 }
 
 function scheduleFlush(): void {
+	if (inAppFrame) {
+		window.top?.postMessage({ type: FRAME_FLUSH_MESSAGE }, window.location.origin)
+		return
+	}
 	clearTimeout(quietTimer)
 	quietTimer = setTimeout(runFlush, QUIET_MS)
 	maxTimer ??= setTimeout(runFlush, MAX_DELAY_MS)
 }
 
 function runFlush(): void {
+	if (inAppFrame) return
 	clearTimers()
 	void enqueue(flush)
 }
@@ -1149,9 +1176,12 @@ function unpackBackup(
 			sync: MirrorSyncState
 	  }
 	| undefined {
-	const head = asRecord(backup.head)
-	if (!head || head.id !== backup.id || head.workspace_id !== ws) return undefined
-	if (typeof head.createdAt !== 'number') return undefined
+	const rawHead = asRecord(backup.head)
+	const head = rawHead && sessionFromHead(rawHead, { id: backup.id, workspaceId: ws })
+	if (!head) return undefined
+	// A head the server could only open with the older cipher may not be this user's own
+	// session's: it is restored, but not into the pinned rows.
+	if (backup.older_cipher) delete head.pinned
 	const chats: StoredChat[] = []
 	for (const c of backup.chats) {
 		const record = asRecord(c.record)
@@ -1165,7 +1195,9 @@ function unpackBackup(
 		) {
 			continue
 		}
-		chats.push(record as unknown as StoredChat)
+		chats.push(
+			chatFromBackup(record, { olderCipher: c.older_cipher === true }) as unknown as StoredChat
+		)
 	}
 	// An image's chat may have come on an earlier page of the session.
 	const chatIds = new Set([...chats.map((c) => c.id), ...earlierChats])
@@ -1182,7 +1214,7 @@ function unpackBackup(
 	).filter((v) => asRecord(v) && itemIds.has(v.artifactId) && typeof v.key === 'string')
 	const active = chats.find((c) => c.id === head.chatId)
 	const session: Session = {
-		...(head as unknown as Session),
+		...head,
 		// Everything in the backup has been read here: no unread badge, and the last
 		// activity is the backup's own time.
 		lastSeenCount: active?.displayMessages.length ?? 0,
@@ -1557,7 +1589,7 @@ async function restoreWorkspace(
  * touched; only ones this browser lacks are brought back.
  */
 export function restoreSessionBackups(currentWorkspace: string): void {
-	if (!BROWSER) return
+	if (!BROWSER || inAppFrame) return
 	// A restore writes an absent session's pieces page by page and prunes what an earlier
 	// one staged: two tabs doing that at once would write over each other, so it runs only
 	// under the tab lock. Where Web Locks do not exist (a plain http origin), the browser
@@ -1632,11 +1664,18 @@ if (BROWSER) {
 		unwritableMarks.clear()
 		if (email) setTimeout(runFlush, STARTUP_DELAY_MS)
 	})
-	// A tab going to the background may not come back: carry what it has now.
 	if (typeof document !== 'undefined') {
+		// A tab going to the background may not come back: carry what it has now.
 		document.addEventListener('visibilitychange', () => {
 			if (document.visibilityState === 'hidden') runFlush()
 		})
+		if (!inAppFrame) {
+			window.addEventListener('message', (e) => {
+				if (e.origin === window.location.origin && e.data?.type === FRAME_FLUSH_MESSAGE) {
+					scheduleFlush()
+				}
+			})
+		}
 	}
 }
 

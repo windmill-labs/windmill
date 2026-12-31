@@ -14,15 +14,17 @@ import {
   readEffectiveSyncBehavior,
 } from "../../core/conf.ts";
 import * as wmill from "../../../gen/services.gen.ts";
+import { isUpToDate, withResets } from "../../core/synced_fields.ts";
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import {
   buildPermissionedAsContext,
+  dropIgnoredPermissionedAs,
   lookupUsernameByEmail,
+  warnIgnoredPermissionedAs,
 } from "../../core/permissioned_as.ts";
 
 import {
   GlobalOptions,
-  isSuperset,
   parseFromFile,
   removeType,
 } from "../../types.ts";
@@ -30,7 +32,7 @@ import { Schedule } from "../../../gen/types.gen.ts";
 
 export interface ScheduleFile {
   schedule: string;
-  on_failure: string;
+  on_failure?: string;
   script_path: string;
   args: any;
   timezone: string;
@@ -72,7 +74,6 @@ async function newSchedule(opts: GlobalOptions, path: string) {
   }
   const template: ScheduleFile = {
     schedule: "0 0 */6 * * *",
-    on_failure: "",
     script_path: "",
     args: {},
     timezone: "Etc/UTC",
@@ -107,6 +108,38 @@ async function get(opts: GlobalOptions & { json?: boolean }, path: string) {
   }
 }
 
+// A server stores a target without its one tolerated leading `/`, while one predating
+// that stores it as typed. Compared as written, the two spellings never match and every
+// push re-saves the schedule, which resets its run-as to a non-admin pusher.
+function canonicalTarget(path: string): string {
+  return path?.startsWith("/") && !path.startsWith("//") ? path.slice(1) : path;
+}
+
+const HANDLER_FIELDS = ["on_failure", "on_recovery", "on_success"] as const;
+
+/** An empty handler path is stored as typed and then fails to run as a handler, so
+ * a file stating one means no handler. */
+export function dropEmptyHandlers(schedule: any) {
+  for (const field of HANDLER_FIELDS) {
+    if (schedule?.[field] === "" || schedule?.[field] === null) {
+      delete schedule[field];
+    }
+  }
+}
+
+/** Whether a schedule file states an empty handler. The text match only spares
+ * parsing most files: job arguments may hold a key of the same name. */
+export function statesEmptyHandler(
+  content: string,
+  parse: (content: string) => any
+): boolean {
+  if (!/\bon_(failure|recovery|success)["']?\s*:\s*(''|"")/.test(content)) {
+    return false;
+  }
+  const schedule = parse(content);
+  return HANDLER_FIELDS.some((field) => schedule?.[field] === "");
+}
+
 export async function pushSchedule(
   workspace: string,
   path: string,
@@ -129,6 +162,10 @@ export async function pushSchedule(
 
   // Strip CLI-only boolean marker before sending to API
   delete (localSchedule as any).has_permissioned_as;
+  dropIgnoredPermissionedAs(localSchedule);
+  dropEmptyHandlers(localSchedule);
+
+  localSchedule.script_path = canonicalTarget(localSchedule.script_path);
 
   // In a fork, the file's `enabled` is the parent's for a path the parent
   // also has (see sync push's `parentOwnedScheduleEnabled`): the fork's own
@@ -158,7 +195,10 @@ export async function pushSchedule(
   }
 
   if (schedule) {
-    if (isSuperset(localSchedule, schedule)) {
+    const remote = { ...schedule, script_path: canonicalTarget(schedule.script_path) };
+    // The comparison reads an empty handler as none, but one stored still runs and fails.
+    const clearsEmptyHandler = HANDLER_FIELDS.some((field) => remote[field] === "");
+    if (!clearsEmptyHandler && isUpToDate("schedule", localSchedule, remote)) {
       log.debug(`Schedule ${path} is up to date`);
       return;
     }
@@ -171,7 +211,7 @@ export async function pushSchedule(
         workspace: workspace,
         path,
         requestBody: {
-          ...localSchedule,
+          ...withResets("schedule", localSchedule, schedule),
           ...preserveFields,
         },
       });
@@ -323,11 +363,13 @@ async function push(opts: GlobalOptions, filePath: string, remotePath: string) {
 
   console.log(colors.bold.yellow("Pushing schedule..."));
 
+  const localSchedule = parseFromFile(filePath);
+  if (dropIgnoredPermissionedAs(localSchedule)) warnIgnoredPermissionedAs([filePath]);
   await pushSchedule(
     workspace.workspaceId,
     remotePath,
     undefined,
-    parseFromFile(filePath),
+    localSchedule,
     await buildPermissionedAsContext(workspace.workspaceId, syncBehavior)
   );
   console.log(colors.bold.underline.green("Schedule pushed"));

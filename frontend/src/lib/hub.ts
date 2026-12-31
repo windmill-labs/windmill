@@ -1,6 +1,7 @@
 import { AppService, FlowService, type Script } from './gen'
+import type { Schema } from './common'
 import hubPathsData from './hubPaths.json'
-import { encodeState } from './utils'
+import { emptySchema, encodeState } from './utils'
 import {
 	replacePlaceholderForSignatureScriptTemplate,
 	SIGNATURE_TEMPLATE_FLOW_HUB_ID,
@@ -54,6 +55,25 @@ export function replaceScriptPlaceholderWithItsValues(id: string, content: strin
 	}
 }
 
+export async function loadHubFlowPreview(id: number) {
+	const { flow } = await FlowService.getHubFlowById({ id })
+	if (!flow) return
+	const preview = structuredClone(flow)
+	const preprocessor = preview.value.preprocessor_module?.value
+	if (preprocessor?.type === 'rawscript') {
+		preprocessor.content = replaceScriptPlaceholderWithItsValues(String(id), preprocessor.content)
+	}
+	const schema = preview.schema
+	return {
+		...preview,
+		path: `hub/flows/${id}`,
+		schema:
+			schema && typeof schema === 'object' && Object.keys(schema).length
+				? (schema as Schema)
+				: emptySchema()
+	}
+}
+
 export async function loadHubFlows() {
 	try {
 		const flows = (await FlowService.listHubFlows()).flows ?? []
@@ -86,6 +106,8 @@ type HubPaths = {
 	teamsErrorHandler: string
 	teamsRecoveryHandler: string
 	teamsSuccessHandler: string
+	slackVariableExpirationHandler: string
+	teamsVariableExpirationHandler: string
 	emailErrorHandler: string
 	cloneRepoToS3forGitRepoViewer: string
 	appReport: string

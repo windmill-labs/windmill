@@ -1,4 +1,4 @@
-import type { FlowModule, FlowValue } from '$lib/gen'
+import type { FlowModule, FlowValue, OpenFlow } from '$lib/gen'
 import { deepEqual } from 'fast-equals'
 import {
 	collectAllFlowModuleIds,
@@ -9,13 +9,8 @@ import {
 	type ModuleParentLocation
 } from './flowTree'
 
-export { findModuleInFlow, findModuleParent, type ModuleParentLocation } from './flowTree'
-
 /** Prefix added to module IDs when the original module coexists with a replacement */
 export const DUPLICATE_MODULE_PREFIX = 'old__'
-
-/** Prefix added to new module IDs when restoring original during type change rejection */
-export const NEW_MODULE_PREFIX = 'new__'
 
 /**
  * Action types for flow module changes during diff tracking
@@ -26,13 +21,9 @@ export const NEW_MODULE_PREFIX = 'new__'
  */
 export type AIModuleAction = 'added' | 'modified' | 'removed' | 'shadowed' | undefined
 
-/**
- * Tracks the action performed on a module and whether it requires user approval
- */
+/** The action performed on a module. */
 export type ModuleActionInfo = {
 	action: AIModuleAction
-	/** Whether this change is pending user approval (accept/reject) */
-	pending: boolean
 }
 
 /**
@@ -71,6 +62,9 @@ function normalizeModuleForComparison(module: FlowModule): FlowModule {
 				...branch,
 				modules: branch.modules.map((m) => normalizeModuleForComparison(m))
 			}))
+		} else if (value.type === 'trycatch') {
+			value.try = value.try.map((m) => normalizeModuleForComparison(m))
+			value.catch = value.catch.map((m) => normalizeModuleForComparison(m))
 		}
 	}
 
@@ -103,8 +97,7 @@ export type FlowTimeline = {
  */
 export function computeFlowModuleDiff(
 	beforeFlow: FlowValue,
-	afterFlow: FlowValue,
-	options: { markAsPending: boolean } = { markAsPending: false }
+	afterFlow: FlowValue
 ): {
 	beforeActions: Record<string, ModuleActionInfo>
 	afterActions: Record<string, ModuleActionInfo>
@@ -125,24 +118,24 @@ export function computeFlowModuleDiff(
 
 		if (!beforeEntry && afterEntry) {
 			// Module exists in after but not before -> added
-			afterActions[moduleId] = { action: 'added', pending: options.markAsPending }
+			afterActions[moduleId] = { action: 'added' }
 		} else if (beforeEntry && !afterEntry) {
 			// Module exists in before but not after -> removed
-			beforeActions[moduleId] = { action: 'removed', pending: options.markAsPending }
-			afterActions[moduleId] = { action: 'shadowed', pending: options.markAsPending }
+			beforeActions[moduleId] = { action: 'removed' }
+			afterActions[moduleId] = { action: 'shadowed' }
 		} else if (beforeEntry && afterEntry) {
 			// Module exists in both -> check location first, then type and content
 			if (!locationsEqual(beforeEntry.location, afterEntry.location)) {
 				// Location changed -> treat as removed from old + added at new
-				beforeActions[moduleId] = { action: 'removed', pending: options.markAsPending }
-				afterActions[moduleId] = { action: 'added', pending: options.markAsPending }
+				beforeActions[moduleId] = { action: 'removed' }
+				afterActions[moduleId] = { action: 'added' }
 			} else {
 				// Same location -> check type and content
 				const typeChanged = beforeEntry.module.value.type !== afterEntry.module.value.type
 				if (typeChanged) {
 					// Type changed -> treat as removed + added
-					beforeActions[moduleId] = { action: 'removed', pending: options.markAsPending }
-					afterActions[moduleId] = { action: 'added', pending: options.markAsPending }
+					beforeActions[moduleId] = { action: 'removed' }
+					afterActions[moduleId] = { action: 'added' }
 				} else if (
 					!deepEqual(
 						normalizeModuleForComparison(beforeEntry.module),
@@ -150,8 +143,8 @@ export function computeFlowModuleDiff(
 					)
 				) {
 					// Same type but different content -> modified
-					beforeActions[moduleId] = { action: 'modified', pending: options.markAsPending }
-					afterActions[moduleId] = { action: 'modified', pending: options.markAsPending }
+					beforeActions[moduleId] = { action: 'modified' }
+					afterActions[moduleId] = { action: 'modified' }
 				}
 			}
 		}
@@ -223,6 +216,8 @@ export function locationsEqual(
 		case 'aiagent':
 			return a.parentId === (b as typeof a).parentId
 		case 'branchone-default':
+		case 'trycatch-try':
+		case 'trycatch-catch':
 			return a.parentId === (b as typeof a).parentId
 		case 'branchone-branch':
 		case 'branchall-branch':
@@ -262,6 +257,9 @@ function prependModuleId(module: FlowModule, prefix: string): FlowModule {
 			...branch,
 			modules: branch.modules.map((m) => prependModuleId(m, prefix))
 		}))
+	} else if (newModule.value.type === 'trycatch') {
+		newModule.value.try = newModule.value.try.map((m) => prependModuleId(m, prefix))
+		newModule.value.catch = newModule.value.catch.map((m) => prependModuleId(m, prefix))
 	} else if (newModule.value.type === 'aiagent' && newModule.value.tools) {
 		// Handle aiagent tools - only prefix FlowModule tools, not MCP tools
 		newModule.value.tools = newModule.value.tools.map((tool) => {
@@ -348,6 +346,9 @@ function fixDuplicateIds(merged: FlowValue, beforeFlow: FlowValue): void {
 			for (const branch of module.value.branches) {
 				branch.modules = branch.modules.map((m) => processModule(m))
 			}
+		} else if (module.value.type === 'trycatch') {
+			module.value.try = module.value.try.map((m) => processModule(m))
+			module.value.catch = module.value.catch.map((m) => processModule(m))
 		} else if (module.value.type === 'aiagent' && module.value.tools) {
 			// For aiagent tools, we need to track IDs of FlowModule tools
 			for (const tool of module.value.tools) {
@@ -511,7 +512,7 @@ function adjustActionsForDisplay(
 	for (const [id, action] of Object.entries(afterActions)) {
 		if (!markRemovedAsShadowed && action.action === 'shadowed') {
 			// In unified mode, change 'shadowed' to 'removed' for proper coloring
-			adjusted[id] = { action: 'removed', pending: action.pending }
+			adjusted[id] = { action: 'removed' }
 		} else {
 			adjusted[id] = action
 		}
@@ -526,10 +527,7 @@ function adjustActionsForDisplay(
 			const originalId = id.substring(DUPLICATE_MODULE_PREFIX.length)
 			// Check beforeActions to see if this module was removed
 			if (beforeActions[originalId]?.action === 'removed') {
-				adjusted[id] = {
-					action: markRemovedAsShadowed ? 'shadowed' : 'removed',
-					pending: beforeActions[originalId].pending
-				}
+				adjusted[id] = { action: markRemovedAsShadowed ? 'shadowed' : 'removed' }
 			}
 		}
 	}
@@ -550,15 +548,10 @@ function adjustActionsForDisplay(
 export function buildFlowTimeline(
 	beforeFlow: FlowValue,
 	afterFlow: FlowValue,
-	options: { markRemovedAsShadowed: boolean; markAsPending: boolean } = {
-		markRemovedAsShadowed: false,
-		markAsPending: false
-	}
+	options: { markRemovedAsShadowed: boolean } = { markRemovedAsShadowed: false }
 ): FlowTimeline {
 	// Compute the diff between the two flows
-	const { beforeActions, afterActions } = computeFlowModuleDiff(beforeFlow, afterFlow, {
-		markAsPending: options.markAsPending
-	})
+	const { beforeActions, afterActions } = computeFlowModuleDiff(beforeFlow, afterFlow)
 
 	// Reconstruct merged flow with removed modules properly nested
 	const mergedFlow = reconstructMergedFlow(afterFlow, beforeFlow, beforeActions)
@@ -638,4 +631,20 @@ export function hasInputSchemaChanged(
 	}
 
 	return !deepEqual(beforeFlow.schema, afterFlow.schema)
+}
+
+export function computeFlowGraphDiff(before: OpenFlow, after: OpenFlow) {
+	const { beforeActions, afterActions } = computeFlowModuleDiff(before.value, after.value)
+	const hasChanges =
+		Object.keys(beforeActions).length > 0 ||
+		Object.keys(afterActions).length > 0 ||
+		(!!before.schema && !!after.schema && hasInputSchemaChanged(before, after)) ||
+		!deepEqual(
+			before.value.modules.map((module) => module.id),
+			after.value.modules.map((module) => module.id)
+		) ||
+		!deepEqual(before.value.groups ?? [], after.value.groups ?? []) ||
+		(before.value.skip_expr !== undefined) !== (after.value.skip_expr !== undefined) ||
+		(before.value.cache_ttl !== undefined) !== (after.value.cache_ttl !== undefined)
+	return { beforeActions, hasChanges }
 }

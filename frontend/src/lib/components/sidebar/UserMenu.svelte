@@ -1,17 +1,19 @@
 <script lang="ts">
-	import { goto } from '$lib/navigation'
 	import { logout } from '$lib/logoutKit'
 	import {
 		userStore,
 		usageStore,
 		workspaceUsageStore,
 		isPremiumStore,
-		workspaceStore
+		workspaceStore,
+		userWorkspaces,
+		roleCapabilities
 	} from '$lib/stores'
-	import { USER_SETTINGS_HASH } from './settings'
+	import { isRestricted } from '$lib/roleCapabilities'
+	import { ACCOUNT_SETTINGS_LINKS } from '../account/accountSettingsLinks'
 	import { isCloudHosted } from '$lib/cloud'
 	import { twMerge } from 'tailwind-merge'
-	import { Crown, KeyRound, ServerCog, LogOut, Moon, Settings, Sun, User } from 'lucide-svelte'
+	import { Crown, KeyRound, ServerCog, LogOut, Moon, Sun, User } from 'lucide-svelte'
 	import { accountSetup } from './accountSetup.svelte'
 	import DarkModeObserver from '../DarkModeObserver.svelte'
 	import MenuButton from './MenuButton.svelte'
@@ -31,6 +33,12 @@
 
 	// An account entered through an invite link that still has no credentials of its own.
 	let pendingSetup = $derived(accountSetup.pending)
+
+	// A server that predates roles sends no role name, and its only restricted role is operator.
+	const roleName = $derived(
+		$userWorkspaces.find((w) => w.id === $workspaceStore)?.role ?? 'operator'
+	)
+	const roleLabel = $derived(roleName.charAt(0).toUpperCase() + roleName.slice(1))
 
 	const itemClass = twMerge(
 		'text-secondary text-left font-normal text-xs ',
@@ -62,8 +70,8 @@
 					Superadmin, not a member of this workspace <Crown size={14} />
 				{:else if $userStore?.is_admin}
 					Admin of this workspace <Crown size={14} />
-				{:else if $userStore?.operator}
-					Operator in this workspace <ServerCog size={14} />
+				{:else if isRestricted($roleCapabilities)}
+					{roleLabel} in this workspace <ServerCog size={14} />
 				{/if}
 			</span>
 			{#if $userStore?.non_member}
@@ -86,10 +94,12 @@
 					Finish account setup
 				</MenuItem>
 			{/if}
-			<MenuItem href={USER_SETTINGS_HASH} class={itemClass} {item}>
-				<Settings size={16} />
-				Account settings
-			</MenuItem>
+			{#each ACCOUNT_SETTINGS_LINKS as link (link.panel)}
+				<MenuItem href={link.href} class={itemClass} {item}>
+					<link.icon size={16} />
+					{link.label}
+				</MenuItem>
+			{/each}
 
 			<MenuItem
 				onClick={() => {
@@ -160,9 +170,7 @@
 					{#if $userStore?.is_admin}
 						<MenuItem
 							class={twMerge(itemClass, 'py-2')}
-							onClick={() => {
-								goto('/workspace_settings?tab=premium')
-							}}
+							href="/workspace_settings?tab=premium"
 							{item}
 						>
 							Upgrade
@@ -171,9 +179,7 @@
 				{:else}
 					<MenuItem
 						class={twMerge(itemClass, 'py-2')}
-						onClick={() => {
-							goto('/workspace_settings?tab=premium')
-						}}
+						href="/workspace_settings?tab=premium"
 						{item}
 					>
 						Premium plan

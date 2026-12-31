@@ -13,14 +13,16 @@
 	import Tabs from './common/tabs/Tabs.svelte'
 	import { Badge } from './common'
 	import HighlightTheme from './HighlightTheme.svelte'
+	import Urlize from './Urlize.svelte'
 	import Button from './common/button/Button.svelte'
 	import { ClipboardCopy } from 'lucide-svelte'
 
 	interface Props {
 		schema?: Schema | undefined | any
+		inputsLabel?: string
 	}
 
-	let { schema = emptySchema() }: Props = $props()
+	let { schema = emptySchema(), inputsLabel = 'Inputs' }: Props = $props()
 
 	function getProperties(schema: Schema) {
 		if (schema.properties) {
@@ -34,7 +36,7 @@
 
 <div class="w-full">
 	<Tabs selected="arguments">
-		<Tab value="arguments" label="Inputs" />
+		<Tab value="arguments" label={inputsLabel} />
 		<Tab value="json" label="JSON" />
 		{#snippet content()}
 			<div class="overflow-auto pt-2">
@@ -68,7 +70,7 @@
 											</Badge>
 										</Cell>
 										<Cell wrap>
-											{property.description ?? ''}
+											<Urlize text={property.description ?? ''} />
 										</Cell>
 										<Cell>
 											{property.default == '<function call>'

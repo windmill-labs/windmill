@@ -10,6 +10,7 @@
 	 * scoped embed token / opaque isolation.
 	 */
 	import { sendUserToast } from '$lib/toast'
+	import { encodePathParam } from '$lib/apiPathParams'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import PageHeaderContent from '$lib/components/PageHeaderContent.svelte'
@@ -18,20 +19,50 @@
 	import type { Item } from '$lib/utils'
 	import { Button } from '$lib/components/common'
 	import { AppService, OpenAPI } from '$lib/gen'
-	import { userStore, type UserExt } from '$lib/stores'
+	import { userStore, workspaceStore, type UserExt } from '$lib/stores'
 	import { getUserExt } from '$lib/user'
-	import { ExternalLink, Pen } from 'lucide-svelte'
+	import { ArrowUp, Check, ExternalLink, MonitorDown, Pen, UserPlus } from 'lucide-svelte'
+	import ShareModal from '$lib/components/ShareModal.svelte'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
+	import ConditionalPortal from '$lib/components/common/drawer/ConditionalPortal.svelte'
+	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import ClipboardPanel from '$lib/components/details/ClipboardPanel.svelte'
+	import ShareButton from '$lib/components/itemSettings/ShareButton.svelte'
 	import { page } from '$app/state'
+	import {
+		installedAppName,
+		endInstallSteps,
+		installPrompt,
+		installSteps,
+		installStepsId,
+		startInstallSteps,
+		installRoute,
+		linkAppManifest,
+		pageManifest
+	} from '$lib/components/apps/installAsApp.svelte'
 	import { isMenuHidden } from '$lib/components/sessions/sessionMode.svelte'
 	import { setOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 	import { useEditRights } from '$lib/operatorWriteRights'
+	import { recentItems } from '$lib/components/home/recentItems.svelte'
+	import { embedTokenQuery, type EmbedTokenOpts } from './publicAppApi'
+	import { openBeside } from '$lib/components/sessions/sessionMode.svelte'
+	import { onDestroy } from 'svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import {
+		appIconFaviconHref,
+		asAppIcon,
+		asAppIconRef,
+		type AppIcon
+	} from '$lib/components/apps/appIcon'
+	import { resetFavicon, setFavicon } from '$lib/favicon'
+	import { appLinkOrigin, secretUrlOf } from '$lib/components/itemSettings/appAccess'
 
 	let {
 		workspace,
 		path,
 		onEdit,
 		onLoadState,
-		syncHashToUrl = true,
+		ownsPageUrl = true,
 		ownsPageHeader = false
 	}: {
 		workspace: string
@@ -40,15 +71,15 @@
 		 * renders this inside something else — a session's preview panel, whose band names the
 		 * session — leaves it false, and the app keeps its Edit over its own canvas. */
 		ownsPageHeader?: boolean
-		/** Handle Edit in place instead of following `editHref`. An AI session shows
-		 * this viewer inside a preview tab, where a plain link would navigate the whole
-		 * page out of the session rather than flipping the tab to its editor. */
-		onEdit?: () => void
+		/** Handle Edit in place instead of following `editHref`, which it is passed, since
+		 * low-code and raw apps have different editors. An AI session shows this viewer inside a
+		 * preview tab, where a plain link would navigate the whole page out of the session. */
+		onEdit?: (editHref: string) => void
 		/** How the load ended, for a host that renders its own state around this viewer.
 		 * A 403 is deliberately neither: the app exists, this member just cannot open it. */
 		onLoadState?: (state: 'loaded' | 'not_found') => void
-		/** Whether a raw app's route lives in the page URL's hash; see `RawAppPreview`. */
-		syncHashToUrl?: boolean
+		/** Whether a raw app owns the page's address and title; see `RawAppPreview`. */
+		ownsPageUrl?: boolean
 	} = $props()
 
 	// The app, its permission check and everything this viewer renders belong to `workspace`,
@@ -83,6 +114,26 @@
 	 * where the lite payload carries it; the flat field beside it is the apps *list* row's
 	 * spelling (ListableApp, which is what AppRow reads). */
 	let executionMode = $state<string | undefined>(undefined)
+	/** From the lite read too: a sandboxed low-code app never fills `app`. */
+	let summary = $state<string | undefined>(undefined)
+	let icon = $state.raw<AppIcon | undefined>(undefined)
+
+	// The tab shows the app's icon while this viewer owns the page; an app without one keeps
+	// Windmill's.
+	let faviconShown = false
+	let destroyed = false
+	async function showIconInTab(next: AppIcon | undefined) {
+		const href = next ? await appIconFaviconHref(next, workspace, path) : undefined
+		// A later load, or leaving the page, settles the tab instead.
+		if (destroyed || next !== icon) return
+		if (href) setFavicon(href)
+		else if (faviconShown) resetFavicon()
+		faviconShown = !!href
+	}
+	onDestroy(() => {
+		destroyed = true
+		if (faviconShown) resetFavicon()
+	})
 	let editHref = $derived(`/${isRawApp ? 'apps_raw' : 'apps'}/edit/${path}?nodraft=true`)
 	let refresh: (() => void) | undefined
 
@@ -99,21 +150,32 @@
 	const hideRefreshBar = page.url.searchParams.get('hideRefreshBar') === 'true'
 
 	const showEdit = $derived(canWriteApp && !hideEditBtn)
+	// Share sits beside Edit in this page's own header, for anyone whose role builds apps; the
+	// dialog decides what each of them may change there.
+	const showShare = $derived(
+		ownsPageHeader && !!appPerms && editRights.roleCanAuthor(isRawApp ? 'raw_app' : 'app')
+	)
+	let shareModal: ShareModal | undefined = $state()
+	function openShare() {
+		shareModal?.openDrawer(appPerms?.path ?? path, isRawApp ? 'raw_app' : 'app')
+	}
 	// Decides where Edit goes, not whether it appears: without the workspace navigation there is
 	// no band to put it in. Same rule the layout hides the sidebar by.
 	const menuHidden = $derived(isMenuHidden(page.url))
 
 	// Embedder side: mint a scoped embed token (by path) from the member's session.
-	async function fetchEmbedToken(opts?: { sdkConsent?: boolean }): Promise<{ token?: string }> {
+	async function fetchEmbedToken(opts?: EmbedTokenOpts): Promise<{ token?: string }> {
 		const headers: Record<string, string> = {}
 		if (typeof OpenAPI.TOKEN === 'string' && OpenAPI.TOKEN) {
 			headers['Authorization'] = `Bearer ${OpenAPI.TOKEN}`
 		}
-		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		const res = await fetch(`${OpenAPI.BASE}/w/${workspace}/apps/embed_token/p/${path}${consent}`, {
-			headers
-		})
+		const consent = embedTokenQuery(opts)
+		const url = `${OpenAPI.BASE}/w/${encodePathParam('workspace', workspace)}/apps/embed_token/p/${encodePathParam('path', path)}${consent}`
+		const res = await fetch(url, { headers })
 		if (!res.ok) {
+			// Minted for the deployed app under the caller's RLS: a 404 is "nothing deployed here" or
+			// "not visible to this member", the same reading as `getAppLiteByPath`'s 404 below.
+			if (res.status == 404) onLoadState?.('not_found')
 			const err: any = new Error('Failed to fetch embed token')
 			err.status = res.status
 			throw err
@@ -123,8 +185,8 @@
 
 	// Viewer side — used for the inline renderings (raw, and unsandboxed low-code);
 	// the sandboxed low-code case loads inside the opaque /app_embed iframe instead.
-	// getAppByPath returns bundle_secret + runnables for raw apps, which
-	// PublicApp -> RawAppPreview needs.
+	// getAppLiteByPath returns the runnables (with their ids) that
+	// PublicApp -> RawAppPreview needs for raw apps.
 	async function loadApp() {
 		// Kept local and handed to PublicApp rather than written to `userStore`: this is the
 		// membership in `workspace`, and a session preview tab shows a workspace the rest of
@@ -134,8 +196,10 @@
 		// populated `userStore` for the workspace the page *is* on.
 		appUser = await getUserExt(workspace)
 		try {
-			const loaded: any = await AppService.getAppByPath({ workspace, path })
-			// Raw apps need the bundle secret to load their bundle. getAppByPath
+			// The lite value: its inline scripts carry the ids of their deployed rows, the only
+			// code a deployed app runs (with its lock, and a raw app's imported runnables).
+			const loaded: any = await AppService.getAppLiteByPath({ workspace, path })
+			// Raw apps need the bundle secret to load their bundle. getAppLiteByPath
 			// doesn't compute it (unlike the public handlers), so fetch it here — the
 			// same call the previous raw viewer used — and hand it to PublicApp ->
 			// RawAppPreview via bundle_secret.
@@ -168,14 +232,37 @@
 	// Edit button: determine write access and which editor to open on this
 	// real-origin page (cookie). The sandboxed low-code app never loads on this
 	// page (it loads inside the opaque iframe), so `app` can't be the source.
-	async function loadPerms() {
+	async function loadPerms(recordVisit = true) {
 		try {
 			const lite: any = await AppService.getAppLiteByPath({ workspace, path })
 			appPerms = { path: lite?.path ?? path, extraPerms: lite?.extra_perms ?? {} }
 			isRawApp = !!lite?.raw_app
 			executionMode = lite?.policy?.execution_mode ?? lite?.execution_mode
+			summary = lite?.summary || undefined
+			icon = asAppIcon(lite?.icon)
+			if (ownsPageHeader) {
+				void showIconInTab(icon)
+				// A read that lands after the viewer left would link a manifest nothing unlinks.
+				if (!destroyed) {
+					unlinkManifest?.()
+					unlinkManifest = linkAppManifest(workspace, path, installedAppName(summary, path), icon)
+				}
+			}
+			// Only the route's own page is a visit; a session's preview tab opens it on its own.
+			if (ownsPageHeader && recordVisit) {
+				recentItems.record(workspace, {
+					kind: isRawApp ? 'raw_app' : 'app',
+					path: appPerms.path,
+					summary,
+					icon: asAppIconRef(lite?.icon),
+					via: 'view'
+				})
+			}
 		} catch (_) {
 			appPerms = undefined
+			summary = undefined
+			icon = undefined
+			if (ownsPageHeader) void showIconInTab(undefined)
 		}
 	}
 
@@ -199,7 +286,7 @@
 			}
 			// Built from this viewer's workspace rather than the navigation one, like everything
 			// else here: the two differ inside a session's preview panel.
-			const url = `${window.location.origin}/public/${workspace}/${secret}`
+			const url = secretUrlOf(workspace, secret, appLinkOrigin(executionMode === 'anonymous'))
 			if (tab) tab.location.href = url
 			else sendUserToast('Allow pop-ups for this site to open the app’s public url', true)
 		} catch (e: any) {
@@ -212,33 +299,69 @@
 		if (workspace && path) loadPerms()
 	})
 
-	// Both of this page's buttons carry a label, and a phone's bar has room for neither beside the
-	// app's path — so below that width they become one menu. Unmeasured (0) counts as wide: the bar
+	let unlinkManifest: (() => void) | undefined
+	onDestroy(() => unlinkManifest?.())
+
+	// Offered in every browser: where it cannot install, the button says where it can.
+	const showInstall = $derived(ownsPageHeader && !menuHidden)
+	let installHelpOpen = $state(false)
+	// A session preview of the same app must not show them: the macOS backdrop covers the page.
+	const showInstallSteps = $derived(
+		ownsPageHeader && installSteps.app === installStepsId(workspace, path)
+	)
+	async function installApp() {
+		const prompt = installPrompt.event
+		if (prompt && pageManifest.href && installPrompt.manifest === pageManifest.href) {
+			installPrompt.event = undefined
+			await prompt.prompt()
+			return
+		}
+		if (installRoute === 'safari-mac' || installRoute === 'ios') {
+			// These add the page they are on, so it must be the app alone first.
+			await startInstallSteps(workspace, path)
+			return
+		}
+		installHelpOpen = true
+	}
+
+	// This page's buttons all carry a label, and a phone's bar has room for none beside the app's
+	// path — so below that width they become one menu. Unmeasured (0) counts as wide: the bar
 	// measures itself on mount, and starting compact would pop them out a frame later.
 	const compact = $derived(pageHeader.barWidth > 0 && pageHeader.barWidth < PHONE_BAR)
-	const compactItems: Item[] = $derived([
-		...(hasPublicUrl
-			? [
-					{
-						displayName: 'Public url',
-						icon: ExternalLink,
-						action: () => openPublicUrl()
-					}
-				]
+	// The one-off actions, kept off the bar in the "…" menu as on script and flow pages.
+	const menuItems: Item[] = $derived([
+		...(showInstall
+			? [{ displayName: 'Install as app', icon: MonitorDown, action: () => installApp() }]
 			: []),
-		{
-			displayName: 'Edit',
-			icon: Pen,
-			href: onEdit ? undefined : editHref,
-			action: onEdit ? () => onEdit() : undefined
-		}
+		// The app at the url anyone it is shared with uses, in a new tab: the viewer here is the
+		// same app, so replacing it would look like nothing happened. The click fetches the secret.
+		...(hasPublicUrl
+			? [{ displayName: 'Public url', icon: ExternalLink, action: () => openPublicUrl() }]
+			: [])
 	])
+	function compactItems(share: boolean): Item[] {
+		return [
+			...menuItems,
+			...(share ? [{ displayName: 'Share', icon: UserPlus, action: openShare }] : []),
+			...(showEdit
+				? [
+						{
+							displayName: 'Edit',
+							icon: Pen,
+							href: onEdit ? undefined : editHref,
+							action: onEdit ? () => onEdit(editHref) : undefined
+						}
+					]
+				: [])
+		]
+	}
 </script>
 
 <div class="h-full">
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}
+		onEdit={canWriteApp ? () => (onEdit ? onEdit(editHref) : openBeside(editHref)) : undefined}
 		onViewerReady={(_token, requestTokenRefresh) => {
 			refresh = requestTokenRefresh
 			loadApp()
@@ -248,27 +371,132 @@
 			<PublicApp
 				{app}
 				{workspace}
-				user={appUser ?? $userStore}
+				user={appUser ?? (workspace === $workspaceStore ? $userStore : undefined)}
 				{notExists}
 				{noPermission}
 				jwtError={false}
 				inWorkspace
 				{hideRefreshBar}
-				{syncHashToUrl}
+				{ownsPageUrl}
 				onLoginSuccess={() => loadApp()}
 			></PublicApp>
 		{/snippet}
 	</PublicAppFrame>
 </div>
 
+<!-- Only "The app is installed" closes the steps, with no Cancel, Escape or Enter: the tab cannot
+     see Safari add the app, so they stay until the user says they are through. -->
+{#if installRoute === 'ios'}
+	<ConfirmationModal
+		open={showInstallSteps}
+		title="Install {installedAppName(summary, path)} as an app"
+		confirmationText="The app is installed"
+		confirmIcon={Check}
+		type="info"
+		hideCancel
+		keyListen={false}
+		onConfirmed={endInstallSteps}
+	>
+		<ol class="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-secondary">
+			<li>Tap <span class="font-medium text-primary">Share</span>.</li>
+			<li>Tap <span class="font-medium text-primary">Add to Home Screen</span>.</li>
+			<li>Tap <span class="font-medium text-primary">Add</span>.</li>
+		</ol>
+	</ConfirmationModal>
+{:else if showInstallSteps}
+	<!-- Pinned to the top right, under Safari's toolbar Share button, which the arrow points up to. -->
+	<ConditionalPortal condition>
+		<div class="fixed inset-0 z-[9999] bg-gray-500/75"></div>
+		<div class="fixed right-6 top-4 z-[9999] flex w-[28rem] flex-col items-end">
+			<ArrowUp size={44} strokeWidth={3} class="mr-10 animate-bounce text-white drop-shadow" />
+			<div
+				role="dialog"
+				aria-label="Install {installedAppName(summary, path)} as an app"
+				class="flex w-full flex-col gap-3 rounded-md bg-surface p-5 shadow-xl"
+			>
+				<h3 class="text-base font-semibold text-emphasis">
+					Install {installedAppName(summary, path)} as an app
+				</h3>
+				<ol class="flex list-decimal flex-col gap-1.5 pl-5 text-sm text-secondary">
+					<li>
+						In Safari's toolbar, click <span class="font-medium text-primary">Share</span>, then
+						<span class="font-medium text-primary">Add to Dock</span>. It is also under
+						<span class="font-medium text-primary">File › Add to Dock</span> in the menu bar.
+					</li>
+					<li>Click <span class="font-medium text-primary">Add</span>.</li>
+				</ol>
+				<div class="flex justify-end">
+					<Button
+						variant="accent"
+						unifiedSize="sm"
+						startIcon={{ icon: Check }}
+						onClick={endInstallSteps}
+					>
+						The app is installed
+					</Button>
+				</div>
+			</div>
+		</div>
+	</ConditionalPortal>
+{/if}
+
 <!-- The band names the app for whoever opened it, write access or not: the route alone registers
      no item, and the breadcrumb would fall back to the section name "Apps". -->
+{#snippet headerIcon(size: number)}
+	{#if icon}
+		<ItemIcon kind="app" {icon} {workspace} {path} {size} badgeSize={size} />
+	{/if}
+{/snippet}
+
 {#if ownsPageHeader}
 	<PageHeaderContent
-		item={{ kind: 'app', path }}
-		actions={showEdit && !menuHidden ? editAction : undefined}
+		item={{ kind: 'app', path, summary, icon: icon ? headerIcon : undefined }}
+		actions={(showEdit || showShare || showInstall) && !menuHidden ? headerActions : undefined}
 		separator="always"
 	/>
+	<!-- Share can change who opens the app, which decides whether it has a public url. -->
+	<ShareModal bind:this={shareModal} source="detail" on:change={() => loadPerms(false)} />
+	<Modal title="Install as app" bind:open={installHelpOpen} cancelText="Close">
+		<div class="flex flex-col gap-3 text-sm text-secondary">
+			<p>
+				Installed, {installedAppName(summary, path)} opens in its own window, with its own icon in the
+				Dock or taskbar, like a native app.
+			</p>
+			{#if installRoute === 'chrome' || installRoute === 'edge' || installRoute === 'android'}
+				<p>
+					This browser has not offered to install this page. If the app is already installed, open
+					it from your applications. Otherwise, in the browser's menu, choose
+					<span class="font-medium text-primary"
+						>{installRoute === 'edge'
+							? 'Apps › Install this site as an app'
+							: installRoute === 'android'
+								? 'Add to Home screen'
+								: 'Cast, save and share › Install page as app'}</span
+					>.
+				</p>
+				<!-- The console's manifest covers the whole site, and Chromium offers no install inside an
+				     installed app's scope; an app at the same path in another workspace has the same scope. -->
+				<p>
+					If Windmill itself, or this app from another workspace, is installed as an app in this
+					browser, the browser cannot install this one: uninstall that one first{installRoute ===
+					'android'
+						? ''
+						: ', or use Safari'}.
+				</p>
+			{:else if installRoute === 'firefox'}
+				<p>
+					Firefox installs web apps from its own menu or address bar: look for the option to install
+					this page, add it to the taskbar or add it to the Home screen.
+				</p>
+			{:else}
+				<p>
+					This browser cannot install web apps. Open this page in Chrome or Safari and choose
+					Install as app there.
+				</p>
+				<ClipboardPanel content={page.url.href} size="sm" />
+			{/if}
+		</div>
+	</Modal>
 {/if}
 
 <!-- Edit is the bar's action when this viewer owns the bar, and floats over the canvas otherwise:
@@ -277,38 +505,38 @@
      sit beside the session's name and act on the panel below it. -->
 {#if showEdit && (menuHidden || !ownsPageHeader)}
 	<div class="absolute bottom-4 right-4 z-50">
-		{@render editAction()}
+		{@render appActions(false)}
 	</div>
 {/if}
 
-{#snippet editAction()}
+{#snippet headerActions()}
+	{@render appActions(showShare)}
+{/snippet}
+
+{#snippet appActions(share: boolean)}
 	{#if compact}
-		<!-- Too little bar to seat both: they fold into one menu rather than losing their labels,
+		<!-- Too little bar to seat them: they fold into one menu rather than losing their labels,
 		     which are what say where each one goes. -->
-		<DropdownV2 items={compactItems} placement="bottom-end" size="sm" />
+		<DropdownV2 items={compactItems(share)} placement="bottom-end" size="sm" />
 	{:else}
-		{#if hasPublicUrl}
-			<!-- The app on its own, at the url anyone it is shared with uses. A new tab rather than
-			     this one: the viewer here is the same app, so replacing it would look like nothing
-			     happened. The secret is fetched by the click, so the url exists only once asked for. -->
+		{#if menuItems.length > 0}
+			<DropdownV2 items={menuItems} placement="bottom-end" size="sm" triggerLabel="More actions" />
+		{/if}
+		{#if share}
+			<ShareButton deployed unifiedSize="sm" onclick={openShare} />
+		{/if}
+		{#if showEdit}
+			<!-- `onEdit` wins over the href: a host that embeds this viewer opens its own editor
+			     rather than navigating the frame to one. -->
 			<Button
 				unifiedSize="sm"
-				variant="subtle"
-				startIcon={{ icon: ExternalLink }}
-				onclick={openPublicUrl}
-				title="Open the app's public url in a new tab">Public url</Button
+				startIcon={{ icon: Pen }}
+				variant="default"
+				href={onEdit ? undefined : editHref}
+				on:click={() => onEdit?.(editHref)}
+				title="Edit this app"
+				id="app-edit-btn">Edit</Button
 			>
 		{/if}
-		<!-- `onEdit` wins over the href: a host that embeds this viewer opens its own editor rather
-		     than navigating the frame to one. -->
-		<Button
-			unifiedSize="sm"
-			startIcon={{ icon: Pen }}
-			variant="default"
-			href={onEdit ? undefined : editHref}
-			on:click={() => onEdit?.()}
-			title="Edit this app"
-			id="app-edit-btn">Edit</Button
-		>
 	{/if}
 {/snippet}

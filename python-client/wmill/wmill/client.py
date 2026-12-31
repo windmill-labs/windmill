@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import datetime as dt
+from email.utils import parsedate_to_datetime
 import functools
 from io import BufferedReader, BytesIO
 import logging
@@ -11,7 +12,7 @@ import time
 import warnings
 import json
 from json import JSONDecodeError
-from typing import Callable, Dict, Any, Union, Literal, Optional
+from typing import Callable, Dict, Any, Union, Literal, Optional, get_args
 import re
 
 import httpx
@@ -30,6 +31,30 @@ logger = logging.getLogger("windmill_client")
 
 JobStatus = Literal["RUNNING", "WAITING", "COMPLETED"]
 
+_TRANSIENT_GET_STATUSES = (429, 502, 503, 504)
+_GET_RETRIES = 3
+# Total sleep one GET may spend retrying; a Retry-After beyond it ends the retries.
+_GET_RETRY_BUDGET_SECONDS = 15.0
+_REQUEST_TIMEOUT_SECONDS = 900.0
+# A wait may time out because the server hangs: cancelling its job, then or at exit, must not hang too.
+_CANCEL_TIMEOUT_SECONDS = 10.0
+
+
+def _retry_after_seconds(retry_after: str, default: float) -> float:
+    """Seconds a Retry-After header (delay-seconds or an HTTP-date) asks to wait."""
+    retry_after = retry_after.strip()
+    if not retry_after:
+        return default
+    if retry_after.isdecimal():
+        return float(retry_after)
+    try:
+        when = parsedate_to_datetime(retry_after)
+    except (TypeError, ValueError):
+        return default
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return max((when - dt.datetime.now(dt.timezone.utc)).total_seconds(), 0.0)
+
 
 def _sign_s3_objects_body(s3_objects: list, expiry_secs: int | None) -> dict:
     # `expiry_secs` is optional but not nullable in the spec, so omit it rather than
@@ -38,6 +63,155 @@ def _sign_s3_objects_body(s3_objects: list, expiry_secs: int | None) -> dict:
     if expiry_secs is not None:
         body["expiry_secs"] = expiry_secs
     return body
+
+
+# Google AI is left out: the proxy serves it on its own route, which retries on top of the
+# library's retries and translates only `chat/completions`. Bedrock goes only through its
+# own SDK. TypeSafe and Cloudflare serve decision models only.
+AiSettingsProvider = Literal[
+    "openai",
+    "azure_openai",
+    "azure_foundry",
+    "anthropic",
+    "mistral",
+    "deepseek",
+    "groq",
+    "openrouter",
+    "togetherai",
+    "customai",
+]
+AI_SETTINGS_PROVIDERS = get_args(AiSettingsProvider)
+
+# A script input filled with the AI provider picker: ``{"kind", "resource", "model",
+# "reasoning_effort"?}``, ``resource`` being ``"$ai_settings"`` for the workspace models or the
+# picked AI resource's contents. Pass it to ``get_ai_connection``.
+AiProvider = Dict[str, Any]
+
+_PROVIDER_BASE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
+    "mistral": "https://api.mistral.ai/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "togetherai": "https://api.together.xyz/v1",
+    "googleai": "https://generativelanguage.googleapis.com/v1beta",
+}
+
+# Mirrors `is_azure_endpoint`, `build_azure_openai_url` and `azure_foundry_root` in
+# `backend/windmill-ai/src/ai_providers.rs`. Instance settings (the Azure base path, extra headers)
+# aren't visible here, so a resource relying on them behaves differently than in an agent step.
+_AZURE_HOST_SUFFIXES = (".azure.com", ".azure.us", ".azure.cn", ".azure-api.net", ".azure-api.us", ".azure-api.cn")
+_AZURE_DEPLOYMENTS = "/openai/deployments"
+
+
+def _is_azure_endpoint(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).hostname or "").rstrip(".").lower()
+    return host.endswith(_AZURE_HOST_SUFFIXES) or _AZURE_DEPLOYMENTS in url.lower()
+
+
+def _azure_openai_base(url: str) -> str:
+    base = url.rstrip("/")
+    deployments = base.lower().find(_AZURE_DEPLOYMENTS)
+    if base.endswith("/openai/v1"):
+        return base
+    if base.endswith("/openai"):
+        return f"{base}/v1"
+    if deployments != -1:
+        return f"{base[:deployments]}/openai/v1"
+    if "/" not in base.split("://")[-1]:
+        return f"{base}/openai/v1"
+    return base
+
+
+def _azure_foundry_root(url: str) -> str:
+    base = url.rstrip("/")
+    deployments = base.lower().find(_AZURE_DEPLOYMENTS)
+    if deployments != -1:
+        return base[:deployments]
+    for suffix in ("/openai/v1", "/anthropic/v1", "/openai", "/anthropic", "/models"):
+        if base.endswith(suffix):
+            return base[: -len(suffix)].rstrip("/")
+    return base
+
+
+def _is_claude(model: str) -> bool:
+    return model.lower().startswith("claude")
+
+
+def _resource_connection(kind: str, model: str, resource: dict) -> dict:
+    # Some hub resource types (anthropic, mistral, azure_openai) camel-case these, as agent steps accept.
+    r = {
+        **resource,
+        "api_key": resource.get("api_key") or resource.get("apiKey"),
+        "base_url": resource.get("base_url") or resource.get("baseUrl"),
+    }
+    if not r.get("api_key"):
+        raise ValueError(
+            f"This {kind} resource has no API key: scripts can't use federated, OAuth or Bedrock resources, "
+            "nor an endpoint without a key; use the workspace models or a resource with a key"
+        )
+    if kind.startswith("azure_") and str(r["api_key"]).strip() == "ms_entraid":
+        raise ValueError(
+            f"This {kind} resource authenticates with an Azure workload identity, which scripts can't use: "
+            "use the workspace models or a resource with a key"
+        )
+    if r.get("platform") not in (None, "standard"):
+        raise ValueError(f"Scripts can't use a {kind} resource on {r['platform']}: use a resource on the provider's own API")
+    if r.get("request_overrides"):
+        raise ValueError(
+            "This resource rewrites requests (request_overrides), which scripts don't apply: "
+            "use the workspace models or a resource without overrides"
+        )
+    api_key = r["api_key"]
+    headers = {
+        **({"OpenAI-Organization": r["organization_id"]} if r.get("organization_id") else {}),
+        **(r.get("headers") or {}),
+    }
+    base_url = r.get("base_url") or _PROVIDER_BASE_URLS.get(kind)
+
+    # Azure's `/openai/v1` takes the key as the library's bearer token, as Microsoft documents
+    # for the plain OpenAI client: an `api-key` header would only send it twice.
+    def openai(url: str) -> dict:
+        return {"api": "openai", "options": {"base_url": url, "api_key": api_key, "default_headers": headers}}
+
+    if kind == "anthropic":
+        # The SDK adds `/v1`, which a resource may already carry.
+        url = base_url.rstrip("/")
+        url = url[: -len("/v1")] if url.endswith("/v1") else url
+        return {"api": "anthropic", "options": {"base_url": url, "api_key": api_key, "default_headers": headers}}
+    if kind in ("azure_openai", "azure_foundry"):
+        if not r.get("base_url"):
+            raise ValueError(f"A {kind} resource needs a base URL")
+        if kind == "azure_foundry" and _is_claude(model):
+            return {
+                "api": "anthropic",
+                "options": {"base_url": f"{_azure_foundry_root(r['base_url'])}/anthropic", "api_key": api_key, "default_headers": headers},
+            }
+        return openai(_azure_openai_base(r["base_url"]))
+    if kind == "openai":
+        return openai(_azure_openai_base(base_url) if _is_azure_endpoint(base_url) else base_url)
+    if kind == "googleai":
+        return openai(f"{base_url.rstrip('/')}/openai")
+    if kind == "customai":
+        if not r.get("base_url"):
+            raise ValueError("A customai resource needs a base URL")
+        return openai(r["base_url"])
+    if kind in ("mistral", "deepseek", "groq", "openrouter", "togetherai"):
+        return openai(base_url)
+    raise ValueError(f"Scripts can't use {kind} through an AI provider input")
+
+
+def _raise_for_status(resp: httpx.Response) -> None:
+    """Raise on an HTTP error, with the server's message, which httpx leaves out of its own."""
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as err:
+        error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
+        logger.error(error)
+        raise Exception(error) from err
 
 
 class Windmill:
@@ -108,29 +282,61 @@ class Windmill:
             base_url=self.base_url,
             headers=self.headers,
             verify=self.verify,
-            timeout=httpx.Timeout(900.0),
+            timeout=httpx.Timeout(_REQUEST_TIMEOUT_SECONDS),
         )
 
-    def get(self, endpoint, raise_for_status=True, **kwargs) -> httpx.Response:
+    def get(
+        self,
+        endpoint,
+        raise_for_status=True,
+        *,
+        retry_transient: bool = True,
+        retry_budget: float | None = None,
+        deadline: float | None = None,
+        **kwargs,
+    ) -> httpx.Response:
         """Make an HTTP GET request to the Windmill API.
 
         Args:
             endpoint: API endpoint path
             raise_for_status: Whether to raise an exception on HTTP errors
+            retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
+                Retry-After. Pass False for an endpoint with a side effect.
+            retry_budget: Most seconds to spend sleeping between retries (at most 15)
+            deadline: time.monotonic() value no attempt or retry sleep starts past. Each attempt
+                gets the time left as its httpx timeout, which applies to each network
+                operation: a response already arriving in chunks may finish later
             **kwargs: Additional arguments passed to httpx.get
 
         Returns:
             HTTP response object
         """
         endpoint = endpoint.lstrip("/")
-        resp = self.client.get(f"/{endpoint}", **kwargs)
+        # A 502/504 can come from a proxy after the server handled the request, so only
+        # a GET without side effects may be repeated: one with them passes retry_transient=False.
+        budget = _GET_RETRY_BUDGET_SECONDS
+        if retry_budget is not None:
+            budget = min(budget, max(retry_budget, 0.0))
+        attempt = 0
+        while True:
+            if deadline is not None:
+                remaining = max(deadline - time.monotonic(), 0.0)
+                kwargs["timeout"] = min(remaining, _REQUEST_TIMEOUT_SECONDS)
+            resp = self.client.get(f"/{endpoint}", **kwargs)
+            if (
+                not retry_transient
+                or resp.status_code not in _TRANSIENT_GET_STATUSES
+                or attempt == _GET_RETRIES
+            ):
+                break
+            delay = _retry_after_seconds(resp.headers.get("Retry-After", ""), 2**attempt)
+            if delay > budget or (deadline is not None and delay > deadline - time.monotonic()):
+                break
+            time.sleep(delay)
+            budget -= delay
+            attempt += 1
         if raise_for_status:
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-                logger.error(error)
-                raise Exception(error)
+            _raise_for_status(resp)
         return resp
 
     def post(self, endpoint, raise_for_status=True, **kwargs) -> httpx.Response:
@@ -147,12 +353,7 @@ class Windmill:
         endpoint = endpoint.lstrip("/")
         resp = self.client.post(f"/{endpoint}", **kwargs)
         if raise_for_status:
-            try:
-                resp.raise_for_status()
-            except httpx.HTTPStatusError as err:
-                error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-                logger.error(error)
-                raise Exception(error)
+            _raise_for_status(resp)
         return resp
 
     def create_token(self, duration=dt.timedelta(days=1)) -> str:
@@ -272,6 +473,67 @@ class Windmill:
         else:
             raise Exception("path must be provided")
         return self.post(endpoint, json=args, params=params).text
+
+    def test_flow_async(
+        self,
+        path: str,
+        args: dict = None,
+        steps: dict = None,
+    ) -> str:
+        """Start the deployed flow at ``path`` with some steps overridden and return its job id.
+
+        See ``test_flow`` for ``steps``.
+        """
+        overrides = {}
+        uses_function = False
+        for step_id, o in (steps or {}).items():
+            if callable(o):
+                name = getattr(o, "__name__", None)
+                if not name or name == "<lambda>":
+                    raise Exception(
+                        f"step `{step_id}`: the replacing function must be a named, "
+                        "top-level function of this file"
+                    )
+                overrides[step_id] = {"function": name}
+                uses_function = True
+            else:
+                overrides[step_id] = {"return_value": o}
+        body = {"args": args or {}, "steps": overrides}
+        if uses_function:
+            caller_job_id = os.environ.get("WM_JOB_ID")
+            if not caller_job_id:
+                raise Exception(
+                    "replacing a step with a function only works from a script running in Windmill"
+                )
+            body["caller_job_id"] = caller_job_id
+        return self.post(
+            f"/w/{self.workspace}/jobs/run/flow_test/{path}", json=body
+        ).text
+
+    def test_flow(
+        self,
+        path: str,
+        args: dict = None,
+        steps: dict = None,
+        timeout: dt.timedelta | int | float | None = None,
+        verbose: bool = False,
+        assert_result_is_not_none: bool = False,
+    ) -> Any:
+        """Run the deployed flow at ``path`` with some steps overridden and return its result.
+
+        See the module-level ``test_flow``.
+        """
+        job_id = self.test_flow_async(path, args, steps)
+        return self.wait_job(
+            job_id,
+            timeout=timeout,
+            verbose=verbose,
+            assert_result_is_not_none=assert_result_is_not_none,
+        )
+
+    # Not pytest tests, despite the name.
+    test_flow.__test__ = False
+    test_flow_async.__test__ = False
 
     def run_script(
         self,
@@ -408,20 +670,44 @@ class Windmill:
             self.post(
                 f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
                 json={"reason": "parent script cancelled"},
+                timeout=_CANCEL_TIMEOUT_SECONDS,
             ).raise_for_status()
 
         if cleanup:
             atexit.register(cancel_job)
 
-        start_time = time.time()
-
         if isinstance(timeout, dt.timedelta):
             timeout = timeout.total_seconds()
+        deadline = time.monotonic() + timeout if timeout else None
 
         while True:
-            result_res = self.get(
-                f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}", True
-            ).json()
+            if deadline is not None and time.monotonic() >= deadline:
+                msg = "reached timeout"
+                logger.warning(msg)
+                try:
+                    self.post(
+                        f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
+                        json={"reason": msg},
+                        timeout=_CANCEL_TIMEOUT_SECONDS,
+                    )
+                    atexit.unregister(cancel_job)
+                except Exception as e:
+                    logger.warning(f"could not cancel job {job_id}: {e!r}")
+                raise TimeoutError(msg)
+
+            try:
+                result_res = self.get(
+                    f"/w/{self.workspace}/jobs_u/completed/get_result_maybe/{job_id}",
+                    True,
+                    # this job is blocked on `job_id`: a child that can never start (every worker of
+                    # its tag held by such a waiting job) fails the wait instead of hanging
+                    params={"wait_for_child": "true"},
+                    deadline=deadline,
+                ).json()
+            except httpx.TimeoutException:
+                if deadline is None:
+                    raise
+                continue
 
             started = result_res["started"]
             completed = result_res["completed"]
@@ -443,18 +729,13 @@ class Windmill:
                     error = result["error"]
                     raise Exception(f"Job {job_id} was not successful: {str(error)}")
 
-            if timeout and ((time.time() - start_time) > timeout):
-                msg = "reached timeout"
-                logger.warning(msg)
-                self.post(
-                    f"/w/{self.workspace}/jobs_u/queue/cancel/{job_id}",
-                    json={"reason": msg},
-                )
-                raise TimeoutError(msg)
             if verbose:
                 logger.info(f"sleeping 0.5 seconds for {job_id = }")
 
-            time.sleep(0.5)
+            if deadline is None:
+                time.sleep(0.5)
+            else:
+                time.sleep(min(0.5, max(deadline - time.monotonic(), 0.0)))
 
     def cancel_job(self, job_id: str, reason: str = None) -> str:
         """Cancel a specific job by ID.
@@ -547,6 +828,58 @@ class Windmill:
         if expires_in is not None:
             params["expires_in"] = expires_in
         return self.post(f"/w/{self.workspace}/oidc/token/{audience}", params=params).text
+
+    def get_ai_settings_connection(
+        self,
+        provider: AiSettingsProvider,
+        library: Optional[Literal["openai", "anthropic"]] = None,
+    ) -> dict:
+        """Keyword arguments for a provider's own client library that send its calls through
+        the models enabled in the workspace AI settings, with their limits, instead of an AI
+        resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+        provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+        ``azure_foundry``. Google AI and AWS Bedrock are not served.
+
+        Example:
+            >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+            >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+            >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+        """
+        if provider not in AI_SETTINGS_PROVIDERS:
+            raise ValueError(
+                f"{provider} can't be used through the AI settings: use one of "
+                f"{', '.join(AI_SETTINGS_PROVIDERS)}, or an AI resource"
+            )
+        connection = {
+            "base_url": f"{self.base_url}/w/{self.workspace}/ai/proxy",
+            "default_headers": {
+                "X-Provider": provider,
+                "x-windmill-ai-settings": "sdk",
+            },
+        }
+        if (library or ("anthropic" if provider == "anthropic" else "openai")) == "anthropic":
+            # Anthropic's api_key goes out as x-api-key, which Windmill does not authenticate.
+            return {**connection, "auth_token": self.token}
+        return {**connection, "api_key": self.token}
+
+    def get_ai_connection(self, llm: AiProvider) -> dict:
+        """The client library and keyword arguments for an ``AiProvider`` input, whatever the
+        runner picked: the workspace models (through the AI settings, with their limits) or one
+        of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
+        and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+        model.
+        """
+        if not isinstance(llm, dict) or not llm.get("kind"):
+            raise ValueError("Not an AI provider: expected {kind, resource, model}")
+        kind, model, resource = llm["kind"], llm.get("model") or "", llm.get("resource")
+        if isinstance(resource, dict):
+            return {**_resource_connection(kind, model, resource), "model": model}
+        if resource != "$ai_settings":
+            raise ValueError(f"The AI provider's resource was not resolved: {resource or 'none picked'}")
+        api = "anthropic" if kind == "anthropic" or (kind == "azure_foundry" and _is_claude(model)) else "openai"
+        options = self.get_ai_settings_connection(kind, api)
+        options["default_headers"]["x-windmill-ai-settings"] = "sdk-input"
+        return {"api": api, "options": options, "model": model}
 
     def get_job_status(self, job_id: str) -> JobStatus:
         """Get the status of a job.
@@ -686,7 +1019,8 @@ class Windmill:
                     f"/w/{self.workspace}/resources/get_value/{path}"
                 ).json()
         except Exception as e:
-            if none_if_undefined:
+            cause = e.__cause__
+            if none_if_undefined and isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code == 404:
                 return None
             logger.error(e)
             raise e
@@ -786,7 +1120,6 @@ class Windmill:
             value: Progress percentage
             job_id: Job ID (defaults to current WM_JOB_ID)
         """
-        workspace = get_workspace()
         flow_id = os.environ.get("WM_FLOW_JOB_ID")
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
@@ -795,7 +1128,7 @@ class Windmill:
             flow_id = job.get("parent_job")
 
         self.post(
-            f"/w/{workspace}/job_metrics/set_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/set_progress/{job_id}",
             json={
                 "percent": value,
                 "flow_job_id": flow_id or None,
@@ -811,11 +1144,10 @@ class Windmill:
         Returns:
             Progress value (0-100) or None if not set
         """
-        workspace = get_workspace()
         job_id = job_id or os.environ.get("WM_JOB_ID")
 
         r = self.get(
-            f"/w/{workspace}/job_metrics/get_progress/{job_id}",
+            f"/w/{self.workspace}/job_metrics/get_progress/{job_id}",
         )
         if r.status_code == 404:
             print(f"Job {job_id} does not exist")
@@ -844,11 +1176,14 @@ class Windmill:
         flow_id = self.get_root_job_id()
         r = self.post(
             f"/w/{self.workspace}/jobs/flow/user_states/{flow_id}/{key}",
-            json=value,
+            # httpx sends no body for json=None, which the server refuses
+            content=json.dumps(value),
             raise_for_status=False,
         )
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
+            return
+        _raise_for_status(r)
 
     def get_flow_user_state(self, key: str) -> Any:
         """Get the user state of a flow at a given key"""
@@ -860,8 +1195,8 @@ class Windmill:
         if r.status_code == 404:
             print(f"Job {flow_id} does not exist or is not a flow")
             return None
-        else:
-            return r.json()
+        _raise_for_status(r)
+        return r.json()
 
     @property
     def version(self):
@@ -872,15 +1207,75 @@ class Windmill:
         """
         return self.get("version").text
 
+    def _s3_proxy_connection(self) -> dict | None:
+        """Where an S3 client reaches the workspace storage through Windmill's S3 proxy, so the
+        storage's permission rules apply and its credentials stay on the server.
+
+        None when the workspace storage is not S3, when the token is not one the server signs
+        itself (the proxy re-derives the SigV4 secret from a ``jwt_`` token's header and payload,
+        which an external ``jwt_ext_`` token's signature does not match), or when the server
+        predates the proxy's bucket-addressed routes: the caller then connects with the
+        storage's own credentials.
+        """
+        if (
+            not self.token
+            or not self.token.startswith("jwt_")
+            or self.token.startswith(("jwt_ext_", "jwt_agent_"))
+        ):
+            return None
+        resp = self.get(
+            f"/w/{self.workspace}/job_helpers/v2/s3_proxy_bucket",
+            raise_for_status=False,
+        )
+        if resp.status_code != 200:
+            return None
+        bucket = resp.json().get("bucket")
+        if bucket is None:
+            return None
+        access_key, secret_key = self.token.rsplit(".", 1)
+        return {
+            "endpoint_url": f"{self.base_url}/w/{self.workspace}/s3_proxy/_wm_bucket_/_default_",
+            "use_ssl": self.base_url.startswith("https://"),
+            "access_key": access_key,
+            "secret_key": secret_key,
+            # The proxy checks the signature with whatever region the client signed for.
+            "region": "us-east-1",
+            "bucket": bucket,
+        }
+
     def get_duckdb_connection_settings(
         self,
         s3_resource_path: str = "",
     ) -> DuckDbConnectionSettings | None:
         """
         Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-        initiate an S3 connection from DuckDB
+        initiate an S3 connection from DuckDB.
+
+        Without a resource path, the connection goes to the workspace storage through Windmill's
+        S3 proxy when that storage is S3: address it as ``s3://<bucket>/<key>`` with the
+        storage's own bucket, returned as ``s3_bucket``. Pass the resource path to connect with
+        the storage's own credentials instead.
         """
         s3_resource_path = parse_resource_syntax(s3_resource_path) or s3_resource_path
+        proxy = self._s3_proxy_connection() if s3_resource_path == "" else None
+        if proxy is not None:
+            endpoint = proxy["endpoint_url"].split("://", 1)[1]
+            settings = (
+                "SET home_directory='./';\n"
+                "INSTALL 'httpfs';\n"
+                "SET s3_url_style='path';\n"
+                f"SET s3_region='{proxy['region']}';\n"
+                f"SET s3_endpoint='{endpoint}';\n"
+                f"SET s3_access_key_id='{proxy['access_key']}';\n"
+                f"SET s3_secret_access_key='{proxy['secret_key']}';\n"
+            )
+            if not proxy["use_ssl"]:
+                settings += "SET s3_use_ssl=0;\n"
+            if self.verify is False:
+                settings += "SET enable_server_cert_verification=false;\n"
+            return DuckDbConnectionSettings(
+                {"connection_settings_str": settings, "s3_bucket": proxy["bucket"]}
+            )
         try:
             raw_obj = self.post(
                 f"/w/{self.workspace}/job_helpers/v2/duckdb_connection_settings",
@@ -888,6 +1283,7 @@ class Windmill:
                 if s3_resource_path == ""
                 else {"s3_resource_path": s3_resource_path},
             ).json()
+            raw_obj.setdefault("s3_bucket", None)
             return DuckDbConnectionSettings(raw_obj)
         except JSONDecodeError as e:
             raise Exception(
@@ -900,9 +1296,44 @@ class Windmill:
     ) -> PolarsConnectionSettings:
         """
         Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-        initiate an S3 connection from Polars
+        initiate an S3 connection from Polars.
+
+        Without a resource path, the connection goes to the workspace storage through Windmill's
+        S3 proxy when that storage is S3: address it as ``s3://<bucket>/<key>`` with the
+        storage's own bucket, returned as ``s3_bucket``. Pass the resource path to connect with
+        the storage's own credentials instead.
         """
         s3_resource_path = parse_resource_syntax(s3_resource_path) or s3_resource_path
+        proxy = self._s3_proxy_connection() if s3_resource_path == "" else None
+        if proxy is not None:
+            client_kwargs = {"region_name": proxy["region"]}
+            storage_options = {
+                "aws_endpoint_url": proxy["endpoint_url"],
+                "aws_access_key_id": proxy["access_key"],
+                "aws_secret_access_key": proxy["secret_key"],
+                "aws_region": proxy["region"],
+                "aws_allow_http": str(not proxy["use_ssl"]).lower(),
+                "aws_virtual_hosted_style_request": "false",
+            }
+            if self.verify is not True:
+                client_kwargs["verify"] = self.verify
+            if self.verify is False:
+                storage_options["allow_invalid_certificates"] = "true"
+            return PolarsConnectionSettings(
+                {
+                    "s3fs_args": {
+                        "endpoint_url": proxy["endpoint_url"],
+                        "key": proxy["access_key"],
+                        "secret": proxy["secret_key"],
+                        "use_ssl": proxy["use_ssl"],
+                        "cache_regions": False,
+                        "client_kwargs": client_kwargs,
+                        "config_kwargs": {"s3": {"addressing_style": "path"}},
+                    },
+                    "storage_options": storage_options,
+                    "s3_bucket": proxy["bucket"],
+                }
+            )
         try:
             raw_obj = self.post(
                 f"/w/{self.workspace}/job_helpers/v2/polars_connection_settings",
@@ -910,6 +1341,7 @@ class Windmill:
                 if s3_resource_path == ""
                 else {"s3_resource_path": s3_resource_path},
             ).json()
+            raw_obj.setdefault("s3_bucket", None)
             return PolarsConnectionSettings(raw_obj)
         except JSONDecodeError as e:
             raise Exception(
@@ -922,9 +1354,30 @@ class Windmill:
     ) -> Boto3ConnectionSettings:
         """
         Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-        initiate an S3 connection using boto3
+        initiate an S3 connection using boto3.
+
+        Without a resource path, the connection goes to the workspace storage through Windmill's
+        S3 proxy when that storage is S3: pass the storage's own bucket as ``Bucket``. The proxy
+        serves object reads, writes, deletes, listing and multipart uploads of that bucket only;
+        presigned URLs, other buckets and bucket-level APIs need the storage's own credentials,
+        which passing the resource path returns.
         """
         s3_resource_path = parse_resource_syntax(s3_resource_path) or s3_resource_path
+        proxy = self._s3_proxy_connection() if s3_resource_path == "" else None
+        if proxy is not None:
+            # botocore addresses a custom endpoint path-style, which the proxy's routes need.
+            settings = Boto3ConnectionSettings(
+                {
+                    "endpoint_url": proxy["endpoint_url"],
+                    "region_name": proxy["region"],
+                    "use_ssl": proxy["use_ssl"],
+                    "aws_access_key_id": proxy["access_key"],
+                    "aws_secret_access_key": proxy["secret_key"],
+                }
+            )
+            if self.verify is not True:
+                settings["verify"] = self.verify
+            return settings
         try:
             s3_resource = self.post(
                 f"/w/{self.workspace}/job_helpers/v2/s3_resource_info",
@@ -1030,7 +1483,7 @@ class Windmill:
 
         try:
             # need a vanilla client b/c content-type is not application/json here
-            response = httpx.post(
+            resp = httpx.post(
                 f"{self.base_url}/w/{self.workspace}/job_helpers/upload_s3_file",
                 headers={
                     "Authorization": f"Bearer {self.token}",
@@ -1040,10 +1493,12 @@ class Windmill:
                 content=content_payload,
                 verify=self.verify,
                 timeout=None,
-            ).json()
+            )
+            file_key = resp.json()["file_key"] if resp.is_success else None
         except Exception as e:
             raise Exception("Could not write file to S3") from e
-        return S3Object(s3=response["file_key"], storage=s3object.get("storage") if s3object else None)
+        _raise_for_status(resp)
+        return S3Object(s3=file_key, storage=s3object.get("storage") if s3object else None)
 
     def delete_s3_object(
         self,
@@ -1071,13 +1526,9 @@ class Windmill:
                 f"/w/{self.workspace}/job_helpers/delete_s3_file",
                 params=query_params,
             )
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as err:
-            error = f"{err.request.url}: {err.response.status_code}, {err.response.text}"
-            logger.error(error)
-            raise Exception(error)
         except Exception as e:
             raise Exception("Could not delete file from S3") from e
+        _raise_for_status(resp)
 
     def sign_s3_objects(
         self, s3_objects: list[S3Object | str], expiry_secs: int | None = None
@@ -1108,10 +1559,7 @@ class Windmill:
         Returns:
             Signed S3 object
         """
-        return self.post(
-            f"/w/{self.workspace}/apps/sign_s3_objects",
-            json=_sign_s3_objects_body([s3_object], expiry_secs),
-        ).json()[0]
+        return self.sign_s3_objects([s3_object], expiry_secs)[0]
 
     def get_presigned_s3_public_urls(
         self,
@@ -1303,6 +1751,12 @@ class Windmill:
     def get_resume_urls(self, approver: str = None, flow_level: bool = None) -> dict:
         """Get URLs needed for resuming a flow after suspension.
 
+        Send ``approvalPage`` to people who approve: the approval page enforces the
+        step's approval conditions (sign-in required, required groups, self-approval
+        disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+        programmatic use: whoever holds one can resume or cancel the step, and the
+        approval conditions are not checked.
+
         Args:
             approver: Optional approver name
             flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -1314,7 +1768,8 @@ class Windmill:
         """
         nonce = random.randint(0, 1000000000)
         job_id = os.environ.get("WM_JOB_ID") or "NO_ID"
-        params = {"approver": approver}
+        # See get_approval_urls for why an absent approver is omitted.
+        params = {"approver": approver} if approver is not None else {}
         if flow_level is not None:
             params["flow_level"] = flow_level
         return self.get(
@@ -1324,6 +1779,11 @@ class Windmill:
 
     def get_approval_urls(self, step_key: str = "approval", approver: str = None) -> dict:
         """Get the resume URLs bound to one ``wait_for_approval`` step of this workflow.
+
+        Only ``approvalPage`` enforces the step's approval conditions (e.g.
+        ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+        URLs: whoever holds one can resume or cancel the step. When the step sets
+        approval conditions, send ``approvalPage`` to approvers instead.
 
         Args:
             step_key: Checkpoint key of the approval step, as passed to
@@ -1420,6 +1880,7 @@ class Windmill:
         self.get(
             f"/w/{workspace}/jobs/slack_approval/{os.environ.get('WM_JOB_ID', 'NO_JOB_ID')}",
             params=params,
+            retry_transient=False,
         )
 
     def username_to_email(self, username: str) -> str:
@@ -1604,6 +2065,81 @@ def run_flow_async(
 
 
 @init_global_client
+def test_flow(
+    path: str,
+    args: Dict[str, Any] = None,
+    steps: Dict[str, Any] = None,
+    timeout: dt.timedelta | int | float | None = None,
+    verbose: bool = False,
+    assert_result_is_not_none: bool = False,
+) -> Any:
+    """Run the deployed flow at ``path`` with some steps overridden, wait for it and return its
+    result. Meant for test scripts.
+
+    Each entry of ``steps`` maps a step id to either:
+
+    - a value: the step is skipped and returns that value, or
+    - a top-level function of the calling script's own file: the step runs that function instead
+      of its own code, with the step's inputs as keyword arguments.
+
+    A step inside a subflow is named by the path of step ids to it, ``"sub:inner"`` for step
+    ``inner`` of the subflow that step ``sub`` calls. It applies to every call of that subflow
+    made by the tested flow and by the subflows it overrides; a subflow left as is still calls
+    the deployed one. Those subflows, and each one on the way to an override, run as you rather
+    than as their on-behalf-of identity. Result caching is off for the whole test run.
+
+    The flow's preprocessor does not run: ``args`` are what the flow receives after it. A subflow
+    never runs its own preprocessor, in a test or not. AI agent
+    tools cannot be overridden; override the agent step instead.
+
+    Example::
+
+        def fake_fetch(url: str):
+            return {"status": 200}
+
+        def main():
+            result = wmill.test_flow("f/flows/sync", {"user": "a"}, steps={
+                "fetch_users": fake_fetch,  # replaced logic
+                "send_email": "sent",       # mocked result
+            })
+
+    Args:
+        path: Flow path
+        args: Flow arguments
+        steps: Step id to mocked result, or to the function replacing the step
+        timeout: Maximum time to wait
+        verbose: Enable verbose logging
+        assert_result_is_not_none: Raise exception if result is None
+
+    Returns:
+        Flow result
+    """
+    return _client.test_flow(
+        path,
+        args=args,
+        steps=steps,
+        timeout=timeout,
+        verbose=verbose,
+        assert_result_is_not_none=assert_result_is_not_none,
+    )
+
+
+@init_global_client
+def test_flow_async(
+    path: str,
+    args: Dict[str, Any] = None,
+    steps: Dict[str, Any] = None,
+) -> str:
+    """Like ``test_flow``, but returns the job id without waiting for the flow."""
+    return _client.test_flow_async(path, args=args, steps=steps)
+
+
+# Not pytest tests, despite the name.
+test_flow.__test__ = False
+test_flow_async.__test__ = False
+
+
+@init_global_client
 def run_script_sync(
     hash: str,
     args: Dict[str, Any] = None,
@@ -1738,6 +2274,41 @@ def get_id_token(audience: str) -> str:
     Get a JWT token for the given audience for OIDC purposes to login into third parties like AWS, Vault, GCP, etc.
     """
     return _client.get_id_token(audience)
+
+
+@init_global_client
+def get_ai_settings_connection(
+    provider: AiSettingsProvider, library: Optional[Literal["openai", "anthropic"]] = None
+) -> dict:
+    """Keyword arguments for ``openai.OpenAI`` (or ``anthropic.Anthropic`` for ``anthropic``,
+    or with ``library="anthropic"``) that use the models enabled in the workspace AI
+    settings instead of an AI resource.
+
+    Example:
+        >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+        >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+    """
+    return _client.get_ai_settings_connection(provider, library)
+
+
+@init_global_client
+def get_ai_connection(llm: AiProvider) -> dict:
+    """``{"api", "options", "model"}`` for an ``AiProvider`` input: ``options`` are the keyword
+    arguments for ``anthropic.Anthropic`` when ``api`` is ``anthropic``, else for
+    ``openai.OpenAI``.
+
+    Example:
+        >>> def main(llm: wmill.AiProvider, question: str):
+        ...     conn = wmill.get_ai_connection(llm)
+        ...     if conn["api"] == "anthropic":
+        ...         msg = anthropic.Anthropic(**conn["options"]).messages.create(
+        ...             model=conn["model"], max_tokens=1024, messages=[{"role": "user", "content": question}])
+        ...         return msg.content[0].text
+        ...     res = openai.OpenAI(**conn["options"]).chat.completions.create(
+        ...         model=conn["model"], messages=[{"role": "user", "content": question}])
+        ...     return res.choices[0].message.content
+    """
+    return _client.get_ai_connection(llm)
 
 
 @init_global_client
@@ -2129,6 +2700,12 @@ def get_state_path() -> str:
 def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict:
     """Get URLs needed for resuming a flow after suspension.
 
+    Send ``approvalPage`` to people who approve: the approval page enforces the
+    step's approval conditions (sign-in required, required groups, self-approval
+    disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+    programmatic use: whoever holds one can resume or cancel the step, and the
+    approval conditions are not checked.
+
     Args:
         approver: Optional approver name
         flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -2148,6 +2725,11 @@ def get_approval_urls(step_key: str = "approval", approver: str = None) -> dict:
     Unlike :func:`get_resume_urls`, which signs a random nonce, these address the
     very ``resume_job`` record the step's built-in approval buttons use, so they
     are stable across replays and safe to embed in a custom notification.
+
+    Only ``approvalPage`` enforces the step's approval conditions (e.g.
+    ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+    URLs: whoever holds one can resume or cancel the step. When the step sets
+    approval conditions, send ``approvalPage`` to approvers instead.
 
     Args:
         step_key: Checkpoint key of the approval step, as passed to
@@ -2367,7 +2949,7 @@ def parse_s3_object(s3_object: S3Object | str) -> S3Object:
     the upload on any typo.
     """
     if isinstance(s3_object, str):
-        match = re.match(r'^s3://([^/]*)/(.+)$', s3_object)
+        match = re.fullmatch(r's3://([^/\n]*)/(.+)', s3_object)
         if match:
             return S3Object(s3=match.group(2), storage=match.group(1) or None)
         if s3_object.startswith("s3://"):
@@ -2409,6 +2991,11 @@ def stream_result(stream) -> None:
     """
     for text in stream:
         append_to_result_stream(text)
+
+# Tells the executor that the args are bound values, to pass on as they are, so a value
+# that reads like `$var:u/alice/key` reaches the database as that text. A server that
+# predates the annotation ignores it.
+_LITERAL_ARGS_ANNOTATION = "-- literal_args\n"
 
 # Interpolated into a `-- role <name>` line, so a value carrying a newline could append
 # statements of its own. Mirrors the server's own role-name rule.
@@ -2455,6 +3042,7 @@ class DataTableClient:
         # Must lead: the executor's annotation parser stops at the first non-comment line.
         if self.role is not None:
             sql = f"-- role {self.role}\n" + sql
+        sql = _LITERAL_ARGS_ANNOTATION + sql
         return SqlQuery(
             sql,
             lambda sql: self.client.run_inline_script_preview(
@@ -2493,7 +3081,7 @@ class DucklakeClient:
             args_dict[key] = value
             args_def += f"-- ${key} ({infer_sql_type(value)})\n"
         attach = f"ATTACH 'ducklake://{self.name}' AS dl;USE dl;\n"
-        sql = args_def + attach + sql
+        sql = _LITERAL_ARGS_ANNOTATION + args_def + attach + sql
         return SqlQuery(
             sql,
             lambda sql: self.client.run_inline_script_preview(

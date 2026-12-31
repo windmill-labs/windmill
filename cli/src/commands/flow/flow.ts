@@ -1,15 +1,21 @@
-import { GlobalOptions, isSuperset } from "../../types.ts";
+import { GlobalOptions } from "../../types.ts";
+import { isUpToDate, withoutIgnoredFields, withResets } from "../../core/synced_fields.ts";
 import { colors } from "@cliffy/ansi/colors";
 import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
+import { ciTestBatchDeployed, ciTestBatchSkip } from "../../core/ci_test_batch.ts";
 import { dirname, sep as SEP, resolve as pathResolve } from "node:path";
 import { stringify as yamlStringify } from "yaml";
 import { yamlParseFile } from "../../utils/yaml.ts";
-import { readTextFile, validateRequiredArgs } from "../../utils/utils.ts";
+import {
+  inlinePathWithin,
+  readTextFile,
+  validateRequiredArgs,
+} from "../../utils/utils.ts";
 import * as wmill from "../../../gen/services.gen.ts";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { buildFolderPath, getMetadataFileName, loadNonDottedPathsSetting } from "../../utils/resource_folders.ts";
 
 import { requireLogin } from "../../core/auth.ts";
@@ -19,7 +25,7 @@ import {
   toSyncRootRelativePath,
   validatePath,
 } from "../../core/context.ts";
-import { resolve, track_job, pollForJobResult } from "../script/script.ts";
+import { resolve, track_job, pollForJobResult, ensurePreviewOnBehalfOfSupported } from "../script/script.ts";
 import { defaultFlowDefinition } from "../../../bootstrap/flow_bootstrap.ts";
 import {
   SyncOptions,
@@ -39,7 +45,12 @@ import {
 import { generateFlowLockInternal } from "./flow_metadata.ts";
 import { exts } from "../script/script.ts";
 import type { SyncCodebase } from "../../utils/codebase.ts";
-import { listSyncCodebases } from "../../utils/codebase.ts";
+import { listSyncCodebases, sameCodebaseDigest } from "../../utils/codebase.ts";
+import {
+  collectLinkedAgentPaths,
+  findDivergedLocalAgents,
+  readLocalAgents,
+} from "../../utils/local_agents.ts";
 import {
   createPreviewLocalScriptReader,
   resolvePreviewLocalScriptState,
@@ -106,7 +117,7 @@ async function findDivergedLocalPathScripts(
         normalizeComparableContent(localScript.lock) !==
           normalizeComparableContent(remoteLock)) ||
       localScript.tag !== normalizeOptionalString(remoteScript.tag) ||
-      localScript.codebaseDigest !== normalizeOptionalString(remoteScript.codebase);
+      !sameCodebaseDigest(localScript.codebaseDigest, remoteScript.codebase);
 
     if (diverged) {
       changed.push(scriptPath);
@@ -150,16 +161,22 @@ const alreadySynced: string[] = [];
 // branches, and the failure/preprocessor modules — for workspace-path validation. Unlike
 // `collectPathScriptPaths` this also includes `type: "flow"` sub-flow steps.
 function collectStepPaths(flowValue: any): string[] {
-  const paths: string[] = [];
+  return collectPathSteps(flowValue).map((v) => v.path);
+}
+
+function collectPathSteps(flowValue: any): { type: string; path: string; hash?: unknown }[] {
+  const steps: { type: string; path: string; hash?: unknown }[] = [];
   const walk = (modules: any[] | undefined) => {
     for (const m of modules ?? []) {
       const v = m?.value;
       if (!v) continue;
       if ((v.type === "script" || v.type === "flow") && typeof v.path === "string") {
-        paths.push(v.path);
+        steps.push(v);
       }
       walk(v.modules);
       walk(v.default);
+      walk(v.try);
+      walk(v.catch);
       for (const b of v.branches ?? []) walk(b?.modules);
       // AI-agent tools are step-like and can carry script paths too.
       walk(v.tools);
@@ -168,7 +185,45 @@ function collectStepPaths(flowValue: any): string[] {
   walk(flowValue?.modules);
   if (flowValue?.failure_module) walk([flowValue.failure_module]);
   if (flowValue?.preprocessor_module) walk([flowValue.preprocessor_module]);
-  return paths;
+  return steps;
+}
+
+// A script hash covers the version history and the deployer, so the same script pushed to
+// another workspace gets another hash: a step pinned to one in a flow.yaml pulled elsewhere
+// names a version the target never had, and fails there with "script not found".
+async function warnAboutPinnedHashesMissingFromWorkspace(
+  workspace: string,
+  remotePath: string,
+  flowValue: any
+): Promise<void> {
+  const pinned = new Map<string, string>();
+  for (const step of collectPathSteps(flowValue)) {
+    if (
+      step.type === "script" &&
+      typeof step.hash === "string" &&
+      step.hash !== "" &&
+      !step.path.startsWith("hub/")
+    ) {
+      pinned.set(step.hash, step.path);
+    }
+  }
+  const missing: string[] = [];
+  for (const [hash, path] of pinned) {
+    try {
+      await wmill.getScriptByHash({ workspace, hash });
+    } catch (e: any) {
+      if (e?.status === 404) missing.push(`- ${path} (hash ${hash})`);
+    }
+  }
+  if (missing.length > 0) {
+    log.warn(
+      `Flow ${remotePath} has step(s) locked to a script version that does not exist in workspace ${workspace}:\n` +
+        `${missing.join("\n")}\n` +
+        `A script's hash depends on its version history and on who deployed it, so it usually differs between workspaces, ` +
+        `and these steps will fail with "script not found". ` +
+        `Remove the \`hash:\` line from these steps in flow.yaml so they run the latest version deployed at their path.`
+    );
+  }
 }
 
 /** The flow in the folder `localPath`, with its inline scripts read back in. */
@@ -180,7 +235,8 @@ export async function readLocalFlow(
   }
   const localFlow = (await yamlParseFile(localPath + "flow.yaml")) as FlowFile;
 
-  const fileReader = async (path: string) => await readTextFile(localPath + path);
+  const fileReader = async (path: string) =>
+    await readTextFile(inlinePathWithin(path, localPath));
   const missingFiles: string[] = [];
   await replaceInlineScripts(
     localFlow.value.modules,
@@ -249,6 +305,8 @@ export async function pushFlow(
     );
   }
 
+  await warnAboutPinnedHashesMissingFromWorkspace(workspace, remotePath, localFlow.value);
+
   const hasOnBehalfOf = (localFlow as any).has_on_behalf_of ?? !!localFlow.on_behalf_of_email;
   delete (localFlow as any).has_on_behalf_of;
   // The authorization half of the identity is never exported to the repo (the
@@ -278,7 +336,7 @@ export async function pushFlow(
     extra_perms: localPerms,
     job_token_scopes: localJobTokenScopes,
     ...localFlowBody
-  } = localFlow as FlowFile & {
+  } = withoutIgnoredFields("flow", localFlow) as FlowFile & {
     extra_perms?: Record<string, boolean>;
   };
   // Always sent, unlike the other settings: the server keeps a restriction the body omits,
@@ -287,8 +345,11 @@ export async function pushFlow(
 
   if (flow) {
     if (
-      isSuperset(localFlowBody, flow) &&
-      JSON.stringify(jobTokenScopes) === JSON.stringify(flow.job_token_scopes ?? null)
+      isUpToDate(
+        "flow",
+        { ...localFlowBody, job_token_scopes: jobTokenScopes, has_on_behalf_of: hasOnBehalfOf },
+        flow
+      )
     ) {
       log.info(colors.green(`Flow ${remotePath} is up to date`));
     } else {
@@ -296,26 +357,29 @@ export async function pushFlow(
       await wmill.updateFlow({
         workspace: workspace,
         path: remotePath.replaceAll(SEP, "/"),
+        ...ciTestBatchSkip(),
         requestBody: {
           path: remotePath.replaceAll(SEP, "/"),
           deployment_message: message,
-          ...localFlowBody,
+          ...withResets("flow", localFlowBody, flow),
           job_token_scopes: jobTokenScopes,
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).
           skip_draft_deletion: true,
         },
       });
+      ciTestBatchDeployed("flow", remotePath.replaceAll(SEP, "/"));
     }
   } else {
     log.info(colors.bold.yellow("Creating new flow..."));
     try {
       await wmill.createFlow({
         workspace: workspace,
+        ...ciTestBatchSkip(),
         requestBody: {
           path: remotePath.replaceAll(SEP, "/"),
           deployment_message: message,
-          ...localFlowBody,
+          ...withResets("flow", localFlowBody),
           job_token_scopes: jobTokenScopes,
           ...preserveFields,
           // Preserve any user draft at this path (see backend skip_draft_deletion).
@@ -328,6 +392,7 @@ export async function pushFlow(
         `Failed to create flow ${remotePath}: ${e.body ?? e.message}`
       );
     }
+    ciTestBatchDeployed("flow", remotePath.replaceAll(SEP, "/"));
   }
 
   // Independent of whether the flow body changed, sync extra_perms via /acls/*.
@@ -439,6 +504,11 @@ async function get(opts: GlobalOptions & { json?: boolean }, path: string) {
             if (type === "branchone" && mod.value?.default) {
               console.log(`${indent}  Default:`);
               printModules(mod.value.default, indent + "    ");
+            }
+          } else if (type === "trycatch") {
+            for (const [label, side] of [["Try", mod.value.try], ["Catch", mod.value.catch]]) {
+              console.log(`${indent}  ${label}:`);
+              printModules(side ?? [], indent + "    ");
             }
           } else if (type === "forloopflow" || type === "whileloopflow") {
             if (mod.value?.modules) printModules(mod.value.modules, indent + "  ");
@@ -639,6 +709,7 @@ async function preview(
     remote?: boolean;
     step?: string;
     tag?: string;
+    onBehalfOf?: string;
   } & SyncOptions,
   flowPath: string
 ) {
@@ -650,34 +721,20 @@ async function preview(
   const cwdBeforeConfig = process.cwd();
   if (useLocalPathScripts) {
     opts = await mergeConfigWithConfigFile(opts);
+  } else {
+    // --remote skips the config read, but resolving the flow folder still
+    // needs the configured suffix (nonDottedPaths).
+    await loadNonDottedPathsSetting();
   }
   const workspace = await resolveWorkspace(opts);
   await requireLogin(opts);
+  await ensurePreviewOnBehalfOfSupported(workspace.workspaceId, opts.onBehalfOf);
   const codebases = useLocalPathScripts ? listSyncCodebases(opts) : [];
 
   const argPath = flowPath;
   flowPath = toSyncRootRelativePath(flowPath, cwdBeforeConfig);
 
-  // Normalize path - ensure it's a directory path to a .flow or __flow folder
-  const isFlowDir = flowPath.endsWith(".flow") || flowPath.endsWith(".flow" + SEP)
-    || flowPath.endsWith("__flow") || flowPath.endsWith("__flow" + SEP);
-  if (!isFlowDir) {
-    // Check if it's a flow.yaml file
-    if (flowPath.endsWith("flow.yaml") || flowPath.endsWith("flow.json")) {
-      // Use dirname so a bare "flow.yaml" (no parent dir) becomes "."
-      // instead of "" — the latter, after appending SEP below, becomes "/"
-      // and silently reads from filesystem root.
-      flowPath = dirname(flowPath);
-    } else {
-      throw new Error(
-        "Flow path must be a .flow/__flow directory or a flow.yaml file"
-      );
-    }
-  }
-
-  if (!flowPath.endsWith(SEP)) {
-    flowPath += SEP;
-  }
+  flowPath = resolveFlowFolderArg(flowPath);
 
   // The flow's windmill path (e.g. "f/cli_smoke/myrelflow"). It is what the
   // preview job runs under, and the anchor for relative-import resolution:
@@ -691,7 +748,8 @@ async function preview(
   const localFlow = (await yamlParseFile(flowPath + "flow.yaml")) as FlowFile;
 
   // Replace inline scripts with their actual content
-  const fileReader = async (path: string) => await readTextFile(flowPath + path);
+  const fileReader = async (path: string) =>
+    await readTextFile(inlinePathWithin(path, flowPath));
   await replaceInlineScripts(
     localFlow.value.modules,
     fileReader,
@@ -706,8 +764,38 @@ async function preview(
     await replaceInlineScripts([localFlow.value.preprocessor_module], fileReader, log, flowPath, SEP);
   }
 
+  // A local ai_agent resource file is an agent's draft, as a local script file is a script's: the
+  // server inlines each in place of the steps linking that agent. `--step` runs no agent step.
+  let agentOverrides: Record<string, Record<string, unknown>> | undefined = undefined;
+  const agentTools: { modules: any[] } = { modules: [] };
+  if (useLocalPathScripts && !opts.step) {
+    const agents = await readLocalAgents(collectLinkedAgentPaths(localFlow.value));
+    if (Object.keys(agents).length > 0) {
+      agentOverrides = agents;
+      // Their tools take local PathScripts as the flow's own steps do, in the pass below.
+      agentTools.modules = Object.entries(agents)
+        .filter(([, a]) => Array.isArray(a.tools))
+        .map(([path, a]) => ({ id: path, value: { type: "aiagent", tools: a.tools } }));
+      const diverged = opts.silent
+        ? []
+        : await findDivergedLocalAgents(workspace.workspaceId, agents);
+      if (diverged.length > 0) {
+        log.warn(
+          `Using local AI agent files for flow preview. These agents differ from the deployed version:\n${diverged
+            .map((path) => `- ${path}`)
+            .join("\n")}\nUse --remote to preview deployed agents instead.`
+        );
+      }
+    }
+  }
+
   if (useLocalPathScripts) {
-    const scriptPaths = collectPathScriptPaths(localFlow.value);
+    const scriptPaths = [
+      ...new Set([
+        ...collectPathScriptPaths(localFlow.value),
+        ...collectPathScriptPaths(agentTools as any),
+      ]),
+    ];
     if (scriptPaths.length > 0) {
       const divergence = await findDivergedLocalPathScripts(
         workspace.workspaceId,
@@ -729,6 +817,7 @@ async function preview(
       codebases,
     });
     await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
+    await replaceAllPathScriptsWithLocal(agentTools as any, localScriptReader, log);
   }
 
   // Resolve relative imports in inline scripts from local (not-yet-deployed)
@@ -758,7 +847,7 @@ async function preview(
   // when `useLocalPathScripts` is set, and tempScriptRefs covers relative
   // imports in inline scripts.
   if (opts.step) {
-    await previewStep(opts.step, localFlow, flowWmPath, workspace, input, tempScriptRefs, opts.silent, opts.tag);
+    await previewStep(opts.step, localFlow, flowWmPath, workspace, input, tempScriptRefs, opts.silent, opts.tag, opts.onBehalfOf);
     return;
   }
 
@@ -775,6 +864,8 @@ async function preview(
       args: input,
       tag: opts.tag,
       temp_script_refs: tempScriptRefs,
+      on_behalf_of: opts.onBehalfOf,
+      agent_overrides: agentOverrides,
     },
   });
 
@@ -808,6 +899,7 @@ async function previewStep(
   tempScriptRefs: Record<string, string> | undefined,
   silent: boolean,
   tag: string | undefined,
+  onBehalfOf: string | undefined,
 ) {
   const module = findStepInFlowValue(localFlow.value, stepId);
   if (!module) {
@@ -816,8 +908,8 @@ async function previewStep(
   }
 
   // The preprocessor module receives args via _ENTRYPOINT_OVERRIDE so the
-  // runner picks the preprocessor entrypoint (matches frontend behavior in
-  // copilot/chat/flow/core.ts).
+  // runner picks the preprocessor entrypoint (as the flow editor's step test
+  // does in components/ModuleTest.svelte).
   const args =
     stepId === "preprocessor"
       ? { _ENTRYPOINT_OVERRIDE: "preprocessor", ...baseArgs }
@@ -841,26 +933,20 @@ async function previewStep(
         args,
         tag,
         temp_script_refs: tempScriptRefs,
+        on_behalf_of: onBehalfOf,
       },
     });
   } else if (moduleValue?.type === "script") {
     // Falls through here only when the deployed PathScript is what we want —
     // either --remote was passed, or no local file exists for this path.
     log.info(colors.yellow(`Previewing step '${stepId}' (script ${moduleValue.path})...`));
-    const script = moduleValue.hash
-      ? await wmill.getScriptByHash({
-          workspace: workspace.workspaceId,
-          hash: moduleValue.hash,
-        })
-      : await wmill.getScriptByPath({
-          workspace: workspace.workspaceId,
-          path: moduleValue.path,
-        });
+    const script = await loadStepScript(workspace.workspaceId, moduleValue);
     jobId = await wmill.runScriptPreview({
       workspace: workspace.workspaceId,
       requestBody: {
         content: script.content,
         language: script.language as any,
+        lock: script.lock,
         // Anchor to the script's own deployed path so its relative imports
         // resolve against the workspace tree (or temp_script_refs).
         path: moduleValue.path,
@@ -868,9 +954,15 @@ async function previewStep(
         args,
         tag,
         temp_script_refs: tempScriptRefs,
+        on_behalf_of: onBehalfOf,
       },
     });
   } else if (moduleValue?.type === "flow") {
+    if (onBehalfOf) {
+      throw new Error(
+        `--on-behalf-of does not apply to step '${stepId}': a flow step runs the deployed flow ${moduleValue.path} by path, and this flag cannot override its identity.`
+      );
+    }
     log.info(colors.yellow(`Previewing step '${stepId}' (flow ${moduleValue.path})...`));
     jobId = await wmill.runFlowByPath({
       workspace: workspace.workspaceId,
@@ -903,6 +995,54 @@ async function previewStep(
     log.info(colors.bold.underline.green(`Step '${stepId}' completed`));
     log.info(JSON.stringify(result, null, 2));
   }
+}
+
+/**
+ * Resolve a `flow preview` argument to its local flow folder, with a trailing
+ * separator. Accepts the folder itself, its flow.yaml, or the flow's Windmill
+ * path (`f/x/my_flow`), which other commands take without the folder suffix.
+ */
+export function resolveFlowFolderArg(flowPath: string): string {
+  const withSep = (p: string) => (p.endsWith(SEP) ? p : p + SEP);
+  const isFlowDir = flowPath.endsWith(".flow") || flowPath.endsWith(".flow" + SEP)
+    || flowPath.endsWith("__flow") || flowPath.endsWith("__flow" + SEP);
+  if (isFlowDir) {
+    return withSep(flowPath);
+  }
+  if (flowPath.endsWith("flow.yaml") || flowPath.endsWith("flow.json")) {
+    // dirname, so a bare "flow.yaml" becomes "." rather than "", which would
+    // turn into "/" and read from the filesystem root.
+    return withSep(dirname(flowPath));
+  }
+  const bare = flowPath.endsWith(SEP) ? flowPath.slice(0, -SEP.length) : flowPath;
+  // The configured suffix first, then the other one: a workspace can hold both.
+  const candidates = [...new Set([buildFolderPath(bare, "flow"), bare + ".flow", bare + "__flow"])];
+  const found = candidates.find((c) => existsSync(c) && statSync(c).isDirectory());
+  if (found) {
+    return withSep(found);
+  }
+  throw new Error(
+    `Flow path must be a .flow/__flow directory, a flow.yaml file, or the Windmill path of a local flow; found none of ${candidates.join(", ")}`
+  );
+}
+
+/**
+ * Fetch the code and lockfile a `script` step runs, the way a whole-flow run
+ * resolves them: hub paths (`hub/<id>/...`) from the hub, others from the
+ * workspace.
+ */
+export async function loadStepScript(
+  workspaceId: string,
+  moduleValue: { path: string; hash?: string },
+): Promise<{ content: string; language: string; lock?: string }> {
+  if (moduleValue.path.startsWith("hub/")) {
+    const hub = await wmill.getHubScriptByPath({ path: moduleValue.path });
+    return { content: hub.content, language: hub.language, lock: hub.lockfile };
+  }
+  const script = moduleValue.hash
+    ? await wmill.getScriptByHash({ workspace: workspaceId, hash: moduleValue.hash })
+    : await wmill.getScriptByPath({ workspace: workspaceId, path: moduleValue.path });
+  return { content: script.content, language: script.language, lock: script.lock };
 }
 
 // Strip the `.flow`/`__flow` directory suffix to recover the flow's logical
@@ -940,6 +1080,10 @@ function findStepInModules(modules: any[], stepId: string): any | undefined {
       }
       const found = findStepInModules(v.default ?? [], stepId);
       if (found) return found;
+    } else if (v.type === "trycatch") {
+      const found =
+        findStepInModules(v.try ?? [], stepId) ?? findStepInModules(v.catch ?? [], stepId);
+      if (found) return found;
     } else if (v.type === "branchall") {
       for (const b of v.branches ?? []) {
         const found = findStepInModules(b.modules ?? [], stepId);
@@ -962,6 +1106,9 @@ function collectStepIds(flowValue: any): string[] {
       } else if (v.type === "branchone") {
         for (const b of v.branches ?? []) walkModules(b.modules ?? []);
         walkModules(v.default ?? []);
+      } else if (v.type === "trycatch") {
+        walkModules(v.try ?? []);
+        walkModules(v.catch ?? []);
       } else if (v.type === "branchall") {
         for (const b of v.branches ?? []) walkModules(b.modules ?? []);
       }
@@ -1007,7 +1154,6 @@ export async function generateLocks(
               !p.endsWith(SEP + "flow.json"))
           );
         },
-        false,
         {}
       )
     ).map((x) => x.substring(0, x.lastIndexOf(SEP)));
@@ -1193,7 +1339,7 @@ const command = new Command()
   .action(run as any)
   .command(
     "preview",
-    "preview a local flow without deploying it. Runs the flow definition from local files and uses local PathScripts by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow)."
+    "preview a local flow without deploying it. <flow_path> is the flow's Windmill path (f/x/my_flow), its .flow/__flow folder or its flow.yaml. Runs the flow definition from local files and uses local PathScripts and local AI agent resource files (resource_type ai_agent) by default. Pass --step <id> to run only one module in isolation (resolves nested steps inside branchone/branchall/forloopflow/whileloopflow plus the special preprocessor/failure modules; supported step types: rawscript, script, flow)."
   )
   .arguments("<flow_path:string>")
   .option(
@@ -1206,7 +1352,7 @@ const command = new Command()
   )
   .option(
     "--remote",
-    "Use deployed workspace scripts for PathScript steps instead of local files."
+    "Use deployed workspace scripts and AI agents instead of local files for PathScript steps and linked agent steps."
   )
   .option(
     "--step <step_id:string>",
@@ -1215,6 +1361,10 @@ const command = new Command()
   .option(
     "--tag <tag:string>",
     "Override the worker tag the preview is dispatched to (e.g. to route it to dev workers instead of the flow's default tag)."
+  )
+  .option(
+    "--on-behalf-of <identity:string>",
+    "Run the preview as this user or group (an email, u/<username> or g/<group>) instead of yourself, e.g. to reproduce a run_on_behalf_of identity. Requires being an admin or a member of wm_deployers."
   )
   .action(preview as any)
   .command(

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT fv.value->>'early_return' as \"early_return\"\n            FROM v2_job j\n            INNER JOIN flow_version fv ON fv.id = j.runnable_id\n                AND fv.workspace_id = j.workspace_id\n            WHERE j.id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "early_return",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "aacef3af90534cb34e0bfc0d73b8a3b172932be8e439af8abc469afaa1cab386"
+}

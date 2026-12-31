@@ -9,6 +9,7 @@ import {
 import type { PermissionedAsContext } from "../../core/permissioned_as.ts";
 import { buildPermissionedAsContext } from "../../core/permissioned_as.ts";
 import { applyExtraPermsDiff } from "../../core/extra_perms.ts";
+import { ciTestBatchDeployed, ciTestBatchSkip } from "../../core/ci_test_batch.ts";
 import { writeFile, stat, mkdir } from "node:fs/promises";
 import { Buffer } from "node:buffer";
 import { colors } from "@cliffy/ansi/colors";
@@ -16,10 +17,11 @@ import { Command } from "@cliffy/command";
 import { Confirm } from "@cliffy/prompt/confirm";
 import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
+import { isEmptySchema } from "../../core/synced_fields.ts";
 import { sep as SEP } from "node:path";
 import * as path from "node:path";
 import { stringify as yamlStringify } from "yaml";
-import { deepEqual, getHeaders, isFileResource, isFilesetResource, readTextFile, readTextFileSync } from "../../utils/utils.ts";
+import { deepEqual, getHeaders, isFileResource, isFilesetResource, readTextFile, readTextFileSync, sleep } from "../../utils/utils.ts";
 import { detectAuthGatewayChallenge } from "../../utils/http_guards.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import * as specificItems from "../../core/specific_items.ts";
@@ -63,16 +65,21 @@ import {
 } from "../../core/conf.ts";
 import {
   SyncCodebase,
+  isPerScriptDigest,
   listSyncCodebases,
   uncoveredBundleInputs,
 } from "../../utils/codebase.ts";
 import { pollJobWithQueueLogging } from "../../utils/job_polling.ts";
 import fs from "node:fs";
 import { createTarBlob, type TarEntry } from "../../utils/tar.ts";
-import { getEsbuild } from "../../utils/esbuild_loader.ts";
+import { withEsbuild } from "../../utils/esbuild_loader.ts";
 
 import { execSync } from "node:child_process";
-import { NewScript, Script, ScriptModule } from "../../../gen/types.gen.ts";
+import {
+  ListableScript,
+  NewScript,
+  ScriptModule,
+} from "../../../gen/types.gen.ts";
 import {
   isRawAppBackendPath as isRawAppBackendPathInternal,
   isAppInlineScriptPath as isAppInlineScriptPathInternal,
@@ -365,23 +372,9 @@ export async function handleFile(
   codebases: SyncCodebase[],
   permissionedAsContext?: PermissionedAsContext
 ): Promise<boolean> {
-  // A file/fileset resource's content file can carry a script extension
-  // (.sql, .ts, …) but belongs to its parent resource, never to a
-  // standalone script.
-  if (isFileResource(path) || isFilesetResource(path)) {
-    return false;
-  }
   // Detect module entry point: e.g., my_script__mod/script.ts
   const moduleEntryPoint = isModuleEntryPoint(path);
-  if (
-    !isAppInlineScriptPath(path) &&
-    !isFlowInlineScriptPath(path) &&
-    // Raw-app files (frontend included) belong to the app bundle, never
-    // standalone scripts — pushed via pushRawApp, not here.
-    !isRawAppPath(path) &&
-    (!isScriptModulePath(path) || moduleEntryPoint) &&
-    hasScriptExt(path)
-  ) {
+  if (isStandaloneScriptFile(path)) {
     if (alreadySynced.includes(path)) {
       return true;
     }
@@ -430,12 +423,10 @@ export async function handleFile(
         }).toString();
         log.info("Custom bundler executed for " + path);
       } else {
-        const esbuild = await getEsbuild();
-
         log.info(`Started bundling ${path} ...`);
         const startTime = performance.now();
         const format = codebase.format ?? "cjs";
-        const out = await esbuild.build({
+        const out = await withEsbuild((esbuild) => esbuild.build({
           entryPoints: [path],
           format: format,
           bundle: true,
@@ -451,13 +442,15 @@ export async function handleFile(
           banner: codebase.banner,
           // ...(codebase.banner != null && { banner: codebase.banner }),
           metafile: true,
-        });
+        }));
         const endTime = performance.now();
-        const uncovered = uncoveredBundleInputs(
-          codebase,
-          path,
-          Object.keys(out.metafile?.inputs ?? {})
-        );
+        const uncovered = isPerScriptDigest(codebase)
+          ? []
+          : uncoveredBundleInputs(
+              codebase,
+              path,
+              Object.keys(out.metafile?.inputs ?? {})
+            );
         if (uncovered.length > 0) {
           log.warnAlways(
             `${path} bundles files outside codebase ${codebase.relative_path}; edits to them won't be detected as changes unless listed in extra_digest_paths: ${uncovered.join(", ")}`
@@ -571,7 +564,7 @@ export async function handleFile(
     }
 
     if (typed && codebase) {
-      typed.codebase = await codebase.getDigest(forceTar);
+      typed.codebase = await codebase.getDigest(path, forceTar);
     }
 
     // Scan for modules: folder layout (entry point inside __mod/) or flat layout
@@ -622,12 +615,13 @@ export async function handleFile(
       has_preprocessor: typed?.has_preprocessor,
       priority: typed?.priority,
       concurrency_key: typed?.concurrency_key,
+      on_concurrency_limit: typed?.on_concurrency_limit,
       debounce_key: typed?.debounce_key,
       debounce_delay_s: typed?.debounce_delay_s,
       debounce_args_to_accumulate: typed?.debounce_args_to_accumulate,
       max_total_debouncing_time: typed?.max_total_debouncing_time,
       max_total_debounces_amount: typed?.max_total_debounces_amount,
-      codebase: await codebase?.getDigest(forceTar),
+      codebase: await codebase?.getDigest(path, forceTar),
       timeout: nonePositiveInt(typed?.timeout),
       // 0 means "delete immediately after completion", so it must survive as 0
       // rather than being folded into "unset" the way the positive-only settings are.
@@ -663,9 +657,9 @@ export async function handleFile(
       if (content === remote.content) {
         if (
           typed == undefined ||
-          (typed.description === remote.description &&
-            typed.summary === remote.summary &&
-            typed.kind == remote.kind &&
+          ((typed.description ?? "") === (remote.description ?? "") &&
+            (typed.summary ?? "") === (remote.summary ?? "") &&
+            (typed.kind ?? "script") == remote.kind &&
             // A `.ts` file changes language when defaultTs flips, content untouched.
             // bun and bunnative share that extension, so the inferred language is always
             // bun; the server derives bunnative back from the `//native` annotation in
@@ -677,11 +671,14 @@ export async function handleFile(
               ? remote?.lock?.join("\n")
               : remote?.lock ?? ""
             ).trim() == (typed?.lock ?? "").trim() &&
-            deepEqual(typed.schema, remote.schema) &&
+            // Without one the server infers it from the content, which is unchanged.
+            (isEmptySchema(typed.schema) ||
+              deepEqual(typed.schema, remote.schema)) &&
             typed.tag == remote.tag &&
             (typed.ws_error_handler_muted ?? false) ==
               remote.ws_error_handler_muted &&
-            typed.dedicated_worker == remote.dedicated_worker &&
+            Boolean(typed.dedicated_worker) ==
+              Boolean(remote.dedicated_worker) &&
             typed.cache_ttl == remote.cache_ttl &&
             Boolean(typed.cache_ignore_s3_path) ==
               Boolean(remote.cache_ignore_s3_path) &&
@@ -696,25 +693,28 @@ export async function handleFile(
               Boolean(remote.restart_unless_cancelled) &&
             Boolean(typed.visible_to_runner_only) ==
               Boolean(remote.visible_to_runner_only) &&
-            Boolean(typed.has_preprocessor) ==
-              Boolean(remote.has_preprocessor) &&
+            (typed.has_preprocessor == null ||
+              Boolean(typed.has_preprocessor) ==
+                Boolean(remote.has_preprocessor)) &&
             typed.priority == remote.priority &&
             nonePositiveInt(typed.timeout) == nonePositiveInt(remote.timeout) &&
             typed.delete_after_secs == remote.delete_after_secs &&
             //@ts-ignore
             typed.concurrency_key == remote["concurrency_key"] &&
+            (typed.on_concurrency_limit ?? "queue") ==
+              (remote.on_concurrency_limit ?? "queue") &&
             typed.debounce_key == remote["debounce_key"] &&
             typed.debounce_delay_s == remote["debounce_delay_s"] &&
             deepEqual(
-              typed.debounce_args_to_accumulate ?? null,
-              remote.debounce_args_to_accumulate ?? null
+              typed.debounce_args_to_accumulate ?? [],
+              remote.debounce_args_to_accumulate ?? []
             ) &&
             typed.max_total_debouncing_time == remote.max_total_debouncing_time &&
             typed.max_total_debounces_amount == remote.max_total_debounces_amount &&
             typed.codebase == remote.codebase &&
             (hasOnBehalfOf ? true : typed.on_behalf_of_email == remote.on_behalf_of_email) &&
-            deepEqual(typed.envs, remote.envs) &&
-            deepEqual(typed.labels ?? null, remote.labels ?? null) &&
+            deepEqual(typed.envs ?? [], remote.envs ?? []) &&
+            deepEqual(typed.labels ?? [], remote.labels ?? []) &&
             deepEqual(typed.job_token_scopes ?? null, remote.job_token_scopes ?? null) &&
             deepEqual(modules ?? null, remote.modules ?? null))
         ) {
@@ -836,6 +836,19 @@ export async function readModulesFromDisk(
       const relPath = relPrefix ? relPrefix + "/" + entry.name : entry.name;
       const isTopLevel = relPrefix === "";
 
+      // A resource whose path lies under the project's folder is written there by a
+      // pull, but it is its own item, possibly someone else's: not a project file.
+      if (
+        verbatim &&
+        (entry.isDirectory()
+          ? entry.name.endsWith(".fileset")
+          : isFileResource(entry.name) || /\.resource\.(json|ya?ml)$/.test(entry.name))
+      ) {
+        log.warn(
+          `Skipping ${relPath}: a resource stored under the dbt project's folder is not part of the project`,
+        );
+        continue;
+      }
       if (entry.isDirectory()) {
         // A configured `target-path` may be nested (`build/target`), so the
         // comparison is on the project-relative path, not the entry name.
@@ -998,7 +1011,9 @@ async function createScript(
   // skip_if_noop asks the backend to treat deploys identical to the parent
   // (same content, lockfile, and metadata) as a no-op, so the CLI does not
   // produce phantom git-sync / promotion commits on re-pushes.
-  const skipIfNoop = "skip_if_noop=true";
+  const skipIfNoop =
+    "skip_if_noop=true" +
+    (ciTestBatchSkip().skipCiTests ? "&skip_ci_tests=true" : "");
   const extraHeaders = getHeaders();
   if (!bundleContent) {
     try {
@@ -1023,6 +1038,7 @@ async function createScript(
           `${req.status} - ${req.statusText} - ${await req.text()}`
         );
       }
+      logDeployWarnings(body.path, req);
     } catch (e: any) {
       throw Error(
         `Script creation for ${body.path} with parent ${
@@ -1062,8 +1078,24 @@ async function createScript(
         } - ${await req.text()} `
       );
     }
+    logDeployWarnings(body.path, req);
   }
+  ciTestBatchDeployed("script", body.path);
   return performance.now() - start;
+}
+
+/** What the server saved the script without, such as a CI test reference it dropped. */
+function logDeployWarnings(path: string, res: Response) {
+  // Repeated headers arrive joined by ", "; the server percent-encodes each value's commas.
+  const raw = res.headers.get("x-windmill-warning");
+  if (!raw) return;
+  for (const part of raw.split(", ")) {
+    let msg = part;
+    try {
+      msg = decodeURIComponent(part);
+    } catch {}
+    log.warn(`${path}: ${msg}`);
+  }
 }
 
 /**
@@ -1339,6 +1371,24 @@ export const exts = [
   // for related places search: ADD_NEW_LANG
 ];
 
+/** Whether a path is the content file of a script deployed on its own. */
+export function isStandaloneScriptFile(path: string): boolean {
+  return (
+    // A file/fileset resource's content file can carry a script extension
+    // (.sql, .ts, …) but belongs to its parent resource, never to a
+    // standalone script.
+    !isFileResource(path) &&
+    !isFilesetResource(path) &&
+    !isAppInlineScriptPath(path) &&
+    !isFlowInlineScriptPath(path) &&
+    // Raw-app files (frontend included) belong to the app bundle, never
+    // standalone scripts — pushed via pushRawApp, not here.
+    !isRawAppPath(path) &&
+    (!isScriptModulePath(path) || isModuleEntryPoint(path)) &&
+    hasScriptExt(path)
+  );
+}
+
 /**
  * Whether a path is a script's content file.
  *
@@ -1375,7 +1425,7 @@ async function list(
 
   let page = 0;
   const perPage = 10;
-  const total: Script[] = [];
+  const total: ListableScript[] = [];
   while (true) {
     const res = await wmill.listScripts({
       workspace: workspace.workspaceId,
@@ -1396,10 +1446,10 @@ async function list(
     console.log(JSON.stringify(total));
   } else {
     new Table()
-      .header(["path", "summary", "language", "created by"])
+      .header(["path", "summary", "language", "created at"])
       .padding(2)
       .border(true)
-      .body(total.map((x) => [x.path, x.summary, x.language, x.created_by]))
+      .body(total.map((x) => [x.path, x.summary, x.language, x.created_at]))
       .render();
   }
 }
@@ -1492,45 +1542,49 @@ async function run(
     await track_job(workspace.workspaceId, id);
   }
 
-  const MAX_RETRIES = 600; // ~60 seconds at 100ms intervals
-  let retries = 0;
-  while (retries < MAX_RETRIES) {
-    try {
-      const completedJob = await wmill.getCompletedJob({
-        workspace: workspace.workspaceId,
-        id,
-      });
-
-      if (completedJob.success === false) {
-        process.exitCode = 1;
-      }
-
-      const result = completedJob.result ?? {};
-      if (opts.silent) {
-        console.log(JSON.stringify(result));
-      } else {
-        log.info(JSON.stringify(result, null, 2));
-      }
-
-      break;
-    } catch {
-      retries++;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
+  let { result, success } = await pollForJobResult(workspace.workspaceId, id);
+  // Prefer getCompletedJob: unlike the poller, it counts a skipped
+  // (debounced) job as a success.
+  try {
+    const completedJob = await wmill.getCompletedJob({
+      workspace: workspace.workspaceId,
+      id,
+    });
+    result = completedJob.result;
+    success = completedJob.success !== false;
+  } catch {
+    /* keep the poller's result */
   }
-  if (retries >= MAX_RETRIES) {
-    throw new Error(`Timed out waiting for job ${id} to complete`);
+  if (!success) {
+    process.exitCode = 1;
+  }
+  result = result ?? {};
+  if (opts.silent) {
+    console.log(JSON.stringify(result));
+  } else {
+    log.info(JSON.stringify(result, null, 2));
   }
 }
+
+function logJobCompleted(success: boolean | undefined) {
+  log.info("\n");
+  log.info(
+    success === false
+      ? colors.bold.underline.red("Job Completed")
+      : colors.bold.underline.green("Job Completed")
+  );
+  log.info("\n");
+}
+
+const JOB_UPDATES_POLL_INTERVAL_MS = 500;
+const MAX_CONSECUTIVE_JOB_UPDATE_ERRORS = 5;
 
 export async function track_job(workspace: string, id: string) {
   try {
     const result = await wmill.getCompletedJob({ workspace, id });
 
     log.info(result.logs);
-    log.info("\n");
-    log.info(colors.bold.underline.green("Job Completed"));
-    log.info("\n");
+    logJobCompleted(result.success);
     return;
   } catch {
     /* ignore */
@@ -1538,15 +1592,13 @@ export async function track_job(workspace: string, id: string) {
 
   log.info(colors.yellow("Waiting for Job " + id + " to start..."));
 
+  // Server-side character position (1-based, as returned in `log_offset`), not
+  // a JS string length: UTF-16 lengths drift from it on non-BMP characters.
   let logOffset = 0;
   let running = false;
-  let retry = 0;
+  let errors = 0;
   while (true) {
-    let updates: {
-      running?: boolean | undefined;
-      completed?: boolean | undefined;
-      new_logs?: string | undefined;
-    };
+    let updates: Awaited<ReturnType<typeof wmill.getJobUpdates>>;
     try {
       updates = await wmill.getJobUpdates({
         workspace,
@@ -1554,13 +1606,16 @@ export async function track_job(workspace: string, id: string) {
         logOffset,
         running,
       });
-    } catch {
-      retry++;
-      if (retry > 3) {
-        log.info("failed to get job updated. skipping log streaming.");
+      errors = 0;
+    } catch (e: any) {
+      errors++;
+      if (errors >= MAX_CONSECUTIVE_JOB_UPDATE_ERRORS) {
+        log.warn(
+          `Failed to get job updates (${e?.message ?? e}), log streaming stopped. Waiting for the job to complete...`
+        );
         break;
       }
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await sleep(JOB_UPDATES_POLL_INTERVAL_MS);
       continue;
     }
 
@@ -1571,11 +1626,10 @@ export async function track_job(workspace: string, id: string) {
 
     if (updates.new_logs) {
       process.stdout.write(updates.new_logs);
-      logOffset += updates.new_logs.length;
     }
+    logOffset = updates.log_offset ?? logOffset;
 
     if (updates.completed === true) {
-      running = false;
       break;
     }
 
@@ -1583,24 +1637,25 @@ export async function track_job(workspace: string, id: string) {
       running = false;
       log.info(colors.yellow("Job suspended. Waiting for it to continue..."));
     }
+    await sleep(JOB_UPDATES_POLL_INTERVAL_MS);
   }
-  await new Promise((resolve, _) => setTimeout(() => resolve(undefined), 1000));
 
+  await pollForJobResult(workspace, id);
+
+  let success: boolean | undefined;
   try {
     const final_job = await wmill.getCompletedJob({ workspace, id });
-    if ((final_job.logs?.length ?? -1) > logOffset) {
-      log.info(final_job.logs!.substring(logOffset));
+    success = final_job.success;
+    const remaining = Array.from(final_job.logs ?? "")
+      .slice(Math.max(logOffset - 1, 0))
+      .join("");
+    if (remaining) {
+      log.info(remaining);
     }
-    log.info("\n");
-    if (final_job.success) {
-      log.info(colors.bold.underline.green("Job Completed"));
-    } else {
-      log.info(colors.bold.underline.red("Job Completed"));
-    }
-    log.info("\n");
-  } catch {
-    log.info("Job appears to have completed, but no data can be retrieved");
+  } catch (e: any) {
+    log.warn(`Could not retrieve the job's remaining logs: ${e?.message ?? e}`);
   }
+  logJobCompleted(success);
 }
 
 export async function pollForJobResult(
@@ -1608,6 +1663,32 @@ export async function pollForJobResult(
   jobId: string,
 ): Promise<{ result: unknown; success: boolean }> {
   return await pollJobWithQueueLogging(workspace, jobId);
+}
+
+/**
+ * A server that predates preview `on_behalf_of` drops the field and runs the preview as the
+ * caller, which would pass for a reproduction of the other identity's run. Probe it with an
+ * `identity` preview, which runs no code, before submitting any.
+ */
+export async function ensurePreviewOnBehalfOfSupported(
+  workspace: string,
+  onBehalfOf: string | undefined,
+) {
+  if (!onBehalfOf) return;
+  const probeId = await wmill.runScriptPreview({
+    workspace,
+    requestBody: { kind: "identity", args: {}, on_behalf_of: onBehalfOf },
+  });
+  const job = await wmill.getJob({ workspace, id: probeId });
+  if (
+    job.permissioned_as === onBehalfOf ||
+    job.email?.toLowerCase() === onBehalfOf.toLowerCase()
+  ) {
+    return;
+  }
+  throw new Error(
+    `The server does not support --on-behalf-of: it would run the preview as ${job.permissioned_as}, not ${onBehalfOf}. Upgrade the Windmill instance.`
+  );
 }
 
 async function show(opts: GlobalOptions, path: string) {
@@ -1777,7 +1858,6 @@ export async function generateMetadata(
           (isScriptModulePath(p) && !isModuleEntryPoint(p))
         );
       },
-      false,
       {}
     );
     let hasAny = false;
@@ -1873,6 +1953,7 @@ async function preview(
     data?: string;
     silent: boolean;
     tag?: string;
+    onBehalfOf?: string;
   } & SyncOptions,
   filePath: string
 ) {
@@ -1884,6 +1965,7 @@ async function preview(
   opts = await mergeConfigWithConfigFile(opts);
   const workspace = await resolveWorkspace(opts);
   await requireLogin(opts);
+  await ensurePreviewOnBehalfOfSupported(workspace.workspaceId, opts.onBehalfOf);
 
   const argPath = filePath;
   filePath = toSyncRootRelativePath(filePath, cwdBeforeConfig);
@@ -1968,14 +2050,12 @@ async function preview(
         maxBuffer: 1024 * 1024 * 50,
       }).toString();
     } else {
-      const esbuild = await getEsbuild();
-
       if (!opts.silent) {
         log.info(`Bundling ${filePath} for preview...`);
       }
       const startTime = performance.now();
       const format = codebase.format ?? "cjs";
-      const out = await esbuild.build({
+      const out = await withEsbuild((esbuild) => esbuild.build({
         entryPoints: [filePath],
         format: format,
         bundle: true,
@@ -1989,7 +2069,7 @@ async function preview(
         packages: "bundle",
         target: format == "cjs" ? "node20.15.1" : "esnext",
         banner: codebase.banner,
-      });
+      }));
       const endTime = performance.now();
       bundledContent = out.outputFiles[0].text;
 
@@ -2053,6 +2133,7 @@ async function preview(
       kind: isTar ? "tarbundle" : "bundle",
       format: codebase?.format ?? "cjs",
       temp_script_refs: tempScriptRefs,
+      on_behalf_of: opts.onBehalfOf,
     };
     form.append("preview", JSON.stringify(previewPayload));
     form.append(
@@ -2122,6 +2203,7 @@ async function preview(
         tag: opts.tag,
         modules: modules ?? undefined,
         temp_script_refs: tempScriptRefs,
+        on_behalf_of: opts.onBehalfOf,
       },
     });
 
@@ -2271,6 +2353,10 @@ const command = new Command()
   .option(
     "--tag <tag:string>",
     "Override the worker tag the preview is dispatched to (e.g. to route it to dev workers instead of the script's default tag)."
+  )
+  .option(
+    "--on-behalf-of <identity:string>",
+    "Run the preview as this user or group (an email, u/<username> or g/<group>) instead of yourself, e.g. to reproduce a run_on_behalf_of identity. Requires being an admin or a member of wm_deployers."
   )
   .action(preview as any)
   .command("new", "create a new script")

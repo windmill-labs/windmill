@@ -22,10 +22,35 @@ pub struct WorkspaceId(pub String);
 #[derive(Clone, Debug)]
 pub struct MultiWorkspaceMcp;
 
-/// Raw bearer token wrapper for Axum extensions. In multi-workspace mode the
-/// runner needs the raw token to re-resolve auth for each requested workspace.
+/// Marker extension: the tools server lists a token's scripts and flows and no endpoint
+/// tools. Set on `/api/mcp`, where the full toolset is what reaches the API.
 #[derive(Clone, Debug)]
-pub struct McpToken(pub String);
+pub struct NoEndpointTools;
+
+/// Path of the defined MCP toolset addressed by `/api/mcp/w/{workspace_id}/mcp/{*path}`.
+#[derive(Clone, Debug)]
+pub struct ToolsetPath(pub String);
+
+/// Resolved MCP toolset inserted into request extensions when serving
+/// `/api/mcp/w/{workspace_id}/mcp/{*path}`. Overrides the token's script/flow
+/// selection and appends the toolset's instructions.
+#[derive(Clone, Debug)]
+pub struct ToolsetOverride {
+    pub path: String,
+    pub scripts: Vec<String>,
+    pub flows: Vec<String>,
+    pub instructions: Option<String>,
+}
+
+/// Raw bearer token wrapper for Axum extensions. In multi-workspace mode the
+/// runner needs the raw token to re-resolve auth for each requested workspace,
+/// and the request's client address, which an IP-restricted token is checked
+/// against on every resolution.
+#[derive(Clone, Debug)]
+pub struct McpToken {
+    pub token: String,
+    pub client_ip: Option<std::net::IpAddr>,
+}
 
 /// Summary of a workspace the caller can access, returned by the
 /// `list_workspaces` tool in multi-workspace mode.
@@ -145,7 +170,8 @@ pub struct ItemSchema {
 
 /// Trait for objects that can be converted to MCP tools
 pub trait ToolableItem {
-    /// Get the MCP-compatible tool name (path transformed with escaping/hashing)
+    /// Get the `s-`/`f-`/`hs-` encoded tool name (path transformed with escaping/hashing).
+    /// Scripts and flows are listed under `assign_tool_names` instead.
     fn get_transformed_path(&self) -> String;
     /// Get the original full path of this item (for display in tool title)
     fn get_full_path(&self) -> &str;

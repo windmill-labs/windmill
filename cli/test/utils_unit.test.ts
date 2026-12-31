@@ -4,7 +4,7 @@
  */
 
 import { expect, test, describe } from "bun:test";
-import { deepEqual, isFileResource, isFilesetResource, removeResourceSuffix, toCamel, capitalize, validateRequiredArgs, stripBom, readTextFile, readTextFileSync } from "../src/utils/utils.ts";
+import { deepEqual, getHeaders, isFileResource, isFilesetResource, removeResourceSuffix, toCamel, capitalize, validateRequiredArgs, stripBom, readTextFile, readTextFileSync } from "../src/utils/utils.ts";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -389,6 +389,13 @@ describe("inferContentTypeFromFilePath", () => {
 
   test("detects nativets with fetch.ts", () => {
     expect(inferContentTypeFromFilePath("script.fetch.ts", "bun")).toBe("nativets");
+  });
+
+  test("language suffix needs its dot", () => {
+    expect(inferContentTypeFromFilePath("f/a/a_fetch.ts", "bun")).toBe("bun");
+    expect(inferContentTypeFromFilePath("f/a/afetch.ts", "bun")).toBe("bun");
+    expect(inferContentTypeFromFilePath("f/a/a_bun.ts", "deno")).toBe("deno");
+    expect(inferContentTypeFromFilePath("f/a/a_deno.ts", "bun")).toBe("bun");
   });
 
   test("detects SQL variants", () => {
@@ -805,5 +812,33 @@ describe("TarAsZip adapter", () => {
     const result = await buildTarAsZip(entries);
     expect(result.get("f/scripts/hello.ts")).toBe('export async function main() { return "hello"; }');
     expect(result.get("f/scripts/hello.script.yaml")).toContain("summary: Hello");
+  });
+});
+
+// =============================================================================
+// getHeaders
+// =============================================================================
+
+describe("getHeaders", () => {
+  const withHeadersEnv = (value: string | undefined) => {
+    const previous = process.env["HEADERS"];
+    if (value === undefined) delete process.env["HEADERS"];
+    else process.env["HEADERS"] = value;
+    try {
+      return getHeaders();
+    } finally {
+      if (previous === undefined) delete process.env["HEADERS"];
+      else process.env["HEADERS"] = previous;
+    }
+  };
+
+  test("keeps colons inside a header value", () => {
+    expect(
+      withHeadersEnv("X-Origin: https://example.com:8443/a, h2: v2")
+    ).toEqual({ "X-Origin": "https://example.com:8443/a", h2: "v2" });
+  });
+
+  test("ignores entries without a colon, such as a trailing comma", () => {
+    expect(withHeadersEnv("h1: v1,")).toEqual({ h1: "v1" });
   });
 });

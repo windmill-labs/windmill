@@ -7,6 +7,9 @@
 	}
 
 	let { width = 16, height = 16, size = undefined, ...rest }: Props = $props()
+	// Unique per copy: WebKit stops drawing an icon when another copy that defines the same IDs
+	// is hidden or removed.
+	const uid = $props.id()
 
 	const derivedWidth = $derived(size ? size : width)
 	const derivedHeight = $derived(size ? size : height)
@@ -20,7 +23,7 @@
 	fill="none"
 	xmlns="http://www.w3.org/2000/svg"
 >
-	<g clip-path="url(#clip0_128_278)">
+	<g clip-path="url(#{uid}-clip)">
 		<path
 			d="M14.9375 0H2.0625C1.19956 0 0.5 0.699555 0.5 1.5625V14.4375C0.5 15.3004 1.19956 16 2.0625 16H14.9375C15.8004 16 16.5 15.3004 16.5 14.4375V1.5625C16.5 0.699555 15.8004 0 14.9375 0Z"
 			fill="#3178C6"
@@ -33,7 +36,7 @@
 		/>
 	</g>
 	<defs>
-		<clipPath id="clip0_128_278">
+		<clipPath id="{uid}-clip">
 			<rect width="16" height="16" fill="white" transform="translate(0.5)" />
 		</clipPath>
 	</defs>

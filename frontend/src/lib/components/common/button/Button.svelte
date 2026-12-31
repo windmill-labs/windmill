@@ -12,21 +12,21 @@
 	import type { Placement } from '@floating-ui/core'
 	import { conditionalMelt } from '$lib/utils'
 	import { createDispatcherIfMounted } from '$lib/createDispatcherIfMounted'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 
 	type MenuItem = {
 		label: string
 		description?: string
 		onClick?: (e?: Event) => void
 		href?: string
+		hrefTarget?: Item['hrefTarget']
 		icon?: any
 		disabled?: boolean
 		tooltip?: string
+		/** Marks the current choice, for a menu that picks one of several values. */
+		selected?: boolean
 	}
 	interface Props {
 		id?: string
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		/**
 		 * @deprecated Use `unifiedSize` instead
 		 */
@@ -105,8 +105,6 @@
 
 	let {
 		id,
-		aiId = undefined,
-		aiDescription = undefined,
 		size = 'md',
 		spacingSize = size,
 		unifiedSize = undefined,
@@ -165,7 +163,9 @@
 			icon: item.icon,
 			disabled: item.disabled ?? false,
 			href: item.href,
-			tooltip: item.tooltip
+			hrefTarget: item.hrefTarget,
+			tooltip: item.tooltip,
+			selected: item.selected
 		}))
 	}
 
@@ -252,7 +252,10 @@
 	function getDividerClass(color, variant) {
 		// Check if using new design system variants
 		if (variant === 'default') {
-			return 'border border-border-light divide-x divide-border-light'
+			// An inset outline, not a border: a border would add 2px around the `unifiedSize`
+			// height the buttons inside already have, so a split button would stand taller than a
+			// plain one of the same size.
+			return 'outline outline-1 -outline-offset-1 outline-border-light divide-x divide-border-light'
 		} else if (variant === 'accent') {
 			return 'divide-x divide-blue-100 dark:divide-blue-200'
 		} else if (variant === 'accent-secondary') {
@@ -355,13 +358,6 @@
 	)}
 	style={wrapperStyle}
 	data-interactive
-	use:triggerableByAI={{
-		id: aiId,
-		description: aiDescription,
-		callback: () => {
-			element?.click()
-		}
-	}}
 >
 	{#if href && !disabled}
 		<a
@@ -489,8 +485,6 @@
 
 	{#if hasDropdown && dropdownItems}
 		<Dropdown
-			aiId={aiId ? `${aiId}-dropdown` : undefined}
-			aiDescription={aiDescription ? `${aiDescription} dropdown` : undefined}
 			items={computeDropdowns(dropdownItems)}
 			class="h-auto w-fit"
 			hidePopup={hideDropdown}
@@ -508,9 +502,11 @@
 						'rounded-md m-0 p-0 center-center h-full',
 						variant === 'border' ? 'border-0 border-r border-y ' : 'border-0',
 						'rounded-r-md !rounded-l-none',
-						size === 'xs2' || size === 'xs' || unifiedSize === 'md' || unifiedSize === 'sm'
-							? '!w-8'
-							: '!w-10',
+						unifiedSize === 'xs' || unifiedSize === '2xs'
+							? '!w-6'
+							: size === 'xs2' || size === 'xs' || unifiedSize === 'md' || unifiedSize === 'sm'
+								? '!w-8'
+								: '!w-10',
 						dropdownBtnClasses
 					)}
 				>

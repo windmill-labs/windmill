@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT u.workspace_id, u.username,\n                  ARRAY(SELECT g FROM user_groups(u.workspace_id, u.username, u.email) g) AS \"groups!\"\n           FROM usr u\n           WHERE u.email = $1 AND NOT u.is_service_account\n             AND EXISTS (SELECT 1 FROM workspace_protection_rule r\n                         WHERE r.workspace_id = u.workspace_id AND (r.rules & $2) <> 0)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "username",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "groups!",
+        "type_info": "VarcharArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "783f3548fedb49532260537dcf5671409a3c94bd3e3cef5a6dda140bf4d7c89b"
+}

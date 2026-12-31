@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                SELECT 1 FROM v2_job_completed c JOIN v2_job j USING (id)\n                WHERE j.workspace_id = $2\n                    AND c.started_at > now() - interval '3 hours'\n                    AND j.trigger_kind = 'app'\n                    AND j.trigger = $3\n                    AND j.created_by = $4\n                    AND EXISTS (\n                        SELECT 1 FROM jsonb_array_elements(CASE jsonb_typeof(c.result)\n                            WHEN 'array' THEN c.result ELSE jsonb_build_array(c.result) END) o\n                        WHERE o->>'s3' = $1 AND o->>'storage' IS NOT DISTINCT FROM $5\n                    )\n            )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b051ae8494073bc988dd272b2264520f36048ab3d12fe47652a854a41ddce1b0"
+}

@@ -2,7 +2,7 @@
 	import type { Snippet } from 'svelte'
 	import { ExternalLink, PanelRight } from 'lucide-svelte'
 	import { Button } from '$lib/components/common'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
 	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import {
 		hasToolDisplayActionHandler,
@@ -10,10 +10,14 @@
 	} from './createdResourceActions.svelte'
 	import {
 		workspaceItemAction,
+		workspaceItemRegistry,
 		type WindmillItemKind,
 		type WorkspaceItemTargetKind
 	} from './workspaceItems.svelte'
 	import { safeHref } from '$lib/utils/safeHref'
+	import { isOfflineReplay } from '$lib/components/recording/offlineReplay.svelte'
+	import { failedFaviconHosts, faviconHostname, faviconUrl, linkCardsAllowed } from './linkPreview'
+	import LinkPreviewCard from './LinkPreviewCard.svelte'
 
 	type Props = {
 		href?: string
@@ -22,6 +26,7 @@
 		'data-wm-path'?: string
 		'data-wm-target-kind'?: WorkspaceItemTargetKind
 		'data-wm-raw-app'?: string
+		'data-wm-workspace'?: string
 		title?: string
 	}
 	let {
@@ -31,21 +36,30 @@
 		'data-wm-path': wmPath,
 		'data-wm-target-kind': wmTargetKind,
 		'data-wm-raw-app': wmRawApp,
+		'data-wm-workspace': wmWorkspace,
 		title
 	}: Props = $props()
 
-	// The drawers ride with the docked chat and the session tabs with the sessions page, so a
-	// surface can render this pill with nothing able to open one.
+	const wmIcon = $derived(
+		wmWorkspace && wmPath ? workspaceItemRegistry.resolve(wmWorkspace, wmPath)?.icon : undefined
+	)
+
+	// The session tabs ride with the sessions page, so a surface can render this pill with nothing
+	// able to open one.
 	const available = $derived.by(() => {
 		const action = workspaceItemAction(wmKind, wmPath, wmTargetKind, wmRawApp === 'true')
 		return action && hasToolDisplayActionHandler(action.type) ? action : undefined
 	})
-	// Only the preview panel takes the plain click. A drawer stays in the hover menu beside the
-	// outbound link: the docked chat mounts drawer handlers on nearly every page, so claiming
-	// that click would redirect these pills far outside the sessions page.
+	// Only the preview panel takes the plain click; any other action stays in the hover menu
+	// beside the outbound link.
 	const previewAction = $derived(available?.type === 'open_item_preview' ? available : undefined)
 
 	const allowedHref = $derived(safeHref(href, window.location.href))
+	const linkCardsSettled = linkCardsAllowed()
+	// The public replay page promises to issue no third-party request.
+	const faviconHost = $derived(
+		linkCardsSettled() && !isOfflineReplay() ? faviconHostname(allowedHref) : undefined
+	)
 
 	async function openAvailable() {
 		if (available) await runToolDisplayAction(available)
@@ -71,7 +85,7 @@
 		class="inline-flex items-baseline gap-1 px-1 rounded hover:bg-surface-hover text-primary no-underline font-mono align-baseline"
 	>
 		<span class="inline-flex self-center shrink-0">
-			<RowIcon kind={wmKind!} size={12} />
+			<ItemIcon kind={wmKind!} path={wmPath} icon={wmIcon} workspace={wmWorkspace} size={12} />
 		</span>
 		{@render children?.()}
 	</a>
@@ -110,6 +124,24 @@
 		</Tooltip>
 	{:else if wmKind}
 		{@render pill()}
+	{:else if faviconHost}
+		{@const host = faviconHost}
+		<Tooltip placement="top-start" openDelay={400} closeDelay={100} customBgClass="bg-surface">
+			<a href={allowedHref} target="_blank" rel="noopener noreferrer" {title}>
+				{#if !failedFaviconHosts.has(host)}
+					<img
+						src={faviconUrl(host)}
+						alt=""
+						loading="lazy"
+						class="inline-block w-3.5 h-3.5 mr-1 rounded-sm align-[-0.2em] not-prose"
+						onerror={() => failedFaviconHosts.add(host)}
+					/>
+				{/if}{@render children?.()}
+			</a>
+			{#snippet text()}
+				<LinkPreviewCard href={allowedHref} {host} />
+			{/snippet}
+		</Tooltip>
 	{:else}
 		<a href={allowedHref} target="_blank" rel="noopener noreferrer" {title}>
 			{@render children?.()}

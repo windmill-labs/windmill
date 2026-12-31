@@ -3,6 +3,8 @@
 	import { onMount, untrack } from 'svelte'
 	import AppConnect from './AppConnectDrawer.svelte'
 	import ResourceEditorDrawer from './ResourceEditorDrawer.svelte'
+	import { isOpaqueOrigin } from '$lib/opaqueOrigin'
+	import { resourceTypesToList } from './resourceTypeDisplay'
 
 	import { Button } from './common'
 	import { Loader2, Pen, Plus, RotateCw } from 'lucide-svelte'
@@ -20,6 +22,9 @@
 		value?: string | undefined
 		valueType?: string | undefined
 		resourceType?: string | undefined
+		/** Further resource types whose resources are offered alongside `resourceType`'s. New
+		 *  resources are still created as `resourceType`. */
+		additionalResourceTypes?: string[]
 		disabled?: boolean
 		disablePortal?: boolean
 		showSchemaExplorer?: boolean
@@ -34,7 +39,6 @@
 		excludedValues?: string[]
 		datatableAsPgResource?: boolean
 		workspace?: string | undefined
-		disableChatOffset?: boolean
 		/** Fires when this picker sets a resource, with the type it carries, and with `undefined` on
 		 *  clear. Unlike an effect on `valueType` it never fires for the value the picker was opened
 		 *  on, but `selectFirst` choosing the only candidate during a load does count as setting one. */
@@ -46,6 +50,7 @@
 		value = $bindable(undefined),
 		valueType = $bindable(undefined),
 		resourceType = undefined,
+		additionalResourceTypes = [],
 		disabled = false,
 		disablePortal = false,
 		showSchemaExplorer = false,
@@ -60,7 +65,6 @@
 		excludedValues = undefined,
 		datatableAsPgResource = false,
 		workspace = undefined,
-		disableChatOffset = false,
 		onValueChange = undefined
 	}: Props = $props()
 
@@ -114,8 +118,9 @@
 	async function loadResources(resourceType: string | undefined) {
 		loading = true
 		try {
-			const resourceTypesToQuery =
-				resourceType === 'snowflake' ? ['snowflake', 'snowflake_oauth'] : [resourceType]
+			const resourceTypesToQuery = [
+				...new Set([...resourceTypesToList(resourceType), ...additionalResourceTypes])
+			]
 
 			const resources = await Promise.all(
 				resourceTypesToQuery.map((rt) =>
@@ -209,12 +214,10 @@
 	bind:this={appConnect}
 	{expressOAuthSetup}
 	{workspace}
-	{disableChatOffset}
 />
 <ResourceEditorDrawer
 	bind:this={resourceEditor}
 	{workspace}
-	{disableChatOffset}
 	on:refresh={async (e) => {
 		await loadResources(resourceType)
 		if (e.detail) {
@@ -291,7 +294,10 @@
 			{/snippet}
 			{#snippet bottomSnippet({ close })}
 				<div class="flex bg-surface border-t divide-x">
-					{#if resourceType?.includes(',')}
+					<!-- Creating a resource calls routes an app's sandbox frame cannot reach (no CORS). -->
+					{#if isOpaqueOrigin()}
+						<div class="flex-1"></div>
+					{:else if resourceType?.includes(',')}
 						<DropdownV2
 							class="flex-1 justify-stretch"
 							enableFlyTransition

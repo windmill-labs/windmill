@@ -1,14 +1,16 @@
 <script lang="ts">
 	import { untrack } from 'svelte'
 	import Star from '$lib/components/Star.svelte'
-	import RowIcon from './RowIcon.svelte'
+	import ItemIcon from './ItemIcon.svelte'
 	import { BellOff } from 'lucide-svelte'
 	import { twMerge } from 'tailwind-merge'
-	import { goto } from '$lib/navigation'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import Tooltip from '../../meltComponents/Tooltip.svelte'
 	import Checkbox from '../checkbox/Checkbox.svelte'
-	import type { RowSelection } from './rowSelection'
+	import { fromInteractiveChild, type RowSelection } from './rowSelection'
+	import SelectableIcon from './SelectableIcon.svelte'
+	import { HOVER_ACTIONS_CLASS, inUnruledList } from './unruledList'
+
+	const unruled = inUnruledList()
 
 	interface Props {
 		marked: string | undefined
@@ -32,8 +34,6 @@
 		rowSelection?: RowSelection
 		alignWithSelectable?: boolean
 		errorHandlerMuted?: boolean
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		kind?:
 			| 'script'
 			| 'flow'
@@ -60,6 +60,9 @@
 			| 'data_pipeline'
 			| 'datatable_migration'
 		triggerKind?: string | undefined
+		/** The item's own icon (an app's), drawn in place of the kind icon; an image one is
+		 *  served from `workspaceId`. */
+		icon?: unknown
 		summary?: string | undefined
 		path: string
 		href?: string
@@ -93,10 +96,9 @@
 		rowSelection = undefined,
 		alignWithSelectable = false,
 		errorHandlerMuted = false,
-		aiId = undefined,
-		aiDescription = undefined,
 		kind = 'script',
 		triggerKind = undefined,
+		icon,
 		summary = undefined,
 		path,
 		href = undefined,
@@ -129,12 +131,6 @@
 	// a link so a stray click can't navigate out of the selection.
 	const inSelectionMode = $derived(!!rowSelection?.active)
 
-	// Interactive children that handle their own activation — selecting the row on
-	// top of them would double-fire (mouse) or hijack their keyboard activation.
-	function fromInteractiveChild(e: Event): boolean {
-		return !!(e.target as HTMLElement | null)?.closest('a, button, input, [data-row-actions]')
-	}
-
 	function handleRowClick(e: MouseEvent) {
 		if (inSelectionMode) {
 			if (fromInteractiveChild(e)) return
@@ -159,18 +155,6 @@
 	}
 </script>
 
-{#if href}
-	<div
-		style="display: none"
-		use:triggerableByAI={{
-			id: aiId,
-			description: aiDescription,
-			callback: () => {
-				goto(href)
-			}
-		}}
-	></div>
-{/if}
 <!-- Tree-view alignment: a folder header's icon sits at px-4 (16px) + its inner
      padding-left of depth*16, i.e. (depth+1)*16. This row's inline padding-left
      overrides px-4, so it must carry the full (depth+1)*16 for a file to line up
@@ -179,9 +163,14 @@
 	bind:this={rowEl}
 	data-row-selection-key={rowSelection?.key}
 	data-row-keyboard-selected={keyboardSelected ? 'true' : undefined}
+	data-row-path={path}
+	data-row-kind={kind}
 	class={twMerge(
-		'group/row w-full inline-flex items-center gap-4 first-of-type:!border-t-0 first-of-type:rounded-t-md last-of-type:rounded-b-md [*:not(:last-child)]:border-b px-4 py-3 border-b last:border-b-0',
-		depth > 0 ? '!rounded-none' : '',
+		'group/row w-full inline-flex items-center gap-4 px-4 py-3 transition-shadow duration-300 data-[revealed]:ring-2 data-[revealed]:ring-inset data-[revealed]:ring-accent',
+		unruled
+			? 'rounded-md'
+			: 'first-of-type:!border-t-0 first-of-type:rounded-t-md last-of-type:rounded-b-md [*:not(:last-child)]:border-b border-b last:border-b-0',
+		depth > 0 && !unruled ? '!rounded-none' : '',
 		disabled ? 'opacity-25' : 'hover:bg-surface-hover',
 		clickToSelect || inSelectionMode ? 'cursor-pointer select-none' : '',
 		selected || rowSelection?.selected
@@ -208,35 +197,9 @@
 	{/if}
 
 	{#if rowSelection}
-		<!-- The icon slot itself: the kind icon until the row is hovered (or
-		     selection mode is on), the checkbox from then on. Both are stacked in a
-		     fixed 16px box and swapped with visibility so nothing shifts. -->
-		<div class="shrink relative w-4 h-4">
-			<div
-				class={twMerge(
-					'absolute inset-0',
-					rowSelection.active ? 'invisible' : 'group-hover/row:invisible'
-				)}
-			>
-				<RowIcon {kind} {triggerKind} />
-			</div>
-			<Checkbox
-				class={twMerge(
-					'absolute inset-0 w-4 h-4',
-					rowSelection.active ? '' : 'invisible group-hover/row:visible'
-				)}
-				checked={rowSelection.selected}
-				title={rowSelection.selected ? 'Deselect' : 'Select (shift-click to select a range)'}
-				onClick={(e) => {
-					// Left unprevented on purpose: the browser's own toggle already lands
-					// on the value we are about to compute, except on a range re-select,
-					// which Checkbox re-asserts. Preventing it would revert the box AFTER
-					// the update and leave every clicked row visually unticked.
-					e.stopPropagation()
-					rowSelection?.onToggle(e)
-				}}
-			/>
-		</div>
+		<SelectableIcon {rowSelection}>
+			{@render kindIcon()}
+		</SelectableIcon>
 	{/if}
 
 	{#if href && !inSelectionMode}
@@ -255,45 +218,61 @@
 	{/if}
 
 	{#if badges}
-		<div class="hidden lg:flex flex-row gap-4 items-center">
+		<div class="hidden lg:flex shrink-0 flex-row gap-4 items-center">
 			{@render badges?.()}
 		</div>
 	{/if}
 
-	{#if canFavorite && (kind == 'app' || kind == 'raw_app' || kind == 'script' || kind == 'flow')}
-		<div class="center-center h-full text-xs font-semibold text-secondary w-9">
-			<Star {kind} {path} {workspaceId} {summary} />
-		</div>
-	{:else}
-		<div class="w-9"></div>
-	{/if}
-
-	<div data-row-actions class="flex gap-1 items-center justify-end pr-2">
+	<div
+		data-row-actions
+		class="flex shrink-0 items-center justify-end {unruled ? HOVER_ACTIONS_CLASS : ''}"
+	>
 		{@render actions?.()}
 	</div>
 </div>
 
+{#snippet kindIcon()}
+	<ItemIcon {kind} {triggerKind} {path} {icon} workspace={workspaceId} />
+{/snippet}
+
 {#snippet rowContent(withIcon: boolean)}
 	{#if withIcon}
-		<div class="shrink">
-			<RowIcon {kind} {triggerKind} />
+		<div class="shrink-0">
+			{@render kindIcon()}
 		</div>
 	{/if}
 	<div class="grow min-w-0">
-		<div
-			class={twMerge(
-				'text-emphasis flex-wrap text-left text-xs font-semibold',
-				titleBadge ? 'inline-flex items-center gap-2' : ''
-			)}
-		>
+		<div class="text-emphasis flex items-center gap-1.5 text-left text-xs font-semibold">
 			{#if customSummary}
-				{@render customSummary?.()}
-			{:else if marked}
-				{@html marked}
+				<div class="min-w-0">{@render customSummary()}</div>
 			{:else}
-				{!summary || summary.length == 0 ? displayPath : summary}
+				<span class="truncate" title={summary || displayPath}>
+					{#if marked}
+						{@html marked}
+					{:else}
+						{!summary || summary.length == 0 ? displayPath : summary}
+					{/if}
+				</span>
 			{/if}
-			{@render titleBadge?.()}
+			{#if titleBadge}
+				<!-- Flex so the badge's smaller text sits in its own line box: inline, it makes the
+				     title line 1px taller, and the tree's loading skeleton assumes every row is 56px. -->
+				<span class="shrink-0 flex">{@render titleBadge()}</span>
+			{/if}
+			{#if canFavorite && (kind == 'app' || kind == 'raw_app' || kind == 'script' || kind == 'flow' || kind == 'agent')}
+				<!-- Beside the title it marks: a star already set stays, an unset one shows on the
+				     row's hover or keyboard focus only, so a list of titles doesn't read as a column of
+				     outlines. Opacity, not visibility: a hidden button drops out of the Tab order. -->
+				<Star
+					{kind}
+					{path}
+					{workspaceId}
+					{summary}
+					{icon}
+					size={13}
+					class="inline-flex shrink-0 p-px text-yellow-500 opacity-0 data-[starred]:opacity-100 group-hover/row:opacity-100 group-has-[:focus-visible]/row:opacity-100"
+				/>
+			{/if}
 		</div>
 		<div class="text-hint text-3xs truncate text-left font-normal" title={path}>
 			{#if pathDisplay}

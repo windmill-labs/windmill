@@ -49,7 +49,7 @@ export async function main(url: string) {
 
 ## Pure computation: `//no_network`
 
-A native script that only transforms its inputs can declare `//no_network` in its leading comment block (right after `//native`). The runtime then refuses every connection the script attempts: `fetch` to any host, the Windmill API (so `windmill-client` calls fail too), raw sockets and unix sockets, and `WM_TOKEN` is not set. It only takes effect on native scripts: without `//native` it is ignored. Use it only when the script needs no external data beyond its arguments:
+A native script that only transforms its inputs can declare `//no_network` in its leading comment block (right after `//native`). The runtime then refuses every connection the script attempts: `fetch` to any host, the Windmill API (so `windmill-client` calls fail too), raw sockets and unix sockets, and `WM_TOKEN` is not set. Without `//native` it means something else: the script must run in an nsjail sandbox (`//sandbox`, or instance-wide sandboxing), which then loses its network, and it fails to run otherwise. Use it only when the script needs no external data beyond its arguments:
 
 ```typescript
 //native
@@ -95,6 +95,45 @@ export async function preprocessor(event: Event) {
     param1: event.body.field1,
     param2: event.query.id,
   };
+}
+```
+
+## Language models
+
+To call a model through the workspace AI settings (see the general principles above), give the provider's own library the AI settings connection:
+
+```typescript
+//native
+import * as wmill from "windmill-client";
+import OpenAI from "openai";
+import Anthropic from "@anthropic-ai/sdk";
+
+const openai = new OpenAI(wmill.getAiSettingsConnection("openai"));
+const anthropic = new Anthropic(wmill.getAiSettingsConnection("anthropic"));
+```
+
+`anthropic` gives options for `@anthropic-ai/sdk`; every other provider (`azure_openai`, `mistral`, `groq`, `openrouter`, `customai`, …) gives options for `openai`. For a Claude model on `azure_foundry`, pass `"anthropic"` as the second argument and use `@anthropic-ai/sdk`. The model is one the workspace enables.
+
+With the Vercel AI SDK, `getVercelAiSettingsConnection` takes the same arguments and gives options for `createOpenAI` / `createAnthropic`. With LangChain, spread `getLangchainAiSettingsConnection` into `ChatOpenAI` / `ChatAnthropic`: `new ChatAnthropic({ model, ...wmill.getLangchainAiSettingsConnection("anthropic") })`.
+
+To let whoever runs the script pick the provider, model and credentials (the workspace models or one of their AI resources), type a parameter `wmill.AiProvider`. `wmill.getAiConnection` then gives the library the pick speaks, its options and the model; handle both libraries:
+
+```typescript
+export async function main(llm: wmill.AiProvider, question: string) {
+  const conn = wmill.getAiConnection(llm);
+  if (conn.api === "anthropic") {
+    const msg = await new Anthropic(conn.options).messages.create({
+      model: conn.model,
+      max_tokens: 1024,
+      messages: [{ role: "user", content: question }],
+    });
+    return msg.content;
+  }
+  const res = await new OpenAI(conn.options).chat.completions.create({
+    model: conn.model,
+    messages: [{ role: "user", content: question }],
+  });
+  return res.choices[0].message.content;
 }
 ```
 

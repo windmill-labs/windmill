@@ -1,7 +1,6 @@
 # AI Evals
 
-Black-box benchmark cases for the Windmill AI generation modes (`flow`, `app`,
-`script`, `cli`, `global`).
+Black-box benchmark cases for the Windmill AI generation modes (`cli`, `global`).
 
 **Authoring and running cases is documented in the `ai-evals` skill** — load it
 before adding/changing a case or running a benchmark. Claude Code reads

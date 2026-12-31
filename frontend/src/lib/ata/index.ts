@@ -1,4 +1,5 @@
 import { isTypescriptRelativePath } from '$lib/relative_imports'
+import { localImportUrl } from './confinedPath'
 import {
 	getDTSFileForModuleWithVersion,
 	getFiletreeForModuleWithVersion,
@@ -131,10 +132,8 @@ export const setupTypeAcquisition = (config: ATABootstrapConfig) => {
 		if (depth == 0) {
 			const relativeDeps = depsToGet.filter((f) => isTypescriptRelativePath(f.raw))
 			relativeDeps.forEach(async (f) => {
-				let path = f.raw.startsWith('/')
-					? f.raw
-					: '/' + config.scriptPath + (f.raw.startsWith('../') ? '/../' : '/.') + f.raw
-				let url = config.root + path
+				let url = localImportUrl(config.root, config.scriptPath ?? '', f.raw)
+				if (url === undefined) return
 				let localPath = f.raw
 				if ((f.raw.startsWith('.') || f.raw.startsWith('/')) && !f.raw.endsWith('.ts')) {
 					url += '.ts'

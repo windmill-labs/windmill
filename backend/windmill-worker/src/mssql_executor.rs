@@ -26,8 +26,8 @@ use windmill_queue::MiniPulledJob;
 use windmill_queue::{append_logs, CanceledBy};
 
 use crate::common::{
-    build_args_values, get_reserved_variables, s3_mode_args_to_worker_data,
-    s3_stream_and_upload_with_logs, OccupancyMetrics,
+    build_args_values, get_reserved_variables, narrow_sql_int, parse_datetime_arg,
+    s3_mode_args_to_worker_data, s3_stream_and_upload_with_logs, OccupancyMetrics,
 };
 use crate::handle_child::run_future_with_polling_update_job_poller;
 use crate::sanitized_sql_params::sanitize_and_interpolate_unsafe_sql_args;
@@ -398,13 +398,13 @@ fn json_value_to_sql<'a>(
             query.bind(b.to_owned());
         }
         Value::Number(n) if n.is_u64() && arg_t == "tinyint" => {
-            query.bind(n.as_u64().unwrap().to_owned() as u8)
+            query.bind(narrow_sql_int::<u8, _>(n.as_u64().unwrap(), "tinyint")?)
         }
         Value::Number(n) if n.is_i64() && arg_t == "smallint" => {
-            query.bind(n.as_i64().unwrap().to_owned() as i16)
+            query.bind(narrow_sql_int::<i16, _>(n.as_i64().unwrap(), "smallint")?)
         }
         Value::Number(n) if n.is_i64() && arg_t == "int" => {
-            query.bind(n.as_i64().unwrap().to_owned() as i32)
+            query.bind(narrow_sql_int::<i32, _>(n.as_i64().unwrap(), "int")?)
         }
         Value::Number(n) if n.is_i64() && arg_t == "bigint" => {
             query.bind(n.as_i64().unwrap().to_owned() as i64)
@@ -418,24 +418,21 @@ fn json_value_to_sql<'a>(
             query.bind(general_purpose::STANDARD.decode(s).map_err(to_anyhow)?)
         }
         Value::String(s) if arg_t == "date" => {
-            let date = NaiveDate::parse_from_str(s, "%Y-%m-%dT%H:%M:%S.%3fZ").unwrap_or_default();
+            let date = parse_datetime_arg(s).unwrap_or_default().date();
             query.bind(date)
         }
         Value::String(s) if arg_t == "time" => {
-            let time = NaiveTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S.%3fZ").unwrap_or_default();
+            let time = parse_datetime_arg(s).unwrap_or_default().time();
             query.bind(time)
         }
         Value::String(s)
             if arg_t == "datetime" || arg_t == "datetime2" || arg_t == "smalldatetime" =>
         {
-            let datetime =
-                NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S.%3fZ").unwrap_or_default();
+            let datetime = parse_datetime_arg(s).unwrap_or_default();
             query.bind(datetime)
         }
         Value::String(s) if arg_t == "datetimeoffset" => {
-            let datetime = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S.%3fZ")
-                .unwrap_or_default()
-                .and_utc();
+            let datetime = parse_datetime_arg(s).unwrap_or_default().and_utc();
             query.bind(datetime)
         }
         Value::String(s) => query.bind(s.to_owned()),

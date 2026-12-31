@@ -4,6 +4,8 @@
 	interface Props {
 		title: string
 		tooltip?: string
+		/** Tooltip body with markup (e.g. a link), drawn in place of `tooltip`. */
+		tooltipContent?: import('svelte').Snippet
 		documentationLink?: string | undefined
 		primary?: boolean
 		childrenWrapperDivClasses?: string
@@ -16,6 +18,7 @@
 	let {
 		title,
 		tooltip = '',
+		tooltipContent,
 		documentationLink = undefined,
 		primary = true,
 		childrenWrapperDivClasses = '',
@@ -30,9 +33,13 @@
 			<h1 class="text-2xl font-semibold text-emphasis whitespace-nowrap leading-6 tracking-tight"
 				>{title}</h1
 			>
-			{#if tooltip != '' || documentationLink}
+			{#if tooltip != '' || tooltipContent || documentationLink}
 				<Tooltip {documentationLink}>
-					{tooltip}
+					{#if tooltipContent}
+						{@render tooltipContent()}
+					{:else}
+						{tooltip}
+					{/if}
 				</Tooltip>
 			{/if}
 			{@render titleActions?.()}
@@ -40,9 +47,13 @@
 	{:else}
 		<span class="flex items-center gap-2">
 			<h2 class="text-sm font-semibold text-emphasis">{title}</h2>
-			{#if tooltip != '' || documentationLink}
+			{#if tooltip != '' || tooltipContent || documentationLink}
 				<Tooltip {documentationLink} wrapperClass="mb-0.5">
-					{tooltip}
+					{#if tooltipContent}
+						{@render tooltipContent()}
+					{:else}
+						{tooltip}
+					{/if}
 				</Tooltip>
 			{/if}
 			{@render titleActions?.()}

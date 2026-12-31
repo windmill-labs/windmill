@@ -33,3 +33,11 @@ export function selectMenuItems(rowSelection: RowSelection | undefined): Item[] 
 		}
 	]
 }
+
+/**
+ * A click or key press that a row's own control handles: toggling the row on top of it would
+ * double-fire (mouse) or hijack the control's keyboard activation.
+ */
+export function fromInteractiveChild(e: Event): boolean {
+	return !!(e.target as HTMLElement | null)?.closest('a, button, input, [data-row-actions]')
+}

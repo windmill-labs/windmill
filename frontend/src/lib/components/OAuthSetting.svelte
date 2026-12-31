@@ -1,14 +1,21 @@
 <script lang="ts">
-	import { ExternalLink, Plus, X } from 'lucide-svelte'
+	import { Plus, X } from 'lucide-svelte'
 	import CollapseLink from './CollapseLink.svelte'
 	import IconedResourceType from './IconedResourceType.svelte'
 	import Toggle from './Toggle.svelte'
-	import { untrack } from 'svelte'
 	import { enterpriseLicense } from '$lib/stores'
 	import Button from './common/button/Button.svelte'
 	import TextInput from './text_input/TextInput.svelte'
 	import Password from './Password.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
+	import SlackAppSetup from './common/slack/SlackAppSetup.svelte'
+	import {
+		SLACK_SOCKET_MODE_LABEL,
+		SLACK_SOCKET_MODE_TOOLTIP
+	} from './common/slack/slackAppManifest'
+	import PkceToggle from './PkceToggle.svelte'
+	import { isCloudHosted } from '$lib/cloud'
+	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 
 	interface Props {
 		name: string
@@ -19,62 +26,91 @@
 
 	let { name, value = $bindable(), login = true, eeOnly = false }: Props = $props()
 
-	// For Microsoft SSO, tenant is embedded in the login_config URLs, so we need
-	// a local state + bidirectional sync. For Teams, we bind directly to
-	// value['tenant'] in the template — no intermediate state, no effect loops.
-	let microsoftTenant: string = $state('')
+	// Socket Mode is on while an app-level token is saved; switching it off drops the token, so
+	// the connection closes once the settings are saved.
+	let slackSocketModeChoice: boolean | undefined = $state(undefined)
+	let slackSocketMode = $derived(slackSocketModeChoice ?? Boolean(value?.['app_token']))
+	function setSlackSocketMode(on: boolean) {
+		slackSocketModeChoice = on
+		if (!on && value) {
+			value['app_token'] = undefined
+		}
+	}
 
-	// Sync microsoftTenant from value.login_config whenever value changes.
-	// Uses untrack for the write to avoid circular dependencies with the
-	// push effect below. Loop termination is guaranteed because
-	// URL.split('/')[3] of a URL we constructed with tenant X always yields X.
-	$effect(() => {
-		const v = value
-		untrack(() => {
-			try {
-				if (!v) {
-					if (microsoftTenant !== '') microsoftTenant = ''
-					return
-				}
-				if (
-					name == 'microsoft' &&
-					v['login_config'] &&
-					typeof v['login_config']['auth_url'] == 'string'
-				) {
-					const urlTenant = v['login_config']['auth_url'].split('/')[3]
-					if (urlTenant !== microsoftTenant) {
-						microsoftTenant = urlTenant
-					}
-				}
-			} catch (e) {
-				console.error('Could not set tenantId', e)
-			}
-		})
+	// Must match the provider names Login.svelte falls back to when display_name is empty.
+	const defaultLoginName: Record<string, string> = {
+		google: 'Google',
+		microsoft: 'Microsoft',
+		github: 'GitHub',
+		gitlab: 'GitLab'
+	}
+
+	// For Microsoft SSO, the tenants live in the login_config URLs (several tenants:
+	// `organizations` in the URLs and the list in allowed_tenants). The field keeps what was
+	// typed while it still parses to the stored list, so a half-typed list ("a, ") is not
+	// rewritten under the cursor. For Teams, we bind directly to value['tenant'].
+	let microsoftTenantDraft: string | undefined = $state(undefined)
+
+	const sharedAuthorities = ['common', 'organizations', 'consumers']
+	const tenantIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+	function parseTenants(text: string): string[] {
+		return text
+			.split(/[\s,]+/)
+			.map((t) => t.trim())
+			.filter((t) => t !== '')
+	}
+
+	function tenantsOf(v: any): string[] {
+		const authUrl = v?.['login_config']?.['auth_url']
+		if (typeof authUrl != 'string') return []
+		const allowed = v['allowed_tenants']
+		if (Array.isArray(allowed) && allowed.length > 0) return allowed
+		const authority = authUrl.split('/')[3]
+		return authority ? [authority] : []
+	}
+
+	let microsoftTenant: string = $derived.by(() => {
+		const stored = tenantsOf(value)
+		return microsoftTenantDraft !== undefined &&
+			parseTenants(microsoftTenantDraft).join(',') === stored.join(',')
+			? microsoftTenantDraft
+			: stored.join(', ')
 	})
 
-	// Push microsoftTenant edits back into value.login_config URLs.
-	$effect(() => {
-		microsoftTenant
-		if (name === 'microsoft') {
-			untrack(() => {
-				if (!value) return
-				if (microsoftTenant !== '') {
-					value = {
-						...value,
-						login_config: {
-							auth_url: `https://login.microsoftonline.com/${microsoftTenant}/oauth2/v2.0/authorize`,
-							token_url: `https://login.microsoftonline.com/${microsoftTenant}/oauth2/v2.0/token`,
-							userinfo_url: `https://graph.microsoft.com/oidc/userinfo`,
-							scopes: ['openid', 'profile', 'email']
-						}
-					}
-				} else {
-					if (value['login_config']) {
-						delete value['login_config']
-					}
-				}
-			})
+	function setMicrosoftTenant(text: string) {
+		microsoftTenantDraft = text
+		if (!value) return
+		const tenants = parseTenants(text)
+		if (tenants.join(',') === tenantsOf(value).join(',')) return
+		const { allowed_tenants: _, login_config: __, ...rest } = value
+		if (tenants.length == 0) {
+			value = rest
+			return
 		}
+		const authority = tenants.length == 1 ? tenants[0] : 'organizations'
+		value = {
+			...rest,
+			...(tenants.length > 1 ? { allowed_tenants: tenants } : {}),
+			login_config: {
+				auth_url: `https://login.microsoftonline.com/${authority}/oauth2/v2.0/authorize`,
+				token_url: `https://login.microsoftonline.com/${authority}/oauth2/v2.0/token`,
+				userinfo_url: `https://graph.microsoft.com/oidc/userinfo`,
+				scopes: ['openid', 'profile', 'email']
+			}
+		}
+	}
+
+	let microsoftTenantProblem: string | undefined = $derived.by(() => {
+		if (name != 'microsoft') return undefined
+		const tenants = parseTenants(microsoftTenant)
+		if (tenants.length == 0 || tenants.some((t) => sharedAuthorities.includes(t.toLowerCase()))) {
+			return 'Required: Microsoft sign-in is accepted only for the tenants named here. Enter your Directory (tenant) ID.'
+		}
+		if (tenants.length > 1 && tenants.some((t) => !tenantIdPattern.test(t))) {
+			return 'Several tenants are entered as Directory (tenant) IDs, e.g. 00000000-0000-0000-0000-000000000000.'
+		}
+		return undefined
 	})
 
 	let enabled = $derived(value != undefined && !(eeOnly && !$enterpriseLicense))
@@ -90,8 +126,10 @@
 			disabled={eeOnly && !$enterpriseLicense}
 			on:change={(e) => {
 				if (e.detail) {
-					if (name === 'teams') {
+					if (name === 'ms_teams') {
 						value = { id: '', secret: '', tenant: '' }
+					} else if (login) {
+						value = { id: '', secret: '', pkce: true }
 					} else {
 						value = { id: '', secret: '' }
 					}
@@ -106,11 +144,15 @@
 	</label>
 	{#if enabled}
 		<SettingCard class="mb-4 flex flex-col gap-6">
-			{#if name != 'slack' && name != 'teams'}
+			{#if name != 'slack' && name != 'ms_teams'}
 				<label class="flex flex-col gap-1">
-					<span class="text-emphasis font-semibold text-xs">Custom Name</span>
+					<span class="text-emphasis font-semibold text-xs">Display name</span>
+					<span class="block text-secondary font-normal text-xs"
+						>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the
+						provider name.</span
+					>
 					<TextInput
-						inputProps={{ type: 'text', placeholder: 'Custom Name' }}
+						inputProps={{ type: 'text', placeholder: defaultLoginName[name] ?? name }}
 						bind:value={value['display_name']}
 					/>
 				</label>
@@ -130,19 +172,69 @@
 					bind:password={value['secret']}
 				/>
 			</label>
-			{#if name == 'microsoft' || name == 'teams'}
+			{#if name == 'slack'}
+				<label for="slack_signing_secret" class="flex flex-col gap-1">
+					<span class="text-emphasis font-semibold text-xs">Signing Secret</span>
+					<Password
+						id="slack_signing_secret"
+						placeholder="Signing Secret"
+						bind:password={value['signing_secret']}
+					/>
+					<span class="text-2xs text-hint">
+						Lets Windmill check that requests come from Slack. Required for AI agents; recommended
+						for <code>/windmill</code> commands.
+					</span>
+				</label>
+				{#if !isCloudHosted()}
+					<div class="flex flex-col gap-1">
+						<Toggle
+							bind:checked={() => slackSocketMode, setSlackSocketMode}
+							size="xs"
+							eeOnly
+							disabled={!$enterpriseLicense && !slackSocketMode}
+							options={{
+								right: SLACK_SOCKET_MODE_LABEL,
+								rightTooltip: SLACK_SOCKET_MODE_TOOLTIP
+							}}
+						/>
+						{#if slackSocketMode}
+							<label for="slack_app_token" class="flex flex-col gap-1">
+								<span class="text-emphasis font-semibold text-xs">App-level token</span>
+								<Password
+									id="slack_app_token"
+									placeholder="xapp-..."
+									bind:password={value['app_token']}
+								/>
+								<span class="text-2xs text-hint">
+									Generated under Basic Information in the Slack app's settings, with the
+									<code>connections:write</code> scope.
+								</span>
+							</label>
+						{/if}
+					</div>
+				{/if}
+			{/if}
+			{#if name == 'microsoft' || name == 'ms_teams'}
 				<label class="flex flex-col gap-1">
 					<span class="text-emphasis font-semibold text-xs">Tenant Id</span>
-					{#if name === 'teams'}
+					{#if name === 'ms_teams'}
 						<TextInput
 							inputProps={{ type: 'text', placeholder: 'Tenant Id' }}
 							bind:value={value['tenant']}
 						/>
 					{:else}
+						<span class="block text-secondary font-normal text-xs"
+							>The Directory (tenant) ID from the app registration's Overview page. To admit several
+							tenants, separate their IDs with commas.</span
+						>
 						<TextInput
 							inputProps={{ type: 'text', placeholder: 'Tenant Id' }}
-							bind:value={microsoftTenant}
+							bind:value={() => microsoftTenant, setMicrosoftTenant}
+							error={microsoftTenantProblem}
 						/>
+						{#if microsoftTenantProblem}
+							<span class="text-red-600 dark:text-red-400 text-xs">{microsoftTenantProblem}</span>
+						{/if}
 					{/if}
 				</label>
 			{:else if login}
@@ -190,6 +282,10 @@
 					</div>
 				</label>
 			{/if}
+			{#if login}
+				<PkceToggle bind:pkce={value['pkce']} />
+				<SsoLogoutUrl bind:logoutUrl={value['logout_url']} />
+			{/if}
 			{#if name == 'google'}
 				<CollapseLink text="Instructions">
 					<div class="text-xs text-primary rounded-md">
@@ -203,17 +299,7 @@
 				</CollapseLink>
 			{:else if name == 'slack'}
 				<CollapseLink text="Set up slack">
-					<div class="text-xs text-primary rounded-md">
-						To use Slack OAuth, create a new Slack app <a
-							href="https://api.slack.com/apps?new_app=1"
-							target="_blank"
-							>in slack API console
-							<ExternalLink size={12} class="inline-block" />
-						</a>. Pick "From a manifest", then YAML and paste manifest template found on
-						<a href="https://www.windmill.dev/docs/misc/setup_oauth#slack" target="_blank"
-							>Windmill docs <ExternalLink size={12} class="inline-block" /></a
-						> and then paste Client ID and Client Secret here.
-					</div>
+					<SlackAppSetup socketMode={slackSocketMode} />
 				</CollapseLink>
 			{:else if name == 'microsoft'}
 				<CollapseLink text="Instructions">
@@ -233,6 +319,11 @@
 											>"Accounts in this organizational directory only (Default Directory only -
 											Single tenant)"</strong
 										></li
+									>
+									<li
+										>To admit several tenants, select <strong
+											>"Accounts in any organizational directory (Multitenant)"</strong
+										> and enter each tenant's ID in the Tenant Id field</li
 									>
 								</ul>
 							</div>
@@ -280,14 +371,18 @@
 						</div>
 					</div>
 				</CollapseLink>
-			{:else if name == 'teams'}
+			{:else if name == 'ms_teams'}
 				<CollapseLink text="Instructions">
 					<div class="text-xs text-primary rounded-md">
 						Follow this guide on <a
 							href="https://www.windmill.dev/docs/misc/setup_oauth#microsoft-teams"
 							target="_blank">Windmill Docs</a
-						> to create a new Microsoft Teams App. Then paste Client ID, Tenant ID, and Client Secret
-						here.
+						>
+						to create a new Microsoft Teams App. Then paste Client ID, Tenant ID, and Client Secret here.
+						The same app serves the Teams bot (Enterprise Edition) and the Microsoft Teams OAuth resource:
+						to connect that resource, also add the redirect URI
+						<code>BASE_URL/oauth/callback/ms_teams</code> and the delegated Microsoft Graph permissions
+						you need to the app.
 					</div>
 				</CollapseLink>
 			{/if}

@@ -18,6 +18,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import { apiErrorMessage } from '$lib/utils'
 	import { workspaceStore, userWorkspaces, enterpriseLicense } from '$lib/stores'
+	import { copilotInfo } from '$lib/aiStore'
 	import type { GitSyncRepository } from './GitSyncContext.svelte'
 	import GitSyncModeDisplay from './GitSyncModeDisplay.svelte'
 	import Toggle from '$lib/components/Toggle.svelte'
@@ -95,6 +96,12 @@
 	function setForkOpenPrs(v: boolean) {
 		if (repo) repo.fork_open_prs = v
 	}
+	function setAiReviewPrs(v: boolean) {
+		if (repo) repo.ai_review_prs = v
+	}
+	function setFailCiTestsCheckWithoutWorkspace(v: boolean) {
+		if (repo) repo.fail_ci_tests_check_without_workspace = v
+	}
 	function setPromotionOpenPrs(v: boolean) {
 		if (repo) repo.promotion_open_prs = v
 	}
@@ -168,6 +175,32 @@
 	// Not the recorded status: that is keyed by resource path and outlives a
 	// repoint, while the origin follows the repository the URL names now.
 	let hasManagedCredential = $derived(isGithubApp || credentialOrigin !== undefined)
+	// Why the AI review cannot be turned on, or undefined when it can. Pull request events
+	// arrive on the auto-pull webhook, the review posts through the credential Windmill holds,
+	// and the job asks the workspace's default model.
+	const aiReviewBlocker = $derived(
+		!$enterpriseLicense
+			? 'Requires an enterprise license.'
+			: !hasManagedCredential
+				? 'Needs a credential Windmill holds for the repository: the GitHub App, or a GitLab project access token.'
+				: !repo?.auto_pull?.enabled
+					? 'Requires automatic deploy from Git to be enabled above: pull request events arrive on its webhook.'
+					: !$copilotInfo.defaultModel
+						? 'Set a default model in the workspace AI settings first.'
+						: undefined
+	)
+
+	// Why failing the CI tests check without a workspace cannot be turned on, or undefined when it can.
+	// Forks copy only the primary sync repository, so on another one no fork's branch could pass.
+	const failCiTestsCheckBlocker = $derived(
+		!$enterpriseLicense
+			? 'Requires an enterprise license.'
+			: isSecondary
+				? 'Only available on the primary sync repository, the only one forks sync to.'
+				: !repo?.auto_pull?.enabled
+					? 'Requires automatic deploy from Git to be enabled above: it delivers the pull request events.'
+					: undefined
+	)
 
 	const MS_PER_DAY = 86_400_000
 
@@ -893,6 +926,44 @@
 											on:change={(e) => setSyncForks(e.detail)}
 										/>
 									</div>
+									<div class="mt-1">
+										<Toggle
+											disabled={!repo.ai_review_prs && aiReviewBlocker != undefined}
+											checked={repo.ai_review_prs ?? false}
+											options={{
+												right: 'Review pull requests with AI',
+												rightTooltip:
+													aiReviewBlocker ??
+													"Windmill reviews each pull request against the tracked branch with the workspace's default AI model and posts the findings on it, following the review instructions on the tracked branch. Pull requests from forks of the repository are not reviewed."
+											}}
+											on:change={(e) => setAiReviewPrs(e.detail)}
+										>
+											{#snippet right()}
+												{#if !$enterpriseLicense}<EEOnly />{/if}
+											{/snippet}
+										</Toggle>
+									</div>
+									{#if isGithubApp}
+										<div class="mt-1">
+											<Toggle
+												disabled={!repo.fail_ci_tests_check_without_workspace &&
+													failCiTestsCheckBlocker != undefined}
+												checked={repo.fail_ci_tests_check_without_workspace ?? false}
+												options={{
+													right:
+														'Fail the Windmill CI tests check on pull requests without a workspace',
+													rightTooltip:
+														failCiTestsCheckBlocker ??
+														"Only blocks merging if a branch rule on GitHub requires this check. The check fails, instead of being skipped, on pull requests to the tracked branch that don't come from the branch of an existing fork or dev workspace. That includes pull requests from contributors' forks of the repository and Windmill's own promotion pull requests (wm_deploy/**). Pull requests already open update on their next push or reopen."
+												}}
+												on:change={(e) => setFailCiTestsCheckWithoutWorkspace(e.detail)}
+											>
+												{#snippet right()}
+													{#if !$enterpriseLicense}<EEOnly />{/if}
+												{/snippet}
+											</Toggle>
+										</div>
+									{/if}
 								{/if}
 								{#if !hasManagedCredential && !loadingResourceInfo}
 									<div class="mt-2">
@@ -922,7 +993,13 @@
 									</div>
 								{/if}
 								{#if repo.auto_pull?.enabled}
-									{@const viaWebhook = repo.auto_pull?.webhook_id != null}
+									{@const hookId = repo.auto_pull?.webhook_id}
+									{@const viaWebhook =
+										hookId != null && repo.auto_pull?.webhook_verified_id === hookId}
+									{@const pollNote =
+										hookId != null
+											? ' Checking the tracked branch about every minute until the webhook delivers to this instance.'
+											: ' Checking the tracked branch about every minute.'}
 									{#if hasManagedCredential}
 										<div class="mt-2">
 											<Alert type="info" title="Already pulling with a CI job?" size="xs">
@@ -941,9 +1018,7 @@
 													date={pullStatusDate(repo.auto_pull.last_pull_status)}
 													noSeconds
 												/>.
-												{viaWebhook
-													? ' Syncing instantly via webhook.'
-													: ' Checking the tracked branch about every minute.'}
+												{viaWebhook ? ' Syncing instantly via webhook.' : pollNote}
 											{:else}
 												<span class="text-red-600 dark:text-red-400">
 													Last sync failed
@@ -958,7 +1033,7 @@
 										{:else}
 											{viaWebhook
 												? 'Connected via webhook. New commits to the tracked branch deploy instantly.'
-												: 'Checking the tracked branch about every minute. New commits deploy automatically.'}
+												: `${pollNote.trim()} New commits deploy automatically.`}
 										{/if}
 									</div>
 									{#if repo.auto_pull?.enabled_by}

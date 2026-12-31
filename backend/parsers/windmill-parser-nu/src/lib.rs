@@ -7,6 +7,11 @@ use serde_json::{json, Value};
 use windmill_parser::{Arg, MainArgSignature, ObjectType, Typ};
 
 pub fn parse_nu_signature(code: &str) -> anyhow::Result<MainArgSignature> {
+    windmill_parser::with_parser_stack(code, || parse_nu_signature_inner(code))
+        .map_err(anyhow::Error::msg)?
+}
+
+fn parse_nu_signature_inner(code: &str) -> anyhow::Result<MainArgSignature> {
     let (tokens, ..) = lex(code.as_bytes(), 0, &[], &[], true);
     let src = code.to_owned();
     #[derive(Debug)]

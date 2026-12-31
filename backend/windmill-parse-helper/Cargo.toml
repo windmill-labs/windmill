@@ -1,0 +1,60 @@
+[package]
+name = "windmill-parse-helper"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+name = "windmill_parse_helper"
+path = "src/lib.rs"
+doctest = false
+
+# The helper entry point on its own, for the tests of this crate: they cannot start the windmill
+# binary in its helper mode.
+[[bin]]
+name = "windmill-parse-helper"
+path = "src/bin/helper.rs"
+test = false
+
+[features]
+default = []
+python = ["dep:windmill-parser-py", "dep:windmill-parser-py-asset"]
+php = ["dep:windmill-parser-php"]
+rust = ["dep:windmill-parser-rust"]
+nu = ["dep:windmill-parser-nu"]
+java = ["dep:windmill-parser-java"]
+csharp = ["dep:windmill-parser-csharp"]
+ruby = ["dep:windmill-parser-ruby"]
+rlang = ["dep:windmill-parser-r"]
+prometheus = ["dep:prometheus"]
+nativets = ["dep:deno_ast", "dep:url"]
+
+[dependencies]
+windmill-parser.workspace = true
+windmill-parser-ts.workspace = true
+windmill-parser-ts-asset.workspace = true
+windmill-parser-sql-asset.workspace = true
+windmill-parser-go.workspace = true
+windmill-parser-yaml.workspace = true
+windmill-parser-py = { workspace = true, optional = true }
+windmill-parser-py-asset = { workspace = true, optional = true }
+windmill-parser-php = { workspace = true, optional = true }
+windmill-parser-rust = { workspace = true, optional = true }
+windmill-parser-nu = { workspace = true, optional = true }
+windmill-parser-java = { workspace = true, optional = true }
+windmill-parser-csharp = { workspace = true, optional = true }
+windmill-parser-ruby = { workspace = true, optional = true }
+windmill-parser-r = { workspace = true, optional = true }
+yaml-rust.workspace = true
+serde_yml.workspace = true
+deno_ast = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+prometheus = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

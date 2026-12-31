@@ -1,4 +1,5 @@
 use super::*;
+use windmill_common::flows::EVAL_JUDGE_STEP_PREFIX;
 
 /// What every scorer is handed: the answer, and the calls the agent made to reach it.
 ///
@@ -252,6 +253,8 @@ pub async fn run_payload(
     // `ai_evals:read` token would read job arguments, results and tool calls that `jobs:read`
     // is what actually gates. Job tokens are unscoped, so the run flow's payload step passes.
     check_scopes(&authed, || "jobs:read".to_string())?;
+    crate::jobs::require_job_update_read_access(&db, &user_db, &authed, &w_id, &query.job_id, None)
+        .await?;
     // Through `user_db`: the caller is a job token, and it reads what its runner can read.
     let mut tx = user_db.begin(&authed).await?;
     let args = sqlx::query_scalar!(
@@ -406,5 +409,5 @@ fn render_run(run: &EvalRunPayload) -> String {
 /// Module id of a scorer inside a scoring job. `assign_scorer_ids` keeps ids to
 /// `[A-Za-z0-9_]`, so this is a valid identifier.
 pub(crate) fn scorer_module_id(scorer_id: &str) -> String {
-    format!("s_{}", scorer_id)
+    format!("{EVAL_JUDGE_STEP_PREFIX}{scorer_id}")
 }

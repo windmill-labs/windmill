@@ -1,26 +1,35 @@
 <script lang="ts">
-	import AppAvailableContextList from './AppAvailableContextList.svelte'
 	import ContextElementBadge from './ContextElementBadge.svelte'
 	import ContextTextarea from './ContextTextarea.svelte'
 	import autosize from '$lib/autosize'
 	import {
 		contextElementKey,
 		createAttachedFileContextElement,
+		isMentionContext,
+		isPickContext,
 		isSameContextElement,
-		type AppDomSelectorElement,
 		type ContextElement
 	} from './context'
-	import { AIMode } from './AIChatManager.svelte'
-	import { CHAT_INPUT_PADDING, getAiChatManager } from './aiChatManagerContext'
+	import { getAiChatManager } from './aiChatManagerContext'
 	import { getChatViewHost } from './chatViewHost'
-	import { composerBoxClass, COMPOSER_FIELD_RESET } from './composerBox'
+	import {
+		CHAT_INPUT_PADDING,
+		composerBoxClass,
+		COMPOSER_FIELD_RESET,
+		globalComposerSuggestion,
+		type ComposerSelection
+	} from './composerBox'
+
+	// The send button sits in the toolbar row, not over the field, so the text needs no
+	// room reserved on its right, and the row right below it stands in for most of its
+	// bottom padding. The top padding is the one-line row's, so the text holds still as Home's
+	// composer opens.
+	const FIELD_PADDING_WITH_TOOLBAR = '!pl-4 !pr-4 !pt-3 !pb-1'
 	import { formatMention, hasMention, removeMentionFromText } from './mention'
 	import { twMerge } from 'tailwind-merge'
-	import { tick, untrack, type Snippet } from 'svelte'
-	import Portal from '$lib/components/Portal.svelte'
-	import { zIndexes } from '$lib/zIndexes'
+	import { untrack, type Snippet } from 'svelte'
 	import { ArrowUp, Loader2, Square, X } from 'lucide-svelte'
-	import { Button } from '$lib/components/common'
+	import { Button, Kbd } from '$lib/components/common'
 	import { sendUserToast } from '$lib/toast'
 	import { type PasteAttachment } from './pasteTokens'
 	import { chatDraft, expanded } from './chatDraft'
@@ -32,7 +41,6 @@
 		type AttachedImage
 	} from './imageUtils'
 	import { modelSupportsVision } from '../modelConfig'
-	import { tryGetCurrentModel } from '$lib/aiStore'
 	import { createLongHash } from '$lib/editorLangUtils'
 	import {
 		fileToAttachedTextFile,
@@ -49,7 +57,7 @@
 		MAX_BLOB_BYTES,
 		type AttachedBlob
 	} from './blobUtils'
-	import { MessageDraft } from './messageDraft.svelte'
+	import { MessageDraft, type DraftAttachments } from './messageDraft.svelte'
 	import { useSessionPermissions } from '$lib/components/sessions/sessionPermissions.svelte'
 	import ExpandableImage, {
 		isImageViewerOpen
@@ -61,10 +69,11 @@
 	const chatManager = getAiChatManager()
 
 	interface Props {
-		availableContext: ContextElement[]
 		selectedContext: ContextElement[]
 		isFirstMessage?: boolean
 		disabled?: boolean
+		/** Why sending is refused while the composer stays usable, shown on the send button. */
+		sendBlockedReason?: string
 		placeholder?: string
 		initialInstructions?: string
 		initialPastes?: PasteAttachment[]
@@ -74,31 +83,46 @@
 		onEditEnd?: () => void
 		className?: string
 		onClickOutside?: () => void
-		onSendRequest?: (instructions: string) => void
 		showContext?: boolean
-		bottomRightSnippet?: Snippet
+		/** Shows "Press Esc again to clear" next to the send button. */
+		clearHint?: boolean
 		onKeyDown?: (e: KeyboardEvent) => void
-		// When provided, overrides `chatHost.loading` for the send/stop
-		// button — useful for callers driving their own request lifecycle
-		// (e.g. the inline ⌘K widget runs requests outside the global
-		// `chatHost.loading` flag).
-		loading?: boolean
-		// Called when the user clicks Stop. Defaults to `chatHost.cancel()`.
-		onCancel?: () => void
 		// Observe the composer draft as it changes (the text is local state —
 		// `chatHost.instructions` only carries programmatic prompts). Used by
 		// sessions to persist the typed-but-unsent prompt with the session draft.
 		onDraftChange?: (text: string) => void
+		/** The rest of the draft — collapsed pastes, images, files — seeded and observed the
+		 * same way. The text alone is not the draft: a collapsed paste is a token in it whose
+		 * content lives here, so a composer remounted elsewhere needs both. */
+		initialAttachments?: DraftAttachments
+		onAttachmentsChange?: (attachments: DraftAttachments) => void
 		// tool_call_id of the askUserQuestion the turn is parked on, when it is. A
 		// plain-text draft sent from here answers it instead of queueing behind a
 		// turn that only the answer can resume.
 		pendingQuestionToolCallId?: string
+		/** The composer that opens a session (Home, an empty session): `toolbar` is drawn in the
+		 * box's bottom row with the send button at its end, and a usable box is taller. Otherwise
+		 * the controls sit under the box and the send button floats over the field's corner, as a
+		 * chat under way reads more clearly. */
+		hero?: boolean
+		/** With `hero`: one row, the field then `collapsedControls` and the send button, in
+		 * place of the toolbar. */
+		collapsed?: boolean
+		collapsedControls?: Snippet
+		/** A chat mark before the field, where the box alone doesn't say it is the assistant's. */
+		chatIcon?: boolean
+		/** After a new turn is handed to the host — not an edit, a queued message or an answer. */
+		onSent?: () => void
+		/** The textarea gained or lost focus. */
+		onComposerFocusChange?: (focused: boolean) => void
+		/** The composer's controls. */
+		toolbar?: Snippet
 	}
 
 	let {
-		availableContext,
 		selectedContext = $bindable([]),
 		disabled = false,
+		sendBlockedReason = undefined,
 		isFirstMessage = false,
 		placeholder,
 		initialInstructions = '',
@@ -109,56 +133,35 @@
 		onEditEnd = () => {},
 		className = '',
 		onClickOutside = () => {},
-		onSendRequest = undefined,
 		showContext = true,
-		bottomRightSnippet,
+		clearHint = false,
 		onKeyDown = undefined,
-		loading,
-		onCancel,
 		onDraftChange = undefined,
-		pendingQuestionToolCallId = undefined
+		initialAttachments = undefined,
+		onAttachmentsChange = undefined,
+		pendingQuestionToolCallId = undefined,
+		onSent = undefined,
+		onComposerFocusChange = undefined,
+		toolbar = undefined,
+		hero = false,
+		collapsed = false,
+		collapsedControls = undefined,
+		chatIcon = false
 	}: Props = $props()
 
-	// GLOBAL-mode suggestion pool. We pick one at mount-time so each new
-	// session lands on a different prompt; the choice stays stable for
-	// the lifetime of this input so the placeholder doesn't shuffle as
-	// the user is reading it.
-	const GLOBAL_PLACEHOLDER_SUGGESTIONS = [
-		'Write a hello-world flow',
-		'Create a script that lists files in an S3 bucket',
-		'Build a CRUD app for a customer table',
-		'Schedule a daily cleanup of old runs',
-		'Wrap an existing script into a flow with retries',
-		'Add an HTTP trigger to an existing script',
-		'Generate a report from a SQL query and email it',
-		'Create a Postgres resource and a script that queries it',
-		'Refactor a script to add error handling',
-		'List my workspace flows and scripts'
-	]
-	// An operator authors nothing, so nothing above is theirs to ask for; one with the
-	// workspace's builder right can compose flows out of deployed scripts as well.
-	const OPERATOR_PLACEHOLDER_SUGGESTIONS = [
-		'List my workspace flows and scripts',
-		'Show the runs that failed today and why',
-		'Find the script that sends a report and run it',
-		'Rerun the last failed run of a flow'
-	]
-	const BUILDER_PLACEHOLDER_SUGGESTIONS = [
-		...OPERATOR_PLACEHOLDER_SUGGESTIONS,
-		'Compose a flow that chains two deployed scripts'
-	]
-	const permissions = useSessionPermissions(() => chatHost.operatingWorkspace)
-	const suggestionPick = Math.random()
-	const globalSuggestion = $derived.by(() => {
-		const pool = permissions.canOpenEditor('script')
-			? GLOBAL_PLACEHOLDER_SUGGESTIONS
-			: permissions.canOpenEditor('flow')
-				? BUILDER_PLACEHOLDER_SUGGESTIONS
-				: OPERATOR_PLACEHOLDER_SUGGESTIONS
-		return pool[Math.floor(suggestionPick * pool.length)]
-	})
+	const oneLine = $derived(hero && collapsed)
+	const toolbarInBox = $derived(!!toolbar && hero)
 
-	// Generate mode-specific placeholder
+	// Picked at mount-time so each new session lands on a different prompt.
+	const permissions = useSessionPermissions(
+		() => chatHost.operatingWorkspace,
+		() => chatHost
+	)
+	const suggestionPick = Math.random()
+	const globalSuggestion = $derived(
+		globalComposerSuggestion(suggestionPick, permissions.canOpenEditor)
+	)
+
 	const modePlaceholder = $derived.by(() => {
 		// The composer unlocks by itself when the other tab's turn ends, so the
 		// placeholder names what it is waiting on (the typing indicator says
@@ -178,24 +181,7 @@
 			return placeholder
 		}
 
-		switch (chatHost.mode) {
-			case AIMode.SCRIPT:
-				return 'Modify this script...'
-			case AIMode.FLOW:
-				return 'Modify this flow...'
-			case AIMode.APP:
-				return 'Modify this app...'
-			case AIMode.NAVIGATOR:
-				return 'Navigate Windmill UI...'
-			case AIMode.API:
-				return 'Make API calls...'
-			case AIMode.GLOBAL:
-				return globalSuggestion
-			case AIMode.ASK:
-				return 'Ask questions about Windmill...'
-			default:
-				return 'Ask anything'
-		}
+		return chatHost.isCopilot ? globalSuggestion : 'Ask anything'
 	})
 
 	let contextTextareaComponent: ContextTextarea | undefined = $state()
@@ -207,9 +193,10 @@
 	const draft = new MessageDraft(
 		untrack(() => ({
 			text: initialInstructions,
-			pastes: initialPastes ?? [],
-			images: initialImages ?? [],
-			files: initialFiles ?? []
+			pastes: initialPastes ?? initialAttachments?.pastes ?? [],
+			images: initialImages ?? initialAttachments?.images ?? [],
+			files: initialFiles ?? initialAttachments?.files ?? [],
+			blobs: initialAttachments?.blobs ?? []
 		}))
 	)
 	// Report edits, never the mount-time value. The first run carries whatever the
@@ -226,6 +213,24 @@
 				return
 			}
 			onDraftChange?.(text)
+		})
+	})
+	// Same rule for the rest of the draft.
+	let attachmentsReported = false
+	$effect(() => {
+		// Copied, not passed: the paste lane is edited in place, and a copy reads every item.
+		const attachments = {
+			pastes: [...draft.pastes],
+			images: [...draft.images],
+			files: [...draft.files],
+			blobs: [...draft.blobs]
+		}
+		untrack(() => {
+			if (!attachmentsReported) {
+				attachmentsReported = true
+				return
+			}
+			onAttachmentsChange?.(attachments)
 		})
 	})
 
@@ -298,11 +303,9 @@
 		if (imageFiles.length === 0) return
 		// The vision check is about the model this composer's own turn will hit, so it
 		// only applies to a host that picks that model. Elsewhere the model is chosen
-		// in the flow and tryGetCurrentModel would answer for the wrong one.
+		// in the flow and the host's model would answer for the wrong one.
 		if (chatHost.supportsModelSettings) {
-			// tryGetCurrentModel returns undefined instead of throwing: this runs from a
-			// drop/paste handler that can't surface a rejection.
-			const model = tryGetCurrentModel()
+			const model = chatHost.currentModel
 			// Only known text-only models fail this, so attaching would certainly 400 the
 			// next turn — refuse rather than warn and send it anyway.
 			if (model && !modelSupportsVision(model.provider, model.model)) {
@@ -400,7 +403,7 @@
 		chatHost.setComposerHasDraft(
 			composerKey,
 			!draft.isEmpty ||
-				(chatHost.mode === AIMode.GLOBAL && selectedContext.length > 0) ||
+				(chatHost.isCopilot && selectedContext.length > 0) ||
 				pendingFiles > 0 ||
 				pendingFileBytes > 0 ||
 				pendingImages > 0 ||
@@ -586,24 +589,7 @@
 		draft.blobs = draft.blobs.filter((_, i) => i !== index)
 	}
 
-	// App mode @ mention state
-	let showAppContextTooltip = $state(false)
-	let appContextTooltipWord = $state('')
-	let appTooltipPosition = $state({ x: 0, y: 0 })
-	let appTooltipElement = $state<HTMLDivElement | undefined>(undefined)
-	let appTooltipCurrentViewNumber = $state(0)
-
-	// Modes that show the rich textarea with @-context support (workspace
-	// scripts, workspace flows, code blocks, DBs, etc.).
-	const isContextEnabledMode = $derived(
-		chatHost.mode === AIMode.SCRIPT ||
-			chatHost.mode === AIMode.FLOW ||
-			chatHost.mode === AIMode.GLOBAL
-	)
-
-	const domSelectorChips = $derived(
-		(selectedContext ?? []).filter((c): c is AppDomSelectorElement => c.type === 'app_dom_selector')
-	)
+	const pickChips = $derived((selectedContext ?? []).filter(isPickContext))
 
 	const contextKey = contextElementKey
 
@@ -613,10 +599,12 @@
 	 * auto-remove items when the user deletes them. No-op when the same
 	 * standalone mention is already present, so picking the same item
 	 * again doesn't leave duplicate tokens. */
-	export function insertMention(title: string) {
+	/** Resolves once the caret sits after the mention, so mentions inserted one after another
+	 * land in that order. */
+	export async function insertMention(title: string) {
 		if (hasMention(draft.text, title)) return
 		if (contextTextareaComponent) {
-			void contextTextareaComponent.insertMention(title)
+			await contextTextareaComponent.insertMention(title)
 			return
 		}
 		const sep = draft.text.length === 0 || /\s$/.test(draft.text) ? '' : ' '
@@ -636,11 +624,60 @@
 		draft.text = removeMentionFromText(draft.text, title)
 	}
 
-	export function focusInput() {
-		if (isContextEnabledMode) {
-			contextTextareaComponent?.focus()
+	/** Replace the draft's text, keeping its attachments: a starter prompt fills the box, it
+	 * never sends. */
+	export function setText(text: string) {
+		draft.text = text
+		focusInput()
+	}
+
+	/** Whether nothing would ship with a send: no text and no attachment. */
+	export function isDraftEmpty(): boolean {
+		return draft.isEmpty
+	}
+
+	// Only the copilot composer holds context chips.
+	const userContext = $derived(chatHost.isCopilot ? selectedContext : [])
+
+	const attachmentsInFlight = $derived(
+		pendingImages > 0 || pendingFiles > 0 || pendingBlobs > 0 || ingestionHolds > 0
+	)
+
+	/** Whether there is anything for `clearDraft` to drop: the draft, a context chip, or an
+	 * attachment still being read. */
+	export function hasClearableContent(): boolean {
+		return !draft.isEmpty || userContext.length > 0 || attachmentsInFlight
+	}
+
+	/** Whether an `@` or `/` picker is open: an Escape then belongs to it. */
+	export function hasOpenPicker(): boolean {
+		return contextTextareaComponent?.hasOpenPicker() ?? false
+	}
+
+	/** Drops everything the user put in the composer: text, attachments and context chips.
+	 * Refused while an attachment is still being read, as a send is: it would land after the
+	 * clear. Returns whether it cleared. */
+	export function clearDraft(): boolean {
+		if (attachmentsInFlight) return false
+		if (chatHost.isCopilot) {
+			// Every chip is dropped below, so the per-`@`-mention removals are skipped.
+			contextTextareaComponent?.clearForSend()
+			draft.clear()
+			selectedContext = []
+		} else {
+			draft.clear()
+		}
+		return true
+	}
+
+	export function focusInput(selection?: ComposerSelection) {
+		if (chatHost.isCopilot) {
+			contextTextareaComponent?.focus(selection)
 		} else {
 			instructionsTextareaComponent?.focus()
+			if (selection) {
+				instructionsTextareaComponent?.setSelectionRange(selection.start, selection.end)
+			}
 		}
 	}
 
@@ -718,10 +755,10 @@
 		return mergedIntoDraft
 	}
 
-	/** Insert a plain @filename mention for an attached file (used by the @ menu Files category). */
-	export function insertFileMention(name: string) {
-		const sep = draft.text.length === 0 || draft.text.endsWith(' ') ? '' : ' '
-		draft.text = `${draft.text}${sep}${formatMention(name)} `
+	/** `text` on the draft's first line, ahead of the mentions an entry point just put there. A
+	 * second click does not repeat a question the draft already opens with. */
+	export function prefill(text: string) {
+		if (!draft.text.startsWith(text)) draft.text = `${text}${draft.text}`
 		focusInput()
 	}
 
@@ -738,8 +775,8 @@
 			// and recalling that copy would re-attach the refused image.
 			const images = chatHost.storedImages(i) ?? []
 			// Eligibility looks at the bubble, though: the last thing the user
-			// actually sent is the recall boundary, so a context-only turn (GLOBAL
-			// allows text-free sends with chips) recalls its chips, and a turn
+			// actually sent is the recall boundary, so a context-only turn (text-free
+			// sends with chips are allowed) recalls its chips, and a turn
 			// whose only image was provider-rejected recalls as empty — neither
 			// falls through and resurrects an older prompt.
 			if (
@@ -791,6 +828,15 @@
 			// this node without being outside the composer. Dismissing on them would
 			// discard the edit the user opened the image from.
 			if (isImageViewerOpen()) return
+			// The pinned one-line copy of the message being edited (AIChatDisplay) brings the
+			// editor back into view; dismissing on it would discard the edit.
+			const target = event.target as Element | null
+			if (
+				editingMessageIndex !== null &&
+				target?.closest?.(`[data-sticky-user="${editingMessageIndex}"]`)
+			) {
+				return
+			}
 			if (node && !node.contains(event.target as Node)) {
 				onClickOutside()
 			}
@@ -804,85 +850,40 @@
 		}
 	}
 
-	export async function addContextToSelection(contextElement: ContextElement) {
-		if (!selectedContext || !availableContext) return
+	export function addContextToSelection(contextElement: ContextElement) {
+		if (!selectedContext) return
 
 		const alreadySelected = selectedContext.find(
 			(c) => c.type === contextElement.type && c.title === contextElement.title
 		)
 		if (alreadySelected) return
 
-		// Workspace items are fetched on-demand and not in availableContext,
-		// so skip the availableContext check for them
-		const isWorkspaceItem =
-			contextElement.type === 'workspace_script' ||
-			contextElement.type === 'workspace_flow' ||
-			contextElement.type === 'workspace_app'
-		if (
-			!isWorkspaceItem &&
-			!availableContext.find(
-				(c) => c.type === contextElement.type && c.title === contextElement.title
-			)
-		) {
-			return
-		}
+		// Only workspace references are offered; their content is fetched at send time.
+		if (!isMentionContext(contextElement)) return
 
-		let contextToAdd = contextElement
-
-		if (
-			contextElement.type === 'app_datatable' &&
-			chatHost.mode === AIMode.APP &&
-			chatHost.appAiChatHelpers
-		) {
-			const appAiChatHelpers = chatHost.appAiChatHelpers
-			appAiChatHelpers.addTableToWhitelist(
-				contextElement.datatableName,
-				contextElement.schemaName,
-				contextElement.tableName
-			)
-
-			if (!contextElement.columns) {
-				try {
-					contextToAdd = {
-						...contextElement,
-						columns: await appAiChatHelpers.getDatatableTableSchema(
-							contextElement.datatableName,
-							contextElement.schemaName,
-							contextElement.tableName
-						)
-					}
-				} catch (e) {
-					console.error('Failed to load datatable table schema:', e)
-					sendUserToast(
-						'Failed to load datatable table schema',
-						true,
-						[],
-						e instanceof Error ? e.message : String(e)
-					)
-				}
-			}
-		}
-
-		const duplicateAfterAwait = selectedContext.find(
-			(c) => c.type === contextToAdd.type && c.title === contextToAdd.title
-		)
-		if (duplicateAfterAwait) return
-
-		selectedContext = [...selectedContext, contextToAdd]
+		selectedContext = [...selectedContext, contextElement]
 	}
 
 	/** Consume inside the submit gesture, never after it: the manager's preflight
 	 * awaits attachment upkeep and a session fork that can take seconds, and
 	 * consuming past them would hand this message a mention the user picked for
 	 * the next one. */
-	function consumeMentionsIfGlobal() {
-		if (chatHost.mode !== AIMode.GLOBAL) return
+	function consumeMentionsIfCopilot() {
+		if (!chatHost.isCopilot) return
 		// The mention context belongs to the copilot's own ContextManager, which only
-		// the manager has — the GLOBAL guard above means this host is always it.
+		// the manager has — the isCopilot guard above means this host is always it.
 		chatManager.contextManager?.consumeMentionContext()
 	}
 
-	function sendRequest() {
+	/** Apart from the mentions, which an answer to a question consumes too: it carries no pick. */
+	function consumePicksIfCopilot() {
+		if (!chatHost.isCopilot) return
+		chatManager.contextManager?.consumePickContext()
+	}
+
+	/** `midTurn`: Ctrl/⌘+Enter, which sends a message queued behind a running turn into that
+	 * turn instead of after it (`ChatViewHost.sendQueuedMidTurn`). */
+	function sendRequest({ midTurn = false }: { midTurn?: boolean } = {}) {
 		// The send button is disabled while decoding, but Enter reaches here directly.
 		// Sending now would drop the in-flight attachments onto the following message.
 		if (pendingImages > 0 || pendingFiles > 0 || pendingBlobs > 0 || ingestionHolds > 0) {
@@ -907,7 +908,7 @@
 			// The answer carries only its choice strings, so a mention here rides
 			// nothing — but clearForSend below keeps the selection, which would hand
 			// it to the next turn.
-			consumeMentionsIfGlobal()
+			consumeMentionsIfCopilot()
 			contextTextareaComponent?.clearForSend()
 			return
 		}
@@ -916,25 +917,27 @@
 			// auto-sent when the streaming turn completes successfully.
 			// Editing-while-loading keeps the old discard behavior. Paste
 			// tokens are expanded into the queued text (the queue is plain
-			// strings), so the full content survives the auto-send. A GLOBAL
+			// strings), so the full content survives the auto-send. A
 			// context-only draft counts too (mirrors the idle send guard), and
 			// the selection is pinned to the queued entry so the flush sends the
 			// chips picked at press time.
-			if (
-				editingMessageIndex === null &&
-				(!draft.isEmpty || (chatHost.mode === AIMode.GLOBAL && selectedContext.length > 0))
-			) {
-				const sent = draft.take()
-				chatHost.queueMessage(
-					expanded(chatDraft(sent.text, sent.pastes)),
-					sent.images,
-					[...selectedContext],
-					sent.files,
-					sent.blobs
-				)
-				// Consumed at enqueue, not at flush: the entry above pinned them.
-				consumeMentionsIfGlobal()
-				contextTextareaComponent?.clearForSend()
+			if (editingMessageIndex === null) {
+				if (!draft.isEmpty || (chatHost.isCopilot && selectedContext.length > 0)) {
+					const sent = draft.take()
+					chatHost.queueMessage(
+						expanded(chatDraft(sent.text, sent.pastes)),
+						sent.images,
+						[...selectedContext],
+						sent.files,
+						sent.blobs
+					)
+					// Consumed at enqueue, not at flush: the entry above pinned them.
+					consumeMentionsIfCopilot()
+					consumePicksIfCopilot()
+					contextTextareaComponent?.clearForSend()
+				}
+				// With an empty composer, this marks what is already queued.
+				if (midTurn && chatHost.supportsMidTurnMessages) chatHost.sendQueuedMidTurn()
 			}
 			return
 		}
@@ -956,8 +959,9 @@
 			const sent = draft.take()
 			// Pin before consuming: the manager falls back to the live selection only
 			// when given no override, and the consume below empties it.
-			const carried = chatHost.mode === AIMode.GLOBAL ? [...selectedContext] : undefined
-			consumeMentionsIfGlobal()
+			const carried = chatHost.isCopilot ? [...selectedContext] : undefined
+			consumeMentionsIfCopilot()
+			consumePicksIfCopilot()
 			// A host that refuses the turn puts the draft back itself (see AIChatManager's
 			// restoreToInput and FlowChatViewHost's upload failure): restoring here too
 			// would double the text and every attachment.
@@ -967,225 +971,27 @@
 				images: sent.images,
 				files: sent.files,
 				blobs: sent.blobs,
-				contextOverride: carried,
-				contextOverrideOrigin: carried ? 'pinned' : undefined
+				contextOverride: carried
 			})
-			// clearForSend() pre-zaps the textarea's mention-sync so the wipe doesn't
-			// drop `selectedContext` before the send has settled its context: the pin
-			// above in GLOBAL, the manager's own read of the live selection in
-			// SCRIPT/FLOW. Only mounted in SCRIPT/FLOW/GLOBAL — APP and the fallback
-			// textarea still rely on the draft reset alone (no `@`-mention state to
-			// coordinate).
+			// clearForSend() pre-zaps the textarea's mention-sync so the wipe doesn't drop
+			// `selectedContext` before the pin above has settled the send's context.
 			contextTextareaComponent?.clearForSend()
+			onSent?.()
 		}
 	}
 
-	// A custom `onSendRequest` consumer (e.g. the inline ⌘K widget) has no chip
-	// display, so it gets the fully expanded text; the default path keeps tokens
-	// for the conversation bubble and expands them for the LLM inside the manager.
-	function submitRequest() {
-		if (onSendRequest) {
-			onSendRequest(expanded(chatDraft(draft.text, draft.pastes)))
-		} else {
-			sendRequest()
-		}
+	/** Enter in a plain textarea. Ctrl/⌘ sends without stopping, and that press stops here for
+	 * the same reason as in `ContextTextarea`: pages bind their own Ctrl/⌘+Enter on the window. */
+	function sendFromEnter(e: KeyboardEvent) {
+		e.preventDefault()
+		const midTurn = e.ctrlKey || e.metaKey
+		if (midTurn) e.stopPropagation()
+		sendRequest({ midTurn })
 	}
 
 	$effect(() => {
 		if (editingMessageIndex !== null) {
 			focusInput()
-		}
-	})
-
-	// Properties to copy for caret position calculation (app mode)
-	const caretProperties = [
-		'direction',
-		'boxSizing',
-		'width',
-		'height',
-		'overflowX',
-		'overflowY',
-		'borderTopWidth',
-		'borderRightWidth',
-		'borderBottomWidth',
-		'borderLeftWidth',
-		'borderStyle',
-		'paddingTop',
-		'paddingRight',
-		'paddingBottom',
-		'paddingLeft',
-		'fontStyle',
-		'fontVariant',
-		'fontWeight',
-		'fontStretch',
-		'fontSize',
-		'fontSizeAdjust',
-		'lineHeight',
-		'fontFamily',
-		'textAlign',
-		'textTransform',
-		'textIndent',
-		'textDecoration',
-		'letterSpacing',
-		'wordSpacing',
-		'tabSize',
-		'MozTabSize'
-	]
-
-	function getCaretCoordinates(element: HTMLTextAreaElement, position: number) {
-		const div = document.createElement('div')
-		div.id = 'input-textarea-caret-position-mirror-div'
-		document.body.appendChild(div)
-
-		const style = div.style
-		const computed = window.getComputedStyle(element)
-		const isInput = element.nodeName === 'INPUT'
-
-		style.whiteSpace = 'pre-wrap'
-		if (!isInput) style.wordWrap = 'break-word'
-
-		style.position = 'absolute'
-		style.visibility = 'hidden'
-
-		caretProperties.forEach(function (prop) {
-			if (isInput && prop === 'lineHeight') {
-				if (computed.boxSizing === 'border-box') {
-					const height = parseInt(computed.height)
-					const outerHeight =
-						parseInt(computed.paddingTop) +
-						parseInt(computed.paddingBottom) +
-						parseInt(computed.borderTopWidth) +
-						parseInt(computed.borderBottomWidth)
-					const targetHeight = outerHeight + parseInt(computed.lineHeight)
-					if (height > targetHeight) {
-						style.lineHeight = height - outerHeight + 'px'
-					} else if (height === targetHeight) {
-						style.lineHeight = computed.lineHeight
-					} else {
-						style.lineHeight = '0'
-					}
-				} else {
-					style.lineHeight = computed.height
-				}
-			} else {
-				style[prop] = computed[prop]
-			}
-		})
-
-		const isFirefox =
-			(window as typeof window & { mozInnerScreenX: number }).mozInnerScreenX != null
-		if (isFirefox) {
-			if (element.scrollHeight > parseInt(computed.height)) style.overflowY = 'scroll'
-		} else {
-			style.overflow = 'hidden'
-		}
-
-		div.textContent = element.value.substring(0, position)
-
-		if (isInput) div.textContent = div.textContent.replace(/\s/g, '\u00a0')
-
-		const span = document.createElement('span')
-		span.textContent = element.value.substring(position) || '.'
-		div.appendChild(span)
-
-		const coordinates = {
-			top: span.offsetTop + parseInt(computed['borderTopWidth']),
-			left: span.offsetLeft + parseInt(computed['borderLeftWidth']),
-			height: parseInt(computed['lineHeight'])
-		}
-
-		document.body.removeChild(div)
-
-		return coordinates
-	}
-
-	async function updateAppTooltipPosition(currentViewItemsNumber: number) {
-		if (!instructionsTextareaComponent) return
-
-		try {
-			const coords = getCaretCoordinates(
-				instructionsTextareaComponent,
-				instructionsTextareaComponent.selectionEnd
-			)
-			const rect = instructionsTextareaComponent.getBoundingClientRect()
-
-			const itemHeight = 28
-			const containerPadding = 8
-			const maxHeight = 192 + containerPadding
-
-			const numItems = currentViewItemsNumber
-			let uncappedHeight =
-				numItems > 0 ? numItems * itemHeight - 4 + containerPadding : containerPadding
-			uncappedHeight = Math.max(uncappedHeight, containerPadding)
-
-			const estimatedTooltipHeight = Math.min(uncappedHeight, maxHeight)
-			const margin = 6
-
-			let finalX = rect.left + coords.left - 70
-			let finalY: number
-
-			if (isFirstMessage) {
-				finalY = rect.top + coords.top + coords.height - 3
-			} else {
-				finalY = rect.top + coords.top - estimatedTooltipHeight - margin
-			}
-
-			appTooltipPosition = {
-				x: finalX,
-				y: finalY
-			}
-
-			await tick()
-
-			if (appTooltipElement) {
-				const tooltipRect = appTooltipElement.getBoundingClientRect()
-				const tooltipWidth = tooltipRect.width
-
-				if (finalX + tooltipWidth > window.innerWidth) {
-					finalX = Math.max(10, window.innerWidth - tooltipWidth - 10)
-
-					appTooltipPosition = {
-						x: finalX,
-						y: finalY
-					}
-				}
-			}
-		} catch (error) {
-			console.error('Error updating tooltip position', error)
-			showAppContextTooltip = false
-		}
-	}
-
-	function handleAppInput(_e: Event) {
-		const words = draft.text.split(/\s+/)
-		const lastWord = words[words.length - 1]
-
-		if (
-			lastWord.startsWith('@') &&
-			(!availableContext.find((c) => c.title === lastWord.slice(1)) ||
-				!selectedContext.find((c) => c.title === lastWord.slice(1)))
-		) {
-			showAppContextTooltip = true
-			appContextTooltipWord = lastWord
-		} else {
-			showAppContextTooltip = false
-			appContextTooltipWord = ''
-		}
-	}
-
-	function handleAppContextSelection(contextElement: ContextElement) {
-		void addContextToSelection(contextElement)
-		// Update instructions with the selected context title
-		const index = draft.text.lastIndexOf('@')
-		if (index !== -1) {
-			draft.text = draft.text.substring(0, index) + `@${contextElement.title}`
-		}
-		showAppContextTooltip = false
-	}
-
-	$effect(() => {
-		if (showAppContextTooltip) {
-			updateAppTooltipPosition(appTooltipCurrentViewNumber)
 		}
 	})
 
@@ -1207,58 +1013,87 @@
 	}
 </script>
 
-{#snippet sendStopButton()}
+{#snippet toolbarRow()}
+	{#if oneLine}
+		<div class="flex flex-row items-center gap-1 pr-3 shrink-0">
+			{@render collapsedControls?.()}
+			{@render sendStopButton('sm')}
+		</div>
+	{:else if toolbarInBox}
+		<!-- The send button sets the row's height and the smaller controls centre on it, which
+		     already puts them a few pixels further from the box's bottom edge than the padding. -->
+		<div class="flex flex-row items-center gap-1.5 px-3 pb-1.5">
+			<div class="flex-1 min-w-0">{@render toolbar?.()}</div>
+			{@render sendStopButton('sm')}
+		</div>
+	{/if}
+{/snippet}
+
+{#snippet sendStopButton(size: 'sm' | 'md' = 'md')}
 	<!-- The turn stays `loading` while parked on a question, but a drafted answer
 	     is what the button should ship then — otherwise the only pointer action on
 	     a typed answer would be Stop. Anything else keeps Stop. -->
-	{@const isLoading = (loading ?? chatHost.loading) && !questionAnsweredBySend}
+	{@const isLoading = chatHost.loading && !questionAnsweredBySend}
 	{@const emptyDraft = draft.isEmpty}
-	<!-- A text-free GLOBAL draft with context chips is a valid turn (Enter
-	     already sends it), so the button stays enabled there for pointer/touch
-	     parity — mirrors the sendRequest guard. Custom onSendRequest consumers
-	     (inline ⌘K) and editor copilots need content. -->
+	<!-- A text-free draft with context chips is a valid turn (Enter already sends
+	     it), so the button stays enabled there for pointer/touch parity, as the
+	     sendRequest guard does. Other hosts need content. -->
 	{@const needsText = chatHost.requiresMessageText && draft.text.trim() === ''}
 	<!-- The wording is about the attachment, so it earns its place only once there is one:
 	     an empty composer is the idle state, not a refusal. -->
 	{@const needsTextForAttachment = needsText && !emptyDraft}
 	{@const sendDisabled =
 		disabled ||
+		!!sendBlockedReason ||
 		pendingImages > 0 ||
 		pendingFiles > 0 ||
 		pendingBlobs > 0 ||
 		ingestionHolds > 0 ||
 		needsText ||
-		(emptyDraft &&
-			(onSendRequest !== undefined ||
-				chatHost.mode !== AIMode.GLOBAL ||
-				selectedContext.length === 0))}
-	<Button
-		variant="subtle"
-		unifiedSize="md"
-		iconOnly
-		title={isLoading
-			? 'Stop'
-			: needsTextForAttachment
-				? 'Write a message to send with the attachment'
-				: 'Send'}
-		startIcon={{ icon: isLoading ? Square : ArrowUp }}
-		disabled={!isLoading && sendDisabled}
-		on:click={() => {
-			if (isLoading) {
-				onCancel ? onCancel() : chatHost.cancel()
-			} else if (!sendDisabled) {
-				submitRequest()
-			}
-		}}
-	/>
+		(emptyDraft && (!chatHost.isCopilot || selectedContext.length === 0))}
+	<!-- Accent only once there is something to send, so the button lights up as the draft
+	     becomes sendable; idle and Stop stay quiet. -->
+	<div class="relative flex shrink-0">
+		<!-- Floats over the field so the box keeps its size; the field's colour hides the text
+		     under it. -->
+		{#if clearHint}
+			<div
+				class="absolute right-full top-1/2 -translate-y-1/2 mr-1.5 flex items-center gap-1 whitespace-nowrap rounded bg-surface-input pl-2 text-xs text-hint pointer-events-none"
+				role="status"
+			>
+				Press <Kbd small>Esc</Kbd> again to clear
+			</div>
+		{/if}
+		<Button
+			variant={!isLoading && !sendDisabled ? 'accent' : 'subtle'}
+			unifiedSize={size}
+			iconOnly
+			title={isLoading
+				? 'Stop'
+				: sendBlockedReason
+					? sendBlockedReason
+					: needsTextForAttachment
+						? 'Write a message to send with the attachment'
+						: 'Send'}
+			startIcon={{ icon: isLoading ? Square : ArrowUp }}
+			disabled={!isLoading && sendDisabled}
+			on:click={() => {
+				if (isLoading) {
+					chatHost.cancel()
+				} else if (!sendDisabled) {
+					sendRequest()
+				}
+			}}
+		/>
+	</div>
 {/snippet}
 
 <!-- One wrapping row for every badge-shaped chip: selected context (or, when the
-     picker row is hidden — showContext=false in GLOBAL/session mode — the raw-app
-     inspector's DOM picks, which always show), then message files. Only image
+     picker row is hidden — showContext=false in the copilot composer — the preview elements
+     and code the user picked, which always show), then message files. Only image
      thumbnails get their own row (different height). -->
 {#snippet badgeRow()}
-	{@const contextChips = showContext ? selectedContext : domSelectorChips}
+	{@const contextChips = showContext ? selectedContext : pickChips}
 	{#if contextChips.length > 0 || draft.files.length > 0 || pendingFiles > 0 || draft.blobs.length > 0 || pendingBlobs > 0}
 		<div class="flex flex-row flex-wrap items-center gap-1 px-2.5 pt-2">
 			{#each contextChips as element (contextKey(element))}
@@ -1342,6 +1177,12 @@
 	use:clickOutside
 	class="relative mt-1"
 	role="presentation"
+	onfocusin={(e) => {
+		if (e.target instanceof HTMLTextAreaElement) onComposerFocusChange?.(true)
+	}}
+	onfocusout={(e) => {
+		if (e.target instanceof HTMLTextAreaElement) onComposerFocusChange?.(false)
+	}}
 	onkeydown={(e) => {
 		if (e.key === 'Escape' && chatHost.loading) {
 			e.preventDefault()
@@ -1351,7 +1192,6 @@
 			!e.defaultPrevented &&
 			e.target instanceof HTMLTextAreaElement &&
 			editingMessageIndex === null &&
-			onSendRequest === undefined &&
 			draft.isEmpty &&
 			pendingImages === 0 &&
 			pendingFiles === 0 &&
@@ -1359,14 +1199,13 @@
 			ingestionHolds === 0
 		) {
 			// Shell-style recall: ArrowUp in the empty main composer pulls the
-			// queued message (if any, same as the queued-message chip's click/X)
+			// queued message (if any, same as the queued-message chip's X)
 			// or otherwise a copy of the last sent message back into the input.
 			// Empty means no attachment still decoding/reading either —
 			// recalling over an attachments-only draft would clobber it.
 			// Textarea only — ArrowUp on the wrapper's buttons/badges must not
-			// mutate the composer; and main composer only — the edit input and
-			// custom-send consumers (inline widget) have their own history
-			// semantics.
+			// mutate the composer; and main composer only — the edit input has
+			// its own history semantics.
 			if (
 				chatHost.queuedMessage ||
 				chatHost.queuedImages.length > 0 ||
@@ -1387,7 +1226,8 @@
 		}
 	}}
 >
-	{#if isContextEnabledMode}
+	<!-- The copilot shows the rich textarea with @-context support; other hosts a plain one. -->
+	{#if chatHost.isCopilot}
 		<div class="relative">
 			<ContextTextarea
 				bind:this={contextTextareaComponent}
@@ -1399,100 +1239,43 @@
 				onTextFiles={chatHost.supportsMessageAttachments
 					? (pasted) => void addNonImageFiles(pasted)
 					: undefined}
-				{availableContext}
 				{selectedContext}
 				placeholder={modePlaceholder}
+				hero={hero && !disabled}
+				{oneLine}
+				{chatIcon}
 				onAddContext={(contextElement) => void addContextToSelection(contextElement)}
 				onRemoveContext={(element) => {
 					selectedContext = selectedContext?.filter((c) => !isSameContextElement(c, element))
 				}}
-				onSendRequest={() => {
+				onSendRequest={({ withModifier }) => {
 					if (disabled) {
 						return
 					}
-					submitRequest()
+					sendRequest({ midTurn: withModifier })
 				}}
 				{disabled}
 				{onKeyDown}
+				className={twMerge(
+					oneLine ? '!pl-4 !pr-2 !py-3' : toolbarInBox ? FIELD_PADDING_WITH_TOOLBAR : '',
+					// A set line height, not the font's own: the chat icon is placed against it.
+					chatIcon && '!pl-2 !leading-5'
+				)}
 			>
 				{#snippet leading()}
 					{@render badgeRow()}
 					{@render imageChipsRow()}
 				{/snippet}
+				{#snippet trailing()}
+					{@render toolbarRow()}
+				{/snippet}
 			</ContextTextarea>
-			{#if !bottomRightSnippet}
+			{#if !toolbarInBox}
 				<div class="absolute bottom-1 right-1">
 					{@render sendStopButton()}
 				</div>
 			{/if}
 		</div>
-	{:else if chatHost.mode === AIMode.APP}
-		{#if showContext}
-			{@render badgeRow()}
-		{/if}
-		<div class={twMerge('relative w-full scroll-pb-2', className)}>
-			<textarea
-				bind:this={instructionsTextareaComponent}
-				bind:value={draft.text}
-				use:autosize={{ maxHeight: '40vh' }}
-				oninput={handleAppInput}
-				onblur={() => {
-					setTimeout(() => {
-						showAppContextTooltip = false
-					}, 200)
-				}}
-				onkeydown={(e) => {
-					if (onKeyDown) {
-						onKeyDown(e)
-					}
-					if (showAppContextTooltip) {
-						// avoid new line after Enter in the tooltip
-						if (e.key === 'Enter') {
-							e.preventDefault()
-						}
-						return
-					}
-					if (e.key === 'Enter' && !e.shiftKey) {
-						e.preventDefault()
-						sendRequest()
-					}
-				}}
-				rows={1}
-				placeholder={modePlaceholder}
-				class={twMerge('resize-none', CHAT_INPUT_PADDING)}
-				{disabled}
-			></textarea>
-			{#if !bottomRightSnippet}
-				<div class="absolute bottom-1 right-1">
-					{@render sendStopButton()}
-				</div>
-			{/if}
-		</div>
-		{#if showAppContextTooltip}
-			<Portal target="body">
-				<div
-					bind:this={appTooltipElement}
-					class="absolute bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-md shadow-lg"
-					style="left: {appTooltipPosition.x}px; top: {appTooltipPosition.y}px; z-index: {zIndexes.tooltip};"
-				>
-					<AppAvailableContextList
-						{availableContext}
-						{selectedContext}
-						onSelect={(element) => {
-							handleAppContextSelection(element)
-						}}
-						showAllAvailable={true}
-						stringSearch={appContextTooltipWord.slice(1)}
-						onViewChange={(newNumber) => {
-							appTooltipCurrentViewNumber = newNumber
-						}}
-						setShowing={(showing) => {
-							showAppContextTooltip = showing
-						}}
-					/>
-				</div>
-			</Portal>
-		{/if}
 	{:else}
 		<!-- Same box as the rich composer above, so a host on the plain textarea shows
 		     the identical chip rows inside the identical field. -->
@@ -1512,8 +1295,7 @@
 						// An Enter that confirms an IME composition (Japanese, Chinese) is not a
 						// send; it would ship the unfinished text.
 						if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-							e.preventDefault()
-							sendRequest()
+							sendFromEnter(e)
 						}
 					}}
 					rows={1}
@@ -1521,17 +1303,13 @@
 					class={twMerge('resize-none', COMPOSER_FIELD_RESET, CHAT_INPUT_PADDING)}
 					{disabled}
 				></textarea>
-				{#if !bottomRightSnippet}
-					<div class="absolute bottom-1 right-1">
-						{@render sendStopButton()}
-					</div>
-				{/if}
+				<div class="absolute bottom-1 right-1">
+					{@render sendStopButton()}
+				</div>
 			</div>
 		</div>
 	{/if}
-	{#if bottomRightSnippet}
-		<div class="absolute bottom-1 right-1">
-			{@render bottomRightSnippet()}
-		</div>
+	{#if toolbar && !toolbarInBox}
+		<div class="mt-1">{@render toolbar()}</div>
 	{/if}
 </div>

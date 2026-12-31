@@ -1,20 +1,18 @@
-use std::cell::RefCell;
 use std::env;
-use std::ffi::{c_char, c_uint, CStr, CString};
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-use libloading::{Library, Symbol};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use windmill_common::error::{to_anyhow, Error, Result};
+use windmill_common::jobs::JobKind;
 use windmill_common::utils::sanitize_string_from_password;
 use windmill_common::worker::{get_memory, to_raw_value, Connection, SqlResultCollectionStrategy};
 use windmill_common::workspaces::{
-    get_datatable_resource_from_db, get_ducklake_from_db_unchecked,
-    strip_fork_reserved_attach_args, DatatableAccess, DucklakeCatalogResourceType,
+    get_datatable_resource_from_db, get_ducklake_from_db_unchecked, sql_literal_len,
+    strip_fork_reserved_attach_args, strip_sql_comments, DatatableAccess, DatatableConnectAs,
+    DucklakeCatalogResourceType,
 };
 use windmill_common::PgDatabase;
 use windmill_object_store::S3_PROXY_LAST_ERRORS_CACHE;
@@ -23,7 +21,10 @@ use windmill_queue::{append_logs, CanceledBy, MiniPulledJob};
 use windmill_types::s3::S3Object;
 
 use crate::agent_workers::{get_datatable_resource_from_agent_http, get_ducklake_from_agent_http};
-use crate::common::{build_args_values, get_reserved_variables, OccupancyMetrics};
+use crate::common::{
+    build_args_values, build_literal_args_values, get_reserved_variables, OccupancyMetrics,
+};
+use crate::duckdb_runner::{RequestMode, RunnerMode, RunnerRequest};
 use crate::handle_child::run_future_with_polling_update_job_poller;
 #[cfg(feature = "mysql")]
 use crate::mysql_executor::MysqlDatabase;
@@ -74,7 +75,12 @@ struct SyncPrepass {
 // check in the materialize connection (the single-statement constraint is
 // enforced in sql_materialize.rs). Server workers only — agent (Http) workers
 // have no script cache to read deployed content from.
-async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Result<String> {
+async fn fetch_custom_test_body(
+    conn: &Connection,
+    job: &MiniPulledJob,
+    path: &str,
+) -> Result<String> {
+    let w_id = &job.workspace_id;
     let Connection::Sql(db) = conn else {
         return Err(Error::ExecutionErr(format!(
             "data_test custom `{path}`: custom tests require a server worker (not supported on \
@@ -88,6 +94,7 @@ async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Re
                 "data_test custom `{path}`: no deployed script found at this path"
             ))
         })?;
+    check_job_can_read_scripts(db, job, &[(path, hash)]).await?;
     let content =
         crate::get_script_content_by_hash(&windmill_common::scripts::ScriptHash(hash), w_id, conn)
             .await?;
@@ -104,6 +111,38 @@ async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Re
     Ok(content.content)
 }
 
+// Another script's text a job embeds in its run is held to what the job's identity can read.
+async fn check_job_can_read_scripts(
+    db: &windmill_common::DB,
+    job: &MiniPulledJob,
+    scripts: &[(&str, i64)],
+) -> Result<()> {
+    if scripts.is_empty() {
+        return Ok(());
+    }
+    let reader: windmill_common::db::Authed =
+        match windmill_common::auth::get_job_perms(db, &job.id, &job.workspace_id).await? {
+            Some(perms) => perms.into(),
+            None => {
+                windmill_common::auth::fetch_authed_from_permissioned_as(
+                    &job.permissioned_as,
+                    &job.permissioned_as_email,
+                    &job.workspace_id,
+                    db,
+                )
+                .await?
+            }
+        };
+    windmill_common::runnable_access::check_can_read_scripts(
+        db,
+        &job.workspace_id,
+        &reader,
+        job.job_token_scopes.as_deref(),
+        scripts,
+    )
+    .await
+}
+
 // If `query` declares `// materialize <ducklake>`, return what to record plus,
 // for the default managed mode, the rewritten managed-write SQL (in `manual`
 // mode the script writes its own DDL, so the rewrite is `None`). The rewritten
@@ -117,6 +156,8 @@ async fn fetch_custom_test_body(conn: &Connection, w_id: &str, path: &str) -> Re
 // `record_declared_warehouse_write`).
 fn build_materialized_query(
     query: &str,
+    // Names the table of a target that names none; a run without a path has to name it.
+    script_path: Option<&str>,
     partition_value: Option<&str>,
     // Custom (`// data_test <path>`) test bodies, pre-fetched by the caller
     // (`fetch_custom_test_bodies`) so this stays pure/sync and unit-testable —
@@ -131,6 +172,10 @@ fn build_materialized_query(
     };
 
     let ann = parse_pipeline_annotations(query);
+    let ann = match script_path {
+        Some(path) => ann.for_script(path),
+        None => ann,
+    };
     let has_tests = !ann.data_tests.is_empty();
     let Some(m) = ann.materialize else {
         // Data tests run *against the materialized asset*; without a
@@ -182,20 +227,23 @@ fn build_materialized_query(
         sync_prepass: None,
     };
 
-    // `{partition}` → escaped SQL literal substitution, applied to the managed
-    // SELECT, its setup, and any custom-test body so a partitioned test can
-    // filter by the active slice. Always a complete `'…'` literal (with `'`
-    // doubled) whether or not the author quoted it, so a run caller can't break
-    // out and alter statement boundaries. The pre-quoted `'{partition}'` form is
-    // matched first so it doesn't become `''…''`. No-op when unpartitioned.
+    // `{partition}` → the partition value as SQL literal text, applied to the
+    // managed SELECT, its setup, and any custom-test body so a partitioned test
+    // can filter by the active slice. A bare token becomes a complete `'…'`
+    // literal; a token inside a string, quoted identifier or dollar-quoted
+    // string becomes text escaped for it (`'{partition}'` included), so the value
+    // never alters statement boundaries. No-op when unpartitioned.
     let lit = format!("'{}'", partition.replace('\'', "''"));
-    let substitute = |s: &str| -> String {
+    let substitute = |s: &str| -> Result<String> {
         if !partitioned {
-            return s.to_string();
+            return Ok(s.to_string());
         }
-        let tok = windmill_common::assets::PARTITION_TOKEN;
-        let quoted_tok = format!("'{tok}'");
-        s.replace(&quoted_tok, &lit).replace(tok, &lit)
+        windmill_parser::sql_materialize::substitute_literal(
+            s,
+            windmill_common::assets::PARTITION_TOKEN,
+            &partition,
+        )
+        .map_err(|e| Error::ExecutionErr(format!("partition: {e}")))
     };
 
     if m.manual {
@@ -213,14 +261,15 @@ fn build_materialized_query(
     }
     if table.is_empty() {
         return Err(Error::ExecutionErr(format!(
-            "materialize: target `ducklake://{}` has no table (use ducklake://<name>/<table>)",
+            "materialize: target `ducklake://{}` has no table, and this run has no script path to \
+             name it after (use ducklake://<name>/<table>)",
             m.target_path
         )));
     }
     let mut plan = classify_wrap_or_err(query)?;
-    plan.output = substitute(&plan.output);
+    plan.output = substitute(&plan.output)?;
     for s in plan.setup.iter_mut() {
-        *s = substitute(s);
+        *s = substitute(s)?;
     }
     // Prepend the `wm_partition(ts)` helper macro for a time-partitioned
     // materialize so the SELECT can filter to the active slice with
@@ -277,7 +326,7 @@ fn build_materialized_query(
                     ))
                 })?;
                 resolved
-                    .push(DataTestResolved::Custom { path: path.clone(), body: substitute(raw) });
+                    .push(DataTestResolved::Custom { path: path.clone(), body: substitute(raw)? });
             }
             other => resolved.push(DataTestResolved::BuiltIn(other.clone())),
         }
@@ -405,23 +454,19 @@ async fn compute_sync_alter_ddl(
     base_internal_url: String,
     w_id: String,
     job_dir: String,
+    runner: RunnerMode,
 ) -> Result<String> {
-    let n = probe_blocks.len();
-    let (result, _) = tokio::task::spawn_blocking(move || {
-        run_duckdb_ffi_safe(
-            probe_blocks.iter().map(String::as_str),
-            n,
-            job_args,
-            &token,
-            &base_internal_url,
-            &w_id,
-            &job_dir,
-            SqlResultCollectionStrategy::LastStatementAllRows,
-        )
-    })
+    let (result, _) = run_duckdb(
+        runner,
+        probe_blocks,
+        job_args,
+        token,
+        base_internal_url,
+        w_id,
+        job_dir,
+        SqlResultCollectionStrategy::LastStatementAllRows,
+    )
     .await
-    .map_err(|e| Error::from(to_anyhow(e)))
-    .and_then(|r| r)
     .map_err(|e| {
         Error::ExecutionErr(format!(
             "on_schema_change=sync: the schema pre-pass probe failed ({e}); refusing to write"
@@ -529,7 +574,7 @@ fn parse_sync_drift(result: &RawValue) -> Result<(Vec<(String, String)>, Vec<Str
 async fn fetch_custom_test_bodies(
     query: &str,
     conn: &Connection,
-    w_id: &str,
+    job: &MiniPulledJob,
 ) -> Result<std::collections::HashMap<String, String>> {
     use windmill_parser::asset_parser::{parse_pipeline_annotations, DataTest};
     let ann = parse_pipeline_annotations(query);
@@ -537,7 +582,7 @@ async fn fetch_custom_test_bodies(
     for test in &ann.data_tests {
         if let DataTest::Custom { path } = test {
             if !bodies.contains_key(path) {
-                let body = fetch_custom_test_body(conn, w_id, path).await?;
+                let body = fetch_custom_test_body(conn, job, path).await?;
                 bodies.insert(path.clone(), body);
             }
         }
@@ -584,7 +629,8 @@ async fn fetch_macro_registry(
     }
     let rows = sqlx::query_as!(
         MacroRow,
-        "SELECT name, params, body, is_table_macro, provider_path FROM macro_definition WHERE workspace_id = $1",
+        "SELECT name, params, body, is_table_macro, provider_path, provider_hash, publisher_allowed \
+         FROM macro_definition WHERE workspace_id = $1",
         w_id
     )
     .fetch_all(db)
@@ -905,13 +951,17 @@ fn weave_macro_blocks(blocks: Vec<String>, injected: Vec<String>) -> Result<Vec<
 // lib redeploy applies to the next run. On agent (Http) workers — no DB — the
 // implicit path silently degrades (a called macro then fails with DuckDB's
 // clear Catalog Error) but an explicit `// use` hard-errors like custom tests.
+// Only rows `macro_not_loaded_reason` accepts are selected; a call to any other is named in the
+// job's log when `log_not_loaded`.
 async fn inject_workspace_macros(
     conn: &Connection,
-    w_id: &str,
+    job: &MiniPulledJob,
     is_macro_lib: bool,
     use_libs: &[String],
     blocks: Vec<String>,
+    log_not_loaded: bool,
 ) -> Result<Vec<String>> {
+    let w_id = &job.workspace_id;
     if is_macro_lib {
         // A library run executes its own definitions; nothing to inject.
         return Ok(blocks);
@@ -928,13 +978,90 @@ async fn inject_workspace_macros(
             return Ok(blocks);
         }
     };
-    let registry = fetch_macro_registry(db, w_id).await?;
-    if registry.is_empty() && use_libs.is_empty() {
+    let all = fetch_macro_registry(db, w_id).await?;
+    if all.is_empty() && use_libs.is_empty() {
         return Ok(blocks);
     }
-    if select_workspace_macros(&blocks, &registry, use_libs)?.is_empty() && use_libs.is_empty() {
+    let not_loaded: Vec<(&MacroRow, String)> = all
+        .iter()
+        .filter_map(|r| {
+            windmill_common::assets::macro_not_loaded_reason(
+                &r.name,
+                &r.provider_path,
+                r.publisher_allowed,
+            )
+            .map(|why| (r, why))
+        })
+        .collect();
+    let registry: std::borrow::Cow<[MacroRow]> = if not_loaded.is_empty() {
+        std::borrow::Cow::Borrowed(&all[..])
+    } else {
+        std::borrow::Cow::Owned(
+            all.iter()
+                .filter(|r| {
+                    windmill_common::assets::macro_not_loaded_reason(
+                        &r.name,
+                        &r.provider_path,
+                        r.publisher_allowed,
+                    )
+                    .is_none()
+                })
+                .cloned()
+                .collect(),
+        )
+    };
+    for path in use_libs {
+        if !registry.iter().any(|r| &r.provider_path == path) {
+            if let Some((_, why)) = not_loaded.iter().find(|(r, _)| &r.provider_path == path) {
+                return Err(Error::ExecutionErr(format!(
+                    "`// use {path}`: its macros are not loaded: {why}"
+                )));
+            }
+        }
+    }
+    if log_not_loaded && !not_loaded.is_empty() {
+        let local = windmill_parser::duckdb_macros::locally_defined_macro_names(&blocks);
+        let names: std::collections::HashSet<String> = not_loaded
+            .iter()
+            .map(|(r, _)| r.name.clone())
+            // `<name>(` with a refused name is ordinary SQL (`OVER (`, `coalesce(`), not a call.
+            .filter(|n| {
+                !local.contains(n)
+                    && !windmill_common::assets::is_refused_macro_name(n)
+            })
+            .collect();
+        let mut called: Vec<String> =
+            windmill_parser::duckdb_macros::detect_macro_calls(&blocks.join("\n"), &names)
+                .into_iter()
+                .collect();
+        called.sort();
+        for name in called {
+            if let Some((r, why)) = not_loaded.iter().find(|(r, _)| r.name == name) {
+                let line = format!(
+                    "warning: macro `{name}` from library {} is not loaded into this job: {why}.\n",
+                    r.provider_path
+                );
+                append_logs(&job.id, w_id, line, conn).await;
+            }
+        }
+    }
+    let registry = &registry[..];
+    if select_workspace_macros(&blocks, registry, use_libs)?.is_empty() && use_libs.is_empty() {
         return Ok(blocks);
     }
+    // The consumer's own `// use` libraries are embedded whole by its choice, so its identity
+    // must be able to read them.
+    let mut own_libs: Vec<(&str, i64)> = vec![];
+    for path in use_libs {
+        if let Some(h) = registry
+            .iter()
+            .find(|r| &r.provider_path == path)
+            .and_then(|r| r.provider_hash)
+        {
+            own_libs.push((path.as_str(), h));
+        }
+    }
+    check_job_can_read_scripts(db, job, &own_libs).await?;
     // Every relevant provider's deployed body is fetched: its setup
     // statements are injected ahead of the definitions (a macro body may
     // reference its own lib's ATTACH, which must run before the injected
@@ -948,7 +1075,7 @@ async fn inject_workspace_macros(
     let mut lib_uses: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let (selected, effective_use) = loop {
         let (selected, effective) =
-            resolve_macro_selection(&blocks, &registry, use_libs, &lib_uses)?;
+            resolve_macro_selection(&blocks, registry, use_libs, &lib_uses)?;
         let mut relevant: Vec<String> = effective.clone();
         for name in &selected {
             if let Some(r) = registry.iter().find(|r| &r.name == name) {
@@ -965,7 +1092,17 @@ async fn inject_workspace_macros(
             break (selected, effective);
         }
         for path in missing {
-            let content = fetch_macro_lib_body(conn, w_id, &path).await?;
+            // The version whose deploy wrote the rows, not whatever is latest at the path.
+            let hash = registry
+                .iter()
+                .find(|r| r.provider_path == path)
+                .and_then(|r| r.provider_hash)
+                .ok_or_else(|| {
+                    Error::ExecutionErr(format!(
+                        "`// use {path}`: no deployed macro library at this path"
+                    ))
+                })?;
+            let content = fetch_macro_lib_body(conn, w_id, &path, hash).await?;
             let statements = windmill_parser::duckdb_macros::parse_macro_library(&content)
                 .map_err(|e| {
                     Error::ExecutionErr(format!("macro library `{path}`: invalid content: {e}"))
@@ -977,28 +1114,26 @@ async fn inject_workspace_macros(
             lib_bodies.insert(path, statements);
         }
     };
-    let injected = plan_macro_injection(&selected, &registry, &effective_use, &lib_bodies)?;
+    let injected = plan_macro_injection(&selected, registry, &effective_use, &lib_bodies)?;
     weave_macro_blocks(blocks, injected)
 }
 
 // Fetch a macro library's deployed body — for its setup statements; the
 // macro definitions themselves come from the registry. Used both for `// use`
 // libs and for the provider of every selected macro. Same server-worker
-// fetch path as custom data tests.
-async fn fetch_macro_lib_body(conn: &Connection, w_id: &str, path: &str) -> Result<String> {
-    let Connection::Sql(db) = conn else {
+// fetch path as custom data tests. `hash` is the version the registry rows were written by.
+async fn fetch_macro_lib_body(
+    conn: &Connection,
+    w_id: &str,
+    path: &str,
+    hash: i64,
+) -> Result<String> {
+    if !matches!(conn, Connection::Sql(_)) {
         return Err(Error::ExecutionErr(
             "workspace macros require a server worker (not supported on agent workers in v1)"
                 .to_string(),
         ));
-    };
-    let hash = windmill_common::get_latest_script_hash(db, path, w_id)
-        .await?
-        .ok_or_else(|| {
-            Error::ExecutionErr(format!(
-                "macro library `{path}`: no deployed script found at this path"
-            ))
-        })?;
+    }
     let content =
         crate::get_script_content_by_hash(&windmill_common::scripts::ScriptHash(hash), w_id, conn)
             .await?;
@@ -1328,6 +1463,7 @@ pub async fn do_duckdb(
 
     let token = client.token.clone();
     let hidden_passwords = Arc::new(Mutex::new(Vec::<String>::new()));
+    let runner = crate::duckdb_runner::runner_mode();
 
     let result_f = async {
         let mut hidden_passwords = hidden_passwords.clone();
@@ -1346,9 +1482,31 @@ pub async fn do_duckdb(
         let materialize = if query.contains("materialize") || query.contains("data_test") {
             // Custom-test bodies need a DB read; fetch them first so the codegen
             // itself stays pure/sync.
-            let custom_test_bodies =
-                fetch_custom_test_bodies(query, conn, &job.workspace_id).await?;
-            build_materialized_query(query, partition_value.as_deref(), &custom_test_bodies)?
+            let custom_test_bodies = fetch_custom_test_bodies(query, conn, job).await?;
+            // A deployed script, run directly or from a flow, names an untabled target after
+            // its own path. An inline flow step's path is `<flow>/<step id>`, which would name
+            // one shared table per step id across every flow, so it has to name its table.
+            // A flow editor's "Test this step" (marked by `_FLOW_PATH`) previews an inline step
+            // under that same `<flow>/<step id>` path. A step referencing a deployed script
+            // sends that script's hash and previews under its own path, which names its table
+            // as the script's own run does, wherever the script sits relative to the flow.
+            let inline_step_preview = job.runnable_id.is_none()
+                && job
+                    .args
+                    .as_ref()
+                    .is_some_and(|a| a.0.contains_key("_FLOW_PATH"));
+            let script_path = (job.kind == JobKind::Script
+                || (job.kind == JobKind::Preview
+                    && job.flow_step_id.is_none()
+                    && !inline_step_preview))
+                .then(|| job.runnable_path.as_deref())
+                .flatten();
+            build_materialized_query(
+                query,
+                script_path,
+                partition_value.as_deref(),
+                &custom_test_bodies,
+            )?
         } else {
             None
         };
@@ -1386,7 +1544,11 @@ pub async fn do_duckdb(
         } else {
             collection_strategy
         };
-        let mut job_args = build_args_values(job, client, conn).await?;
+        let mut job_args = if annotations.literal_args {
+            build_literal_args_values(job)
+        } else {
+            build_args_values(job, client, conn).await?
+        };
 
         let reserved_variables =
             get_reserved_variables(job, &client.token, conn, parent_runnable_path).await?;
@@ -1516,16 +1678,13 @@ pub async fn do_duckdb(
             // here and the fatal probe makes `sync` unusable with macros.
             let probe_blocks = inject_workspace_macros(
                 conn,
-                &job.workspace_id,
+                job,
                 macro_ann.macros,
                 &macro_ann.use_libs,
                 probe_blocks,
+                false,
             )
             .await?;
-            // The probe opens its own DuckDB connection, so it needs the same
-            // connection policy as the main query below.
-            #[cfg(feature = "private")]
-            let probe_blocks = crate::duckdb_isolation_ee::apply_duckdb_isolation(probe_blocks)?;
             let alter_ddl = compute_sync_alter_ddl(
                 probe_blocks,
                 job_args.clone(),
@@ -1534,6 +1693,7 @@ pub async fn do_duckdb(
                 client.base_internal_url.clone(),
                 job.workspace_id.clone(),
                 job_dir.to_string(),
+                runner,
             )
             .await?;
             query = query.replace(
@@ -1603,58 +1763,48 @@ pub async fn do_duckdb(
         // reference the attached catalogs when DuckDB bind-checks the CREATE.
         let query_block_list = inject_workspace_macros(
             conn,
-            &job.workspace_id,
+            job,
             macro_ann.macros,
             &macro_ann.use_libs,
             query_block_list,
+            true,
         )
         .await?;
-
-        #[cfg(feature = "private")]
-        let query_block_list =
-            crate::duckdb_isolation_ee::apply_duckdb_isolation(query_block_list)?;
 
         let base_internal_url = client.base_internal_url.clone();
         let w_id = job.workspace_id.clone();
         let job_dir = job_dir.to_string();
 
         if annotations.prepare {
-            let result = tokio::task::spawn_blocking(move || {
-                prepare_duckdb_ffi_safe(
-                    query_block_list.iter().map(String::as_str),
-                    &token,
-                    &base_internal_url,
-                    &w_id,
-                    &job_dir,
-                )
-            })
-            .await
-            .map_err(|e| Error::from(to_anyhow(e)))
-            .and_then(|r| r)?;
-
-            return Ok(result);
+            return prepare_duckdb(
+                runner,
+                query_block_list,
+                token.clone(),
+                base_internal_url,
+                w_id,
+                job_dir,
+            )
+            .await;
         }
 
-        let result = tokio::task::spawn_blocking(move || {
-            run_duckdb_ffi_safe(
-                query_block_list.iter().map(String::as_str),
-                query_block_list.len(),
-                job_args,
-                &token,
-                &base_internal_url,
-                &w_id,
-                &job_dir,
-                collection_strategy,
-            )
-        })
-        .await
-        .map_err(|e| Error::from(to_anyhow(e)))
-        .and_then(|r| r);
+        let result = run_duckdb(
+            runner,
+            query_block_list,
+            job_args,
+            token.clone(),
+            base_internal_url,
+            w_id,
+            job_dir,
+            collection_strategy,
+        )
+        .await;
 
         let (result, column_order) = match result {
             Ok(r) => r,
             Err(e) => {
                 if let Some((_, meta)) = &materialize {
+                    // Persisted and served by the assets API, so masked like the job error.
+                    let error = mask_secrets(e.to_string(), &hidden_passwords.lock().unwrap());
                     record_mat(
                         conn,
                         &job.workspace_id,
@@ -1664,7 +1814,7 @@ pub async fn do_duckdb(
                         None,
                         None,
                         None,
-                        Some(&e.to_string()),
+                        Some(&error),
                     )
                     .await;
                 }
@@ -1812,6 +1962,8 @@ pub async fn do_duckdb(
                 return Err(Error::ExecutionRawError(to_raw_value(&json!({
                     "message": message,
                     "name": "ExecutionErr",
+                    "flow_path": reserved_variables.get("WM_FLOW_PATH").filter(|p| !p.is_empty()),
+                    "job_id": job.id,
                     "step_id": job.flow_step_id,
                     "data_tests": data_tests,
                 }))));
@@ -1857,19 +2009,10 @@ pub async fn do_duckdb(
     match result {
         Ok(result) => Ok(result),
         Err(e) => {
-            #[cfg(feature = "private")]
-            let e = crate::duckdb_isolation_ee::explain_error(e);
             // Passwords might appear in the error message — and, for the
             // structured data-test failure, in sampled row data read from an
             // attached database — so every outgoing error is sanitized here.
-            let sanitize = |mut s: String| {
-                for pwd in hidden_passwords.lock().unwrap().iter() {
-                    if let Some(sanitized) = sanitize_string_from_password(&s, &pwd.clone()) {
-                        s = sanitized;
-                    }
-                }
-                s
-            };
+            let sanitize = |s: String| mask_secrets(s, &hidden_passwords.lock().unwrap());
             match e {
                 // The structured payload must keep its variant: flattening it
                 // to a string (the arm below) would strip the data-test
@@ -1903,111 +2046,6 @@ pub async fn do_duckdb(
     }
 }
 
-thread_local! {
-    static DUCKDB_FFI_LIB_SINGLETON: RefCell<*const DuckDbFfiLib> = RefCell::new(std::ptr::null());
-}
-
-struct DuckDbFfiLib {
-    run_duckdb_ffi: Symbol<
-        'static,
-        unsafe extern "C" fn(
-            query_block_list: *const *const c_char,
-            query_block_list_count: usize,
-            job_args: *const c_char,
-            token: *const c_char,
-            base_internal_url: *const c_char,
-            w_id: *const c_char,
-            memory_limit: *const c_char,
-            temp_directory: *const c_char,
-            max_result_size: usize,
-            column_order_ptr: *mut *mut c_char,
-            collect_last_only: bool,
-            collect_first_row_only: bool,
-        ) -> *mut c_char,
-    >,
-    prepare_duckdb_ffi: Option<
-        Symbol<
-            'static,
-            unsafe extern "C" fn(
-                query_block_list: *const *const c_char,
-                query_block_list_count: usize,
-                token: *const c_char,
-                base_internal_url: *const c_char,
-                w_id: *const c_char,
-                memory_limit: *const c_char,
-                temp_directory: *const c_char,
-            ) -> *mut c_char,
-        >,
-    >,
-    free_cstr: Symbol<'static, unsafe extern "C" fn(string: *mut c_char) -> ()>,
-}
-
-impl DuckDbFfiLib {
-    fn get_singleton() -> Result<&'static DuckDbFfiLib> {
-        DUCKDB_FFI_LIB_SINGLETON.with(|cell| unsafe {
-            let mut singleton = cell.borrow_mut();
-            if singleton.is_null() {
-                let lib = DuckDbFfiLib::init()?;
-                let boxed_lib = Box::new(lib);
-                let lib_ptr = Box::leak(boxed_lib);
-                *singleton = lib_ptr as *const _;
-                Ok(NonNull::new_unchecked(*singleton as *mut DuckDbFfiLib).as_ref())
-            } else {
-                Ok(&**singleton)
-            }
-        })
-    }
-    fn init() -> Result<Self> {
-        let lib = unsafe {
-            Library::new(if cfg!(target_os = "macos") {
-                "libwindmill_duckdb_ffi_internal.dylib"
-            } else if cfg!(target_os = "windows") {
-                "windmill_duckdb_ffi_internal.dll"
-            } else {
-                "libwindmill_duckdb_ffi_internal.so"
-            })
-            .map_err(|e| {
-                Error::InternalErr(format!(
-                    "Could not init duckdb. Make sure you have the latest windmill_duckdb_ffi_lib.{} alongside your binary : https://github.com/windmill-labs/windmill/releases \n{}",
-                    if cfg!(target_os = "macos") { "dylib" }
-                        else if cfg!(target_os = "windows") { "dll" }
-                        else { "so" },
-                    e.to_string()
-                ))
-            })?
-        };
-
-        let lib = Box::leak(Box::new(lib));
-
-        // Version mismatch should only be possible on Windows agent workers
-        // We check for it because FFI interface mismatch will cause undefined behavior / crashes
-        unsafe {
-            let expected_version: c_uint = 3;
-            let get_version: Symbol<'static, unsafe extern "C" fn() -> c_uint> = 
-            lib.get(b"get_version")
-                .map_err(|e| return Error::ExecutionErr(format!("Could not find get_version in the duckdb ffi library. If you are not using docker, consider manually upgrading windmill_duckdb_ffi_lib. {}", e.to_string())))?;
-            let actual_version = get_version();
-            if actual_version < expected_version {
-                return Err(Error::InternalErr(
-                    format!("Incompatible duckdb ffi library version. Expected: {expected_version}, actual: {actual_version}. Please update to the latest windmill_duckdb_ffi_lib."),
-                ));
-            } else if actual_version > expected_version {
-                return Err(Error::InternalErr(
-                    format!("Incompatible duckdb ffi library version. Expected: {expected_version}, actual: {actual_version}. Please upgrade your worker to the latest windmill version."),
-                ));
-            }
-        }
-
-        let prepare_duckdb_ffi = unsafe { lib.get(b"prepare_duckdb_ffi").ok() };
-
-        Ok(DuckDbFfiLib {
-            run_duckdb_ffi: unsafe { lib.get(b"run_duckdb_ffi").map_err(to_anyhow)? },
-            prepare_duckdb_ffi,
-            free_cstr: unsafe { lib.get(b"free_cstr").map_err(to_anyhow)? },
-        })
-    }
-}
-
 // 20% headroom for Rust runtime + DuckDB's untracked allocations. Mirrors
 // DuckDB's own default ratio, but applied to the worker's cgroup budget
 // instead of host RAM.
@@ -2037,123 +2075,43 @@ fn cgroup_bytes_to_duckdb_memory_limit(bytes: i64) -> Option<String> {
     Some(format!("{}MiB", mib.max(64)))
 }
 
-// Read backend/windmill-duckdb-ffi-internal/README_DEV.md for details about why we use FFI
-// The FFI returns errors as `ERROR <json-encoded-message>` (the message is
-// serde_json::to_string'd). Decode the JSON string back so multi-line errors
-// render with real newlines, not escaped `\n` inside wrapping quotes; fall back
-// to the raw slice if it is somehow not a JSON string.
+/// Longest first: a short secret can occur inside a longer one (an IAM resource's placeholder
+/// password inside the token minted for it), and masking it first leaves the rest unmatched.
+/// An empty secret would put a mask between every character.
+fn mask_secrets(mut s: String, secrets: &[String]) -> String {
+    let mut secrets: Vec<&String> = secrets.iter().filter(|p| !p.is_empty()).collect();
+    secrets.sort_by_key(|p| std::cmp::Reverse(p.len()));
+    for pwd in secrets {
+        if let Some(sanitized) = sanitize_string_from_password(&s, pwd) {
+            s = sanitized;
+        }
+    }
+    s
+}
+
+// The runner reports an engine error as `ERROR <json-encoded-message>`. Decode the JSON string
+// back so multi-line errors render with real newlines, not escaped `\n` inside wrapping quotes;
+// fall back to the raw slice if it is somehow not a JSON string.
 fn decode_ffi_error(result_str: &str) -> String {
     let raw = result_str.strip_prefix("ERROR ").unwrap_or(result_str);
-    let msg = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string());
-    // Mirrors the filter the FFI applies to the same variable (`ResourceLimits::from_ffi`);
-    // they live in separate crates, so the rule is stated twice and must stay one rule.
-    let configured = env::var("DUCKDB_MAX_TEMP_DIRECTORY_SIZE").is_ok_and(|v| !v.trim().is_empty());
-    match spill_cap_hint(&msg, configured) {
-        Some(hint) => format!("{msg}\n{hint}"),
-        None => msg,
-    }
+    serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_string())
 }
 
-/// DuckDB's own wording when a query outgrows the spill cap. Asserted against real engine
-/// output by `spilling_past_the_configured_cap_fails_the_query_and_cleans_up` in
-/// `windmill-duckdb-ffi-internal`, so an engine bump that rewords it fails there rather than
-/// silently dropping the hint.
-const SPILL_CAP_ENGINE_MARKER: &str = "This limit was set by the 'max_temp_directory_size' setting";
-
-/// Split out of [`decode_ffi_error`] so the branch is testable without mutating the process
-/// environment. The engine emits the same text for a configured cap and for its own default,
-/// so which limit was hit has to come from the worker's config, not from the message.
-fn spill_cap_hint(msg: &str, configured: bool) -> Option<&'static str> {
-    if !msg.contains(SPILL_CAP_ENGINE_MARKER) {
-        return None;
-    }
-    Some(if configured {
-        SPILL_CAP_CONFIGURED
-    } else {
-        SPILL_CAP_DEFAULT
-    })
-}
-
-/// Both hints open by contradicting the engine, whose message ends by suggesting
-/// `PRAGMA max_temp_directory_size='10GiB'`: every windmill connection refuses that, since the
-/// cap is frozen along with the temp directory, so following it yields a second,
-/// unrelated-looking permission error. True either way, because the lock is unconditional.
-const SPILL_CAP_CONFIGURED: &str = "\nThe PRAGMA suggested above is refused: this connection's \
-     temp directory and the cap on it are frozen, so a script cannot raise the limit. That limit \
-     is the worker's DUCKDB_MAX_TEMP_DIRECTORY_SIZE. Spill less (fewer threads, a narrower scan, \
-     aggregating before the join), or ask an operator to raise it.";
-
-/// Nothing configured a cap, so this is DuckDB's own default and the worker is genuinely low on
-/// disk. Naming the env var here would send the reader after a knob nobody set.
-const SPILL_CAP_DEFAULT: &str = "\nThe PRAGMA suggested above is refused: this connection's temp \
-     directory and the cap on it are frozen, so a script cannot raise the limit. No cap is \
-     configured on this worker, so that limit is DuckDB's default of 90% of the free space on \
-     its temp volume: the worker is low on disk. Free space on it, or spill less (fewer threads, \
-     a narrower scan, aggregating before the join).";
-
-fn run_duckdb_ffi_safe<'a>(
-    query_block_list: impl Iterator<Item = &'a str>,
+/// Turns what the runner returned into the job result.
+fn finish_run(
+    result_str: String,
+    column_order: Option<String>,
     query_block_list_count: usize,
-    job_args: Vec<Arg>,
-    token: &str,
-    base_internal_url: &str,
-    w_id: &str,
-    job_dir: &str,
     collection_strategy: SqlResultCollectionStrategy,
 ) -> Result<(Box<RawValue>, Option<Vec<String>>)> {
-    let query_block_list = query_block_list
-        .map(|s| {
-            CString::new(s).map_err(|e| {
-                Error::ExecutionErr(format!("Failed CString conversion: {}", e.to_string()))
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let query_block_list = query_block_list
-        .iter()
-        .map(|s| s.as_ptr())
-        .collect::<Vec<_>>();
-    let job_args = serde_json::to_string(&job_args).map_err(to_anyhow)?;
-
-    let job_args = CString::new(job_args).map_err(to_anyhow)?;
-    let token = CString::new(token).map_err(to_anyhow)?;
-    let base_internal_url = CString::new(base_internal_url).map_err(to_anyhow)?;
-    let w_id = CString::new(w_id).map_err(to_anyhow)?;
-    let memory_limit =
-        CString::new(resolve_duckdb_memory_limit().unwrap_or_default()).map_err(to_anyhow)?;
-    let temp_directory = CString::new(job_dir).map_err(to_anyhow)?;
-
-    let run_duckdb_ffi = &DuckDbFfiLib::get_singleton()?.run_duckdb_ffi;
-    let free_cstr = &DuckDbFfiLib::get_singleton()?.free_cstr;
-    let mut column_order: *mut c_char = std::ptr::null_mut();
-    let result_str = unsafe {
-        let ptr = run_duckdb_ffi(
-            query_block_list.as_ptr(),
-            query_block_list_count,
-            job_args.as_ptr(),
-            token.as_ptr(),
-            base_internal_url.as_ptr(),
-            w_id.as_ptr(),
-            memory_limit.as_ptr(),
-            temp_directory.as_ptr(),
-            *MAX_SQL_RESULT_SIZE,
-            &mut column_order,
-            collection_strategy.collect_last_statement_only(query_block_list_count),
-            collection_strategy.collect_first_row_only(),
-        );
-        let str = CStr::from_ptr(ptr).to_string_lossy().to_string();
-        free_cstr(ptr);
-        str
-    };
-
-    let column_order = if column_order.is_null()
-        || !collection_strategy.collect_last_statement_only(query_block_list_count)
-        || collection_strategy.collect_scalar()
-    {
-        None
-    } else {
-        let str = unsafe { CStr::from_ptr(column_order).to_string_lossy().to_string() };
-        unsafe { free_cstr(column_order) };
-        Some(serde_json::from_str::<Vec<String>>(&str)?)
+    let column_order = match column_order {
+        Some(str)
+            if collection_strategy.collect_last_statement_only(query_block_list_count)
+                && !collection_strategy.collect_scalar() =>
+        {
+            Some(serde_json::from_str::<Vec<String>>(&str)?)
+        }
+        _ => None,
     };
 
     if result_str.starts_with("ERROR") {
@@ -2171,60 +2129,76 @@ fn run_duckdb_ffi_safe<'a>(
     }
 }
 
-fn prepare_duckdb_ffi_safe<'a>(
-    query_block_list: impl Iterator<Item = &'a str>,
-    token: &str,
-    base_internal_url: &str,
-    w_id: &str,
-    job_dir: &str,
-) -> Result<Box<RawValue>> {
-    let query_block_list = query_block_list
-        .map(|s| {
-            CString::new(s).map_err(|e| {
-                Error::ExecutionErr(format!("Failed CString conversion: {}", e.to_string()))
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let query_block_list = query_block_list
-        .iter()
-        .map(|s| s.as_ptr())
-        .collect::<Vec<_>>();
-
-    let token = CString::new(token).map_err(to_anyhow)?;
-    let base_internal_url = CString::new(base_internal_url).map_err(to_anyhow)?;
-    let w_id = CString::new(w_id).map_err(to_anyhow)?;
-    let memory_limit =
-        CString::new(resolve_duckdb_memory_limit().unwrap_or_default()).map_err(to_anyhow)?;
-    let temp_directory = CString::new(job_dir).map_err(to_anyhow)?;
-
-    let lib = DuckDbFfiLib::get_singleton()?;
-    let prepare_fn = lib.prepare_duckdb_ffi.as_ref().ok_or_else(|| {
-        Error::InternalErr(
-            "prepare_duckdb_ffi not available in duckdb ffi library. Please update to the latest windmill_duckdb_ffi_lib.".to_string(),
-        )
-    })?;
-    let free_cstr = &lib.free_cstr;
-
-    let result_str = unsafe {
-        let ptr = prepare_fn(
-            query_block_list.as_ptr(),
-            query_block_list.len(),
-            token.as_ptr(),
-            base_internal_url.as_ptr(),
-            w_id.as_ptr(),
-            memory_limit.as_ptr(),
-            temp_directory.as_ptr(),
-        );
-        let str = CStr::from_ptr(ptr).to_string_lossy().to_string();
-        free_cstr(ptr);
-        str
-    };
-
+fn finish_prepare(result_str: String) -> Result<Box<RawValue>> {
     if result_str.starts_with("ERROR") {
         Err(Error::ExecutionErr(decode_ffi_error(&result_str)))
     } else {
         Ok(serde_json::value::RawValue::from_string(result_str).map_err(to_anyhow)?)
     }
+}
+
+async fn run_duckdb(
+    runner: RunnerMode,
+    query_block_list: Vec<String>,
+    job_args: Vec<Arg>,
+    token: String,
+    base_internal_url: String,
+    w_id: String,
+    job_dir: String,
+    collection_strategy: SqlResultCollectionStrategy,
+) -> Result<(Box<RawValue>, Option<Vec<String>>)> {
+    let n = query_block_list.len();
+    let job_args = serde_json::value::to_raw_value(&job_args).map_err(to_anyhow)?;
+    let memory_limit = resolve_duckdb_memory_limit().unwrap_or_default();
+    let out = crate::duckdb_runner::run(
+        runner,
+        &RunnerRequest {
+            mode: RequestMode::Run,
+            blocks: &query_block_list,
+            job_args: Some(&job_args),
+            token: &token,
+            base_internal_url: &base_internal_url,
+            w_id: &w_id,
+            memory_limit: &memory_limit,
+            temp_directory: &job_dir,
+            max_result_size: *MAX_SQL_RESULT_SIZE,
+            collect_last_only: collection_strategy.collect_last_statement_only(n),
+            collect_first_row_only: collection_strategy.collect_first_row_only(),
+        },
+        &job_dir,
+    )
+    .await?;
+    finish_run(out.result, out.column_order, n, collection_strategy)
+}
+
+async fn prepare_duckdb(
+    runner: RunnerMode,
+    query_block_list: Vec<String>,
+    token: String,
+    base_internal_url: String,
+    w_id: String,
+    job_dir: String,
+) -> Result<Box<RawValue>> {
+    let memory_limit = resolve_duckdb_memory_limit().unwrap_or_default();
+    let out = crate::duckdb_runner::run(
+        runner,
+        &RunnerRequest {
+            mode: RequestMode::Prepare,
+            blocks: &query_block_list,
+            job_args: None,
+            token: &token,
+            base_internal_url: &base_internal_url,
+            w_id: &w_id,
+            memory_limit: &memory_limit,
+            temp_directory: &job_dir,
+            max_result_size: 0,
+            collect_last_only: false,
+            collect_first_row_only: false,
+        },
+        &job_dir,
+    )
+    .await?;
+    finish_prepare(out.result)
 }
 
 struct ParsedAttachDbResource<'a> {
@@ -2394,6 +2368,41 @@ fn get_attach_db_install_str(db_type: &str) -> Result<&str> {
     }
 }
 
+/// A postgres resource with `use_iam_auth` authenticates with an RDS IAM token, which DuckDB's
+/// postgres extension cannot mint: swap one in as the password before the ATTACH is built, and
+/// force TLS as every IAM connection does. The token is valid for 15 minutes, so a connection
+/// DuckDB opens later in the job is refused.
+async fn apply_pg_iam_auth(
+    db_resource: &mut Value,
+    hidden_passwords: &Arc<Mutex<Vec<String>>>,
+) -> Result<()> {
+    if db_resource.get("use_iam_auth").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    #[cfg(all(feature = "enterprise", feature = "private"))]
+    {
+        let res: PgDatabase = serde_json::from_value(db_resource.clone())?;
+        let token = res.iam_auth_token().await?;
+        // DuckDB's connection errors echo the attach URI, where the token is percent-encoded.
+        hidden_passwords
+            .lock()
+            .unwrap()
+            .extend([urlencoding::encode(&token).into_owned(), token.clone()]);
+        db_resource["password"] = json!(token);
+        if !matches!(res.sslmode.as_deref(), Some("verify-ca" | "verify-full")) {
+            db_resource["sslmode"] = json!("require");
+        }
+        Ok(())
+    }
+    #[cfg(not(all(feature = "enterprise", feature = "private")))]
+    {
+        let _ = hidden_passwords;
+        Err(Error::ExecutionErr(
+            "IAM RDS authentication requires Windmill Enterprise Edition".to_string(),
+        ))
+    }
+}
+
 async fn transform_attach_db_resource_query(
     parsed: &ParsedAttachDbResource<'_>,
     job_id: &Uuid,
@@ -2401,11 +2410,17 @@ async fn transform_attach_db_resource_query(
     hidden_passwords: &mut Arc<Mutex<Vec<String>>>,
     job_dir: &str,
 ) -> Result<Vec<String>> {
-    let db_resource: Value = client
+    let mut db_resource: Value = client
         .get_resource_value_interpolated(parsed.resource_path, Some(job_id.to_string()))
         .await?;
     if let Some(pwd) = db_resource.get("password").and_then(|p| p.as_str()) {
         hidden_passwords.lock().unwrap().push(pwd.to_string());
+    }
+    if matches!(
+        parsed.db_type.to_lowercase().as_str(),
+        "postgres" | "postgresql"
+    ) {
+        apply_pg_iam_auth(&mut db_resource, hidden_passwords).await?;
     }
     db_resource_to_attach_statements(
         db_resource,
@@ -2437,11 +2452,18 @@ async fn db_resource_to_attach_statements(
     )
     .to_string();
 
-    Ok(vec![
+    let mut statements = vec![
         get_attach_db_install_str(db_type)?.to_string(),
         format!("LOAD {};", db_type),
-        attach_str,
-    ])
+    ];
+    // DuckDB 2.0's MySQL scanner hands whole queries to the server by default, which turns
+    // binary-collated text into BLOB and moves grouping to MySQL's collation. Read when the
+    // ATTACH runs, so it has to precede it.
+    if db_type == "mysql" {
+        statements.push("SET mysql_enable_remote_pushdown=false;".to_string());
+    }
+    statements.push(attach_str);
+    Ok(statements)
 }
 
 async fn transform_attach_ducklake(
@@ -2465,12 +2487,12 @@ async fn transform_attach_ducklake(
         .map(|m| m.as_str()[1..m.as_str().len() - 1].to_string())
         .unwrap_or_default();
 
-    let ducklake = match conn {
+    let mut ducklake = match conn {
         Connection::Http(client) => get_ducklake_from_agent_http(client, name, w_id).await?,
         Connection::Sql(db) => get_ducklake_from_db_unchecked(name, w_id, db).await?,
     };
     // In a fork, METADATA_SCHEMA / DATA_PATH / OVERRIDE_DATA_PATH are owned by the fork
-    // resolution (DuckDB silently keeps the last occurrence of a duplicated option, so a
+    // resolution (the last occurrence of a duplicated option is the one kept, so a
     // user-supplied one would escape the fork namespace back to the parent's).
     let user_extra_args = if ducklake.fork_defer.is_some() {
         strip_fork_reserved_attach_args(&user_extra_args)
@@ -2496,6 +2518,17 @@ async fn transform_attach_ducklake(
     {
         hidden_passwords.lock().unwrap().push(pwd.to_string());
     }
+    if db_type == "postgres" {
+        apply_pg_iam_auth(&mut ducklake.catalog_resource, hidden_passwords).await?;
+    }
+    // A fork attaches each ancestor's catalog too, usually the same IAM-auth database.
+    for a in ducklake
+        .fork_defer
+        .iter_mut()
+        .flat_map(|d| d.ancestors.iter_mut())
+    {
+        apply_pg_iam_auth(&mut a.catalog_resource, hidden_passwords).await?;
+    }
 
     // Escape single quotes: db_conn_str, storage and data_path are embedded in
     // single-quoted DuckDB literals below, so an unescaped quote in a resource
@@ -2511,37 +2544,18 @@ async fn transform_attach_ducklake(
     let data_path = ducklake.storage.path.replace('\'', "''");
 
     let extra_args = if let Some(default_extra_args) = ducklake.extra_args {
-        format!("{},{}", extra_args, default_extra_args)
+        // A newline, so a trailing `--` comment in the script's args ends before the config's.
+        format!("{}\n,{}", extra_args, default_extra_args)
     } else {
         extra_args
     };
-    // Ducklake 0.3 only requires DATA_PATH at creation and then stores it internally in the catalog
-    // But it will fail if DATA_PATH changes afterwards which is annoying for us
-    // So we always enable override
-    let extra_args = if extra_args.contains("OVERRIDE_DATA_PATH") {
-        extra_args
-    } else {
-        format!(", OVERRIDE_DATA_PATH TRUE{extra_args}")
-    };
-    // Automatically migrate ducklake
-    let extra_args = if extra_args.contains("AUTOMATIC_MIGRATION") {
-        extra_args
-    } else {
-        format!(", AUTOMATIC_MIGRATION TRUE{extra_args}")
-    };
-    // In a fork, re-emit the fork-owned DATA_PATH as the LAST option: DuckDB keeps the last
-    // occurrence of a duplicated option, so this wins over anything the arg stripping might
-    // not recognize (e.g. a dollar-quoted literal), regardless of literal syntax. The
-    // METADATA_SCHEMA injected by the fork resolution is already last within `extra_args`.
-    let extra_args = if ducklake.fork_defer.is_some() {
-        format!("{extra_args}, DATA_PATH 's3://{storage}/{data_path}'")
-    } else {
-        extra_args
-    };
-
-    let attach_str = format!(
-        "ATTACH 'ducklake:{db_type}:{db_conn_str}' AS {alias_name} (DATA_PATH 's3://{storage}/{data_path}'{extra_args});",
+    let options = ducklake_attach_options(
+        &format!("s3://{storage}/{data_path}"),
+        &extra_args,
+        ducklake.fork_defer.is_some(),
     );
+    let attach_str =
+        format!("ATTACH 'ducklake:{db_type}:{db_conn_str}' AS {alias_name} ({options});");
 
     let install_db_ext_str = get_attach_db_install_str(db_type)?;
     let mut statements = vec![
@@ -2560,6 +2574,86 @@ async fn transform_attach_ducklake(
         )?);
     }
     Ok(Some(statements))
+}
+
+/// The option list of a lake's ATTACH. `extra_args` are the script's then the lake config's,
+/// each part prefixed by a comma; later options override earlier ones, so Windmill's defaults
+/// come first and, in a fork, the fork-owned DATA_PATH last (it must win over anything the
+/// reserved-arg stripping did not recognize, e.g. a dollar-quoted literal).
+fn ducklake_attach_options(data_path: &str, extra_args: &str, fork: bool) -> String {
+    // OVERRIDE_DATA_PATH: DuckLake stores DATA_PATH at creation and refuses a different one
+    // afterwards. DUCKLAKE_VERSION '1.0': a catalog migrated to 1.1 cannot be downgraded and is
+    // unreadable by DuckDB 1.x engines, so one job on an upgraded worker would break every older
+    // worker and any rollback. Unpinned, AUTOMATIC_MIGRATION targets the newest format and new
+    // catalogs are created at it.
+    let mut options = format!(
+        "DATA_PATH '{data_path}', OVERRIDE_DATA_PATH TRUE, AUTOMATIC_MIGRATION TRUE, \
+         DUCKLAKE_VERSION '1.0'{extra_args}"
+    );
+    if fork {
+        options.push_str(&format!("\n, DATA_PATH '{data_path}'"));
+    }
+    keep_last_attach_option(&options)
+}
+
+/// Drops every occurrence of an ATTACH option but its last. DuckDB 1.x kept the last of
+/// duplicated options; 2.0 rejects the statement ("Unexpected duplicate option").
+fn keep_last_attach_option(options: &str) -> String {
+    let parts = split_attach_options(options);
+    let key = |part: &str| -> String {
+        match part.strip_prefix('"') {
+            Some(quoted) => quoted.split('"').next().unwrap_or_default().to_string(),
+            None => part
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect(),
+        }
+        .to_ascii_uppercase()
+    };
+    let keys: Vec<String> = parts.iter().map(|p| key(p)).collect();
+    parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| keys[i + 1..].iter().all(|k| k.is_empty() || *k != keys[*i]))
+        .map(|(_, p)| p.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Splits an ATTACH option list on the commas outside string literals ([`sql_literal_len`])
+/// and parentheses, dropping empty parts. SQL comments are dropped too: a `--` comment would
+/// otherwise swallow whatever is joined after it on the same line, `);` included.
+fn split_attach_options(options: &str) -> Vec<String> {
+    let options = strip_sql_comments(options);
+    let options = options.as_str();
+    let mut parts = vec![];
+    let mut part = String::new();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < options.len() {
+        let rest = &options[i..];
+        if let Some(len) = sql_literal_len(options, i) {
+            part.push_str(&rest[..len]);
+            i += len;
+            continue;
+        }
+        let c = rest.chars().next().unwrap();
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut part).trim().to_string());
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        part.push(c);
+        i += c.len_utf8();
+    }
+    parts.push(part.trim().to_string());
+    parts.retain(|p| !p.is_empty());
+    parts
 }
 
 // Double-quote a possibly schema-qualified table reference, each dotted segment
@@ -2623,8 +2717,8 @@ fn fork_defer_statements(
             .map(|s| format!(", METADATA_SCHEMA '{}'", s.replace('\'', "''")))
             .unwrap_or_default();
         // The ancestor config's own non-reserved args (e.g. `ENCRYPTED true`) — an
-        // option-dependent lake wouldn't attach without them. Emitted FIRST: DuckDB keeps the
-        // last occurrence of a duplicated option, so the fork-owned DATA_PATH / READ_ONLY /
+        // option-dependent lake wouldn't attach without them. Emitted FIRST: the last occurrence
+        // of a duplicated option is the one kept, so the fork-owned DATA_PATH / READ_ONLY /
         // METADATA_SCHEMA after them always win.
         let extra_args = a
             .extra_args
@@ -2635,8 +2729,11 @@ fn fork_defer_statements(
         // / CREATE_IF_NOT_EXISTS: an ancestor lake that would need creating or migrating fails
         // loudly rather than being mutated from a fork. IF NOT EXISTS: several ATTACH blocks in
         // one script (e.g. the user's + the materialize synthetic one) emit the same ancestors.
+        let options = keep_last_attach_option(&format!(
+            "{extra_args}DATA_PATH 's3://{storage}/{data_path}', OVERRIDE_DATA_PATH TRUE, READ_ONLY{metadata_schema}"
+        ));
         stmts.push(format!(
-            "ATTACH IF NOT EXISTS 'ducklake:{db_type}:{conn_str}' AS {} ({extra_args}DATA_PATH 's3://{storage}/{data_path}', OVERRIDE_DATA_PATH TRUE, READ_ONLY{metadata_schema});",
+            "ATTACH IF NOT EXISTS 'ducklake:{db_type}:{conn_str}' AS {} ({options});",
             a.alias
         ));
     }
@@ -2758,7 +2855,10 @@ async fn transform_attach_datatable(
                 DatatableAccess::PermissionedAs {
                     permissioned_as: &job.permissioned_as,
                     email: &job.permissioned_as_email,
-                    end_user_email: job.permissioned_as_end_user_email.as_deref(),
+                    connect_as: DatatableConnectAs::from_job_perms(
+                        job.viewer_data_access.unwrap_or(false),
+                        job.permissioned_as_end_user_email.as_deref(),
+                    ),
                 },
             )
             .await?
@@ -2768,6 +2868,8 @@ async fn transform_attach_datatable(
     if let Some(pwd) = db_resource.get("password").and_then(|p| p.as_str()) {
         hidden_passwords.lock().unwrap().push(pwd.to_string());
     }
+    let mut db_resource = db_resource;
+    apply_pg_iam_auth(&mut db_resource, hidden_passwords).await?;
 
     Ok(Some(pg_secret_attach_statements(
         db_resource,
@@ -2876,32 +2978,46 @@ async fn transform_s3_uris(query: &str) -> Result<String> {
     Ok(transformed_query.unwrap_or(query.to_string()))
 }
 
-// BigQuery extension requires a json file as credentials
-// The file path is set as an env var by do_duckdb
-// It is created by transform_attach_db_resource_query (when bigquery is detected)
-// and deleted by do_duckdb after the query is executed.
+// The BigQuery extension reads its credentials from the json file named by
+// GOOGLE_APPLICATION_CREDENTIALS. The job's file is written while a
+// `TYPE bigquery` ATTACH is in use and deleted once the query is done; the
+// runner is given that file only, never the worker's own variable of the same
+// name.
 //
 // This relies on the fact that DuckDB does not run in native worker, so
 // a worker will only run a single job at a time.
+static JOB_BIGQUERY_CREDENTIALS: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn job_bigquery_credentials_path() -> Option<String> {
+    JOB_BIGQUERY_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 pub struct UseBigQueryCredentialsFile {
     path: String,
 }
 impl UseBigQueryCredentialsFile {
     fn new(job_id: Uuid, bigquery_resource: &str) -> Result<Self> {
         let path = format!("/tmp/service-account-credentials-{}.json", job_id);
-        unsafe {
-            env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &path);
-        }
         std::fs::write(&path, bigquery_resource)
             .map_err(|e| Error::ExecutionErr(format!("Failed to write BigQuery creds: {e}")))?;
+        *JOB_BIGQUERY_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
         Ok(Self { path })
     }
 }
 impl Drop for UseBigQueryCredentialsFile {
     fn drop(&mut self) {
-        unsafe {
-            env::remove_var("GOOGLE_APPLICATION_CREDENTIALS");
+        let mut current = JOB_BIGQUERY_CREDENTIALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() == Some(self.path.as_str()) {
+            *current = None;
         }
+        drop(current);
         if matches!(std::fs::exists(&self.path), Ok(true)) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -3030,6 +3146,16 @@ mod tests {
     }
 
     #[test]
+    fn mask_secrets_masks_a_token_containing_a_shorter_secret() {
+        let token = "h:5432/?Action=connect&DBUser=rds_iam&X-Amz-Signature=abc123";
+        let secrets = [String::new(), "rds_iam".to_string(), token.to_string()];
+        assert_eq!(
+            mask_secrets(format!("failed for {token} as rds_iam"), &secrets),
+            "failed for ****** as ******"
+        );
+    }
+
+    #[test]
     fn decode_ffi_error_unescapes_multiline_and_strips_quotes() {
         // Mirror the FFI: JSON-encode the raw DuckDB message, prefix "ERROR ".
         let raw_msg = "Invalid Input Error: data tests failed on main/raw_orders \
@@ -3052,33 +3178,6 @@ mod tests {
         );
         // non-JSON payload falls back to the raw slice
         assert_eq!(decode_ffi_error("ERROR not json"), "not json");
-    }
-
-    /// The engine says the same thing whether the cap came from the worker or is its own
-    /// default, so the attribution has to come from the config — naming the env var on a
-    /// worker that never set it would send the reader after the wrong problem.
-    #[test]
-    fn spill_cap_hint_attributes_the_limit_to_whoever_set_it() {
-        let capped = "Out of Memory Error: failed to offload data block of size 256.0 KiB \
-             (18.9 MiB/19.0 MiB used).\nThis limit was set by the 'max_temp_directory_size' \
-             setting.\nYou can adjust this setting, by using (for example) PRAGMA \
-             max_temp_directory_size='10GiB'";
-
-        let configured = spill_cap_hint(capped, true).expect("the cap error must be recognised");
-        assert!(configured.contains("DUCKDB_MAX_TEMP_DIRECTORY_SIZE"));
-
-        let default = spill_cap_hint(capped, false).expect("the cap error must be recognised");
-        assert!(
-            !default.contains("DUCKDB_MAX_TEMP_DIRECTORY_SIZE") && default.contains("low on disk"),
-            "with nothing configured the hint must point at the disk, not at an unset variable"
-        );
-
-        // Both must contradict the PRAGMA the engine suggests, which the lock always refuses.
-        assert!([configured, default]
-            .iter()
-            .all(|h| h.contains("PRAGMA suggested above is refused")));
-
-        assert!(spill_cap_hint("Binder Error: column \"x\" not found", true).is_none());
     }
 
     fn test_ancestor(wid: &str) -> windmill_common::workspaces::DucklakeAncestorAttach {
@@ -3131,6 +3230,40 @@ mod tests {
             defer_tables.into_iter().map(|(t, c)| (t, c, 0)).collect(),
             fork_views,
         )
+    }
+
+    #[test]
+    fn ducklake_attach_pins_catalog_format_and_never_repeats_an_option() {
+        assert_eq!(
+            ducklake_attach_options("s3://b/p", "", false),
+            "DATA_PATH 's3://b/p', OVERRIDE_DATA_PATH TRUE, AUTOMATIC_MIGRATION TRUE, \
+             DUCKLAKE_VERSION '1.0'"
+        );
+        // The script's then the lake config's args override the defaults; in a fork the
+        // fork-owned DATA_PATH overrides everything.
+        assert_eq!(
+            ducklake_attach_options(
+                "s3://b/fork",
+                ", data_path 's3://b/parent', ducklake_version '1.1',METADATA_SCHEMA 'a,b'",
+                true
+            ),
+            "OVERRIDE_DATA_PATH TRUE, AUTOMATIC_MIGRATION TRUE, ducklake_version '1.1', \
+             METADATA_SCHEMA 'a,b', DATA_PATH 's3://b/fork'"
+        );
+        assert_eq!(
+            keep_last_attach_option("X 'it''s, ok', ENCRYPTED $t$a, b$t$, X 1, f(a, b)"),
+            "ENCRYPTED $t$a, b$t$, X 1, f(a, b)"
+        );
+        assert_eq!(
+            keep_last_attach_option(
+                "DATA_PATH 'a', \"data_path\" 'b', READ_ONLY false -- why, it is\n, /* x, */ E 1"
+            ),
+            "\"data_path\" 'b', READ_ONLY false, E 1"
+        );
+        assert_eq!(
+            keep_last_attach_option("READ_ONLY false /* a /* b, */ c, */, E 1"),
+            "READ_ONLY false, E 1"
+        );
     }
 
     #[test]
@@ -3293,6 +3426,8 @@ mod tests {
             body: body.to_string(),
             is_table_macro: is_table,
             provider_path: provider.to_string(),
+            provider_hash: None,
+            publisher_allowed: true,
         }
     }
 
@@ -3715,7 +3850,7 @@ mod tests {
         // The wrapped query still references `$file`, so the parsed sig binds it.
         // No custom data tests here, so no fetched bodies are needed.
         let (rewritten, _) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("managed mode rewrites the query");
@@ -3749,6 +3884,7 @@ mod tests {
         // binds them at run time.
         let (rewritten, _) = build_materialized_query(
             script,
+            None,
             Some("2026-07-02"),
             &std::collections::HashMap::new(),
         )
@@ -3771,7 +3907,7 @@ mod tests {
         let script = "-- materialize ducklake://main/dim key=id history track=name\n\
                       SELECT id, name FROM dl.src";
         let (rewritten, _) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("scd2 is managed — must rewrite");
@@ -3802,7 +3938,7 @@ mod tests {
         let script = "-- materialize ducklake://main/dim key=id history deletes=close\n\
                       SELECT id, name FROM dl.src";
         let (rewritten, _) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("scd2 is managed — must rewrite");
@@ -3815,10 +3951,11 @@ mod tests {
     #[test]
     fn materialize_scd2_requires_key() {
         let script = "-- materialize scd2 ducklake://main/dim\nSELECT id, name FROM dl.src";
-        let err = match build_materialized_query(script, None, &std::collections::HashMap::new()) {
-            Err(e) => e,
-            Ok(_) => panic!("scd2 without key must error"),
-        };
+        let err =
+            match build_materialized_query(script, None, None, &std::collections::HashMap::new()) {
+                Err(e) => e,
+                Ok(_) => panic!("scd2 without key must error"),
+            };
         assert!(
             format!("{err}").contains("requires a natural key"),
             "got: {err}"
@@ -3831,6 +3968,7 @@ mod tests {
                       -- materialize scd2 ducklake://main/dim key=id\nSELECT id, name FROM dl.src";
         let err = match build_materialized_query(
             script,
+            None,
             Some("2026-07-01"),
             &std::collections::HashMap::new(),
         ) {
@@ -3856,7 +3994,7 @@ mod tests {
                       -- data_test not_null id\n\
                       SELECT id FROM dl.src";
         let (rewritten, meta) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("managed mode rewrites the query");
@@ -3881,7 +4019,7 @@ mod tests {
         let script = "-- materialize ducklake://main/dim key=id on_schema_change=fail\n\
                       SELECT id, name FROM dl.src";
         let (rewritten, meta) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("managed mode rewrites the query");
@@ -3900,7 +4038,7 @@ mod tests {
         let script = "-- materialize ducklake://main/dim key=id on_schema_change=sync\n\
                       SELECT id, name FROM dl.src";
         let (rewritten, meta) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("managed mode rewrites the query");
@@ -3933,7 +4071,7 @@ mod tests {
         let script = "-- materialize ducklake://main/dim key=id\n\
                       SELECT id, name FROM dl.src";
         let (rewritten, meta) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("managed mode rewrites the query");
@@ -3957,7 +4095,7 @@ mod tests {
         let script = "-- materialize ducklake://main/t on_schema_change=fail\n\
                       SELECT a, b FROM dl.src";
         let (rewritten, meta) =
-            build_materialized_query(script, None, &std::collections::HashMap::new())
+            build_materialized_query(script, None, None, &std::collections::HashMap::new())
                 .expect("materialize builds")
                 .expect("materialize present");
         let rewritten = rewritten.expect("managed mode rewrites the query");

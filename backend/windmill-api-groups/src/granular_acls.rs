@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use windmill_api_auth::require_owner_of_path;
+use windmill_api_auth::{check_scopes, require_owner_of_path};
 use windmill_audit::audit_oss::audit_log;
 use windmill_audit::ActionKind;
 use windmill_common::scripts::ScriptHash;
@@ -45,6 +45,7 @@ fn audit_action_prefix_for_acl_kind(kind: &str) -> Option<&'static str> {
         "raw_app" => Some("raw_apps"),
         "resource" => Some("resources"),
         "variable" => Some("variables"),
+        "mcp_toolset" => Some("mcp_toolsets"),
         _ => manage_kind_for_acl_kind(kind).map(|k| k.audit_prefix()),
     }
 }
@@ -56,12 +57,14 @@ fn manage_kind_for_acl_kind(kind: &str) -> Option<ManageKind> {
         "schedule" => Some(ManageKind::Schedules),
         "http_trigger" | "websocket_trigger" | "kafka_trigger" | "nats_trigger"
         | "postgres_trigger" | "mqtt_trigger" | "amqp_trigger" | "gcp_trigger"
-        | "azure_trigger" | "sqs_trigger" | "email_trigger" => Some(ManageKind::Triggers),
+        | "azure_trigger" | "sqs_trigger" | "email_trigger" | "mcp_toolset" => {
+            Some(ManageKind::Triggers)
+        }
         _ => None,
     }
 }
 
-const KINDS: [&str; 21] = [
+const KINDS: [&str; 22] = [
     "script",
     "group_",
     "resource",
@@ -83,7 +86,18 @@ const KINDS: [&str; 21] = [
     "sqs_trigger",
     "email_trigger",
     "volume",
+    "mcp_toolset",
 ];
+
+/// Folders and groups are addressed by name here; a token scope names them as `f/<name>` and
+/// `g/<name>`, as the folder routes do.
+fn acl_scope_path(kind: &str, path: &str) -> String {
+    match kind {
+        "folder" => format!("f/{path}"),
+        "group_" => format!("g/{path}"),
+        _ => path.to_string(),
+    }
+}
 
 pub fn workspaced_service() -> Router {
     Router::new()
@@ -115,9 +129,12 @@ async fn add_granular_acl(
     if !KINDS.contains(&kind) {
         return Err(Error::BadRequest("Invalid kind".to_string()));
     }
+    check_scopes(&authed, || {
+        format!("acls:write:{}", acl_scope_path(kind, path))
+    })?;
 
     if let Some(manage_kind) = manage_kind_for_acl_kind(kind) {
-        check_operator_can_manage(&db, &w_id, authed.is_operator, manage_kind).await?;
+        check_operator_can_manage(&db, &w_id, &authed, manage_kind).await?;
     }
 
     let identifier = if kind == "group_" || kind == "folder" || kind == "volume" {
@@ -344,6 +361,19 @@ async fn add_granular_acl(
             )
             .await?
         }
+        "resource" => {
+            handle_deployment_metadata(
+                &authed.email,
+                &authed.username,
+                &db,
+                &w_id,
+                DeployedObject::Resource { path: path.to_string(), parent_path: None },
+                Some(format!("Resource '{}' changed permissions", path)),
+                true,
+                None,
+            )
+            .await?
+        }
         _ => (),
     }
 
@@ -366,9 +396,12 @@ async fn remove_granular_acl(
     if !KINDS.contains(&kind) {
         return Err(Error::BadRequest("Invalid kind".to_string()));
     }
+    check_scopes(&authed, || {
+        format!("acls:write:{}", acl_scope_path(kind, path))
+    })?;
 
     if let Some(manage_kind) = manage_kind_for_acl_kind(kind) {
-        check_operator_can_manage(&db, &w_id, authed.is_operator, manage_kind).await?;
+        check_operator_can_manage(&db, &w_id, &authed, manage_kind).await?;
     }
 
     if !authed.is_admin {
@@ -571,6 +604,19 @@ async fn remove_granular_acl(
                 )
                 .await?
             }
+            "resource" => {
+                handle_deployment_metadata(
+                    &authed.email,
+                    &authed.username,
+                    &db,
+                    &w_id,
+                    DeployedObject::Resource { path: path.to_string(), parent_path: None },
+                    Some(format!("Resource '{}' changed permissions", path)),
+                    true,
+                    None,
+                )
+                .await?
+            }
             _ => (),
         }
     }
@@ -591,6 +637,9 @@ async fn get_granular_acls(
     if !KINDS.contains(&kind) {
         return Err(Error::BadRequest("Invalid kind".to_string()));
     }
+    check_scopes(&authed, || {
+        format!("acls:read:{}", acl_scope_path(kind, path))
+    })?;
 
     let mut tx = user_db.begin(&authed).await?;
 

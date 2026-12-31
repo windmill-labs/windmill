@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n             COUNT(*) FILTER (WHERE av.raw_app = false)::BIGINT AS \"low_code!\",\n             COUNT(*) FILTER (WHERE av.raw_app = true)::BIGINT AS \"raw!\"\n           FROM app a\n           JOIN app_version av ON av.id = a.versions[array_upper(a.versions, 1)]\n           WHERE (a.policy->'sandbox') IS DISTINCT FROM 'false'::jsonb",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "low_code!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "raw!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "8311f3a46aa240740d0c1be33f8be4d846df3685666969287e40a91b5cffd802"
+}

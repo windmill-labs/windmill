@@ -5,53 +5,46 @@ on:
       - "v*"
   workflow_dispatch:
 
-env:
-  repo: windmill-go-client
+permissions:
+  contents: read
 
 jobs:
   build_go_and_push_to_repo:
-    runs-on: ubicloud-standard-8
+    runs-on: ubuntu-latest
+    # holds the deploy key and only admits v* tags
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'go-client' || '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v7
-      - name: install_jq
-        run: |
-          sudo apt-get update
-          sudo apt-get install jq
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      # No cache: test jobs on other runners write to the caches this would restore.
+      - uses: actions/setup-go@v7.0.0
+        with:
+          cache: false
       - name: generate_go
         run: |
-          go install github.com/deepmap/oapi-codegen/cmd/oapi-codegen@v1.11.0
           cd go-client
           rm .gitignore
           ./build.sh
           go build
-      - name: Pushes to another repository
-        id: push_directory
-        uses: cpina/github-action-push-to-another-repository@55306faa4ed53b815ae49e564af8cfb359d32ae2 # v1.7.3
-        env:
-          API_TOKEN_GITHUB: ${{ secrets.DENO_PAT }}
+      # Everything below publishes, so a dispatch on a branch only checks the build.
+      - uses: actions/checkout@v4.4.0
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
-          source-directory: go-client/
-          destination-github-username: ${{ github.repository_owner }}
-          destination-repository-name: ${{ env.repo }}
-          user-email: ruben@windmill.dev
-          commit-message: See ORIGIN_COMMIT from $GITHUB_REF
-          target-branch: main
-
-  tag_repo:
-    needs: [build_go_and_push_to_repo]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ github.repository_owner }}/${{ env.repo }}
-          token: ${{ secrets.DENO_PAT }}
-          path: ./client
-
-      - name: Push client
+          repository: windmill-labs/windmill-go-client
+          ref: main
+          # a deploy key of that repository only
+          ssh-key: ${{ secrets.GO_CLIENT_DEPLOY_KEY }}
+          path: go-client-repo
+      - name: Push client and tag
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          cd ./client
-          git config --global user.email "ruben@windmill.dev"
-          git config --global user.name "rubenfiszel[bot]"
-          git tag -a ${{ github.ref_name }} -m "${{ github.ref_name }}"
-          git push --tags
+          set -euo pipefail
+          rsync -a --delete --exclude=/.git go-client/ go-client-repo/
+          cd go-client-repo
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git add -A
+          git diff --cached --quiet || git commit -m "See https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA from $GITHUB_REF"
+          git tag -a "$GITHUB_REF_NAME" -m "$GITHUB_REF_NAME"
+          git push --atomic origin main "$GITHUB_REF_NAME"

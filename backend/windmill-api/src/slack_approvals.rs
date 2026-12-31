@@ -8,13 +8,12 @@ use http::HeaderMap;
 use hyper::StatusCode;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::Sha256;
 use sqlx::types::Uuid;
 use std::collections::HashMap;
 use windmill_common::error::{to_anyhow, Error};
 use windmill_common::flows::ApprovalSkin;
-use windmill_common::utils::truncate_with_ellipsis;
+use windmill_common::utils::{truncate_with_ellipsis, PlainValue};
 use windmill_common::variables::{get_secret_value_as_admin, get_workspace_key};
 
 use crate::db::{ApiAuthed, DB};
@@ -84,7 +83,7 @@ struct State {
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ValueInput {
-    PlainTextInput { value: Option<Value> },
+    PlainTextInput { value: Option<PlainValue> },
     Datepicker { selected_date: Option<String> },
     Timepicker { selected_time: Option<String> },
     StaticSelect { selected_option: Option<SelectedOption> },
@@ -138,44 +137,76 @@ struct PrivateMetadata {
     skin: ApprovalSkin,
 }
 
-// Opportunistic transport-level check: when `SLACK_SIGNING_SECRET` is configured we verify
-// the Slack request signature (which also defeats replay). It is NOT the primary defense:
-// the secret is unset in the default deployment, so authorization of the sensitive actions
-// is instead anchored on a per-workspace HMAC over the callback payload itself (see
-// `verify_slack_payload`), which holds even when this check is a no-op.
-#[cfg(feature = "oauth2")]
-fn verify_slack_callback_signature(headers: &HeaderMap, body: &str) -> Result<(), Error> {
-    if let Some(sv) = crate::SLACK_SIGNING_SECRET.as_ref() {
-        let sig = headers
-            .get("X-Slack-Signature")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let ts = headers
-            .get("X-Slack-Request-Timestamp")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        sv.verify(ts, body, sig)
-            .map_err(|_| Error::BadRequest("Slack signature verification failed".to_string()))?;
+/// Slack's signature over a callback, checked once the workspace it belongs to is known.
+#[cfg_attr(not(feature = "oauth2"), allow(dead_code))]
+struct SlackCallbackSignature {
+    sig: String,
+    ts: String,
+    body: String,
+}
+
+impl SlackCallbackSignature {
+    fn new(headers: &HeaderMap, body: &str) -> Self {
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        Self {
+            sig: header("X-Slack-Signature"),
+            ts: header("X-Slack-Request-Timestamp"),
+            body: body.to_string(),
+        }
     }
-    Ok(())
+}
+
+// Transport-level check, which also defeats replay. It is NOT the primary defense: authorization of
+// the sensitive actions is anchored on a per-workspace HMAC over the callback payload itself (see
+// `verify_slack_payload`). Only an approval sent through the workspace's Slack connection comes from
+// an app whose secret Windmill knows; any other resource may belong to any Slack app, so its
+// callbacks are left to the HMAC.
+#[cfg(feature = "oauth2")]
+async fn verify_slack_callback_signature(
+    db: &DB,
+    w_id: &str,
+    resource_path: &str,
+    request: &SlackCallbackSignature,
+) -> Result<(), Error> {
+    if resource_path != windmill_common::oauth2::WORKSPACE_SLACK_BOT_TOKEN_PATH {
+        return Ok(());
+    }
+    crate::slack_agents::verify_approval_slack_request(
+        db,
+        w_id,
+        &request.sig,
+        &request.ts,
+        &request.body,
+    )
+    .await
 }
 
 #[cfg(not(feature = "oauth2"))]
-fn verify_slack_callback_signature(_headers: &HeaderMap, _body: &str) -> Result<(), Error> {
+async fn verify_slack_callback_signature(
+    _db: &DB,
+    _w_id: &str,
+    _resource_path: &str,
+    _request: &SlackCallbackSignature,
+) -> Result<(), Error> {
     Ok(())
 }
 
 /// HMAC keyed on the per-workspace encryption key (the same trust anchor as resume-URL
 /// signatures). Used to authenticate the `/api/slack` callback payload itself so the
 /// unauthenticated route cannot be driven into decrypting arbitrary workspace variables,
-/// regardless of whether `SLACK_SIGNING_SECRET` is configured.
+/// whether or not a Slack signing secret is set.
 type SlackPayloadHmac = Hmac<Sha256>;
 
-/// Domain-separation tag prepended to every Slack-payload MAC. The workspace key is also used
-/// for resume-secret signatures (`create_signature` in `jobs.rs`), and those secrets are
-/// distributed to approvers in resume URLs — so a fixed, scheme-specific prefix makes the two
-/// MAC families non-interchangeable by construction rather than relying on their byte layouts
-/// happening to differ. Bump the version suffix if the signed layout ever changes.
+/// Domain-separation tag prepended to every Slack-payload MAC, as the workspace key also signs
+/// job tokens, S3 objects and OAuth states. A prefix only separates it from message layouts that
+/// cannot start with it, so a layout whose leading bytes a caller picks (as resume URLs have)
+/// must use a key of its own. Bump the version suffix if the signed layout ever changes.
 const SLACK_PAYLOAD_HMAC_DOMAIN: &[u8] = b"slack_payload_v1\0";
 
 /// Sign the security-sensitive fields of a Slack callback payload with the workspace key.
@@ -232,8 +263,7 @@ pub async fn slack_app_callback_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, Error> {
-    let body_str = String::from_utf8_lossy(&body);
-    verify_slack_callback_signature(&headers, &body_str)?;
+    let request = SlackCallbackSignature::new(&headers, &String::from_utf8_lossy(&body));
 
     let form_data: SlackFormData = serde_urlencoded::from_bytes(&body)
         .map_err(|e| Error::BadRequest(format!("invalid form data: {}", e)))?;
@@ -244,10 +274,10 @@ pub async fn slack_app_callback_handler(
 
     match payload.r#type {
         PayloadType::ViewSubmission => {
-            handle_submission(authed, opt_tokened, db, &payload, "resume").await?
+            handle_submission(authed, opt_tokened, db, &payload, &request, "resume").await?
         }
         PayloadType::ViewClosed => {
-            handle_submission(authed, opt_tokened, db, &payload, "cancel").await?
+            handle_submission(authed, opt_tokened, db, &payload, &request, "cancel").await?
         }
         _ => {
             if let Some(actions) = &payload.actions {
@@ -274,8 +304,8 @@ pub async fn slack_app_callback_handler(
                             // payload was minted by `send_slack_message` with an HMAC over
                             // (w_id, job_id, path) keyed on the workspace key. Without a valid
                             // signature an unauthenticated caller cannot reach the decryption
-                            // below for an arbitrary variable, even when SLACK_SIGNING_SECRET
-                            // is unset.
+                            // below for an arbitrary variable, even when no Slack signing
+                            // secret is set.
                             verify_slack_payload(
                                 &db,
                                 w_id,
@@ -283,6 +313,7 @@ pub async fn slack_app_callback_handler(
                                 parsed_value.signature.as_deref(),
                             )
                             .await?;
+                            verify_slack_callback_signature(&db, w_id, path, &request).await?;
 
                             // Map any lookup/decryption failure to a generic error: the
                             // raw error echoes the probed `path`/`w_id` back, which would be
@@ -359,7 +390,7 @@ pub async fn slack_app_callback_handler(
 }
 
 pub async fn request_slack_approval(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, job_id)): Path<(String, Uuid)>,
     Query(approver): Query<QueryApprover>,
@@ -371,6 +402,8 @@ pub async fn request_slack_approval(
     Query(dynamic_enums_json): Query<QueryDynamicEnumJson>,
     Query(button_text): Query<QueryButtonText>,
 ) -> Result<StatusCode, Error> {
+    crate::jobs::require_resume_mint_authority(&db, &w_id, &authed, job_id).await?;
+
     let slack_resource_path = slack_resource_path.slack_resource_path;
     let channel_id = channel_id.channel_id;
     let flow_step_id = flow_step_id.flow_step_id;
@@ -411,6 +444,7 @@ async fn handle_submission(
     opt_tokened: OptTokened,
     db: DB,
     payload: &Payload,
+    request: &SlackCallbackSignature,
     action: &str,
 ) -> Result<(), Error> {
     let view = payload
@@ -455,6 +489,7 @@ async fn handle_submission(
     // the resume/cancel and reach the decryption below with a swapped path. Require the
     // workspace-keyed HMAC minted when the modal was built.
     verify_slack_payload(&db, w_id, &[resource_path.as_bytes()], signature.as_deref()).await?;
+    verify_slack_callback_signature(&db, w_id, &resource_path, request).await?;
 
     // Use the common handler to process the resume/cancel action
     handle_resume_action(
@@ -853,7 +888,7 @@ fn process_non_datetime_inputs(
             value
                 .as_ref()
                 .and_then(|v| {
-                    v.as_str().and_then(|s| s.parse::<f64>().ok()).map(|num| {
+                    v.0.as_str().and_then(|s| s.parse::<f64>().ok()).map(|num| {
                         if action_id.ends_with("_type_integer") {
                             (
                                 base_action_id.to_string(),
@@ -871,9 +906,9 @@ fn process_non_datetime_inputs(
         }
 
         // Plain text input: Extracts the text value
-        ValueInput::PlainTextInput { value } => value
-            .as_ref()
-            .map(|v| (action_id.to_string(), v.clone().into())),
+        ValueInput::PlainTextInput { value } => {
+            value.as_ref().map(|v| (action_id.to_string(), v.0.clone()))
+        }
 
         // Static select: Extracts the selected option's value
         ValueInput::StaticSelect { selected_option } => selected_option
@@ -919,7 +954,7 @@ async fn send_slack_message(
     resume_button_text: Option<&str>,
     cancel_button_text: Option<&str>,
 ) -> Result<StatusCode, Box<dyn std::error::Error>> {
-    let url = "https://slack.com/api/chat.postMessage";
+    let url = windmill_common::slack_binding::slack_api_url("chat.postMessage");
 
     let mut value = serde_json::json!({
         "w_id": w_id,
@@ -1246,7 +1281,7 @@ async fn open_modal_with_blocks(
 
     tracing::debug!("Blocks: {:#?}", blocks);
 
-    let url = "https://slack.com/api/views.open";
+    let url = windmill_common::slack_binding::slack_api_url("views.open");
 
     let response = client
         .post(url)
@@ -1296,7 +1331,7 @@ async fn update_original_slack_message(
     let client = Client::new();
 
     let response = client
-        .post("https://slack.com/api/chat.update")
+        .post(windmill_common::slack_binding::slack_api_url("chat.update"))
         .bearer_auth(token) // Use the token for authentication
         .header("Content-Type", "application/json")
         .json(&payload)

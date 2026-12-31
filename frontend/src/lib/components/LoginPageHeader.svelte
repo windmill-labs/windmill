@@ -3,7 +3,7 @@
 	import Version from './Version.svelte'
 	import DarkModeToggle from './sidebar/DarkModeToggle.svelte'
 	import WindmillIcon from './icons/WindmillIcon.svelte'
-	import { whitelabelNameStore } from '$lib/stores'
+	import { superadmin, whitelabelNameStore } from '$lib/stores'
 	import { capitalize } from '$lib/utils'
 
 	interface Props {
@@ -35,7 +35,10 @@
 		{#if showVersion}
 			<div class="font-mono flex-col flex p-2 justify-center">
 				<Version />
-				<Uptodate />
+				<!-- The update check needs a session, and only a superadmin can act on it. -->
+				{#if $superadmin}
+					<Uptodate />
+				{/if}
 			</div>
 		{/if}
 	</div>

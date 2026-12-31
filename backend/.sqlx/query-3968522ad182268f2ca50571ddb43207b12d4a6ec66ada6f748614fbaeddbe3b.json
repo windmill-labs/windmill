@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO volume (workspace_id, name, size_bytes, created_by, extra_perms)\n         VALUES ('test-workspace', 'test-vol', 0, 'u/test-user',\n                 '{\"u/test-user-2\": false, \"u/test-user-3\": true}')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3968522ad182268f2ca50571ddb43207b12d4a6ec66ada6f748614fbaeddbe3b"
+}

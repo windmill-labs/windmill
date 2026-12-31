@@ -1,0 +1,91 @@
+name: "java compile"
+
+mode: ONCE
+hostname: "java"
+log_level: ERROR
+time_limit: {TIMEOUT}
+
+disable_rl: true
+
+cwd: "{BUILD_DIR}"
+
+clone_newnet: false
+clone_newuser: {CLONE_NEWUSER}
+
+skip_setsid: true
+keep_caps: false
+keep_env: true
+mount_proc: true
+
+mount {
+    src: "/bin"
+    dst: "/bin"
+    is_bind: true
+}
+
+mount {
+    src: "/lib"
+    dst: "/lib"
+    is_bind: true
+}
+
+mount {
+    src: "/lib64"
+    dst: "/lib64"
+    is_bind: true
+    mandatory: false
+}
+
+mount {
+    src: "/usr"
+    dst: "/usr"
+    is_bind: true
+}
+
+mount {
+    src: "/etc"
+    dst: "/etc"
+    is_bind: true
+}
+
+mount {
+    src: "/dev/null"
+    dst: "/dev/null"
+    is_bind: true
+    rw: true
+}
+
+mount {
+    src: "/dev/urandom"
+    dst: "/dev/urandom"
+    is_bind: true
+}
+
+mount {
+    src: "/dev/random"
+    dst: "/dev/random"
+    is_bind: true
+}
+
+{TMP_MOUNT_BLOCK}
+
+# The staging dir holding the sources and the class output; the only writable path
+# besides /tmp. Never the job dir, which the run is assembled from.
+mount {
+    src: "{BUILD_DIR}"
+    dst: "{BUILD_DIR}"
+    is_bind: true
+    rw: true
+}
+
+# The jars on the classpath, shared with the other jobs of this worker.
+mount {
+    src: "{REPOSITORY_DIR}"
+    dst: "{REPOSITORY_DIR}"
+    is_bind: true
+    mandatory: false
+}
+
+envar: "HOME=/tmp"
+
+#{DEV}

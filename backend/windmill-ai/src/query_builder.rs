@@ -21,6 +21,13 @@ pub fn is_context_length_error(message: &str) -> bool {
         || message.contains("too many input tokens")
 }
 
+/// Whether Claude refused a replayed thinking block because what precedes it (the system prompt,
+/// the tools or an earlier message) is not what it was produced with. Anthropic documents this
+/// sentence as the one to match, since the error has no code of its own.
+pub fn is_stale_thinking_error(message: &str) -> bool {
+    message.contains("The block is bound to a different conversation")
+}
+
 #[cfg(test)]
 mod context_error_tests {
     use super::is_context_length_error;

@@ -75,6 +75,11 @@ async function mapFlowModule(
 		await mapFlowModules(value.default, modulesState, workspace, scope)
 	}
 
+	if (value.type === 'trycatch') {
+		await mapFlowModules(value.try, modulesState, workspace, scope)
+		await mapFlowModules(value.catch, modulesState, workspace, scope)
+	}
+
 	if (value.type === 'branchone' || value.type === 'branchall') {
 		await Promise.all(
 			value.branches.map(

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id FROM v2_job c\n            JOIN v2_job p ON p.id = COALESCE($2, c.parent_job) AND p.workspace_id = c.workspace_id\n        WHERE c.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8f3ff0d9f03c4c24e3ff78e5e9a1ce03b4038418cf21841046326c12ac32bc8e"
+}

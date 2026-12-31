@@ -18,13 +18,16 @@ on:
       - "backend/windmill-api/openapi.yaml"
       - ".github/workflows/yaml-validator-tests.yml"
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: "20"
 

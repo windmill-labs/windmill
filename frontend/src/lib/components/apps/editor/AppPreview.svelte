@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAppRunHold } from '../appRunHold'
 	import { getContext, onDestroy, setContext, untrack } from 'svelte'
 	import { get, writable, type Writable } from 'svelte/store'
 	import { buildWorld } from '../rx'
@@ -268,6 +269,8 @@
 		untrack(() => addOrRemoveCss($enterpriseLicense !== undefined || isEditor, css))
 	})
 	let maxRow = $derived(maxHeight($appStore.grid, appHeight, $breakpoint))
+
+	const runHold = getAppRunHold()
 </script>
 
 <svelte:head></svelte:head>
@@ -356,7 +359,7 @@
 
 {#if app.hiddenInlineScripts}
 	{#each app.hiddenInlineScripts as runnable, index}
-		{#if runnable}
+		{#if runnable && !runHold?.held}
 			<HiddenComponent id={BG_PREFIX + index} {runnable} />
 		{/if}
 	{/each}

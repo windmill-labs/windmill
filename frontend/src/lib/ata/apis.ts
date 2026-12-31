@@ -3,6 +3,8 @@
 import pLimit from 'p-limit'
 import { workspaceStore } from '$lib/stores'
 import { get } from 'svelte/store'
+import { encodePathParam } from '$lib/apiPathParams'
+import { confinedSubpath } from './confinedPath'
 
 // Backend proxy fallback functions
 const getBackendProxyUrl = () => {
@@ -10,7 +12,7 @@ const getBackendProxyUrl = () => {
 	if (!workspace) {
 		throw new Error('No workspace available')
 	}
-	return `/api/w/${workspace}/npm_proxy`
+	return `/api/w/${encodePathParam('workspace', workspace)}/npm_proxy`
 }
 
 const backendProxyApi = async <T>(endpoint: string, resLimit: ResLimit): Promise<T | Error> => {
@@ -153,11 +155,15 @@ export const getDTSFileForModuleWithVersion = (
 	version: string,
 	// file comes with a prefix /
 	file: string
-) =>
-	fromPreferredSource<string>(
-		() => text(`https://cdn.jsdelivr.net/npm/${moduleName}@${version}${file}`),
+) => {
+	const confinedFile = confinedSubpath(file)
+	if (confinedFile === undefined) {
+		return Promise.resolve(new Error(`File ${file} is outside of package ${moduleName}`))
+	}
+	return fromPreferredSource<string>(
+		() => text(`https://cdn.jsdelivr.net/npm/${moduleName}@${version}${confinedFile}`),
 		async () => {
-			const proxyUrl = `${getBackendProxyUrl()}/file/${encodeURIComponent(moduleName)}/${encodeURIComponent(version)}${file}`
+			const proxyUrl = `${getBackendProxyUrl()}/file/${encodeURIComponent(moduleName)}/${encodeURIComponent(version)}${confinedFile}`
 			const proxied = await text(proxyUrl, { credentials: 'include' })
 			// The callers in ata/index.ts log a fixed message and drop the value, so a cause
 			// left inside the returned `Error` is a cause nothing ever prints.
@@ -165,6 +171,7 @@ export const getDTSFileForModuleWithVersion = (
 			return proxied
 		}
 	)
+}
 
 /**
  * Reading the body can fail as readily as connecting, and both have to surface as a value

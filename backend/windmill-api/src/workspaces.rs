@@ -10,7 +10,9 @@
 pub use windmill_api_workspaces::workspaces::*;
 use windmill_api_workspaces::workspaces::{build_copilot_settings_state, InstanceAISummary};
 
-use crate::ai::{invalidate_ai_request_cache_for_workspace, AIConfig};
+use crate::ai::{
+    attach_custom_ai_reasoning_levels, invalidate_ai_request_cache_for_workspace, AIConfig,
+};
 use crate::db::ApiAuthed;
 #[cfg(feature = "oauth2")]
 use crate::oauth2_oss::workspace_connect_slack;
@@ -61,6 +63,11 @@ pub fn workspaced_service() -> Router {
         )
         .route("/tarball", get(crate::workspaces_export::tarball_workspace))
         .route("/edit_copilot_config", post(edit_copilot_config))
+        .route(
+            "/settings_document",
+            get(crate::workspace_settings_document::get_settings_document)
+                .post(crate::workspace_settings_document::apply_settings_document),
+        )
         .route("/get_copilot_info", get(get_copilot_info))
         .route("/critical_alerts", get(get_critical_alerts))
         .route(
@@ -85,14 +92,13 @@ pub fn workspaced_service() -> Router {
     router
 }
 
-async fn edit_copilot_config(
+pub(crate) async fn edit_copilot_config(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
-    ApiAuthed { is_admin, username, .. }: ApiAuthed,
     Json(ai_config): Json<AIConfig>,
 ) -> JsonResult<EditCopilotConfigResponse> {
-    require_admin(is_admin, &username)?;
+    require_admin(authed.is_admin, &authed.username)?;
 
     if let Some(ref custom_prompts) = ai_config.custom_prompts {
         for (mode, prompt) in custom_prompts.iter() {
@@ -151,6 +157,9 @@ async fn edit_copilot_config(
     let copilot_disabled = ai_config.copilot_disabled;
     let sessions_storage_disabled = ai_config.sessions_storage_disabled;
     let sessions_retention_days = ai_config.sessions_retention_days;
+    let web_search = ai_config.web_search.clone();
+    let workspace_prompts = ai_config.custom_prompts.clone();
+    let workspace_models_in_flows_disabled = ai_config.workspace_models_in_flows_disabled;
     let instance_ai_config =
         sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
             .fetch_optional(&db)
@@ -164,8 +173,11 @@ async fn edit_copilot_config(
         .and_then(|v| serde_json::from_value::<AIConfig>(v.clone()).ok())
         .filter(|c| c.has_providers());
     let mut effective_ai_config = if workspace_has_config {
-        ai_config
-    } else if let Some(instance_config) = instance_config_with_providers {
+        let mut config = ai_config;
+        attach_custom_ai_reasoning_levels(&db, &mut config, &w_id).await?;
+        config
+    } else if let Some(mut instance_config) = instance_config_with_providers {
+        attach_custom_ai_reasoning_levels(&db, &mut instance_config, "admins").await?;
         instance_config
     } else if let Some(free_config) =
         crate::ai_free_tier_oss::free_tier_copilot_config(&db, &authed.email).await?
@@ -180,6 +192,15 @@ async fn edit_copilot_config(
     effective_ai_config.copilot_disabled = copilot_disabled;
     effective_ai_config.sessions_storage_disabled = sessions_storage_disabled;
     effective_ai_config.sessions_retention_days = sessions_retention_days;
+    effective_ai_config.web_search = web_search;
+    effective_ai_config.custom_prompts = layered_prompts(
+        instance_ai_config
+            .as_ref()
+            .and_then(|v| v.get("custom_prompts").cloned())
+            .and_then(|v| serde_json::from_value(v).ok()),
+        workspace_prompts,
+    );
+    effective_ai_config.workspace_models_in_flows_disabled |= workspace_models_in_flows_disabled;
 
     Ok(Json(EditCopilotConfigResponse {
         effective_ai_config,
@@ -190,7 +211,7 @@ async fn edit_copilot_config(
 }
 
 #[derive(Serialize)]
-struct EditCopilotConfigResponse {
+pub(crate) struct EditCopilotConfigResponse {
     effective_ai_config: AIConfig,
     has_instance_ai_config: bool,
     uses_instance_ai_config: bool,
@@ -224,18 +245,34 @@ async fn get_copilot_info(
     let sessions_retention_days = workspace_ai_config
         .as_ref()
         .and_then(|c| c.0.sessions_retention_days);
+    let web_search = workspace_ai_config
+        .as_ref()
+        .and_then(|c| c.0.web_search.clone());
+    let workspace_prompts = workspace_ai_config
+        .as_ref()
+        .and_then(|c| c.0.custom_prompts.clone());
+    let workspace_models_in_flows_disabled = workspace_ai_config
+        .as_ref()
+        .is_some_and(|c| c.0.workspace_models_in_flows_disabled);
     let instance_config =
         sqlx::query_scalar!("SELECT value FROM global_settings WHERE name = 'ai_config'")
             .fetch_optional(&db)
             .await?
-            .and_then(|v| serde_json::from_value::<AIConfig>(v).ok())
-            // A provider-less instance config (e.g. `{}`) is unconfigured; don't let it shadow the
-            // free-tier fallback, matching the proxy and edit_copilot_config paths.
-            .filter(|c| c.has_providers());
+            .and_then(|v| serde_json::from_value::<AIConfig>(v).ok());
+    let instance_prompts = instance_config
+        .as_ref()
+        .and_then(|c| c.custom_prompts.clone());
+    let instance_config = instance_config
+        // A provider-less instance config (e.g. `{}`) is unconfigured; don't let it shadow the
+        // free-tier fallback, matching the proxy and edit_copilot_config paths.
+        .filter(|c| c.has_providers());
     let mut effective =
         if let Some(workspace_ai_config) = workspace_ai_config.filter(|c| c.0.has_providers()) {
-            workspace_ai_config.0
-        } else if let Some(instance_config) = instance_config {
+            let mut config = workspace_ai_config.0;
+            attach_custom_ai_reasoning_levels(&db, &mut config, &w_id).await?;
+            config
+        } else if let Some(mut instance_config) = instance_config {
+            attach_custom_ai_reasoning_levels(&db, &mut instance_config, "admins").await?;
             instance_config
         } else if let Some(free_config) =
             crate::ai_free_tier_oss::free_tier_copilot_config(&db, &authed.email).await?
@@ -250,7 +287,30 @@ async fn get_copilot_info(
     effective.copilot_disabled = copilot_disabled;
     effective.sessions_storage_disabled = sessions_storage_disabled;
     effective.sessions_retention_days = sessions_retention_days;
+    effective.web_search = web_search;
+    effective.custom_prompts = layered_prompts(instance_prompts, workspace_prompts);
+    effective.workspace_models_in_flows_disabled |= workspace_models_in_flows_disabled;
     Ok(Json(effective))
+}
+
+/// The instance's prompts apply in every workspace, whoever provides its models; a workspace's
+/// own prompt for a mode follows the instance's.
+fn layered_prompts(
+    instance: Option<std::collections::HashMap<String, String>>,
+    workspace: Option<std::collections::HashMap<String, String>>,
+) -> Option<std::collections::HashMap<String, String>> {
+    let mut prompts = std::collections::HashMap::<String, String>::new();
+    for (mode, prompt) in instance.into_iter().chain(workspace).flatten() {
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            continue;
+        }
+        prompts
+            .entry(mode)
+            .and_modify(|base| *base = format!("{base}\n\n{prompt}"))
+            .or_insert_with(|| prompt.to_string());
+    }
+    (!prompts.is_empty()).then_some(prompts)
 }
 
 #[cfg(feature = "enterprise")]
@@ -265,6 +325,7 @@ pub async fn get_critical_alerts(
         &authed.username,
         &authed.email,
         authed.job_id.is_some(),
+        authed.super_admin_withheld,
         &db,
     )
     .await?;
@@ -288,6 +349,7 @@ pub async fn acknowledge_critical_alert(
         &authed.username,
         &authed.email,
         authed.job_id.is_some(),
+        authed.super_admin_withheld,
         &db,
     )
     .await?;
@@ -321,7 +383,7 @@ pub struct MuteCriticalAlertRequest {
 }
 
 #[cfg(feature = "enterprise")]
-async fn mute_critical_alerts(
+pub(crate) async fn mute_critical_alerts(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     authed: ApiAuthed,

@@ -41,6 +41,13 @@ async fn run_batch(
     unsupported: bool,
 ) -> anyhow::Result<()> {
     std::env::set_var("ALLOW_PRIVATE_AI_BASE_URLS", "true");
+    // A tool's own tag must be a custom tag of the workspace, whoever the agent runs as.
+    windmill_common::worker::CUSTOM_TAGS_PER_WORKSPACE.store(Arc::new(
+        windmill_common::worker::CustomTags::from(vec![
+            "bun".to_string(),
+            "unserved-tool-tag".to_string(),
+        ]),
+    ));
     let server = ApiServer::start(db.clone()).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);

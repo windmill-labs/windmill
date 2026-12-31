@@ -565,6 +565,20 @@ impl WorkspaceDependenciesPrefetched {
         })
     }
 
+    /// The workspace renv.lock to run with, if the script names one or a default applies.
+    pub fn get_r(&self) -> error::Result<Option<String>> {
+        use WorkspaceDependenciesPrefetchedInternal::*;
+        self.internal.assert_no_extra_mode().map_err(map_err)?;
+        Ok(match &self.internal {
+            Explicit(wdar @ WorkspaceDependenciesAnnotatedRefs { external, .. }) => {
+                wdar.assert_external_less_than(2).map_err(map_err)?;
+                external.get(0).map(|wd| wd.content.clone())
+            }
+            Implicit { workspace_dependencies, .. } => Some(workspace_dependencies.content.clone()),
+            None => Option::None,
+        })
+    }
+
     /// Is the runnable permitted to have external references
     pub fn is_external_references_permitted(runnable_path: &str) -> bool {
         !BLACKLIST.contains(runnable_path) && !runnable_path.starts_with("hub/")
@@ -605,7 +619,7 @@ impl WorkspaceDependenciesPrefetched {
         use WorkspaceDependenciesPrefetchedInternal::*;
         match (self.language, &self.internal) {
             // These languages except for python had none of this functionality
-            (Php | Bun | Bunnative | Go | Powershell, wdp) => {
+            (Php | Bun | Bunnative | Go | Powershell | Rlang, wdp) => {
                 wdp.assert_no_workspace_dependencies()?
             }
 

@@ -4,7 +4,8 @@ use sqlx::PgConnection;
 use std::collections::HashMap;
 use windmill_common::{
     error::{Error, Result},
-    BASE_URL, DB,
+    global_settings::github_webhook_base_url,
+    DB,
 };
 
 use crate::{
@@ -33,17 +34,17 @@ impl External for GitHub {
     async fn create(
         &self,
         w_id: &str,
-        _oauth_data: &Self::OAuthData,
+        oauth_data: &Self::OAuthData,
         webhook_token: &str,
         data: &NativeTriggerData<Self::ServiceConfig>,
         db: &DB,
         _tx: &mut PgConnection,
     ) -> Result<Self::CreateResponse> {
-        let base_url = &**BASE_URL.load();
+        let base_url = github_webhook_base_url(db).await?;
 
         // During create, we don't have external_id yet (GitHub assigns the hook ID)
         let webhook_url = generate_webhook_service_url(
-            base_url,
+            &base_url,
             w_id,
             &data.script_path,
             data.is_flow,
@@ -69,7 +70,15 @@ impl External for GitHub {
         });
 
         let response: CreateWebhookResponse = self
-            .http_client_request(&url, Method::POST, w_id, db, None, Some(&payload))
+            .http_client_request(
+                &url,
+                Method::POST,
+                w_id,
+                &oauth_data.connection_path,
+                db,
+                None,
+                Some(&payload),
+            )
             .await?;
 
         Ok(response)
@@ -78,18 +87,18 @@ impl External for GitHub {
     async fn update(
         &self,
         w_id: &str,
-        _oauth_data: &Self::OAuthData,
+        oauth_data: &Self::OAuthData,
         external_id: &str,
         webhook_token: &str,
         data: &NativeTriggerData<Self::ServiceConfig>,
         db: &DB,
         _tx: &mut PgConnection,
     ) -> Result<serde_json::Value> {
-        let base_url = &**BASE_URL.load();
+        let base_url = github_webhook_base_url(db).await?;
 
         // Now we have external_id, include it in the webhook URL
         let webhook_url = generate_webhook_service_url(
-            base_url,
+            &base_url,
             w_id,
             &data.script_path,
             data.is_flow,
@@ -114,7 +123,15 @@ impl External for GitHub {
         });
 
         let _: serde_json::Value = self
-            .http_client_request(&url, Method::PATCH, w_id, db, None, Some(&payload))
+            .http_client_request(
+                &url,
+                Method::PATCH,
+                w_id,
+                &oauth_data.connection_path,
+                db,
+                None,
+                Some(&payload),
+            )
             .await?;
 
         // Return the resolved service_config
@@ -125,7 +142,7 @@ impl External for GitHub {
     async fn get(
         &self,
         w_id: &str,
-        _oauth_data: &Self::OAuthData,
+        oauth_data: &Self::OAuthData,
         external_id: &str,
         db: &DB,
         _tx: &mut PgConnection,
@@ -137,7 +154,14 @@ impl External for GitHub {
         };
 
         let data = self
-            .get_webhook(w_id, &owner, &repo, external_id, db)
+            .get_webhook(
+                w_id,
+                &oauth_data.connection_path,
+                &owner,
+                &repo,
+                external_id,
+                db,
+            )
             .await?;
         Ok(Some(data))
     }
@@ -145,7 +169,7 @@ impl External for GitHub {
     async fn delete(
         &self,
         w_id: &str,
-        _oauth_data: &Self::OAuthData,
+        oauth_data: &Self::OAuthData,
         external_id: &str,
         db: &DB,
         _tx: &mut PgConnection,
@@ -165,7 +189,15 @@ impl External for GitHub {
         // Swallow 404 only (webhook may already be deleted on GitHub); propagate
         // other errors so callers don't think cleanup succeeded when it didn't.
         let result: std::result::Result<serde_json::Value, _> = self
-            .http_client_request::<_, ()>(&url, Method::DELETE, w_id, db, None, None)
+            .http_client_request::<_, ()>(
+                &url,
+                Method::DELETE,
+                w_id,
+                &oauth_data.connection_path,
+                db,
+                None,
+                None,
+            )
             .await;
 
         match result {
@@ -180,7 +212,7 @@ impl External for GitHub {
         db: &DB,
         workspace_id: &str,
         triggers: &[NativeTrigger],
-        _oauth_data: &Self::OAuthData,
+        oauth_data: &Self::OAuthData,
         synced: &mut Vec<crate::sync::TriggerSyncInfo>,
         errors: &mut Vec<crate::sync::SyncError>,
     ) {
@@ -208,7 +240,15 @@ impl External for GitHub {
             );
 
             let result: std::result::Result<GithubWebhookApiResponse, _> = self
-                .http_client_request::<_, ()>(&url, Method::GET, workspace_id, db, None, None)
+                .http_client_request::<_, ()>(
+                    &url,
+                    Method::GET,
+                    workspace_id,
+                    &oauth_data.connection_path,
+                    db,
+                    None,
+                    None,
+                )
                 .await;
 
             match result {
@@ -263,7 +303,15 @@ impl External for GitHub {
             .cloned()
             .unwrap_or_default();
 
-        let payload: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let mut payload: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        // GitHub echoes the hook's own delivery URL (ping and meta events), which carries the
+        // token Windmill registered for it; the run's arguments are readable by every viewer.
+        if let Some(config) = payload
+            .pointer_mut("/hook/config")
+            .and_then(|config| config.as_object_mut())
+        {
+            config.remove("url");
+        }
 
         args.insert(
             "event".to_string(),
@@ -295,7 +343,7 @@ impl External for GitHub {
     fn error_hint(&self, status: StatusCode) -> Option<&'static str> {
         match status {
             StatusCode::UNAUTHORIZED => {
-                Some("reconnect the GitHub integration from Workspace settings > Integrations.")
+                Some("reconnect the GitHub account this uses with Reconnect next to it, or ask its owner or an admin to.")
             }
             StatusCode::FORBIDDEN => Some(
                 "check that the OAuth app is authorized for the organization and that the \
@@ -363,6 +411,7 @@ impl GitHub {
     async fn get_webhook(
         &self,
         w_id: &str,
+        connection_path: &str,
         owner: &str,
         repo: &str,
         external_id: &str,
@@ -374,7 +423,7 @@ impl GitHub {
         );
 
         let response: GithubWebhookApiResponse = self
-            .http_client_request::<_, ()>(&url, Method::GET, w_id, db, None, None)
+            .http_client_request::<_, ()>(&url, Method::GET, w_id, connection_path, db, None, None)
             .await?;
 
         Ok(GithubTriggerData {

@@ -277,6 +277,63 @@ pub fn send_error(e: reqwest::Error, context: &str) -> Error {
     }
 }
 
+/// Most bytes of a provider's error response that are read. The provider is reached through a
+/// URL the caller chose, and an error body is held, and copied into the error, in memory.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// The start of an error response's body: no more than [`MAX_ERROR_BODY_BYTES`] are read,
+/// after decompression, and the rest is left unread.
+pub async fn read_error_body(response: Response) -> String {
+    use tokio_stream::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    let mut truncated = false;
+    while let Some(Ok(chunk)) = stream.next().await {
+        let room = MAX_ERROR_BODY_BYTES - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let mut body = String::from_utf8_lossy(&body).into_owned();
+    if truncated {
+        body.push_str("… [truncated]");
+    }
+    body
+}
+
+/// Most bytes of a provider's successful, non-streamed response that are read into memory.
+pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// A whole response body, refused once it passes `max` bytes after decompression.
+pub async fn read_body_capped(response: Response, max: usize) -> Result<bytes::Bytes, String> {
+    use tokio_stream::StreamExt;
+    let mut stream = response.bytes_stream();
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        if body.len().saturating_add(chunk.len()) > max {
+            return Err(format!("response larger than {} MiB", max / (1024 * 1024)));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+/// Parses a JSON response body read through [`read_body_capped`].
+pub async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    response: Response,
+    what: &str,
+) -> Result<T, Error> {
+    let body = read_body_capped(response, MAX_RESPONSE_BODY_BYTES)
+        .await
+        .map_err(|e| Error::internal_err(format!("Failed to read the {what} response: {e}")))?;
+    serde_json::from_slice(&body)
+        .map_err(|e| Error::internal_err(format!("Failed to parse the {what} response: {e}")))
+}
+
 async fn send_once(request: RequestBuilder) -> Result<Response, Error> {
     let response = request
         .send()
@@ -285,7 +342,7 @@ async fn send_once(request: RequestBuilder) -> Result<Response, Error> {
     let status = response.status();
     if status.is_client_error() || status.is_server_error() {
         let headers = response.headers().clone();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_error_body(response).await;
         return Err(response_error(status, &headers, &body, body.clone()));
     }
     Ok(response)
@@ -326,6 +383,15 @@ impl Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn error_body_is_read_up_to_the_cap() {
+        let big = "é".repeat(MAX_ERROR_BODY_BYTES);
+        let response = Response::from(http::Response::new(big));
+        let body = read_error_body(response).await;
+        assert!(body.len() < MAX_ERROR_BODY_BYTES + 64, "{}", body.len());
+        assert!(body.ends_with("[truncated]"));
+    }
 
     /// Error responses as providers send them, each with the retry decision of the client
     /// the rule is taken from.

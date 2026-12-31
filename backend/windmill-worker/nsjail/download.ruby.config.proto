@@ -19,7 +19,10 @@ clone_newnet: false
 clone_newuser: {CLONE_NEWUSER}
 
 skip_setsid: true
-keep_caps: true
+# No capability needed: writes go to the rw-mounted dirs as the jail's own uid, like the run.* profiles.
+keep_caps: false
+# The worker clears the launcher's environment and sets a fixed list (PATH, HOME, the
+# instance proxies): the gems installed here are shared by every workspace.
 keep_env: true
 mount_proc: true
 
@@ -89,11 +92,17 @@ mount {
 {TMP_MOUNT_BLOCK}
 
 mount {
-    src: "{TARGET}"
-    dst: "{TARGET}"
+    src: {TARGET}
+    dst: {TARGET}
     is_bind: true
     mandatory: false
     rw: true
+}
+
+mount {
+    src: {GEMRC}
+    dst: {GEMRC}
+    is_bind: true
 }
 
 mount {

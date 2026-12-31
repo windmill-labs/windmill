@@ -33,11 +33,17 @@ def get_client() -> httpx.Client
 # Args:
 #     endpoint: API endpoint path
 #     raise_for_status: Whether to raise an exception on HTTP errors
+#     retry_transient: Retry on 429 and 502-504 with exponential backoff, honoring
+#         Retry-After. Pass False for an endpoint with a side effect.
+#     retry_budget: Most seconds to spend sleeping between retries (at most 15)
+#     deadline: time.monotonic() value no attempt or retry sleep starts past. Each attempt
+#         gets the time left as its httpx timeout, which applies to each network
+#         operation: a response already arriving in chunks may finish later
 #     **kwargs: Additional arguments passed to httpx.get
 # 
 # Returns:
 #     HTTP response object
-def get(endpoint, raise_for_status = True, **kwargs) -> httpx.Response
+def get(endpoint, raise_for_status = True, *, retry_transient: bool = True, retry_budget: float | None = None, deadline: float | None = None, **kwargs) -> httpx.Response
 
 # Make an HTTP POST request to the Windmill API.
 # 
@@ -71,6 +77,16 @@ def run_script_by_hash_async(hash_: str, args: dict = None, scheduled_in_secs: i
 
 # Create a flow job and return its job id.
 def run_flow_async(path: str, args: dict = None, scheduled_in_secs: int = None, do_not_track_in_parent: bool = True, tag: str = None) -> str
+
+# Start the deployed flow at ``path`` with some steps overridden and return its job id.
+# 
+# See ``test_flow`` for ``steps``.
+def test_flow_async(path: str, args: dict = None, steps: dict = None) -> str
+
+# Run the deployed flow at ``path`` with some steps overridden and return its result.
+# 
+# See the module-level ``test_flow``.
+def test_flow(path: str, args: dict = None, steps: dict = None, timeout: dt.timedelta | int | float | None = None, verbose: bool = False, assert_result_is_not_none: bool = False) -> Any
 
 # Run script by path synchronously and return its result.
 def run_script_by_path(path: str, args: dict = None, timeout: dt.timedelta | int | float | None = None, verbose: bool = False, cleanup: bool = True, assert_result_is_not_none: bool = False, tag: str = None) -> Any
@@ -141,6 +157,25 @@ def get_root_job_id(job_id: str | None = None) -> dict
 # Returns:
 #     JWT token string
 def get_id_token(audience: str, expires_in: int | None = None) -> str
+
+# Keyword arguments for a provider's own client library that send its calls through
+# the models enabled in the workspace AI settings, with their limits, instead of an AI
+# resource. ``anthropic`` gives arguments for ``anthropic.Anthropic``, every other
+# provider for ``openai.OpenAI``; ``library`` overrides that, for Claude models on
+# ``azure_foundry``. Google AI and AWS Bedrock are not served.
+# 
+# Example:
+#     >>> client = OpenAI(**wmill.get_ai_settings_connection("openai"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("anthropic"))
+#     >>> client = Anthropic(**wmill.get_ai_settings_connection("azure_foundry", "anthropic"))
+def get_ai_settings_connection(provider: AiSettingsProvider, library: Optional[Literal['openai', 'anthropic']] = None) -> dict
+
+# The client library and keyword arguments for an ``AiProvider`` input, whatever the
+# runner picked: the workspace models (through the AI settings, with their limits) or one
+# of their AI resources (straight to the provider). ``api`` is ``anthropic`` for Anthropic
+# and for Claude on Azure Foundry, ``openai`` for every other provider. ``model`` is the picked
+# model.
+def get_ai_connection(llm: AiProvider) -> dict
 
 # Get the status of a job.
 # 
@@ -265,15 +300,31 @@ def get_flow_user_state(key: str) -> Any
 def version()
 
 # Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-# initiate an S3 connection from DuckDB
+# initiate an S3 connection from DuckDB.
+# 
+# Without a resource path, the connection goes to the workspace storage through Windmill's
+# S3 proxy when that storage is S3: address it as ``s3://<bucket>/<key>`` with the
+# storage's own bucket, returned as ``s3_bucket``. Pass the resource path to connect with
+# the storage's own credentials instead.
 def get_duckdb_connection_settings(s3_resource_path: str = '') -> DuckDbConnectionSettings | None
 
 # Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-# initiate an S3 connection from Polars
+# initiate an S3 connection from Polars.
+# 
+# Without a resource path, the connection goes to the workspace storage through Windmill's
+# S3 proxy when that storage is S3: address it as ``s3://<bucket>/<key>`` with the
+# storage's own bucket, returned as ``s3_bucket``. Pass the resource path to connect with
+# the storage's own credentials instead.
 def get_polars_connection_settings(s3_resource_path: str = '') -> PolarsConnectionSettings
 
 # Convenient helpers that takes an S3 resource as input and returns the settings necessary to
-# initiate an S3 connection using boto3
+# initiate an S3 connection using boto3.
+# 
+# Without a resource path, the connection goes to the workspace storage through Windmill's
+# S3 proxy when that storage is S3: pass the storage's own bucket as ``Bucket``. The proxy
+# serves object reads, writes, deletes, listing and multipart uploads of that bucket only;
+# presigned URLs, other buckets and bucket-level APIs need the storage's own credentials,
+# which passing the resource path returns.
 def get_boto3_connection_settings(s3_resource_path: str = '') -> Boto3ConnectionSettings
 
 # Load a file from the workspace s3 bucket and returns its content as bytes.
@@ -419,6 +470,12 @@ def get_shared_state(path: str = 'state.json') -> None
 
 # Get URLs needed for resuming a flow after suspension.
 # 
+# Send ``approvalPage`` to people who approve: the approval page enforces the
+# step's approval conditions (sign-in required, required groups, self-approval
+# disabled). ``resume`` and ``cancel`` are standalone capability URLs for
+# programmatic use: whoever holds one can resume or cancel the step, and the
+# approval conditions are not checked.
+# 
 # Args:
 #     approver: Optional approver name
 #     flow_level: If True, generate resume URLs for the parent flow instead of the
@@ -430,6 +487,11 @@ def get_shared_state(path: str = 'state.json') -> None
 def get_resume_urls(approver: str = None, flow_level: bool = None) -> dict
 
 # Get the resume URLs bound to one ``wait_for_approval`` step of this workflow.
+# 
+# Only ``approvalPage`` enforces the step's approval conditions (e.g.
+# ``self_approval=False``). ``resume`` and ``cancel`` are standalone capability
+# URLs: whoever holds one can resume or cancel the step. When the step sets
+# approval conditions, send ``approvalPage`` to approvers instead.
 # 
 # Args:
 #     step_key: Checkpoint key of the approval step, as passed to

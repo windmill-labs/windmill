@@ -64,6 +64,7 @@
 		flowModuleSchemaMap = undefined
 	}: Props = $props()
 
+	const editor = getContext<FlowEditorContext>('FlowEditorContext')
 	const {
 		selectionManager,
 		flowStore,
@@ -75,7 +76,7 @@
 		previewArgs,
 		flowInputEditorState,
 		stepsInputArgs
-	} = getContext<FlowEditorContext>('FlowEditorContext')
+	} = editor
 
 	const selectedId = $derived(selectionManager.getSelectedId())
 
@@ -119,7 +120,7 @@
 		resolvedCount={resolvedModuleIds.length}
 	/>
 {:else if selectedId?.startsWith('settings')}
-	<FlowSettings {enableAi} {noEditor} />
+	<FlowSettings {enableAi} {noEditor} {selectedId} {newFlow} />
 {:else if selectedId === 'Input'}
 	<FlowInput
 		{noEditor}
@@ -132,7 +133,6 @@
 		on:applyArgs
 		{onTestFlow}
 		{previewOpen}
-		{flowModuleSchemaMap}
 	/>
 {:else if selectedId === 'Result'}
 	<FlowResult {noEditor} {job} {isOwner} {suspendStatus} {onOpenDetails} />
@@ -146,9 +146,7 @@
 	<TriggersEditor
 		on:applyArgs
 		on:addPreprocessor={async (e) => {
-			await insertNewPreprocessorModule(flowStore, flowStateStore, {
-				language: 'bun'
-			})
+			if (!(await insertNewPreprocessorModule(editor, { language: 'bun' }))) return
 			stepsInputArgs.setStepArgs('preprocessor', e.detail.args ?? {})
 			selectionManager.selectId('preprocessor')
 		}}
@@ -176,6 +174,7 @@
 		isDeployed={savedFlow && !savedFlow?.draft_only}
 		schema={flowStore.val.schema}
 		{onDeployTrigger}
+		chatMode={!!flowStore.val.value.chat_input_enabled}
 	/>
 {:else if selectedId?.startsWith('subflow:')}
 	<ExpandedSubflowStep

@@ -25,10 +25,21 @@ import { globalTools, prepareGlobalSystemMessage, type SessionPromptContext } fr
 import { appendPlanModeInstructions } from '../planMode'
 import { PlanModeController } from '../planModeController.svelte'
 import { pipelineTools } from '../pipeline/core'
+import type { Tool } from '../shared'
+import { everyChatTool } from '../groupingTools'
 import { assembleGlobalSystemMessage, assembleGlobalTools } from './globalAssembly'
 import { filterSessionTools, sessionToolAllowed } from './sessionToolset'
 import { capabilitiesForRole, fullSessionAccess } from './sessionAccess'
-import type { SessionAccess, SessionCapability, SessionTool } from '../sessionCapabilities'
+import {
+	canBuild,
+	USE_MODE_ACCESS,
+	type SessionAccess,
+	type SessionCapability,
+	type SessionTool
+} from '../sessionCapabilities'
+import { FULL_CAPABILITIES, legacyOperatorCapabilities } from '$lib/roleCapabilities'
+import { buildsAnything } from '$lib/editRights'
+import type { AuthorLevel, OperatorSettings, RoleCapabilities } from '$lib/gen'
 
 const ASSEMBLY_OPTS = {
 	previewTools: true,
@@ -54,9 +65,13 @@ function sessionReachableTools(): SessionTool<any>[] {
 }
 
 function withheldNames(access: SessionAccess): string[] {
+	// Shipped, not merely allowed: a kind-taking tool left with no kind is dropped too.
+	const shipped = new Set(
+		filterSessionTools(sessionReachableTools(), access).map((t) => t.def.function.name)
+	)
 	return sessionReachableTools()
-		.filter((t) => !sessionToolAllowed(t, access))
 		.map((t) => t.def.function.name)
+		.filter((n) => !shipped.has(n))
 }
 
 /** The tools a session actually ships, through the same assembly production uses. */
@@ -64,38 +79,49 @@ function shippedSessionTools(access: SessionAccess) {
 	return filterSessionTools(assembleGlobalTools(ASSEMBLY_OPTS), access)
 }
 
+/** A session that can change the workspace, holding `capabilities` besides. */
 function accessWith(capabilities: SessionCapability[]): SessionAccess {
-	return new Set(capabilities)
+	return new Set<SessionCapability>(['modify_workspace', ...capabilities])
 }
 
-/** The profiles a real session can hold, keyed for the test name, over every combination
- * of the role facts `capabilitiesForRole` reads. */
-const REACHABLE_PROFILES = [
-	...new Map(
-		[false, true].flatMap((isAdmin) =>
-			[false, true].flatMap((operator) =>
-				// `checkDeployRules` bypasses on admin, so an admin has only the one outcome.
-				(isAdmin ? [true] : [false, true]).flatMap((deployRulesPass) =>
-					// The operator rights a workspace can set: none, the builder right, both locks.
-					[
-						undefined,
-						{ builder_flows: true },
-						{ builder_apps: true },
-						{ builder_flows: true, builder_apps: true },
-						{ manage_schedules: false, manage_triggers: false }
-					].map((operatorSettings) => {
-						const access = capabilitiesForRole({
-							isAdmin,
-							operator,
-							deployRulesPass,
-							operatorSettings
-						})
-						return [[...access].sort().join(',') || 'none', access] as const
-					})
+const LEVELS: AuthorLevel[] = ['none', 'compose', 'full']
+
+/** Every role a workspace can define, over the capabilities `capabilitiesForRole` reads: `full`
+ * flows or apps require `code`, as `RoleCapabilities::validate` refuses otherwise. */
+const ROLES: RoleCapabilities[] = [false, true]
+	.flatMap((code) =>
+		LEVELS.flatMap((flows) =>
+			LEVELS.flatMap((apps) =>
+				[false, true].flatMap((manage_schedules) =>
+					[false, true].map((manage_triggers) => ({
+						...FULL_CAPABILITIES,
+						code,
+						flows,
+						apps,
+						manage_schedules,
+						manage_triggers
+					}))
 				)
 			)
 		)
-	).entries()
+	)
+	.filter((c) => c.code || (c.flows !== 'full' && c.apps !== 'full'))
+
+/** The profiles a real session can hold, keyed for the test name, over every combination
+ * of the role facts `capabilitiesForRole` reads, and the read-only one. */
+const REACHABLE_PROFILES: [string, SessionAccess][] = [
+	...new Map(
+		[false, true].flatMap((isAdmin) =>
+			// `checkDeployRules` bypasses on admin, so an admin has only the one outcome.
+			(isAdmin ? [true] : [false, true]).flatMap((deployRulesPass) =>
+				ROLES.map((capabilities) => {
+					const access = capabilitiesForRole({ isAdmin, deployRulesPass, capabilities })
+					return [[...access].sort().join(',') || 'none', access] as const
+				})
+			)
+		)
+	).entries(),
+	['read-only', USE_MODE_ACCESS]
 ]
 
 /** One per branch of getSessionContextPromptSection — each words the deploy target
@@ -117,6 +143,15 @@ describe('session tool policies', () => {
 		const filtered = filterSessionTools(tools, fullSessionAccess())
 		expect(filtered).toHaveLength(tools.length)
 		filtered.forEach((tool, i) => expect(tool).toBe(tools[i]))
+	})
+
+	// The mode picker reads the role and the toolset reads the access built from it: if they
+	// disagree, the picker offers Build while the chat holds only Use's tools, or the reverse.
+	it('agrees with the role on whether the session can build', () => {
+		for (const capabilities of ROLES) {
+			const access = capabilitiesForRole({ isAdmin: false, deployRulesPass: true, capabilities })
+			expect(canBuild(access)).toBe(buildsAnything(capabilities))
+		}
 	})
 
 	it('withholds a tool that arrives without a policy', () => {
@@ -197,6 +232,26 @@ describe('session tool policies', () => {
 		expect((original.def.function.parameters as any).properties.type.enum).toContain('script')
 	})
 
+	// Keyed on the tags, so a tool added untagged stays out of a production workspace.
+	it('ships a read-only session the reads and the deployed runs, and nothing that writes', () => {
+		const shipped = shippedSessionTools(USE_MODE_ACCESS)
+		expect(shipped.filter((t) => !t.planModeSafe && !t.readOnlySafe)).toEqual([])
+		const names = shipped.map((t) => t.def.function.name)
+		expect(names).toEqual(expect.arrayContaining(['read_workspace_item', 'list_runs', 'run_flow']))
+		for (const write of ['write_script', 'test_run_script', 'deploy_workspace_item']) {
+			expect(names).not.toContain(write)
+		}
+	})
+
+	it('offers the workspace settings tools to admins only', () => {
+		const settingsTools = ['get_workspace_settings', 'set_workspace_settings']
+		for (const [, access] of REACHABLE_PROFILES) {
+			const names = shippedSessionTools(access).map((t) => t.def.function.name)
+			const offered = settingsTools.filter((n) => names.includes(n))
+			expect(offered).toEqual(access.has('admin') ? settingsTools : [])
+		}
+	})
+
 	// Naming a tool the model was not given produces invented calls. Asserted over the
 	// ASSEMBLED message: the session-state, pipeline and plan-mode sections are each
 	// appended by a different caller, and each can name a withheld tool.
@@ -261,6 +316,45 @@ describe('session tool policies', () => {
 		}
 	})
 
+	it('tells a composing role hub scripts are refused only when it lacks code', async () => {
+		const tool = globalTools.find((t) => t.def.function.name === 'get_instructions')!
+		const texts = async (code: boolean) => {
+			const access = capabilitiesForRole({
+				isAdmin: false,
+				deployRulesPass: true,
+				capabilities: { ...FULL_CAPABILITIES, code, flows: 'compose', apps: 'compose' }
+			})
+			const guide = (subject: string) =>
+				tool.fn({
+					args: { subject },
+					workspace: 'ws',
+					helpers: { access },
+					toolId: 't1',
+					toolCallbacks: { setToolStatus: () => {} }
+				} as any) as Promise<string>
+			return {
+				flow: await guide('flow'),
+				app: await guide('app'),
+				agent: await guide('agent'),
+				prompt: prepareGlobalSystemMessage(undefined, { user: { username: 'u' }, access })
+					.content as string
+			}
+		}
+		const refusesHub = /refuse[sd]? [^.]*hub|hub [^.]*(are|is) refused/i
+		const without = await texts(false)
+		const withCode = await texts(true)
+		for (const subject of ['flow', 'app'] as const) {
+			expect(without[subject]).toMatch(refusesHub)
+			expect(withCode[subject]).not.toMatch(refusesHub)
+		}
+		expect(withCode.flow).toContain('deployed in the workspace or hub scripts')
+		// Without `code` the agent guide names only deployed scripts, so it never mentions hub scripts.
+		expect(without.agent).not.toContain('hub script')
+		expect(withCode.agent).toContain('hub script')
+		expect(without.prompt).toContain('the server refuses inline code and hub scripts')
+		expect(withCode.prompt).not.toMatch(refusesHub)
+	})
+
 	// A data setup needs SQL and inline runnables, neither of which a builder has.
 	it('offers a builder no init_app data setup', async () => {
 		const tool = globalTools.find((t) => t.def.function.name === 'init_app')!
@@ -286,5 +380,68 @@ describe('session tool policies', () => {
 			}).content
 			expect(full).toBe(ungated)
 		}
+	})
+
+	// The operator's own rights outrun the chat's tools: what they schedule in the UI must not
+	// be sent to an admin.
+	it("sends an operator to the UI for what their role allows and the chat's tools do not", () => {
+		const prompt = (operatorSettings: Partial<OperatorSettings>): string =>
+			prepareGlobalSystemMessage(undefined, {
+				user: { username: 'op' },
+				access: capabilitiesForRole({
+					isAdmin: false,
+					deployRulesPass: true,
+					capabilities: legacyOperatorCapabilities(operatorSettings as OperatorSettings)
+				})
+			}).content as string
+
+		// None of these is sent to the UI: the chat drafts them itself.
+		expect(prompt({})).not.toContain('they can still edit themselves on their pages')
+		expect(prompt({})).toContain(
+			'lets them create and edit resources, variables, schedules, and triggers'
+		)
+		expect(prompt({})).toContain('schedule a deployed script or flow themselves')
+		expect(prompt({ manage_schedules: false })).not.toContain('schedule a deployed script')
+	})
+})
+
+describe('lookup tools', () => {
+	// A lookup's row folds into a collapsed group, so it must be a call plan mode lets run; and
+	// the transcript looks a name up across the assembled toolsets, so a name is a lookup
+	// everywhere or nowhere.
+	it('are plan-mode-safe, and agree on every name across the assembled toolsets', () => {
+		const tools = everyChatTool()
+		const name = (t: Tool<any>) => t.def.function.name
+		expect(tools.filter((t) => t.lookup && !t.planModeSafe).map(name)).toEqual([])
+		const lookup = new Map<string, Set<boolean>>()
+		for (const t of tools) lookup.set(name(t), (lookup.get(name(t)) ?? new Set()).add(!!t.lookup))
+		expect([...lookup].filter(([, values]) => values.size > 1).map(([n]) => n)).toEqual([])
+	})
+})
+
+describe('test-run tools', () => {
+	// The transcript looks a name up across the assembled toolsets, so a name runs the same kind
+	// of item in every toolset that offers it, or is a test run in none.
+	it('agree on every name across the assembled toolsets', () => {
+		const kinds = new Map<string, Set<string | undefined>>()
+		for (const t of everyChatTool()) {
+			const name = t.def.function.name
+			kinds.set(name, (kinds.get(name) ?? new Set()).add(t.testRun))
+		}
+		expect([...kinds].filter(([, values]) => values.size > 1).map(([n]) => n)).toEqual([])
+	})
+})
+
+describe('draft write tools', () => {
+	// Script, flow and app writes have a diff card or an edit group. Every other item kind's
+	// writes need its own draft capability and show only the item's path, so a new one must say
+	// how its rows fold.
+	it('include every write needing a per-kind draft capability', () => {
+		const ownCard = new Set(['write_draft', 'write_flow_draft', 'write_app_draft'])
+		const perKind = (t: (typeof globalTools)[number]) =>
+			t.requires?.some((c) => /^write_\w+_draft$/.test(c) && !ownCard.has(c))
+		expect(
+			globalTools.filter((t) => perKind(t) && !t.draftWrite).map((t) => t.def.function.name)
+		).toEqual([])
 	})
 })

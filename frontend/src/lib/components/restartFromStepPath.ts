@@ -2,12 +2,19 @@ import type { FlowModule } from '$lib/gen'
 
 export type NestedRestartStep = { step_id: string; branch_or_iteration_n?: number }
 
-export type ContainerType = 'branchone' | 'forloopflow' | 'flow' | 'whileloopflow' | 'branchall'
+export type ContainerType =
+	| 'branchone'
+	| 'forloopflow'
+	| 'flow'
+	| 'whileloopflow'
+	| 'branchall'
+	| 'trycatch'
 
 export type AncestorEntry = {
 	stepId: string
 	type: ContainerType
-	/** For BranchOne: -1 means default branch, 0..N-1 means branches[i] */
+	/** For BranchOne: -1 means default branch, 0..N-1 means branches[i]. For a try/catch: 0 means
+	 * `try`, 1 means `catch`. */
 	branchIndex?: number
 	/** True for parallel ForLoop / BranchAll — backend rejects nested restart
 	 * inside parallel containers, so the caller should hide the restart button. */
@@ -59,6 +66,16 @@ export function findStepPath(modules: FlowModule[], targetId: string): StepPath 
 					}
 				}
 			}
+		} else if (value.type === 'trycatch') {
+			for (const [branchIndex, side] of [value.try, value.catch].entries()) {
+				const sub = findStepPath(side, targetId)
+				if (sub) {
+					return {
+						target: sub.target,
+						ancestors: [{ stepId: mod.id, type: 'trycatch', branchIndex }, ...sub.ancestors]
+					}
+				}
+			}
 		} else if (value.type === 'branchall') {
 			for (let i = 0; i < value.branches.length; i++) {
 				const sub = findStepPath(value.branches[i].modules, targetId)
@@ -70,7 +87,8 @@ export function findStepPath(modules: FlowModule[], targetId: string): StepPath 
 								stepId: mod.id,
 								type: 'branchall',
 								branchIndex: i,
-								parallel: value.parallel === true
+								// A BranchAll is parallel unless `parallel: false`.
+								parallel: value.parallel !== false
 							},
 							...sub.ancestors
 						]
@@ -125,6 +143,8 @@ export type NestedRestartResult = {
 	/** ForLoop iteration counts keyed by the popup's field key: `'top'` for the
 	 * outer container, `inner-${n}` for `path[n]`. */
 	iterationCounts: Record<string, number>
+	/** The leaf's definition, when its level's modules are loaded. */
+	leafModule: FlowModule | undefined
 }
 
 /**
@@ -165,7 +185,7 @@ function branchOneMatchesOriginal(
  *
  * Returns `null` when the step is top-level (caller handles that separately), the
  * leaf can't be located, or an unsupported container (parallel ForLoop/BranchAll,
- * WhileLoop, or a BranchOne branch the run didn't take) sits on the path.
+ * WhileLoop, the `catch` of a try/catch, or a BranchOne branch the run didn't take) sits on the path.
  */
 export function buildNestedRestartPath(opts: {
 	selectedJobStep: string
@@ -200,6 +220,7 @@ export function buildNestedRestartPath(opts: {
 	// nested path. `counts` maps a chain index to that ForLoop's recorded
 	// iteration count.
 	const chain: NestedRestartStep[] = []
+	let leafModule: FlowModule | undefined
 	const counts: Record<number, number> = {}
 	const appendStep = (stepId: string, isForloop: boolean, graphPrefix: string) => {
 		const entry: NestedRestartStep = { step_id: stepId }
@@ -247,6 +268,8 @@ export function buildNestedRestartPath(opts: {
 				a.type === 'branchall' ||
 				a.type === 'whileloopflow' ||
 				a.parallel === true ||
+				// `catch` needs the error it handled, so only `try` has restart points.
+				(a.type === 'trycatch' && a.branchIndex === 1) ||
 				(a.type === 'branchone' &&
 					i === 0 &&
 					!branchOneMatchesOriginal(flowStatusModules, a.stepId, a.branchIndex))
@@ -256,8 +279,15 @@ export function buildNestedRestartPath(opts: {
 			appendStep(a.stepId, a.type === 'forloopflow', graphPrefix)
 		}
 		// Subflow boundaries are `Flow{path}` steps (no iteration); only the leaf
-		// can itself be a ForLoop the user wants to restart at an iteration of.
-		appendStep(target, isLeafLevel && path.target.value.type === 'forloopflow', graphPrefix)
+		// can itself be a ForLoop the user wants to restart at an iteration of. A
+		// parallel one is rerun whole or by its failed iterations, never from one.
+		const leafValue = path.target.value
+		appendStep(
+			target,
+			isLeafLevel && leafValue.type === 'forloopflow' && leafValue.parallel !== true,
+			graphPrefix
+		)
+		if (isLeafLevel) leafModule = path.target
 	}
 
 	// Need at least a top container plus the leaf; a lone entry means the leaf is
@@ -276,6 +306,37 @@ export function buildNestedRestartPath(opts: {
 		topStepId: top.step_id,
 		topBranchOrIterationN: top.branch_or_iteration_n,
 		path: rest,
-		iterationCounts
+		iterationCounts,
+		leafModule
 	}
+}
+
+/**
+ * A step inside a parallel ForLoop / BranchAll has no restart point of its own:
+ * its iterations run concurrently, so there is no "before" and "after" to keep
+ * or rerun. Restarting from it restarts the outermost parallel container on its
+ * path. Returns that container's graph node id (prefixed like the selection when
+ * it sits inside an expanded subflow), or `undefined` when there is none.
+ */
+export function outermostParallelContainer(opts: {
+	selectedJobStep: string
+	rawFlowModules: FlowModule[]
+	expandedSubflows: Record<string, { modules: FlowModule[] }>
+}): string | undefined {
+	const parse = parseExpandedSubflowId(opts.selectedJobStep)
+	const boundaries = parse?.subflowSteps ?? []
+	const leaf = parse?.leaf ?? opts.selectedJobStep
+	const graphPrefixFor = (i: number): string =>
+		i === 0 ? '' : 'subflow:' + boundaries.slice(0, i).join(':') + ':'
+	for (let i = 0; i <= boundaries.length; i++) {
+		const modules =
+			i === 0
+				? opts.rawFlowModules
+				: opts.expandedSubflows[graphPrefixFor(i - 1) + boundaries[i - 1]]?.modules
+		if (!modules) return undefined
+		const target = i === boundaries.length ? leaf : boundaries[i]
+		const parallel = findStepPath(modules, target)?.ancestors.find((a) => a.parallel)
+		if (parallel) return graphPrefixFor(i) + parallel.stepId
+	}
+	return undefined
 }

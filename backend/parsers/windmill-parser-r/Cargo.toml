@@ -7,6 +7,8 @@ authors.workspace = true
 [lib]
 name = "windmill_parser_r"
 path = "./src/lib.rs"
+# src/ has no doctests: remove this line before adding one, or cargo test never runs it.
+doctest = false
 
 [dependencies]
 windmill-parser.workspace = true
@@ -15,3 +17,4 @@ tree-sitter-r.workspace = true
 anyhow.workspace = true
 wasm-bindgen.workspace = true
 serde_json.workspace = true
+serde.workspace = true

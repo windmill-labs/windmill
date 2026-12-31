@@ -77,6 +77,18 @@ struct HttpTriggerPreprocessorEvent<'a> {
 }
 
 #[derive(Serialize)]
+struct HttpTriggerWmEventMeta<'a> {
+    kind: &'static str,
+    route: &'a str,
+    path: &'a str,
+    trigger_path: &'a str,
+    params: &'a HashMap<String, String>,
+    headers: HashMap<String, Box<RawValue>>,
+    query: HashMap<String, Box<RawValue>>,
+    method: HttpMethod,
+}
+
+#[derive(Serialize)]
 struct HttpTriggerWmTrigger<'a> {
     route: &'a str,
     path: &'a str,
@@ -121,11 +133,19 @@ impl HttpTriggerArgs {
         params: &HashMap<String, String>,
         format: RunnableFormat,
         wrap_body: bool,
+        windmill_authed: bool,
     ) -> Result<PushArgsOwned, Error> {
-        let headers = build_headers(&self.0.metadata.headers, None, true);
-        let query = build_query(self.0.metadata.query.as_deref(), None, true);
+        let headers = build_headers(&self.0.metadata.headers, None, true, windmill_authed);
+        let query = build_query(
+            self.0.metadata.query.as_deref(),
+            None,
+            true,
+            windmill_authed,
+        );
         match format {
-            RunnableFormat { has_preprocessor: true, version: RunnableFormatVersion::V2 } => {
+            RunnableFormat {
+                has_preprocessor: true, version: RunnableFormatVersion::V2, ..
+            } => {
                 // we don't care about wrap_body in v2
                 self.to_v2_preprocessor_args(
                     route_path,
@@ -136,17 +156,52 @@ impl HttpTriggerArgs {
                     query,
                 )
             }
-            RunnableFormat { has_preprocessor: true, version: RunnableFormatVersion::V1 } => self
-                .to_v1_preprocessor_args(
-                    route_path,
-                    called_path,
-                    params,
-                    wrap_body,
-                    headers,
-                    query,
-                ),
+            RunnableFormat {
+                has_preprocessor: true, version: RunnableFormatVersion::V1, ..
+            } => self.to_v1_preprocessor_args(
+                route_path,
+                called_path,
+                params,
+                wrap_body,
+                headers,
+                query,
+            ),
+            RunnableFormat { takes_wm_event_meta: true, .. } => self.to_args_with_wm_event_meta(
+                route_path,
+                called_path,
+                trigger_path,
+                params,
+                wrap_body,
+                headers,
+                query,
+            ),
             RunnableFormat { has_preprocessor: false, .. } => self.to_main_args(wrap_body),
         }
+    }
+
+    pub(crate) fn to_args_with_wm_event_meta(
+        self,
+        route_path: &str,
+        called_path: &str,
+        trigger_path: &str,
+        params: &HashMap<String, String>,
+        wrap_body: bool,
+        headers: HashMap<String, Box<RawValue>>,
+        query: HashMap<String, Box<RawValue>>,
+    ) -> Result<PushArgsOwned, Error> {
+        let wm_event_meta = to_raw_value(&HttpTriggerWmEventMeta {
+            kind: "http",
+            route: route_path,
+            path: called_path,
+            trigger_path,
+            params,
+            headers,
+            query,
+            method: (&self.0.metadata.method).try_into()?,
+        });
+        let mut args = self.to_main_args(wrap_body)?;
+        args.insert_wm_event_meta(wm_event_meta);
+        Ok(args)
     }
 
     fn to_v1_preprocessor_args(

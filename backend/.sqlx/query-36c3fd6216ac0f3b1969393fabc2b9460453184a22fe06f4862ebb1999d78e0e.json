@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM macro_definition WHERE workspace_id = $1 AND name = ANY($2) AND NOT publisher_allowed",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36c3fd6216ac0f3b1969393fabc2b9460453184a22fe06f4862ebb1999d78e0e"
+}

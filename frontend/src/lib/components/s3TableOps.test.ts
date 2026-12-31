@@ -5,6 +5,7 @@ import { dbColumnKind } from './dbTableFilters'
 describe('serverTableFormat', () => {
 	it('pages delimited text and newline-delimited JSON through the csv reader', () => {
 		expect(serverTableFormat('a/b.parquet')).toBe('parquet')
+		expect(serverTableFormat('a/b.PARQUET')).toBe('parquet')
 		for (const key of ['a.csv', 'a.TSV', 'a.jsonl', 'a.ndjson']) {
 			expect(serverTableFormat(key)).toBe('csv')
 		}

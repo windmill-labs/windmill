@@ -17,7 +17,13 @@
 	import { debounce, pointerDownOutside } from '$lib/utils'
 	import { twMerge } from 'tailwind-merge'
 	import { createEventDispatcher, untrack } from 'svelte'
-	import { getOverlayHost, overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
+	import { createAttachmentKey, fromAction } from 'svelte/attachments'
+	import {
+		getOverlayHost,
+		overlayHostActive,
+		overlayPortalTarget,
+		overlayShown
+	} from '$lib/components/common/overlayHost.svelte'
 	import { Button } from '$lib/components/common'
 	import DocLink from '$lib/components/apps/editor/settingsPanel/DocLink.svelte'
 	import type { FloatingConfig } from '@melt-ui/svelte/internal/actions/floating'
@@ -76,6 +82,8 @@
 		 */
 		excludeSelectors?: string | undefined
 		isOpen?: boolean
+		/** A complete button in place of the default trigger. Spread the props on its interactive element. */
+		triggerButton?: import('svelte').Snippet<[Record<string, unknown>]>
 		trigger?: import('svelte').Snippet<[any]>
 		content?: import('svelte').Snippet<[any]>
 	}
@@ -110,6 +118,7 @@
 		targetId = undefined,
 		excludeSelectors = undefined,
 		isOpen = $bindable(false),
+		triggerButton,
 		trigger,
 		content
 	}: Props = $props()
@@ -119,6 +128,8 @@
 	// drawer), else the document.
 	const overlayHost = getOverlayHost()
 	const hostPortal = overlayPortalTarget('body')
+	const shown = overlayShown()
+	const hostActive = overlayHostActive()
 	const fullScreenHost = $derived(fullScreen ? overlayHost?.el() : undefined)
 	// `null` is melt's "render in place" and must survive; only an absent prop defers to the host.
 	let dynamicPortal = $derived(
@@ -231,24 +242,8 @@
 	$effect(() => {
 		$closeOnOutsideClickOption = usePointerDownOutside ? false : closeOnOutsideClick
 	})
-</script>
 
-<svelte:window onkeydown={(e) => isOpen && onKeyDown(e)} />
-
-<button
-	class={className}
-	use:melt={$_trigger}
-	aria-label="Popup button"
-	{...triggerAttrs}
-	disabled={disablePopup || disabled}
-	onmouseenter={() => {
-		if (openOnHover) {
-			open()
-			clearDebounceClose()
-		}
-	}}
-	onmouseleave={debounceClose}
-	use:pointerDownOutside={{
+	const outside = {
 		capture: true,
 		stopPropagation: false,
 		exclude: getMenuElements,
@@ -258,20 +253,54 @@
 				else close()
 			}
 		}
-	}}
-	data-popover
-	use:onCustomEvent={{ event: 'm-click', handler: handleClick }}
-	onclick={bubble('click')}
->
-	{@render trigger?.({ isOpen })}
-</button>
+	}
+	const clickEvent = { event: 'm-click', handler: handleClick }
+	// Melt derives these states from forceVisible, so override them with the actual open state.
+	const triggerProps = $derived({
+		'aria-label': 'Popup button',
+		'aria-expanded': isOpen,
+		'data-state': isOpen ? 'open' : 'closed',
+		...triggerAttrs,
+		disabled: disablePopup || disabled,
+		onmouseenter: () => {
+			if (openOnHover) {
+				open()
+				clearDebounceClose()
+			}
+		},
+		onmouseleave: debounceClose,
+		'data-popover': '',
+		onclick: bubble('click')
+	})
+	const triggerActions = $derived({
+		[createAttachmentKey()]: (node: HTMLElement) => _trigger(node).destroy,
+		[createAttachmentKey()]: fromAction(pointerDownOutside, () => outside),
+		[createAttachmentKey()]: fromAction(onCustomEvent, () => clickEvent)
+	})
+</script>
 
-{#if fullScreen && isOpen && !disablePopup}
+<svelte:window onkeydown={(e) => isOpen && hostActive() && onKeyDown(e)} />
+
+{#if triggerButton}
+	{@render triggerButton({ ...$_trigger, ...triggerProps, ...triggerActions })}
+{:else}
+	<button
+		class={className}
+		use:melt={$_trigger}
+		{...triggerProps}
+		use:pointerDownOutside={outside}
+		use:onCustomEvent={clickEvent}
+	>
+		{@render trigger?.({ isOpen })}
+	</button>
+{/if}
+
+{#if fullScreen && isOpen && !disablePopup && shown()}
 	<div use:melt={$overlay} class="{fullScreenHost ? 'absolute' : 'fixed'} inset-0 z-10 bg-black/50"
 	></div>
 {/if}
 
-{#if isOpen && !disablePopup}
+{#if isOpen && !disablePopup && shown()}
 	<div
 		onmouseenter={() => {
 			if (openOnHover) {

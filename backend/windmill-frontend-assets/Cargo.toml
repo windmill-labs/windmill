@@ -1,0 +1,15 @@
+[package]
+name = "windmill-frontend-assets"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+name = "windmill_frontend_assets"
+path = "src/lib.rs"
+# src/ has no unit tests or doctests: remove both lines before adding one, or cargo test never runs it.
+test = false
+doctest = false
+
+[dependencies]
+rust-embed.workspace = true

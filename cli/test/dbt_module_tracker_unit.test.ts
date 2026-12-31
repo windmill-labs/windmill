@@ -9,7 +9,7 @@ import { expect, test, describe, beforeEach, afterEach } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { buildTracker, elementsToMap } from "../src/commands/sync/sync.ts";
+import { buildTracker } from "../src/commands/sync/sync.ts";
 import { isDbtGeneratedPath } from "../src/utils/resource_folders.ts";
 import { readModulesFromDisk } from "../src/commands/script/script.ts";
 
@@ -92,34 +92,6 @@ describe("buildTracker with a dbt project", () => {
     ).toEqual(["f/analytics/analytics__dbt/wm_dbt.yaml"]);
   });
 
-  // A dbt descriptor is the script's CONTENT and is a `.yaml` inside the
-  // project folder. `--json` drops every metadata `.yaml` as the twin it does
-  // not read — dropping this one too leaves a workspace whose dbt scripts have
-  // metadata, a lock and a project bundle, but nothing to run.
-  test("--json keeps the descriptor while dropping metadata yaml", async () => {
-    const file = (path: string) => ({
-      path,
-      isDirectory: false,
-      getChildren: async function* () {},
-      getContentText: async () => "x",
-    });
-    const root = {
-      path: "",
-      isDirectory: true,
-      getChildren: async function* () {
-        yield file("f/analytics/analytics__dbt/wm_dbt.yaml");
-        yield file("f/analytics/analytics.script.yaml");
-        yield file("f/analytics/analytics.script.json");
-      },
-      getContentText: async () => "",
-    };
-    const map = await elementsToMap(root as any, () => false, true, {});
-    expect(Object.keys(map).sort()).toEqual([
-      "f/analytics/analytics.script.json",
-      "f/analytics/analytics__dbt/wm_dbt.yaml",
-    ]);
-  });
-
   // `cp -r my-dbt-project/.` copies whatever the checkout holds, and what a
   // `.gitignore` was keeping out of the repo is exactly the file that must not
   // become a script version. Both halves: bundled, it is uploaded; offered by
@@ -141,5 +113,20 @@ describe("buildTracker with a dbt project", () => {
     // as an item of its own either.
     expect(isDbtGeneratedPath("f/analytics/analytics__dbt/.env")).toBe(true);
     expect(isDbtGeneratedPath("f/analytics/analytics__dbt/models/stg.sql")).toBe(false);
+  });
+
+  test("a resource stored under the project folder is not bundled", async () => {
+    const project = path.join(dir, "f/analytics/analytics__dbt");
+    fs.mkdirSync(path.join(project, "models/notes.fileset"), { recursive: true });
+    fs.writeFileSync(path.join(project, "models/notes.fileset/copy.sql"), "select 2");
+    fs.writeFileSync(path.join(project, "models/notes.resource.yaml"), "value: {}\n");
+    fs.writeFileSync(path.join(project, "models/q.resource.file.sql"), "select 3");
+    fs.writeFileSync(path.join(project, "models/stg.sql"), "select 1");
+
+    const modules = await readModulesFromDisk(project, undefined, false, true);
+    expect(Object.keys(modules ?? {}).sort()).toEqual([
+      "dbt_project.yml",
+      "models/stg.sql",
+    ]);
   });
 });

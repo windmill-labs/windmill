@@ -7,13 +7,16 @@ edition.workspace = true
 [lib]
 name = "windmill_test_utils"
 path = "src/lib.rs"
+# src/ has no unit tests or doctests: remove both lines before adding one, or cargo test never runs it.
+test = false
+doctest = false
 
 [features]
 default = []
 private = ["windmill-api/private"]
 enterprise = ["windmill-api/enterprise"]
 python = ["windmill-common/python"]
-deno_core = ["dep:windmill-runtime-nativets"]
+deno_core = ["dep:windmill-runtime-nativets", "dep:windmill-nativets-snapshot"]
 mcp = ["windmill-api/mcp"]
 agent_worker_server = ["dep:windmill-api-agent-workers"]
 run_inline = ["windmill-api/run_inline"]
@@ -28,6 +31,7 @@ windmill-queue.workspace = true
 windmill-common = { workspace = true, default-features = false }
 windmill-api-client.workspace = true
 windmill-runtime-nativets = { workspace = true, optional = true }
+windmill-nativets-snapshot = { workspace = true, optional = true }
 windmill-api-agent-workers = { workspace = true, optional = true }
 
 sqlx.workspace = true

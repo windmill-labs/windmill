@@ -9,11 +9,12 @@ items, chat context elements, etc. all map to the same component.
     by walking the tree along the scope chain.
 
 Clicking a row drills *down*; the chevron-left in the header walks one
-level *up*. Filter (internal or `externalFilter`) is global across all
-leaves and ignores the current scope.
+level *up*. Search covers all leaves by default. With `searchWithinScope`,
+it covers the current branch and its descendants.
 -->
 <script lang="ts" generics="L">
-	import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-svelte'
+	import { CheckCircle2, ChevronLeft, ChevronRight, Loader2 } from 'lucide-svelte'
+	import { fade, fly } from 'svelte/transition'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import SearchItems from '$lib/components/SearchItems.svelte'
 	import Portal from '$lib/components/Portal.svelte'
@@ -21,7 +22,7 @@ leaves and ignores the current scope.
 	import { createFloatingActions } from 'svelte-floating-ui'
 	import { flip, offset, shift } from 'svelte-floating-ui/dom'
 	import { generateRandomString } from '$lib/utils'
-	import { onMount, untrack, type Snippet } from 'svelte'
+	import { onMount, tick, untrack, type Snippet } from 'svelte'
 	import {
 		collectLeavesGrouped,
 		leafHaystack,
@@ -30,15 +31,22 @@ leaves and ignores the current scope.
 		type DrillBranch,
 		type DrillIcon,
 		type DrillLeaf,
+		type DrillLeafAction,
 		type DrillNode
 	} from './drillPicker'
 	import Badge from '$lib/components/common/badge/Badge.svelte'
 	import type { BadgeColor } from '$lib/components/common/badge/model'
 	import Button from '$lib/components/common/button/Button.svelte'
+	import { isNewTabClick } from '$lib/navigation'
 
 	interface Props {
 		tree: DrillNode<L>[]
-		onPick: (leaf: DrillLeaf<L>) => void
+		/** Picking a leaf: a click, or Enter on its highlighted row. Without it, a click on a leaf
+		 * does nothing and Enter runs the highlighted row's selected `leafActions` button, for a
+		 * picker whose rows act only through their buttons. */
+		onPick?: (leaf: DrillLeaf<L>) => void
+		/** A preview can follow both folders and items. An empty result clears it. */
+		onHighlight?: (node: DrillNode<L> | undefined, row: HTMLElement | undefined) => void
 		/** Drill path to land on initially. Empty = root. */
 		initialScope?: string[]
 		/** Composite key of the row to highlight initially. */
@@ -47,9 +55,15 @@ leaves and ignores the current scope.
 		 * The internal search field is hidden and the host is expected to
 		 * forward keydown events via `handleKeydown`. */
 		externalFilter?: string
+		/** Limit search to the open branch and keep its breadcrumb available while filtering. */
+		searchWithinScope?: boolean
+		/** The host renders the breadcrumb using getBreadcrumb(). */
+		externalBreadcrumb?: boolean
 		autoFocus?: boolean
 		/** Drop the outer fixed width / max height wrapper. */
 		flush?: boolean
+		/** Give folders and one- or two-line items the same 36px hit area in browse and search. */
+		uniformRows?: boolean
 		/** Custom renderer for the icon column of a leaf. */
 		leafIcon?: Snippet<[DrillLeaf<L>]>
 		/** Custom renderer for the icon column of a branch (used inside
@@ -86,18 +100,36 @@ leaves and ignores the current scope.
 			leaf: DrillLeaf<L>
 		) => { icon: DrillIcon; label: string; title: string; run: () => void } | undefined
 		/** Status badge on the right of a leaf row. Returns `undefined` for a leaf with
-		 * nothing to report. The hover action, when there is one, covers it. */
+		 * nothing to report. The hover action, when there is one, covers it. With `leafActions` it
+		 * is plain text and `color` is unused. */
 		leafBadge?: (leaf: DrillLeaf<L>) => { label: string; color: BadgeColor } | undefined
+		/** Where picking a leaf navigates, for a host whose pick is a navigation. The row then
+		 * renders as a link: a plain click still goes through `onPick`, while a middle or
+		 * ⌘/Ctrl-click opens it in a new tab — taking ⌘/Ctrl-click from `leafAction`, which
+		 * keeps ⌘/Ctrl-Enter. */
+		leafHref?: (leaf: DrillLeaf<L>) => string | undefined
+		/** What a leaf row offers, laid over its end while the row is highlighted (hovered or reached
+		 * with the arrow keys), so the row does not reflow: the `preferred` one (else the first) as a
+		 * button, which Enter runs when there is no `onPick`, and the others in its dropdown. In
+		 * place of `leafAction`, not with it. */
+		leafActions?: (leaf: DrillLeaf<L>) => DrillLeafAction[] | undefined
+		/** What a `leafActions` button just did on a leaf ("Read granted"), shown over the row's
+		 * end, highlighted or not, while it returns a text. */
+		leafDone?: (leaf: DrillLeaf<L>) => string | undefined
 	}
 
 	let {
 		tree,
 		onPick,
+		onHighlight,
 		initialScope,
 		initialHighlight,
 		externalFilter,
+		searchWithinScope = false,
+		externalBreadcrumb = false,
 		autoFocus = true,
 		flush = false,
+		uniformRows = false,
 		leafIcon,
 		branchIcon,
 		leafSecondary,
@@ -106,8 +138,15 @@ leaves and ignores the current scope.
 		rootLoading = false,
 		rowTooltip,
 		leafAction,
-		leafBadge
+		leafBadge,
+		leafHref,
+		leafActions,
+		leafDone
 	}: Props = $props()
+
+	const uniformList = 'flex flex-col gap-1 py-1 px-0.5'
+	const uniformRow = 'h-9 shrink-0 px-3 gap-2 rounded-md'
+	const uniformHeading = 'h-6 shrink-0 px-3 flex items-center text-xs font-medium text-secondary'
 
 	let searchInput: TextInput | undefined = $state()
 	let pickerRoot: HTMLElement | undefined = $state()
@@ -161,14 +200,20 @@ leaves and ignores the current scope.
 		scope.length === 0 ? tree : (currentBranch?.children ?? [])
 	)
 
-	// Flat leaf pool for global search. Skips branches flagged
-	// `omitFromSearch` (e.g. workspace cross-kind 'all' branch).
-	const searchPool = $derived(collectLeavesGrouped(tree))
+	const searchPool = $derived(collectLeavesGrouped(searchWithinScope ? entries : tree))
 	type SearchEntry = { leaf: DrillLeaf<L>; group: DrillBranch<L> | null; _key: string }
 	const searchItems = $derived<SearchEntry[]>(
 		searchPool.map(({ leaf, group }) => ({ leaf, group, _key: leaf.key }))
 	)
 	let searchedItems: (SearchEntry & { marked: string })[] | undefined = $state(undefined)
+
+	// SearchItems defers filtering. Enter must not pick a result from the previous folder or query.
+	$effect.pre(() => {
+		if (!searchWithinScope || !isSearching) return
+		void filter
+		void searchItems
+		searchedItems = undefined
+	})
 
 	// Group filtered results for display: nearest `searchGroup` branch ancestor
 	// first, the leaf's own `section` otherwise.
@@ -203,6 +248,9 @@ leaves and ignores the current scope.
 				: { type: 'leaf' as const, key: n.key, node: n }
 		)
 	)
+
+	/** Whether any row in this list has a second line, which sets every row's height. */
+	const entriesTwoLine = $derived(entryList.some((e) => e.type === 'leaf' && !!e.node.secondary))
 
 	// Browse rows annotated with the section header rendered above them. A
 	// header is emitted when a leaf's section differs from the previous LEAF's
@@ -254,12 +302,16 @@ leaves and ignores the current scope.
 		}
 	})
 
-	function scrollHighlightIntoView() {
+	function highlightedRow() {
 		if (!pickerRoot || !highlightedKey) return
-		const el = pickerRoot.querySelector<HTMLElement>(
-			`[data-nav-key="${CSS.escape(highlightedKey)}"]`
+		return (
+			pickerRoot.querySelector<HTMLElement>(`[data-nav-key="${CSS.escape(highlightedKey)}"]`) ??
+			undefined
 		)
-		el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+	}
+
+	function scrollHighlightIntoView() {
+		highlightedRow()?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
 	}
 
 	function leafForKey(key: string): DrillLeaf<L> | undefined {
@@ -280,19 +332,18 @@ leaves and ignores the current scope.
 			// landed on — otherwise the full descriptions are pointer-only.
 			if (!rowTooltip || !highlightedKey) return
 			const leaf = leafForKey(highlightedKey)
-			const el = pickerRoot?.querySelector<HTMLElement>(
-				`[data-nav-key="${CSS.escape(highlightedKey)}"]`
-			)
+			const el = highlightedRow()
 			if (leaf && el) tooltipEnter(el, leaf)
 			else tooltipLeave()
 		})
 	}
 
-	function setHoverHighlight(key: string) {
-		// Ignored until the user actually moves the mouse. Prevents the
-		// cursor (parked over a row) from clobbering keyboard-driven
-		// selection when the layout shifts beneath it.
-		if (mouseActive) highlightedKey = key
+	function setHoverHighlight(key: string, moved = false) {
+		// The first mousemove reaches the row before it sets mouseActive on the picker.
+		// A preview needs that move, but not a mouseenter from scrolling beneath a still pointer.
+		// A row's open menu sits over the rows below it, and the pointer crosses them to reach it:
+		// moving the highlight would take the menu's button away.
+		if ((mouseActive || (onHighlight && moved)) && !actionMenuOpen) highlightedKey = key
 	}
 
 	/** `alt` picks the row's second action (see `leafAction`) rather than the row
@@ -300,6 +351,10 @@ leaves and ignores the current scope.
 	 * that only appears on hover. A leaf with no second action ignores it. */
 	function pick(leaf: DrillLeaf<L>, alt = false) {
 		if (leaf.disabled) return
+		if (!onPick) {
+			if (leaf.key === highlightedKey) runMainAction()
+			return
+		}
 		// The second action is the row's other destination (its editor, for the deployed page
 		// this tab shows), so it stays available on the current row the plain pick skips.
 		if (alt) {
@@ -311,6 +366,25 @@ leaves and ignores the current scope.
 		}
 		if (leaf.current) return
 		onPick(leaf)
+	}
+
+	function runMainAction() {
+		const action = mainAction
+		if (action && !action.disabled && !action.loading) runAction(action)
+	}
+
+	/** The button area's width when each row's action ran, the least its success pill takes. Read
+	 * from `actionsWidth` live, the pill would resize on hover, which moves the highlighted row. */
+	let pillWidths: Record<string, number> = $state({})
+	function runAction(action: DrillLeafAction) {
+		if (highlightedKey) pillWidths[highlightedKey] = actionsWidth
+		action.run()
+	}
+
+	/** Fades out what lies under the highlighted row's buttons, which sit over its end. */
+	function fadeUnder(width: number): string {
+		const mask = `linear-gradient(to left, transparent ${width}px, #000 ${width + 16}px)`
+		return `mask-image: ${mask}; -webkit-mask-image: ${mask}`
 	}
 
 	// Single shared hover tooltip (opt-in via `rowTooltip`): one floating node
@@ -374,7 +448,38 @@ leaves and ignores the current scope.
 		highlightedKey = leaving
 	}
 
+	function focusedOption(event: Event) {
+		if (externalFilter === undefined || !externalBreadcrumb) return
+		return event.target instanceof HTMLElement ? event.target.dataset.navKey : undefined
+	}
+
+	function handleOptionFocus(event: FocusEvent) {
+		const key = focusedOption(event)
+		if (key) {
+			mouseActive = false
+			highlightedKey = key
+		}
+	}
+
 	function handleSearchKeydown(e: KeyboardEvent) {
+		// A row's button has focus only after a click: it keeps its own keys, and Enter must not
+		// also reach the row. ↑/↓ and Escape return to the search field.
+		if ((e.target as HTMLElement | null)?.closest?.('[data-drill-action]')) {
+			if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Escape') {
+				e.preventDefault()
+				e.stopPropagation()
+				focus()
+				if (e.key !== 'Escape') moveHighlight(e.key === 'ArrowDown' ? 1 : -1)
+			}
+			return
+		}
+		// Tab completes a mention from the chat input. Inside a host's list it must
+		// move focus, and keyboard navigation starts from the focused option even after a hover.
+		const option = focusedOption(e)
+		if (option) {
+			if (e.key === 'Tab') return
+			highlightedKey = option
+		}
 		if (e.key === 'ArrowDown') {
 			e.preventDefault()
 			e.stopPropagation()
@@ -390,6 +495,8 @@ leaves and ignores the current scope.
 			// highlighted row so an unrelated Tab in an empty picker still
 			// falls through to natural focus movement.
 			if (e.key === 'Tab' && !highlightedKey) return
+			// Without `onPick`, Enter on a leaf runs its selected button, which Tab must not do.
+			if (e.key === 'Tab' && !onPick && leafForKey(highlightedKey!)) return
 			e.preventDefault()
 			e.stopPropagation()
 			mouseActive = false
@@ -416,6 +523,11 @@ leaves and ignores the current scope.
 				drill(entry)
 			}
 		}
+		if (option && e.defaultPrevented) {
+			tick().then(() =>
+				pickerRoot?.querySelector<HTMLElement>('[data-nav-key][aria-selected="true"]')?.focus()
+			)
+		}
 	}
 
 	export function handleKeydown(e: KeyboardEvent) {
@@ -430,6 +542,11 @@ leaves and ignores the current scope.
 	const headerChain = $derived(scopeChain(tree, scope))
 	const headerSegments = $derived(headerChain.map((b) => b.label))
 	const headerLabel = $derived(headerSegments.join(' › '))
+	const hasBreadcrumb = $derived(scope.length > 0 && (searchWithinScope || !isSearching))
+
+	export function getBreadcrumb() {
+		return hasBreadcrumb ? { label: headerLabel, goUp } : undefined
+	}
 
 	/** Number of intermediate segments to hide behind a `…`. Always keep
 	 * the first segment (kind / category) and the deepest. Bumped up by
@@ -474,6 +591,39 @@ leaves and ignores the current scope.
 	})
 
 	const branchLoading = $derived(currentBranch ? (currentBranch.loading ?? false) : rootLoading)
+
+	const highlightedNode = $derived.by<DrillNode<L> | undefined>(() => {
+		if (!highlightedKey) return undefined
+		if (isSearching) return (searchedItems ?? []).find((r) => r.leaf.key === highlightedKey)?.leaf
+		return entryList.find((e) => e.key === highlightedKey)?.node
+	})
+
+	$effect(() => {
+		onHighlight?.(highlightedNode, highlightedRow())
+	})
+
+	const highlightedActions = $derived(
+		highlightedNode?.type === 'leaf' && !highlightedNode.disabled
+			? (leafActions?.(highlightedNode) ?? [])
+			: []
+	)
+	const mainAction = $derived(highlightedActions.find((a) => a.preferred) ?? highlightedActions[0])
+	const otherActions = $derived(highlightedActions.filter((a) => a !== mainAction))
+	let actionMenuOpen = $state(false)
+
+	/** Answers an Escape a host takes before the picker can: closes a row's dropdown, which hands
+	 * focus back to its chevron, or leaves a row's button for the search field. False when neither
+	 * applies, so the host closes instead. */
+	export function escape(target: EventTarget | null): boolean {
+		if (actionMenuOpen) {
+			actionMenuOpen = false
+			return true
+		}
+		if (!(target as HTMLElement | null)?.closest?.('[data-drill-action]')) return false
+		focus()
+		return true
+	}
+	let actionsWidth = $state(0)
 </script>
 
 <SearchItems
@@ -489,7 +639,7 @@ leaves and ignores the current scope.
 		{@render leafIcon(leaf)}
 	{:else if leaf.icon}
 		{@const Icon = leaf.icon}
-		<Icon size={12} class="shrink-0" />
+		<Icon size={uniformRows ? 16 : 12} class="shrink-0" />
 	{/if}
 {/snippet}
 
@@ -498,103 +648,193 @@ leaves and ignores the current scope.
 		{@render branchIcon(branch)}
 	{:else if branch.icon}
 		{@const Icon = branch.icon}
-		<Icon size={12} class="shrink-0 text-tertiary" />
+		<Icon size={uniformRows ? 16 : 12} class="shrink-0 text-tertiary" />
 	{/if}
 {/snippet}
 
-{#snippet leafRow(leaf: DrillLeaf<L>, secondary: string | undefined, baseClass: string)}
+{#snippet leafRow(leaf: DrillLeaf<L>, secondary: string | undefined, twoLineHeight: boolean)}
 	{@const key = leaf.key}
 	{@const isHl = key === highlightedKey}
 	{@const isCur = !!leaf.current}
 	{@const tip = rowTooltip?.(leaf)}
 	{@const action = leaf.disabled ? undefined : leafAction?.(leaf)}
 	{@const badge = leafBadge?.(leaf)}
+	{@const href = leaf.disabled ? undefined : leafHref?.(leaf)}
+	{@const inert = !onPick}
+	{@const actions = isHl ? highlightedActions : []}
+	{@const done = leafDone?.(leaf)}
 	<!-- The row's action sits BESIDE the option rather than inside it: a button nested in
 	     a button is invalid markup. The wrapper carries the row's padding, highlight and
 	     hover group so the two still read as one row. -->
 	<!-- Hover is tracked on the wrapper, not on the option button: the row's action is a
 	     sibling of that button, so entering it would otherwise read as leaving the row and
 	     drop the highlight out from under the pointer. -->
+	<!-- A disabled option dims through `disabled:opacity-50` and shows its cursor on this wrapper:
+	     the base `button:disabled` rule in tailwind.config.cjs outranks a plain `opacity-50` and
+	     turns pointer events off on the button itself. -->
+	<!-- `leafActions` show only on the highlighted row, so a pointer that comes back after the
+	     arrow keys moved the highlight takes it on its first move, not on the next row it enters. -->
 	<div
-		class="group flex items-center transition-colors pr-3 {baseClass} {isHl
-			? 'bg-surface-hover'
-			: ''}"
+		role="presentation"
+		class="group relative flex items-center transition-colors {uniformRows
+			? 'rounded-md'
+			: 'pr-3 py-1.5'} {isHl ? 'bg-surface-hover' : ''} {leaf.disabled ? 'cursor-not-allowed' : ''}"
 		onmouseenter={(e) => {
 			setHoverHighlight(key)
 			tooltipEnter(e.currentTarget as HTMLElement, leaf)
 		}}
+		onmousemove={(onHighlight || leafActions) && !isHl
+			? () => setHoverHighlight(key, true)
+			: undefined}
 		onmouseleave={tooltipLeave}
 	>
-		<button
-			type="button"
-			id={idFor(key)}
-			role="option"
-			aria-selected={isHl}
-			data-nav-key={key}
-			aria-current={isCur ? 'true' : undefined}
-			aria-label={tip ? `${leaf.label} — ${tip}` : undefined}
-			class="min-w-0 flex-1 text-left flex items-center gap-2 pl-3 {isCur
-				? 'cursor-default text-emphasis font-medium'
-				: ''} {leaf.disabled ? 'opacity-50 cursor-not-allowed' : ''}"
-			disabled={leaf.disabled}
-			onmousedown={(e) => e.preventDefault()}
-			onclick={(e) => pick(leaf, e.metaKey || e.ctrlKey)}
+		<!-- With `leafActions`, what fades out under the row's buttons; `contents` otherwise. -->
+		<div
+			class={leafActions ? 'min-w-0 flex-1 flex items-center' : 'contents'}
+			style={actions.length ? fadeUnder(actionsWidth) : undefined}
 		>
-			{@render defaultLeafIcon(leaf)}
-			<!-- Centred in the row's full height so a one-line leaf sits where a two-line
-			     one's pair does, rather than riding high against the top. -->
-			<div class="min-w-0 flex-1 flex flex-col justify-center min-h-[2.25rem]">
-				{#if leaf.secondary}
-					<div class="text-xs text-primary font-normal truncate">{leaf.label}</div>
-					<div class="text-2xs text-hint font-normal font-mono truncate">
-						{secondary ?? leaf.secondary}
+			<svelte:element
+				this={href ? 'a' : inert ? 'div' : 'button'}
+				type={href || inert ? undefined : 'button'}
+				{href}
+				id={idFor(key)}
+				role="option"
+				aria-selected={isHl}
+				aria-disabled={inert && leaf.disabled ? 'true' : undefined}
+				data-nav-key={key}
+				aria-current={isCur ? 'true' : undefined}
+				aria-label={tip ? `${leaf.label} — ${tip}` : undefined}
+				class="min-w-0 flex-1 text-left flex items-center {uniformRows
+					? uniformRow
+					: 'gap-2 pl-3'} {isCur
+					? 'cursor-default text-emphasis font-medium'
+					: 'text-[color:inherit]'} {inert
+					? leaf.disabled
+						? 'opacity-50'
+						: 'cursor-default'
+					: 'disabled:opacity-50'}"
+				disabled={href || inert ? undefined : leaf.disabled}
+				tabindex={inert ? -1 : 0}
+				onmousedown={(e: MouseEvent) => e.preventDefault()}
+				onclickcapture={inert
+					? undefined
+					: (e: MouseEvent) => {
+							// Capture, not a delegated onclick: the picker is portalled outside the app root,
+							// where a delegated handler runs after SvelteKit's link handler has already
+							// followed the href, too late for preventDefault to keep a plain click on `pick`.
+							if (href && isNewTabClick(e)) return
+							e.preventDefault()
+							pick(leaf, e.metaKey || e.ctrlKey)
+						}}
+			>
+				{@render defaultLeafIcon(leaf)}
+				<!-- Centred in a two-line row's height so a one-line leaf sits where a two-line
+				     one's pair does, rather than riding high against the top. A list with no
+				     second line anywhere (a picker's pages) keeps its rows one line tall. -->
+				<div
+					class="min-w-0 flex-1 flex flex-col justify-center {twoLineHeight
+						? 'min-h-[2.25rem]'
+						: ''}"
+				>
+					<div class="text-xs text-primary font-normal truncate">
+						{leaf.secondary ? leaf.label : (secondary ?? leaf.label)}
 					</div>
-				{:else}
-					<div class="text-xs text-primary font-normal font-mono truncate">
-						{secondary ?? leaf.label}
-					</div>
+					{#if leaf.secondary}
+						<div class="text-2xs text-hint font-normal truncate">
+							{secondary ?? leaf.secondary}
+						</div>
+					{/if}
+				</div>
+			</svelte:element>
+			{#if leafActions}
+				<!-- Plain text beside the row's buttons, which sit over it while the row is
+				     highlighted: a filled badge reads as one more button. -->
+				{#if badge}
+					<span class="shrink-0 pl-2 text-xs text-secondary">{badge.label}</span>
+				{/if}
+				<!-- Keyed on the props rather than on this leaf's own badge or action, so a picker
+				     that has either holds the column open on every row: paths then truncate at one
+				     column and the button lands in the same place down the list. -->
+			{:else if leafBadge || leafAction}
+				<!-- Both sit in one grid cell so they cross-fade in place rather than sitting
+				     side by side or shifting the row as one replaces the other. -->
+				<div class="shrink-0 w-[4.5rem] grid justify-items-end items-center pl-2">
+					{#if action}
+						<!-- `invisible`, not `hidden`: display cannot be transitioned, while
+						     visibility both fades with opacity and keeps the button out of the tab
+						     order while it is out of sight — the picker's focus belongs to its
+						     search field, and rows are reached with the arrow keys.
+						     The classes sit on this wrapper, not on the Button: `wrapperClasses` is
+						     twMerged with the button's own `flex`, which drops a conflicting
+						     display and leaves it showing beside the badge. -->
+						<div
+							class="col-start-1 row-start-1 invisible opacity-0 transition-[opacity,visibility] duration-150 group-hover:visible group-hover:opacity-100"
+						>
+							<Button
+								unifiedSize="xs"
+								variant="default"
+								title={action.title}
+								startIcon={{ icon: action.icon }}
+								onClick={action.run}
+								wrapperClasses="shrink-0"
+							>
+								{action.label}
+							</Button>
+						</div>
+					{/if}
+					{#if badge}
+						<div
+							class="col-start-1 row-start-1 transition-[opacity,visibility] duration-150 {action
+								? 'group-hover:invisible group-hover:opacity-0'
+								: ''}"
+						>
+							<Badge small color={badge.color}>{badge.label}</Badge>
+						</div>
+					{/if}
+				</div>
+			{/if}
+		</div>
+		{#if actions.length}
+			<!-- Over the row's end, so a row keeps its layout whether or not it shows them. -->
+			<div
+				class="absolute inset-y-0 right-3 flex items-center gap-1"
+				bind:clientWidth={actionsWidth}
+			>
+				{#if mainAction && !done}
+					<!-- Local, so it waits for the pill to leave but not for a hover. -->
+					<span data-drill-action in:fade={{ delay: 150, duration: 100 }}>
+						<Button
+							unifiedSize="sm"
+							variant="default"
+							startIcon={mainAction.icon ? { icon: mainAction.icon } : undefined}
+							loading={mainAction.loading}
+							disabled={mainAction.disabled}
+							onClick={() => mainAction && runAction(mainAction)}
+							dropdownItems={otherActions.map((a) => ({
+								label: a.label,
+								description: a.hint,
+								icon: a.icon,
+								disabled: a.disabled || a.loading,
+								onClick: () => runAction(a)
+							}))}
+							bind:dropdownOpen={actionMenuOpen}
+						>
+							{mainAction.label}
+						</Button>
+					</span>
 				{/if}
 			</div>
-		</button>
-		<!-- Keyed on the props rather than on this leaf's own badge or action, so a picker
-		     that has either holds the column open on every row: paths then truncate at one
-		     column and the button lands in the same place down the list. -->
-		{#if leafBadge || leafAction}
-			<!-- Both sit in one grid cell so they cross-fade in place rather than sitting
-			     side by side or shifting the row as one replaces the other. -->
-			<div class="shrink-0 w-[4.5rem] grid justify-items-end items-center pl-2">
-				{#if action}
-					<!-- `invisible`, not `hidden`: display cannot be transitioned, while
-					     visibility both fades with opacity and keeps the button out of the tab
-					     order while it is out of sight — the picker's focus belongs to its
-					     search field, and rows are reached with the arrow keys.
-					     The classes sit on this wrapper, not on the Button: `wrapperClasses` is
-					     twMerged with the button's own `flex`, which drops a conflicting
-					     display and leaves it showing beside the badge. -->
-					<div
-						class="col-start-1 row-start-1 invisible opacity-0 transition-[opacity,visibility] duration-150 group-hover:visible group-hover:opacity-100"
-					>
-						<Button
-							unifiedSize="xs"
-							variant="default"
-							title={action.title}
-							startIcon={{ icon: action.icon }}
-							onClick={action.run}
-							wrapperClasses="shrink-0"
-						>
-							{action.label}
-						</Button>
-					</div>
-				{/if}
-				{#if badge}
-					<div
-						class="col-start-1 row-start-1 transition-[opacity,visibility] duration-150 {action
-							? 'group-hover:invisible group-hover:opacity-0'
-							: ''}"
-					>
-						<Badge small color={badge.color}>{badge.label}</Badge>
-					</div>
-				{/if}
+		{/if}
+		{#if done}
+			<!-- SaveButton's success pill, over the row's button and its dropdown chevron. -->
+			<div
+				class="absolute inset-y-0 my-auto h-7 right-3 z-10 flex items-center justify-center gap-1.5 px-2 rounded-md text-xs font-medium whitespace-nowrap bg-green-200 dark:bg-green-800 text-green-800 dark:text-green-200"
+				style={pillWidths[leaf.key] ? `min-width: ${pillWidths[leaf.key]}px` : undefined}
+				role="status"
+				transition:fly={{ y: -10, duration: 150 }}
+			>
+				<CheckCircle2 size={14} class="shrink-0" />
+				{done}
 			</div>
 		{/if}
 	</div>
@@ -603,10 +843,11 @@ leaves and ignores the current scope.
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
 	bind:this={pickerRoot}
-	class={flush
-		? 'flex flex-col w-full h-full'
-		: 'flex flex-col w-[min(420px,calc(100vw-20px))] max-h-[60vh] min-h-0'}
+	class="flex flex-col font-main {flush
+		? 'w-full h-full'
+		: 'w-[min(420px,calc(100vw-20px))] max-h-[60vh] min-h-0'}"
 	onkeydown={handleSearchKeydown}
+	onfocusin={handleOptionFocus}
 	onmousemove={() => (mouseActive = true)}
 >
 	{#if externalFilter === undefined}
@@ -628,15 +869,17 @@ leaves and ignores the current scope.
 		</div>
 	{/if}
 
-	{#if scope.length > 0 && !isSearching}
+	{#if hasBreadcrumb && !externalBreadcrumb}
 		<button
 			type="button"
-			class="flex items-center gap-1.5 w-full text-left px-3 py-1 text-xs font-medium font-mono text-secondary bg-surface-secondary/20 hover:bg-surface-hover transition-colors"
+			class="flex items-center text-left text-xs font-normal {uniformRows
+				? `${uniformRow} mx-0.5`
+				: 'gap-1.5 w-full px-3 py-1'} text-secondary bg-surface-secondary/20 hover:bg-surface-hover transition-colors"
 			onmousedown={(e) => e.preventDefault()}
 			onclick={goUp}
 			title={headerLabel}
 		>
-			<ChevronLeft size={12} class="shrink-0 text-secondary" />
+			<ChevronLeft size={uniformRows ? 14 : 12} class="shrink-0 text-secondary" />
 			{#if headerChain[0]}
 				{@render defaultBranchIcon(headerChain[0])}
 			{/if}
@@ -657,16 +900,21 @@ leaves and ignores the current scope.
 				<div role="status" class="px-3 py-2 text-xs text-tertiary">No matches</div>
 			{:else}
 				{#each searchResultsByGroup as { key, label, items } (key)}
+					{@const twoLineHeight = items.some((r) => !!r.leaf.secondary)}
 					{#if label}
 						<div
-							class="px-3 pt-3 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium"
+							class={uniformRows
+								? uniformHeading
+								: 'px-3 pt-3 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium'}
 						>
 							{label}
 						</div>
 					{/if}
-					<ul class="pb-1">
+					<ul class={uniformRows ? uniformList : 'pb-1'}>
 						{#each items as r (r.leaf.key)}
-							<li>{@render leafRow(r.leaf, r.leaf.secondary ?? r.leaf.label, 'py-1.5')}</li>
+							<li>
+								{@render leafRow(r.leaf, r.leaf.secondary ?? r.leaf.label, twoLineHeight)}
+							</li>
 						{/each}
 					</ul>
 				{/each}
@@ -678,12 +926,14 @@ leaves and ignores the current scope.
 		{:else if entryList.length === 0}
 			<div role="status" class="px-3 py-2 text-xs text-tertiary">Empty</div>
 		{:else}
-			<div class="flex flex-col py-1">
+			<div class={uniformRows ? uniformList : 'flex flex-col py-1'}>
 				{#each entryRows as { entry, header } (entry.key)}
 					{@const isHl = entry.key === highlightedKey}
 					{#if header}
 						<div
-							class="px-3 pt-2 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium"
+							class={uniformRows
+								? uniformHeading
+								: 'px-3 pt-2 pb-1 mt-2 first:mt-0 text-3xs uppercase tracking-wide text-hint font-medium'}
 						>
 							{header}
 						</div>
@@ -692,7 +942,7 @@ leaves and ignores the current scope.
 						{@render leafRow(
 							entry.node,
 							leafSecondary?.(entry.node, scope) ?? entry.node.secondary,
-							'py-1.5'
+							entriesTwoLine
 						)}
 					{:else}
 						<button
@@ -701,19 +951,29 @@ leaves and ignores the current scope.
 							role="option"
 							aria-selected={isHl}
 							data-nav-key={entry.key}
-							class="flex items-center gap-1.5 w-full text-left px-3 py-1.5 text-xs font-medium font-mono text-emphasis transition-colors {isHl
+							class="flex items-center w-full text-left text-xs font-normal {uniformRows
+								? uniformRow
+								: 'gap-1.5 px-3 py-1.5'} text-primary transition-colors {isHl
 								? 'bg-surface-hover'
 								: ''}"
 							onmousedown={(e) => e.preventDefault()}
 							onclick={() => drill(entry)}
 							onmouseenter={() => setHoverHighlight(entry.key)}
+							onmousemove={onHighlight && !isHl
+								? () => setHoverHighlight(entry.key, true)
+								: undefined}
 						>
 							{@render defaultBranchIcon(entry.node)}
 							<span class="flex-1 truncate">{entry.node.label}</span>
+							{#if entry.node.badge}
+								<span class="shrink-0 pl-2 text-xs font-normal text-secondary"
+									>{entry.node.badge}</span
+								>
+							{/if}
 							{#if entry.node.loading}
 								<Loader2 size={12} class="animate-spin text-tertiary" />
 							{/if}
-							<ChevronRight size={10} class="shrink-0 text-secondary" />
+							<ChevronRight size={uniformRows ? 14 : 10} class="shrink-0 text-secondary" />
 						</button>
 					{/if}
 				{/each}
@@ -724,6 +984,8 @@ leaves and ignores the current scope.
 					<div role="status" class="px-3 py-1.5 text-xs text-tertiary flex items-center gap-2">
 						<Loader2 size={14} class="animate-spin" /> Loading…
 					</div>
+				{:else if currentBranch?.note}
+					<div role="status" class="px-3 py-2 text-xs text-tertiary">{currentBranch.note}</div>
 				{/if}
 			</div>
 		{/if}

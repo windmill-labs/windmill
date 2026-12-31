@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { getAppRunHold, waitForAppRun } from '../../appRunHold'
 	import { createEventDispatcher, getContext, onDestroy, tick, untrack } from 'svelte'
 	import { get } from 'svelte/store'
 	import type {
@@ -234,6 +235,7 @@
 		args?: Record<string, any>
 	): Promise<any> {
 		if (iterContext && $iterContext.disabled) return
+		await waitForAppRun(runHold)
 		try {
 			const context = computeGlobalContext(
 				$worldStore,
@@ -270,6 +272,7 @@
 
 		if (!input) return
 		if ((input.type === 'template' || input.type == 'templatev2') && isCodeInjection(input.eval)) {
+			await waitForAppRun(runHold)
 			try {
 				const r = await eval_like(
 					'`' + escapeTemplateBackticks(input.eval) + '`',
@@ -390,6 +393,8 @@
 	$effect(() => {
 		input?.type == 'templatev2' && input.eval && untrack(() => debounceTemplate())
 	})
+
+	const runHold = getAppRunHold()
 </script>
 
 <!-- {JSON.stringify(input)} -->

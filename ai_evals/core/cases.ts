@@ -7,7 +7,7 @@ import type {
   EvalCase,
   EvalCaseRuntimeSpec,
   EvalMode,
-  EvalValidationSpec,
+  GlobalValidationSpec,
 } from "./types";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -18,12 +18,13 @@ interface RawEvalCase {
   prompt: string;
   initial?: string;
   expected?: string;
-  validate?: EvalValidationSpec;
+  validate?: GlobalValidationSpec;
   toolExpect?: EvalCase["toolExpect"];
   cliExpect?: CliValidationSpec;
   assistantExpect?: EvalCase["assistantExpect"];
   judgeChecklist?: string[];
   skipJudge?: boolean;
+  judgeAssistantText?: boolean;
   runtime?: EvalCaseRuntimeSpec;
 }
 export function getRepoRoot(): string {
@@ -54,6 +55,7 @@ export async function loadCases(mode: EvalMode): Promise<EvalCase[]> {
     assistantExpect: entry.assistantExpect,
     judgeChecklist: entry.judgeChecklist,
     skipJudge: entry.skipJudge,
+    judgeAssistantText: entry.judgeAssistantText,
     runtime: entry.runtime,
   }));
 }

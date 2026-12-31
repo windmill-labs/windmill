@@ -19,6 +19,7 @@
 	import { sendUserToast } from '$lib/toast'
 	import TimeAgo from '$lib/components/TimeAgo.svelte'
 	import SettingsPageHeader from '$lib/components/settings/SettingsPageHeader.svelte'
+	import { sectionHeaderProps } from './workspaceSettings'
 
 	let filter = $state('')
 	let workspaceDependencies: WorkspaceDependencies[] | undefined = $state()
@@ -251,11 +252,7 @@
 	f={(x) => (x.name || 'Default') + ' ' + (x.language || '') + ' ' + (x.content || '')}
 />
 
-<SettingsPageHeader
-	title="Enforced Dependencies"
-	description="Enforced Dependencies define dependency specifications for scripts by language. Unnamed dependencies serve as workspace defaults, while named dependencies can be referenced by scripts using #raw_reqs annotations."
-	link="https://www.windmill.dev/docs/core_concepts/workspace_dependencies"
->
+<SettingsPageHeader {...sectionHeaderProps('dependencies')}>
 	{#snippet actions()}
 		<Button
 			unifiedSize="md"

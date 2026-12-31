@@ -6,6 +6,7 @@
 		collectTransformRefs
 	} from './deployDependencies'
 	import { enterpriseLicense, superadmin } from '$lib/stores'
+	import { sendUserToast } from '$lib/toast'
 	import {
 		AppService,
 		FlowService,
@@ -89,6 +90,8 @@
 
 	type Dependency = { kind: Kind; path: string; include: boolean }
 	let dependencies: Dependency[] | undefined = $state<Dependency[] | undefined>(undefined)
+	/** The icons of the apps the dependency walk read, by path. */
+	let appIcons: Record<string, unknown> = $state({})
 
 	let allAlreadyExists: { [key: string]: boolean } = $state({})
 
@@ -110,16 +113,22 @@
 		return needsOnBehalfOfSelection(kind, sourceOnBehalfOfInfo[statusPath])
 	}
 
+	/** Triggers and agents record who they run as by principal, the rest by address. */
+	function usesPrincipal(kind: Kind): boolean {
+		return kind === 'trigger' || kind === 'resource'
+	}
+
 	/**
 	 * Get the on_behalf_of value for deployment based on user's choice.
-	 * Returns an email for flows/scripts/apps, or permissioned_as (u/username, g/group) for triggers/schedules.
+	 * Returns an email for flows/scripts/apps, or permissioned_as (u/username, g/group) for
+	 * triggers/schedules and agents.
 	 */
 	function getOnBehalfOfForDeploy(statusPath: string, kind: Kind): string | undefined {
 		const choice = onBehalfOfChoice[statusPath]
 		if (choice === 'target') return targetOnBehalfOfInfo[statusPath]
 		if (choice === 'custom') {
 			const details = customOnBehalfOf[statusPath]
-			return kind === 'trigger' ? details?.permissionedAs : details?.email
+			return usesPrincipal(kind) ? details?.permissionedAs : details?.email
 		}
 		// 'me' or undefined = don't pass, backend will use deploying user's identity
 		return undefined
@@ -134,7 +143,7 @@
 		statusPath: string,
 		kind: Kind
 	): string | undefined {
-		if (kind === 'trigger' || onBehalfOfChoice[statusPath] !== 'custom') return undefined
+		if (usesPrincipal(kind) || onBehalfOfChoice[statusPath] !== 'custom') return undefined
 		return customOnBehalfOf[statusPath]?.permissionedAs
 	}
 
@@ -205,7 +214,7 @@
 
 		// Fetch on_behalf_of_email for flows, scripts, apps, and triggers from both workspaces
 		for (const dep of sortedSet.filter((d) =>
-			['flow', 'script', 'app', 'trigger'].includes(d.kind)
+			['flow', 'script', 'app', 'trigger', 'resource'].includes(d.kind)
 		)) {
 			const key = computeStatusPath(dep.kind, dep.path)
 			let source: string | undefined
@@ -268,6 +277,7 @@
 				})
 			} else if (kind == 'app') {
 				const app = await AppService.getAppByPath({ workspace: $operatingWorkspace!, path })
+				appIcons[path] = app.icon
 				let result: { kind: Kind; path: string }[] = []
 				if (app.raw_app) {
 					const rawAppValue = app.value as { runnables?: Record<string, Runnable> }
@@ -277,6 +287,8 @@
 								result.push({ kind: 'script', path: runnable.path })
 							} else if (runnable.runType == 'flow') {
 								result.push({ kind: 'flow', path: runnable.path })
+							} else if (runnable.runType == 'agent') {
+								result.push({ kind: 'resource', path: runnable.path })
 							}
 						}
 					}
@@ -390,6 +402,7 @@
 		if (result.success) {
 			allAlreadyExists[statusPath] = true
 			deploymentStatus[statusPath] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
 		} else {
 			deploymentStatus[statusPath] = { status: 'failed', error: result.error }
 		}
@@ -474,7 +487,8 @@
 			path: dep.path,
 			kind: dep.kind,
 			include: dep.include,
-			triggerKind: dep.kind === 'trigger' ? additionalInformation?.triggers?.kind : undefined
+			triggerKind: dep.kind === 'trigger' ? additionalInformation?.triggers?.kind : undefined,
+			icon: dep.kind === 'app' || dep.kind === 'raw_app' ? appIcons[dep.path] : undefined
 		}))
 	)
 
@@ -589,6 +603,11 @@
 		<ParentWorkspaceProtectionAlert
 			parentWorkspaceId={workspaceToDeployTo}
 			displayName={destinationLabel}
+			kinds={(dependencies ?? [])
+				.filter((d) => d.include)
+				.map((d) =>
+					d.kind === 'trigger' ? (additionalInformation?.triggers?.kind ?? d.kind) : d.kind
+				)}
 			onUpdateCanDeploy={(canDeploy) => {
 				canDeployToWorkspace = canDeploy
 			}}
@@ -609,6 +628,7 @@
 			items={deployableItems}
 			{selectedItems}
 			{deploymentStatus}
+			iconWorkspace={$operatingWorkspace}
 			selectablePredicate={() => true}
 			{allSelected}
 			onToggleItem={toggleItem}

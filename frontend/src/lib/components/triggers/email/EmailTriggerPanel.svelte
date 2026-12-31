@@ -20,7 +20,7 @@
 		defaultValues?: Record<string, any>
 		isEditor?: boolean
 		customLabel: Snippet
-		onEmailDomain: (domain: string) => void
+		onEmailDomain: (domain: string | null) => void
 	}
 	let {
 		selectedTrigger,
@@ -47,14 +47,14 @@
 		}
 	})
 
-	let emailDomain: string | null = $state(null)
+	let emailDomain: string | null | undefined = $state(undefined)
 
 	getEmailDomain().then((domain) => {
 		emailDomain = domain
 	})
 
 	$effect(() => {
-		if (emailDomain) {
+		if (emailDomain !== undefined) {
 			onEmailDomain(emailDomain)
 		}
 	})

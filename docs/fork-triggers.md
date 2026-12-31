@@ -95,7 +95,12 @@ handlers serve both merge paths, so the two can't diverge. The fork owner
 re-enables locally via `setmode`/`setenabled` (which carry the conflict
 warning below).
 
-For a non-fork target the incoming value is applied as given — so a fork→parent
+For a non-fork target, HTTP, email, GCP and Azure triggers take the incoming
+`mode` on every update. The other kinds take it only when the request also sets
+`apply_mode`, as a CLI push does: a client saving a configuration it read
+earlier must not resume a trigger someone paused since.
+
+Within that, the incoming value is applied as given — so a fork→parent
 merge of an existing trigger writes the parent's own (substituted) value (a
 no-op), and a fork-only trigger lands with the fork creator's chosen state.
 

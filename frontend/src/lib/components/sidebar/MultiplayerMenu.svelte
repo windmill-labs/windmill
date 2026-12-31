@@ -4,16 +4,15 @@
 
 	import { enterpriseLicense, userStore, workspaceStore, awarenessStore } from '$lib/stores'
 
-	import { WebsocketProvider } from 'y-websocket'
 	import * as Y from 'yjs'
 	import type { Awareness } from 'y-protocols/awareness'
 	import { page } from '$app/stores'
 	import { slide } from 'svelte/transition'
-	import { buildWsUrl } from '$lib/wsUrl'
-	import { signMultiplayerRequest } from '$lib/components/debug/debugUtils'
+	import { MultiplayerConnection } from '$lib/multiplayerConnection'
+	import { userColorClass, userInitials } from '../userInitials'
 
 	let awareness: Awareness | undefined = $state(undefined)
-	let wsProvider: WebsocketProvider | undefined = undefined
+	let connection: MultiplayerConnection | undefined = undefined
 
 	let connected = $state(false)
 
@@ -24,34 +23,39 @@
 			url: $page.url.pathname
 		})
 	}
+	// Bumped on every disconnect, so a connection that finishes opening after the
+	// workspace changed or the menu unmounted is dropped instead of reconnecting forever.
+	let connectGeneration = 0
 	function disconnectWorkspace() {
-		if (wsProvider) {
-			wsProvider.destroy()
-			wsProvider = undefined
+		connectGeneration++
+		if (connection) {
+			connection.destroy()
+			connection = undefined
 		}
 		connected = false
 		awareness = undefined
 	}
 	async function connectWorkspace(workspace: string) {
 		disconnectWorkspace()
+		const generation = connectGeneration
 
-		let token: string | undefined
+		let opened: MultiplayerConnection
 		try {
-			token = await signMultiplayerRequest(workspace)
+			opened = await MultiplayerConnection.open(workspace, workspace, new Y.Doc())
 		} catch (e) {
 			console.error('Failed to sign multiplayer request:', e)
 			return
 		}
-
-		const ydoc = new Y.Doc()
-		wsProvider = new WebsocketProvider(buildWsUrl('/ws_mp/'), workspace, ydoc, {
-			params: { token }
-		})
-		wsProvider.on('sync', (isSynced: boolean) => {
+		if (generation !== connectGeneration) {
+			opened.destroy()
+			return
+		}
+		connection = opened
+		opened.provider.on('sync', (isSynced: boolean) => {
 			connected = true
 		})
 
-		awareness = wsProvider.awareness
+		awareness = opened.provider.awareness
 
 		updateLocalState()
 
@@ -132,12 +136,12 @@
 			{#each peers as [user, url] (user)}
 				<div class="inline-flex gap-2 px-2 items-center">
 					<span
-						class="inline-flex h-6 w-6 px-1 items-center justify-center rounded-full ring-2 ring-white bg-gray-600"
+						class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold text-white {userColorClass(
+							user
+						)}"
 						title={user}
 					>
-						<span class="text-sm font-medium leading-none text-white"
-							>{user?.substring(0, 2).toLocaleUpperCase()}</span
-						>
+						{userInitials(user)}
 					</span>
 					<div class="flex flex-col">
 						<span class="text-xs text-primary truncate">{user}</span>

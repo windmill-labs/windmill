@@ -11,7 +11,7 @@ use sqlx::{types::Json as SqlxJson, FromRow};
 use std::collections::HashMap;
 use windmill_common::{error::Error, triggers::TriggerKind, worker::to_raw_value};
 
-use windmill_trigger::trigger_helpers::TriggerJobArgs;
+use windmill_trigger::trigger_helpers::{check_trigger_host, TriggerJobArgs};
 
 pub mod handler;
 pub mod listener;
@@ -172,6 +172,9 @@ impl<'client> AmqpClientBuilder<'client> {
     }
 
     async fn connect(&self) -> Result<Connection, AmqpError> {
+        let tls = self.resource.tls.unwrap_or(false);
+        let port = self.resource.port.unwrap_or(if tls { 5671 } else { 5672 });
+        check_trigger_host(&self.resource.host, port).await?;
         let uri = build_uri(&self.resource);
         let connection = Connection::connect(&uri, connection_properties()).await?;
         Ok(connection)

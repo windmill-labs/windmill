@@ -3,19 +3,18 @@
 
 	const bubble = createBubbler()
 	import type { Schema } from '$lib/common'
-	import { VariableService } from '$lib/gen'
-	import { allTrue, type DynamicInput } from '$lib/utils'
+	import { type DynamicInput } from '$lib/utils'
 	import { computeShow, quickjsSettled } from '$lib/utils/quickjsEval.svelte'
 	import { Button } from './common'
-	import ItemPicker from './ItemPicker.svelte'
-	import VariableEditor from './VariableEditor.svelte'
+	import type ItemPicker from './ItemPicker.svelte'
+	import type VariableEditor from './VariableEditor.svelte'
+	import VariablePicker from './VariablePicker.svelte'
 	import ToggleButtonGroup from './common/toggleButton-v2/ToggleButtonGroup.svelte'
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import { getResourceTypes } from './resourceTypesStore'
-	import { Plus } from 'lucide-svelte'
 	import ArgInput from './ArgInput.svelte'
+	import DynamicSelectApprovalPrompt from './DynamicSelectApprovalPrompt.svelte'
 	import { createEventDispatcher, untrack } from 'svelte'
-	import { watch } from 'runed'
 	import { deepEqual } from 'fast-equals'
 	import {
 		dragHandleZone,
@@ -33,9 +32,16 @@
 	interface Props {
 		schema: Schema | any
 		hiddenArgs?: string[]
+		/** Lists `deprecated` fields after the others, without touching the schema's own order. */
+		deprecatedLast?: boolean
 		schemaFieldTooltip?: Record<string, string>
+		/** Per-field warning, shown on hover of a warning icon next to the field name. */
+		schemaFieldWarnings?: Record<string, string>
 		args?: Record<string, any>
-		disabledArgs?: string[]
+		/** A map also explains why each argument is read-only beside its label. */
+		disabledArgs?: string[] | ReadonlyMap<string, string>
+		/** Delay required messages until blur. Set to false on submit to reveal them all. */
+		deferRequiredErrors?: boolean
 		disabled?: boolean
 		isValid?: boolean
 		autofocus?: boolean
@@ -79,15 +85,20 @@
 			| undefined
 		workspace?: string | undefined
 		chatInputEnabled?: boolean
+		/** See ArgInput's `fillNullableDefault`; nested forms inherit their parent input's value. */
+		fillNullableDefault?: boolean
 		actions?: import('svelte').Snippet<[{ item: { id: string; value: string } }]> | undefined
 	}
 
 	let {
 		schema = $bindable(),
 		hiddenArgs = [],
+		deprecatedLast = false,
 		schemaFieldTooltip = {},
+		schemaFieldWarnings = {},
 		args = $bindable(undefined),
 		disabledArgs = [],
+		deferRequiredErrors = false,
 		disabled = false,
 		isValid = $bindable(true),
 		autofocus = false,
@@ -122,6 +133,7 @@
 		computeS3ForceViewerPolicies = undefined,
 		workspace = undefined,
 		chatInputEnabled = false,
+		fillNullableDefault = true,
 		actions: actions_render = undefined
 	}: Props = $props()
 
@@ -158,11 +170,6 @@
 	let pickForField: string | undefined = $state()
 	let itemPicker: ItemPicker | undefined = $state(undefined)
 	let variableEditor: VariableEditor | undefined = $state(undefined)
-
-	watch(
-		() => ws,
-		() => itemPicker?.reloadItems()
-	)
 
 	let resourceTypes: string[] | undefined = $state(undefined)
 
@@ -219,7 +226,13 @@
 	}
 
 	let hidden: Record<string, boolean> = $state({})
-	let fields = $derived(items ?? keys.map((x) => ({ id: x, value: x })))
+	const isDeprecated = (k: string) => schema?.properties?.[k]?.deprecated === true
+	let orderedKeys = $derived(
+		deprecatedLast
+			? [...keys].sort((a, b) => Number(isDeprecated(a)) - Number(isDeprecated(b)))
+			: keys
+	)
+	let fields = $derived(items ?? orderedKeys.map((x) => ({ id: x, value: x })))
 
 	function handleHiddenFields(schema: Schema | any, args: Record<string, any>) {
 		for (const x of fields) {
@@ -285,10 +298,26 @@
 		untrack(() => handleHiddenFields(schema, args ?? {}))
 	})
 	$effect.pre(() => {
-		isValid = allTrue(inputCheck ?? {})
+		// A field that left the schema keeps its last check here; it must not block validity.
+		isValid = keys.every((k) => !(k in inputCheck) || !!inputCheck[k])
 	})
+
+	let dynamicSelects = $derived(
+		Object.values(schema?.properties ?? {}).map((p: any) =>
+			/^dyn(multi)?select-/.test(p?.format ?? '')
+		)
+	)
+	let hasDynamicSelect = $derived(dynamicSelects.some(Boolean))
 </script>
 
+{#if helperScript && hasDynamicSelect && !nestedParent}
+	<DynamicSelectApprovalPrompt
+		{helperScript}
+		{workspace}
+		banner
+		allOptions={dynamicSelects.every(Boolean)}
+	/>
+{/if}
 {#if showReset}
 	<div class="flex flex-row-reverse w-full">
 		<Button size="xs" color="light" on:click={() => setDefaults()}>
@@ -315,6 +344,9 @@
 		{#each fields as item, i (item.id)}
 			{@const argName = item.value}
 			{@const prop = schema?.properties?.[argName]}
+			{@const argDisabled =
+				disabled ||
+				(Array.isArray(disabledArgs) ? disabledArgs.includes(argName) : disabledArgs.has(argName))}
 			<ResizeTransitionWrapper
 				vertical
 				class={twMerge(
@@ -355,7 +387,7 @@
 								order={formerProperty?.order}
 								nestedRequired={formerProperty?.required}
 								itemsType={formerProperty?.items}
-								disabled={disabledArgs.includes(argName) || disabled || formerProperty?.disabled}
+								disabled={argDisabled || formerProperty?.disabled}
 								{compact}
 								{variableEditor}
 								{itemPicker}
@@ -366,6 +398,7 @@
 								simpleTooltip={schemaFieldTooltip[argName]}
 								{onlyMaskPassword}
 								nullable={formerProperty?.nullable}
+								{fillNullableDefault}
 								title={formerProperty?.title}
 								placeholder={formerProperty?.placeholder}
 								orderEditable={dndConfig != undefined}
@@ -435,7 +468,8 @@
 								}
 								nestedRequired={prop?.required}
 								itemsType={prop?.items}
-								disabled={disabledArgs.includes(argName) || disabled || prop?.disabled}
+								disabled={argDisabled || prop?.disabled}
+								{deferRequiredErrors}
 								{compact}
 								{variableEditor}
 								{itemPicker}
@@ -443,9 +477,11 @@
 								password={linkedSecrets.includes(argName)}
 								extra={prop}
 								{showSchemaExplorer}
-								simpleTooltip={schemaFieldTooltip[argName]}
+								simpleTooltip={schemaFieldWarnings[argName] ?? schemaFieldTooltip[argName]}
+								simpleTooltipWarning={argName in schemaFieldWarnings}
 								{onlyMaskPassword}
 								nullable={prop?.nullable}
+								{fillNullableDefault}
 								title={prop?.title}
 								placeholder={prop?.placeholder}
 								orderEditable={dndConfig != undefined}
@@ -462,6 +498,11 @@
 								{css}
 								{displayType}
 							>
+								{#snippet fieldHeaderActions()}
+									{#if !Array.isArray(disabledArgs) && disabledArgs.has(argName)}
+										<span class="text-2xs text-secondary">{disabledArgs.get(argName)}</span>
+									{/if}
+								{/snippet}
 								{#snippet actions()}
 									{@render actions_render?.({ item })}
 									{#if linkedSecretCandidates?.includes(argName)}
@@ -506,36 +547,14 @@
 	{/if}
 </div>
 {#if !noVariablePicker}
-	<ItemPicker
-		bind:this={itemPicker}
-		pickCallback={(path, _) => {
+	<VariablePicker
+		bind:itemPicker
+		bind:variableEditor
+		workspace={ws}
+		onPick={(path) => {
 			if (pickForField && args) {
 				args[pickForField] = '$var:' + path
 			}
 		}}
-		itemName="Variable"
-		tooltip="Variables are dynamic values that have a key associated to them and can be retrieved during the execution of a Script or Flow."
-		documentationLink="https://www.windmill.dev/docs/core_concepts/variables_and_secrets"
-		extraField="path"
-		loadItems={async () =>
-			(await VariableService.listVariable({ workspace: ws ?? '' })).map((x) => ({
-				name: x.path,
-				...x
-			}))}
-	>
-		{#snippet submission()}
-			<div>
-				<Button
-					variant="default"
-					unifiedSize="md"
-					startIcon={{ icon: Plus }}
-					on:click={() => variableEditor?.initNew?.()}
-				>
-					New variable
-				</Button>
-			</div>
-		{/snippet}
-	</ItemPicker>
-
-	<VariableEditor bind:this={variableEditor} workspace={ws} />
+	/>
 {/if}

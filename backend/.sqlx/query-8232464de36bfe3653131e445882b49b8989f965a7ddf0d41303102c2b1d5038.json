@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT ON (slack_app_id) workspace_id, slack_app_id AS \"app_id!\"\n         FROM workspace_settings\n         WHERE slack_team_id = $1 AND workspace_id <> $2 AND slack_app_id IS NOT NULL\n             AND slack_connection_kind IN ('instance', 'own')\n         ORDER BY slack_app_id, workspace_id\n         LIMIT 20",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "workspace_id",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "app_id!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "8232464de36bfe3653131e445882b49b8989f965a7ddf0d41303102c2b1d5038"
+}

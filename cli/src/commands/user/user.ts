@@ -5,7 +5,6 @@ import { resolveWorkspace } from "../../core/context.ts";
 import { mergeConfigWithConfigFile } from "../../core/conf.ts";
 import {
   GlobalOptions,
-  isSuperset,
   removeType,
   removePathPrefix,
 } from "../../types.ts";
@@ -16,6 +15,7 @@ import { Table } from "@cliffy/table";
 import * as log from "../../core/log.ts";
 import { stringify as yamlStringify } from "yaml";
 import { yamlParseFile } from "../../utils/yaml.ts";
+import { isUpToDate } from "../../core/synced_fields.ts";
 import * as wmill from "../../../gen/services.gen.ts";
 import {
   ExportedInstanceGroup,
@@ -134,7 +134,12 @@ async function remove(opts: GlobalOptions, email: string) {
 }
 
 async function createToken(
-  opts: GlobalOptions & { email: string; password: string }
+  opts: GlobalOptions & {
+    email: string;
+    password: string;
+    admin?: boolean;
+    superadmin?: boolean;
+  }
 ) {
   await requireLogin(opts);
 
@@ -151,10 +156,19 @@ async function createToken(
     return;
   }
 
-  log.info("Token: " + (await wmill.createToken({ requestBody: {} })));
+  log.info(
+    "Token: " +
+      (await wmill.createToken({
+        requestBody: {
+          admin: opts.admin ?? false,
+          super_admin: opts.superadmin ?? false,
+        },
+      }))
+  );
 }
 
 interface SimplifiedUser {
+  /** `admin`, or the name of one of the workspace's roles (`developer`, `operator` or a custom role). */
   role: string;
   username: string;
   disabled: boolean;
@@ -170,9 +184,13 @@ export async function pushWorkspaceUser(
 
   log.debug(`Processing local user ${email}`);
 
-  if (!["operator", "developer", "admin"].includes(localUser.role)) {
+  if (typeof localUser.role !== "string" || localUser.role.trim() === "") {
     throw new Error(`Invalid role for user ${email}: ${localUser.role}`);
   }
+  // Admin is a flag on top of the role; any other value names a workspace role, which the
+  // server checks exists in the workspace.
+  const isAdmin = localUser.role === "admin";
+  const role = isAdmin ? undefined : localUser.role;
 
   try {
     const remoteUser = await wmill.getUser({
@@ -182,9 +200,8 @@ export async function pushWorkspaceUser(
     user = {
       role: remoteUser.is_admin
         ? "admin"
-        : remoteUser.operator
-        ? "operator"
-        : "developer",
+        : remoteUser.role ??
+          (remoteUser.operator ? "operator" : "developer"),
       username: remoteUser.username,
       disabled: remoteUser.disabled,
     };
@@ -199,7 +216,7 @@ export async function pushWorkspaceUser(
   }
 
   if (user) {
-    if (isSuperset(localUser, user)) {
+    if (isUpToDate("user", localUser, user)) {
       log.debug(`User ${email} is up to date`);
       return;
     }
@@ -209,8 +226,8 @@ export async function pushWorkspaceUser(
         workspace: workspace,
         username: localUser.username,
         requestBody: {
-          is_admin: localUser.role === "admin",
-          operator: localUser.role === "operator",
+          is_admin: isAdmin,
+          role,
           disabled: localUser.disabled,
         },
       });
@@ -229,11 +246,22 @@ export async function pushWorkspaceUser(
         workspace: workspace,
         requestBody: {
           email: email,
-          is_admin: localUser.role === "admin",
-          operator: localUser.role === "operator",
+          is_admin: isAdmin,
+          role,
           username: !automatedUsernameCreation ? localUser.username : undefined,
         },
       });
+      // Users are always added enabled.
+      if (localUser.disabled) {
+        const added = (await wmill.listUsers({ workspace })).find(
+          (u) => u.email === email
+        );
+        await wmill.updateUser({
+          workspace: workspace,
+          username: added?.username ?? localUser.username,
+          requestBody: { disabled: true },
+        });
+      }
     } catch (e) {
       //@ts-ignore
       console.error(e.body);
@@ -257,6 +285,15 @@ export async function pushGroup(
   const name = removePathPrefix(removeType(path, "group"), "groups");
 
   log.debug(`Processing local group ${name}`);
+
+  const admins = [...new Set(localGroup.admins ?? [])];
+  localGroup = {
+    summary: localGroup.summary ?? "",
+    admins,
+    members: [...new Set(localGroup.members ?? [])].filter(
+      (m) => !admins.includes(m)
+    ),
+  };
 
   try {
     const remoteGroup = await wmill.getGroup({
@@ -284,7 +321,7 @@ export async function pushGroup(
   }
 
   if (group) {
-    if (isSuperset(localGroup, group)) {
+    if (isUpToDate("group", localGroup, group)) {
       log.debug(`Group ${name} is up to date`);
       return;
     }
@@ -576,6 +613,8 @@ const command = new Command()
       depends: ["email"],
     }
   )
+  .option("--admin", "Carry your workspace admin rights (off by default)")
+  .option("--superadmin", "Carry your superadmin rights (off by default)")
   .action(createToken as any);
 
 export default command;

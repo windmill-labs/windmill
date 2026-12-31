@@ -90,7 +90,7 @@
 				/>
 			</div>
 		{/if}
-		<div class={twMerge(!hideIcon && 'ml-1', 'w-full')}>
+		<div class={twMerge(!hideIcon && 'ml-1', 'w-full min-w-0')}>
 			{#if hasTitleRow}
 				<div class={twMerge('w-full flex flex-row items-center justify-between')}>
 					<span
@@ -103,7 +103,12 @@
 						{/if}
 					</span>
 					{#if collapsible}
-						<button class="cursor-pointer" onclick={toggleCollapse}>
+						<button
+							class="cursor-pointer"
+							aria-label={isCollapsed ? 'Show details' : 'Hide details'}
+							aria-expanded={!isCollapsed}
+							onclick={toggleCollapse}
+						>
 							{#if isCollapsed}
 								<ChevronDown size={16} />
 							{:else}

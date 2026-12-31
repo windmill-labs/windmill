@@ -2,74 +2,77 @@
 	import { ChevronDown, Brain } from 'lucide-svelte'
 	import DropdownV2 from '$lib/components/DropdownV2.svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
-	import {
-		COPILOT_SESSION_MODEL_SETTING_NAME,
-		COPILOT_SESSION_PROVIDER_SETTING_NAME,
-		COPILOT_SESSION_REASONING_SETTING_NAME
-	} from '$lib/stores'
-	import { storeLocalSetting } from '$lib/utils'
-	import { copilotInfo, copilotSessionModel } from '$lib/aiStore'
-	import type { AIProvider } from '$lib/gen'
+	import { copilotInfo } from '$lib/aiStore'
+	import type { AIProvider, AIProviderModel } from '$lib/gen'
 	import {
 		getReasoningCapability,
 		resolveEffectiveReasoning,
 		REASONING_OFF,
+		type CustomAiReasoningLevels,
 		type ReasoningProviderModel
 	} from '../reasoningRegistry'
+	import { carriedReasoning, REASONING_PROVIDER_DEFAULT } from '../chatModelSettings'
+
+	interface Props {
+		/** The model a request would send, as resolved from the pick. */
+		model: ReasoningProviderModel | undefined
+		onPick: (pick: ReasoningProviderModel) => void
+		/** The models offered, when they are not the tab's workspace's (an AI session's). */
+		models?: AIProviderModel[]
+		/** The Custom AI levels of the workspace `models` come from. */
+		customAi?: CustomAiReasoningLevels
+	}
+
+	let { model, onPick, models, customAi }: Props = $props()
+	let offered = $derived(models ?? $copilotInfo.aiModels)
+	let customAiLevels = $derived(models ? customAi : $copilotInfo.customAiReasoningLevels)
 
 	let providerModel = $derived(
-		($copilotSessionModel ??
-			$copilotInfo.defaultModel ??
-			$copilotInfo.aiModels[0] ?? {
-				model: 'No model',
-				provider: 'No provider'
-			}) as ReasoningProviderModel
+		(model ?? {
+			model: 'No model',
+			provider: 'No provider'
+		}) as ReasoningProviderModel
 	)
 
-	let multipleModels = $derived($copilotInfo.aiModels.length > 1)
+	let multipleModels = $derived(offered.length > 1)
 
 	let capability = $derived(
-		getReasoningCapability(providerModel.provider as AIProvider, providerModel.model)
+		getReasoningCapability(
+			providerModel.provider as AIProvider,
+			providerModel.model,
+			customAiLevels
+		)
 	)
 	// Effective effort accounts for the default-on level on capable models.
 	let currentEffort = $derived(resolveEffectiveReasoning(providerModel))
-	// Effort tokens are shown verbatim (lowercase), matching the provider-native values.
-	let effortLabel = $derived(currentEffort ?? REASONING_OFF)
+	// Effort tokens are shown verbatim (lowercase), matching the provider-native values. Unset
+	// is off, except on Custom AI, which then sends nothing and leaves it to the endpoint.
+	let effortLabel = $derived(
+		currentEffort ??
+			(providerModel.provider === 'customai' && providerModel.reasoning === undefined
+				? REASONING_PROVIDER_DEFAULT
+				: REASONING_OFF)
+	)
 
 	function selectReasoning(value: string) {
-		const reasoning = value === REASONING_OFF ? REASONING_OFF : value
-		$copilotSessionModel = {
-			...providerModel,
-			provider: providerModel.provider as AIProvider,
-			reasoning
-		}
 		// Pin the current model selection so the reasoning choice persists with it.
-		storeLocalSetting(COPILOT_SESSION_MODEL_SETTING_NAME, providerModel.model)
-		storeLocalSetting(COPILOT_SESSION_PROVIDER_SETTING_NAME, providerModel.provider)
-		storeLocalSetting(COPILOT_SESSION_REASONING_SETTING_NAME, reasoning)
+		onPick({ ...providerModel, reasoning: value })
 	}
 </script>
 
 {#if multipleModels}
 	<DropdownV2
 		items={() =>
-			$copilotInfo.aiModels.map((m) => ({
+			offered.map((m) => ({
 				displayName: m.model,
-				selected: m.model === providerModel.model,
+				selected: m.model === providerModel.model && m.provider === providerModel.provider,
 				action: () => {
-					// Carry the effort onto the new model only if it supports that level
-					// ('off' only where the model can truly disable); otherwise drop it so
-					// the model's default applies.
-					const carried = providerModel.reasoning
-					const cap = getReasoningCapability(m.provider, m.model)
-					const keep =
-						carried === REASONING_OFF
-							? cap.canDisable
-							: carried !== undefined && cap.levels.includes(carried)
-					$copilotSessionModel = { ...m, ...(keep ? { reasoning: carried } : {}) }
-					storeLocalSetting(COPILOT_SESSION_MODEL_SETTING_NAME, m.model)
-					storeLocalSetting(COPILOT_SESSION_PROVIDER_SETTING_NAME, m.provider)
-					storeLocalSetting(COPILOT_SESSION_REASONING_SETTING_NAME, keep ? carried : undefined)
+					const keep = carriedReasoning(
+						providerModel.reasoning,
+						REASONING_OFF,
+						getReasoningCapability(m.provider, m.model, customAiLevels)
+					)
+					onPick({ ...m, ...(keep !== undefined ? { reasoning: keep } : {}) })
 				}
 			}))}
 		placement="bottom-end"

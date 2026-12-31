@@ -10,6 +10,9 @@
 //! management, and the workspace-merge diff helper. Split out of `workspaces.rs`
 //! to keep that file focused on core workspace configuration.
 
+use crate::datatable_migration_scope::{
+    blocked_by, parse_migration_schemas, plan_run, ChainEntry, RunSelection,
+};
 use crate::workspaces::{
     managed_datatable_kind, pg_dump_database, strip_unreplayable_dump_lines, ItemComparison,
     PgDumpOptions,
@@ -35,6 +38,7 @@ use windmill_common::datatable_roles::ADMIN_DATATABLE_ROLE;
 use windmill_common::db::UserDB;
 use windmill_common::error::{pg_error_message, Error, JsonResult, Result};
 use windmill_common::jobs::{JobPayload, RawCode};
+use windmill_common::pg_params::typed;
 use windmill_common::query_builders::{render_db_quoted_identifier, DbType};
 use windmill_common::runnable_settings::{ConcurrencySettingsWithCustom, DebouncingSettings};
 use windmill_common::scripts::ScriptLang;
@@ -154,15 +158,30 @@ async fn ensure_may_edit_migration(
     Ok(())
 }
 
-/// Operators run deployed code only, and a migration is SQL written or run by hand. Checked before
-/// anything else, including the role checks: on a data table not under roles those pass everyone.
-fn ensure_not_operator(authed: &ApiAuthed) -> Result<()> {
-    if authed.is_operator {
-        return Err(Error::NotAuthorized(
-            "Operators cannot manage or run data table migrations".to_string(),
-        ));
-    }
-    Ok(())
+/// A migration is SQL written or run by hand, so it needs a role that may run code of its own.
+/// Checked before anything else, including the data table role checks: on a data table not under
+/// roles those pass everyone.
+async fn ensure_not_operator(db: &DB, w_id: &str, authed: &ApiAuthed) -> Result<()> {
+    windmill_common::workspaces::check_role_can_code(
+        db,
+        w_id,
+        authed,
+        "manage or run data table migrations",
+    )
+    .await
+}
+
+/// Whether new migrations declare a scope, which the editors push for but do not require.
+fn log_migration_scope(scope: &crate::datatable_migration_scope::Scope) {
+    windmill_common::feature_usage::log_feature_usage(
+        "datatable",
+        "migration_scope",
+        if scope.is_some() {
+            "scoped"
+        } else {
+            "whole_database"
+        },
+    );
 }
 
 #[derive(Serialize)]
@@ -182,8 +201,11 @@ struct RunDatatableMigrationsQuery {
     up_to: Option<i64>,
     /// When set, apply only this specific migration version (if not already
     /// applied), ignoring any other pending migrations. Takes precedence over
-    /// `up_to`.
+    /// `up_to` and `schema`.
     only: Option<i64>,
+    /// When set, apply only the pending migrations that declare this schema in their
+    /// `-- schemas` annotation. Takes precedence over `up_to`.
+    schema: Option<String>,
 }
 
 /// Build the `database` argument for a migration job. Both resource-backed and
@@ -316,12 +338,31 @@ async fn run_datatable_migration_job(
     Ok(())
 }
 
+/// The `_wm_migrations` column recording which SQL ran: the checksum of the `code_up` the database
+/// ran. It is never overwritten, so a database that ran an earlier variant of a rewritten migration
+/// keeps saying so.
+const WM_MIGRATIONS_CHECKSUM_COLUMNS: &str = "ADD COLUMN IF NOT EXISTS checksum TEXT";
+
+/// Line endings are normalized so a checkout that turned `\n` into `\r\n` is not a rewrite.
+fn migration_checksum(code_up: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(code_up.replace("\r\n", "\n").as_bytes()))
+}
+
+/// Whether `code_up` differs from the SQL this database ran. A row recorded before checksums
+/// existed has nothing to compare against.
+fn modified_since_run(ran: Option<&str>, code_up: &str) -> bool {
+    ran.is_some_and(|ran| ran != migration_checksum(code_up))
+}
+
 /// Ensure the `_wm_migrations` bookkeeping table exists. Migration versions are
 /// only unique per data table, but several data-table configs can point at one
 /// physical database, so it is keyed by `(datatable, version)` — a version-only
 /// key would let one data table's migration mark another's same-version
 /// migration as already applied (and rollback could touch the wrong row).
-async fn ensure_wm_migrations_schema(client: &tokio_postgres::Client) -> Result<()> {
+///
+/// Returns whether the table records checksums (see [`WM_MIGRATIONS_CHECKSUM_COLUMNS`]).
+async fn ensure_wm_migrations_schema(client: &tokio_postgres::Client) -> Result<bool> {
     // `CREATE TABLE IF NOT EXISTS` checks CREATE on the schema before it checks
     // existence, so probing first is what lets a data table whose role only holds
     // DML grants keep migrating against an already-created bookkeeping table.
@@ -330,7 +371,11 @@ async fn ensure_wm_migrations_schema(client: &tokio_postgres::Client) -> Result<
     // through the simple protocol: a named prepared statement is what stalls
     // behind a transaction-pooling proxy (see `pg_get_full_schema`).
     let rows = client
-        .simple_query("SELECT to_regclass('_wm_migrations') IS NOT NULL AS present")
+        .simple_query(
+            "SELECT to_regclass('_wm_migrations') IS NOT NULL AS present, \
+             EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('_wm_migrations') \
+                     AND attname = 'checksum' AND NOT attisdropped) AS has_checksum",
+        )
         .await
         .map_err(|e| {
             Error::internal_err(format!(
@@ -338,12 +383,34 @@ async fn ensure_wm_migrations_schema(client: &tokio_postgres::Client) -> Result<
                 pg_error_message(&e)
             ))
         })?;
-    let exists = rows.iter().any(|msg| match msg {
-        tokio_postgres::SimpleQueryMessage::Row(row) => row.get("present") == Some("t"),
-        _ => false,
-    });
-    if exists {
-        return Ok(());
+    let flag = |name: &str| {
+        rows.iter().any(|msg| match msg {
+            tokio_postgres::SimpleQueryMessage::Row(row) => row.get(name) == Some("t"),
+            _ => false,
+        })
+    };
+    if flag("has_checksum") {
+        return Ok(true);
+    }
+    if flag("present") {
+        // A table created before checksums existed. Its role may hold only DML grants, which
+        // cannot add columns: it then keeps working without them, and applied migrations stay
+        // frozen (see `upsert_datatable_migration`).
+        return match client
+            .batch_execute(&format!(
+                "ALTER TABLE _wm_migrations {WM_MIGRATIONS_CHECKSUM_COLUMNS}"
+            ))
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(e) => {
+                tracing::warn!(
+                    "Could not add checksum columns to _wm_migrations: {}",
+                    pg_error_message(&e)
+                );
+                Ok(false)
+            }
+        };
     }
 
     let Err(e) = client
@@ -352,11 +419,12 @@ async fn ensure_wm_migrations_schema(client: &tokio_postgres::Client) -> Result<
                 datatable TEXT NOT NULL, \
                 version BIGINT NOT NULL, \
                 installed_at TIMESTAMPTZ NOT NULL DEFAULT now(), \
+                checksum TEXT, \
                 PRIMARY KEY (datatable, version))",
         )
         .await
     else {
-        return Ok(());
+        return Ok(true);
     };
 
     let mut msg = format!(
@@ -425,17 +493,38 @@ async fn lock_datatable_migration_runs(
     db: &DB,
     w_id: &str,
     datatable_name: &str,
-) -> Result<tokio_postgres::Client> {
+) -> Result<MigrationLock> {
     let db_resource = get_datatable_resource_from_db_unchecked(db, w_id, datatable_name).await?;
     let pg_db: PgDatabase = serde_json::from_value(db_resource)
         .map_err(|e| Error::internal_err(format!("Failed to parse database credentials: {}", e)))?;
-    let (client, connection) = pg_db.connect(Some(db)).await?;
+    lock_migration_runs_on(db, &pg_db, datatable_name).await
+}
+
+/// The migration-run lock, and an autocommit connection to work through while it is held. The
+/// lock is a transaction-level one on a connection of its own, kept in that open transaction:
+/// behind a transaction-mode pooler a session-level lock would stay on whichever server
+/// connection took it, while an open transaction keeps its server connection to itself. The work
+/// cannot share that transaction, since each migration commits in its own job and its
+/// `_wm_migrations` row has to outlive a later one failing.
+pub(crate) struct MigrationLock {
+    client: tokio_postgres::Client,
+    _lock: tokio_postgres::Client,
+}
+
+impl std::ops::Deref for MigrationLock {
+    type Target = tokio_postgres::Client;
+    fn deref(&self) -> &tokio_postgres::Client {
+        &self.client
+    }
+}
+
+async fn connect_migration_client(db: &DB, pg: &PgDatabase) -> Result<tokio_postgres::Client> {
+    let (client, connection) = pg.connect(Some(db)).await?;
     tokio::spawn(async move {
         if let Err(e) = connection.await {
             tracing::error!("Datatable connection error: {}", e);
         }
     });
-    hold_migration_lock(&client, datatable_name, MIGRATION_LOCK_WAIT_SECS).await?;
     Ok(client)
 }
 
@@ -460,19 +549,27 @@ async fn hold_migration_lock(
             pg_error_message(&e)
         );
     }
+    // One message, so a pooler hands all of it to the server connection the transaction then
+    // keeps; the transaction stays open until the client drops. It sits idle while the migration
+    // jobs run, so a role's idle or transaction timeout would end it, and the lock with it,
+    // halfway through a run: both are lifted for this transaction (`transaction_timeout` exists
+    // from Postgres 17).
     let locked = client
         .batch_execute(&format!(
-            "SET lock_timeout = '{wait_secs}s'; \
-             SELECT pg_advisory_lock({MIGRATION_LOCK_KEY}); \
-             RESET lock_timeout"
+            "BEGIN; SET LOCAL lock_timeout = '{wait_secs}s'; \
+             SET LOCAL idle_in_transaction_session_timeout = 0; \
+             DO $$ BEGIN IF current_setting('server_version_num')::int >= 170000 THEN \
+                 PERFORM set_config('transaction_timeout', '0', true); END IF; END $$; \
+             SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY})"
         ))
         .await;
     match locked {
         Ok(()) => Ok(()),
         Err(e) if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
+            let _ = client.batch_execute("ROLLBACK").await;
             // The key as `pg_locks` splits it: high half in `classid`, low half in `objid`.
             let holder = client
-                .query_opt(
+                .query_typed_opt(
                     &format!(
                         "SELECT pid FROM pg_locks
                          WHERE locktype = 'advisory' AND granted AND objsubid = 1
@@ -509,6 +606,145 @@ async fn hold_migration_lock(
     }
 }
 
+/// The `_wm_migrations` rows of a database a schema-only copy is being made of, read with
+/// [`lock_migration_runs_on`] held so they describe the schema the dump captured.
+pub(crate) struct AppliedMigrations {
+    /// `None` when the source has no `_wm_migrations`.
+    schema: Option<String>,
+    datatables: Vec<String>,
+    versions: Vec<i64>,
+    installed_at: Vec<String>,
+    /// `None` where the source recorded no checksum.
+    checksums: Vec<Option<String>>,
+}
+
+/// Hold the migration-run lock on database `pg`, for a copy whose schema has to agree with the
+/// `_wm_migrations` rows it carries. The lock is per database, whichever data table names it.
+pub(crate) async fn lock_migration_runs_on(
+    db: &DB,
+    pg: &PgDatabase,
+    label: &str,
+) -> Result<MigrationLock> {
+    let lock = connect_migration_client(db, pg).await?;
+    hold_migration_lock(&lock, label, MIGRATION_LOCK_WAIT_SECS).await?;
+    let client = connect_migration_client(db, pg).await?;
+    Ok(MigrationLock { client, _lock: lock })
+}
+
+/// Read every `_wm_migrations` row of the database `client` is connected to, along with the
+/// schema the table is in: the copy is written to by a connection whose `search_path` need not
+/// resolve the way this one does.
+pub(crate) async fn read_applied_migrations(
+    client: &tokio_postgres::Client,
+) -> Result<AppliedMigrations> {
+    let read_err = |e: tokio_postgres::Error| {
+        Error::internal_err(format!(
+            "Failed to read _wm_migrations: {}",
+            pg_error_message(&e)
+        ))
+    };
+    let schema: Option<String> = client
+        .query_typed_one(
+            "SELECT n.nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             RIGHT JOIN (SELECT to_regclass('_wm_migrations')::oid AS oid) t ON c.oid = t.oid",
+            &[],
+        )
+        .await
+        .map_err(read_err)?
+        .get(0);
+    let mut applied = AppliedMigrations {
+        schema,
+        datatables: vec![],
+        versions: vec![],
+        installed_at: vec![],
+        checksums: vec![],
+    };
+    let Some(schema) = applied.schema.as_deref() else {
+        return Ok(applied);
+    };
+    let rows = client
+        .query_typed(
+            &format!(
+                // ISO 8601 in UTC: `::text` follows the session's `DateStyle`, which the copy's
+                // session need not parse the same way.
+                "SELECT datatable, version, \
+                 to_char(installed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), \
+                 to_jsonb(m)->>'checksum' \
+                 FROM {}._wm_migrations m",
+                render_db_quoted_identifier(schema, DbType::Postgresql)
+            ),
+            &[],
+        )
+        .await
+        .map_err(read_err)?;
+    for row in rows {
+        applied.datatables.push(row.get(0));
+        applied.versions.push(row.get(1));
+        applied.installed_at.push(row.get(2));
+        applied.checksums.push(row.get(3));
+    }
+    Ok(applied)
+}
+
+/// Write the rows [`read_applied_migrations`] read into a copy restored from a schema-only dump,
+/// which brings `_wm_migrations` over empty: without them the copy reports every migration its
+/// schema already holds as pending, and running them fails on objects that exist.
+pub(crate) async fn write_applied_migrations(
+    db: &DB,
+    target: &PgDatabase,
+    applied: &AppliedMigrations,
+) -> Result<()> {
+    let Some(schema) = applied.schema.as_deref() else {
+        return Ok(());
+    };
+    if applied.versions.is_empty() {
+        return Ok(());
+    }
+    let (client, connection) = target.connect(Some(db)).await?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::error!("Datatable connection error: {}", e);
+        }
+    });
+    let table = render_db_quoted_identifier(schema, DbType::Postgresql);
+    // The copy's `_wm_migrations` comes from the source's schema, so it has the checksum
+    // columns exactly when the source had them.
+    let insert = if applied.checksums.iter().all(Option::is_none) {
+        format!(
+            "INSERT INTO {table}._wm_migrations (datatable, version, installed_at) \
+             SELECT d, v, i::timestamp AT TIME ZONE 'UTC' \
+             FROM unnest($1::text[], $2::bigint[], $3::text[], $4::text[]) AS t(d, v, i, c) \
+             ON CONFLICT DO NOTHING"
+        )
+    } else {
+        format!(
+            "INSERT INTO {table}._wm_migrations (datatable, version, installed_at, checksum) \
+             SELECT d, v, i::timestamp AT TIME ZONE 'UTC', c \
+             FROM unnest($1::text[], $2::bigint[], $3::text[], $4::text[]) AS t(d, v, i, c) \
+             ON CONFLICT DO NOTHING"
+        )
+    };
+    client
+        .execute_typed(
+            &insert,
+            &[
+                typed(&applied.datatables),
+                typed(&applied.versions),
+                typed(&applied.installed_at),
+                typed(&applied.checksums),
+            ],
+        )
+        .await
+        .map_err(|e| {
+            Error::internal_err(format!(
+                "Failed to copy _wm_migrations into '{}': {}",
+                target.dbname,
+                pg_error_message(&e)
+            ))
+        })?;
+    Ok(())
+}
+
 /// Whether `e` is the lock wait running out, as opposed to the database being unreachable.
 fn is_migration_lock_busy(e: &Error) -> bool {
     matches!(e, Error::Generic(StatusCode::CONFLICT, _))
@@ -521,15 +757,30 @@ async fn read_applied_versions_on_client(
     client: &tokio_postgres::Client,
     datatable_name: &str,
 ) -> Result<HashSet<i64>> {
+    Ok(read_applied_records_on_client(client, datatable_name)
+        .await?
+        .into_keys()
+        .collect())
+}
+
+/// [`read_applied_versions_on_client`], with the checksum each version ran.
+async fn read_applied_records_on_client(
+    client: &tokio_postgres::Client,
+    datatable_name: &str,
+) -> Result<HashMap<i64, Option<String>>> {
+    // Through `to_jsonb` so a table created before the checksum column reads it as NULL.
     match client
-        .query(
-            "SELECT version FROM _wm_migrations WHERE datatable = $1",
-            &[&datatable_name],
+        .query_typed(
+            "SELECT version, to_jsonb(m)->>'checksum' FROM _wm_migrations m WHERE datatable = $1",
+            &[typed(&datatable_name)],
         )
         .await
     {
-        Ok(rows) => Ok(rows.iter().map(|row| row.get::<_, i64>(0)).collect()),
-        Err(e) if e.as_db_error().map(|d| d.code().code()) == Some("42P01") => Ok(HashSet::new()),
+        Ok(rows) => Ok(rows
+            .iter()
+            .map(|row| (row.get::<_, i64>(0), row.get(1)))
+            .collect()),
+        Err(e) if e.as_db_error().map(|d| d.code().code()) == Some("42P01") => Ok(HashMap::new()),
         Err(e) => Err(Error::internal_err(format!(
             "Failed to read _wm_migrations: {}",
             pg_error_message(&e)
@@ -541,7 +792,9 @@ async fn read_applied_versions_on_client(
 /// Each migration runs as a normal Windmill `postgresql` job (permissioned as
 /// the requester, labelled `datatable_migration`); applied versions are then
 /// recorded in the data table's own `_wm_migrations` table, so only migrations
-/// not recorded there are run, in ascending `timestamp` order.
+/// not recorded there are run, in ascending `timestamp` order. A run for one
+/// schema is refused while an earlier migration its selection overlaps is pending
+/// (see `datatable_migration_scope`).
 async fn run_datatable_migrations(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
@@ -549,7 +802,7 @@ async fn run_datatable_migrations(
     Path((w_id, datatable_name)): Path<(String, String)>,
     Query(query): Query<RunDatatableMigrationsQuery>,
 ) -> JsonResult<RunDatatableMigrationsResult> {
-    ensure_not_operator(&authed)?;
+    ensure_not_operator(&db, &w_id, &authed).await?;
     // Before the admin connection is opened at all: the bookkeeping below is created and read
     // through it, so a caller no role covers must be refused here rather than after the fact.
     crate::datatable_permissions::ensure_reaches_datatable(&db, &w_id, &datatable_name, &authed)
@@ -583,34 +836,33 @@ async fn run_datatable_migrations(
     .fetch_all(&db)
     .await?;
 
-    ensure_wm_migrations_schema(&client).await?;
+    let records_checksum = ensure_wm_migrations_schema(&client).await?;
 
     let applied_versions = read_applied_versions_on_client(&client, &datatable_name).await?;
 
+    let selection = if let Some(only) = query.only {
+        RunSelection::Only(only)
+    } else if let Some(schema) = query.schema.as_deref() {
+        RunSelection::Schema(schema.to_ascii_lowercase())
+    } else {
+        RunSelection::UpTo(query.up_to)
+    };
     // How the user scoped the run, for the counter emitted on the first migration
     // that lands below.
-    let scope = if query.only.is_some() {
-        "only"
-    } else if query.up_to.is_some() {
-        "up_to"
-    } else {
-        "all"
+    let scope = match selection {
+        RunSelection::Only(_) => "only",
+        RunSelection::Schema(_) => "schema",
+        RunSelection::UpTo(Some(_)) => "up_to",
+        RunSelection::UpTo(None) => "all",
     };
+    let chain: Vec<ChainEntry> = migrations
+        .iter()
+        .map(|m| ChainEntry::new(m.timestamp, m.name.clone(), &m.code_up))
+        .collect();
+    let plan = plan_run(&chain, &applied_versions, &selection)?;
 
     let mut applied = Vec::new();
-    for m in migrations {
-        if let Some(only) = query.only {
-            // Run a single specific migration, skipping every other one.
-            if m.timestamp != only {
-                continue;
-            }
-        } else if query.up_to.is_some_and(|up_to| m.timestamp > up_to) {
-            // Migrations are ordered ascending, so once we pass `up_to` we're done.
-            break;
-        }
-        if applied_versions.contains(&m.timestamp) {
-            continue;
-        }
+    for m in plan.into_iter().map(|i| &migrations[i]) {
         ensure_migration_role_allowed(
             &db,
             &w_id,
@@ -629,20 +881,21 @@ async fn run_datatable_migrations(
                 ))
             })?;
         // Record the migration as installed once its job has succeeded.
-        client
-            .execute(
-                "INSERT INTO _wm_migrations (datatable, version) VALUES ($1, $2) \
-                 ON CONFLICT (datatable, version) DO NOTHING",
-                &[&datatable_name, &m.timestamp],
-            )
-            .await
-            .map_err(|e| {
-                Error::internal_err(format!(
-                    "Failed to record migration: {}",
-                    pg_error_message(&e)
-                ))
-            })?;
-        applied.push(AppliedMigration { version: m.timestamp, name: m.name });
+        record_applied(
+            &client,
+            &datatable_name,
+            m.timestamp,
+            &m.code_up,
+            records_checksum,
+        )
+        .await
+        .map_err(|e| {
+            Error::internal_err(format!(
+                "Failed to record migration: {}",
+                pg_error_message(&e)
+            ))
+        })?;
+        applied.push(AppliedMigration { version: m.timestamp, name: m.name.clone() });
         // One event per run that moved the data table forward, emitted on the
         // first migration that lands rather than after the loop: a later one
         // failing returns early, and that run still advanced the data table. A
@@ -686,7 +939,7 @@ async fn rollback_datatable_migrations(
     Path((w_id, datatable_name)): Path<(String, String)>,
     Query(query): Query<RollbackDatatableMigrationsQuery>,
 ) -> JsonResult<RollbackDatatableMigrationsResult> {
-    ensure_not_operator(&authed)?;
+    ensure_not_operator(&db, &w_id, &authed).await?;
     // Before the admin connection is opened at all: the bookkeeping below is created and read
     // through it, so a caller no role covers must be refused here rather than after the fact.
     crate::datatable_permissions::ensure_reaches_datatable(&db, &w_id, &datatable_name, &authed)
@@ -717,9 +970,9 @@ async fn rollback_datatable_migrations(
     // data table's version.
     let target = match query.only {
         Some(only) => client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT version FROM _wm_migrations WHERE datatable = $1 AND version = $2",
-                &[&datatable_name, &only],
+                &[typed(&datatable_name), typed(&only)],
             )
             .await
             .map_err(|e| {
@@ -729,10 +982,10 @@ async fn rollback_datatable_migrations(
                 ))
             })?,
         None => client
-            .query_opt(
+            .query_typed_opt(
                 "SELECT version FROM _wm_migrations WHERE datatable = $1 \
                  ORDER BY version DESC LIMIT 1",
-                &[&datatable_name],
+                &[typed(&datatable_name)],
             )
             .await
             .map_err(|e| {
@@ -796,9 +1049,9 @@ async fn rollback_datatable_migrations(
 
     // Forget the version once its down job has succeeded.
     client
-        .execute(
+        .execute_typed(
             "DELETE FROM _wm_migrations WHERE datatable = $1 AND version = $2",
-            &[&datatable_name, &version],
+            &[typed(&datatable_name), typed(&version)],
         )
         .await
         .map_err(|e| {
@@ -830,11 +1083,11 @@ pub struct DatatableMigration {
 }
 
 async fn list_datatable_migrations(
-    _authed: ApiAuthed,
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
 ) -> JsonResult<Vec<DatatableMigration>> {
-    let migrations = sqlx::query_as!(
+    let mut migrations = sqlx::query_as!(
         DatatableMigration,
         "SELECT datatable, timestamp, name, code_up, code_down FROM datatable_migrations \
          WHERE workspace_id = $1 ORDER BY datatable, timestamp ASC",
@@ -842,6 +1095,35 @@ async fn list_datatable_migrations(
     )
     .fetch_all(&db)
     .await?;
+
+    // Only the data tables the caller reaches, as `datatable_migrations_status` answers per table.
+    // When the governing data table cannot be resolved (removed from the settings, a dangling
+    // pointer), nobody is shown to reach it, so only workspace admins see its migrations.
+    let mut reached = HashMap::new();
+    for m in &migrations {
+        if !reached.contains_key(&m.datatable) {
+            let ok = match windmill_common::workspaces::resolve_governing_datatable(
+                &db,
+                &w_id,
+                &m.datatable,
+            )
+            .await
+            {
+                Ok(governing) => crate::datatable_permissions::ensure_reaches_governing_datatable(
+                    &db,
+                    &w_id,
+                    &m.datatable,
+                    &governing,
+                    &authed,
+                )
+                .await
+                .is_ok(),
+                Err(_) => authed.is_admin,
+            };
+            reached.insert(m.datatable.clone(), ok);
+        }
+    }
+    migrations.retain(|m| reached.get(&m.datatable).copied().unwrap_or(false));
 
     Ok(Json(migrations))
 }
@@ -865,6 +1147,15 @@ struct DatatableMigrationWithStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     code_down: Option<String>,
     status: DatatableMigrationRunStatus,
+    /// The schemas its `-- schemas` annotation declares; absent for the whole database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schemas: Option<Vec<String>>,
+    /// When not run: the earliest pending migration that has to be applied before it. When run:
+    /// the latest applied migration that has to be rolled back before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_by: Option<i64>,
+    /// Ran, and its `code_up` has been rewritten since.
+    modified_since_run: bool,
 }
 
 #[derive(Serialize)]
@@ -925,12 +1216,12 @@ async fn ensure_datatable_migrations_enabled(
 }
 
 /// Read the versions recorded in a data table's `_wm_migrations` table. A
-/// missing table means nothing has been applied yet (empty set, not an error).
-async fn read_applied_datatable_versions(
+/// missing table means nothing has been applied yet (empty map, not an error).
+async fn read_applied_datatable_records(
     db: &DB,
     w_id: &str,
     datatable_name: &str,
-) -> Result<HashSet<i64>> {
+) -> Result<HashMap<i64, Option<String>>> {
     let db_resource = get_datatable_resource_from_db_unchecked(db, w_id, datatable_name).await?;
     let pg_db: PgDatabase = serde_json::from_value(db_resource)
         .map_err(|e| Error::internal_err(format!("Failed to parse database credentials: {}", e)))?;
@@ -943,7 +1234,7 @@ async fn read_applied_datatable_versions(
 
     // Read-only status path: don't create the table here, and don't take the run
     // lock — a stale-by-a-moment applied set is fine for display.
-    read_applied_versions_on_client(&client, datatable_name).await
+    read_applied_records_on_client(&client, datatable_name).await
 }
 
 /// List a data table's migrations annotated with whether each has been applied.
@@ -975,26 +1266,41 @@ async fn datatable_migrations_status(
     .fetch_all(&db)
     .await?;
 
-    let (applied, error) = match read_applied_datatable_versions(&db, &w_id, &datatable_name).await
-    {
-        Ok(set) => (Some(set), None),
+    let (records, error) = match read_applied_datatable_records(&db, &w_id, &datatable_name).await {
+        Ok(records) => (Some(records), None),
         Err(e) => (None, Some(e.to_string())),
     };
+    let applied: Option<HashSet<i64>> = records.as_ref().map(|r| r.keys().copied().collect());
 
+    let chain: Vec<ChainEntry> = defs
+        .iter()
+        .map(|m| ChainEntry::new(m.timestamp, m.name.clone(), &m.code_up))
+        .collect();
     let migrations = defs
         .into_iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(i, m)| {
             let status = match &applied {
                 Some(set) if set.contains(&m.timestamp) => DatatableMigrationRunStatus::Ran,
                 Some(_) => DatatableMigrationRunStatus::NotRun,
                 None => DatatableMigrationRunStatus::Unknown,
             };
+            let modified_since_run = records
+                .as_ref()
+                .and_then(|r| r.get(&m.timestamp))
+                .is_some_and(|ran| modified_since_run(ran.as_deref(), &m.code_up));
             DatatableMigrationWithStatus {
+                modified_since_run,
                 timestamp: m.timestamp,
                 name: m.name,
                 code_up: m.code_up,
                 code_down: m.code_down,
                 status,
+                schemas: chain[i].scope.clone(),
+                blocked_by: applied
+                    .as_ref()
+                    .and_then(|set| blocked_by(&chain, set, i))
+                    .map(|j| chain[j].timestamp),
             }
         })
         .collect();
@@ -1290,6 +1596,37 @@ async fn insert_datatable_migration_def(
     Ok(timestamp)
 }
 
+/// Insert the `_wm_migrations` row of a version that ran `code_up`.
+async fn record_applied(
+    client: &tokio_postgres::Client,
+    datatable: &str,
+    version: i64,
+    code_up: &str,
+    records_checksum: bool,
+) -> std::result::Result<u64, tokio_postgres::Error> {
+    if records_checksum {
+        client
+            .execute_typed(
+                "INSERT INTO _wm_migrations (datatable, version, checksum) VALUES ($1, $2, $3) \
+                 ON CONFLICT (datatable, version) DO NOTHING",
+                &[
+                    typed(&datatable),
+                    typed(&version),
+                    typed(&migration_checksum(code_up)),
+                ],
+            )
+            .await
+    } else {
+        client
+            .execute_typed(
+                "INSERT INTO _wm_migrations (datatable, version) VALUES ($1, $2) \
+                 ON CONFLICT (datatable, version) DO NOTHING",
+                &[typed(&datatable), typed(&version)],
+            )
+            .await
+    }
+}
+
 /// Mark a version as already installed in a data table's `_wm_migrations` table
 /// (ensuring the table exists first).
 async fn mark_datatable_version_installed(
@@ -1297,6 +1634,7 @@ async fn mark_datatable_version_installed(
     pg_db: &PgDatabase,
     datatable: &str,
     version: i64,
+    code_up: &str,
 ) -> Result<()> {
     let (client, connection) = pg_db.connect(Some(db)).await?;
     tokio::spawn(async move {
@@ -1304,13 +1642,8 @@ async fn mark_datatable_version_installed(
             tracing::error!("Datatable connection error: {}", e);
         }
     });
-    ensure_wm_migrations_schema(&client).await?;
-    client
-        .execute(
-            "INSERT INTO _wm_migrations (datatable, version) VALUES ($1, $2) \
-             ON CONFLICT (datatable, version) DO NOTHING",
-            &[&datatable, &version],
-        )
+    let records_checksum = ensure_wm_migrations_schema(&client).await?;
+    record_applied(&client, datatable, version, code_up, records_checksum)
         .await
         .map_err(|e| {
             Error::internal_err(format!(
@@ -1330,9 +1663,10 @@ async fn create_datatable_migration(
     Path((w_id, datatable_name)): Path<(String, String)>,
     Json(payload): Json<CreateDatatableMigration>,
 ) -> JsonResult<DatatableMigration> {
-    ensure_not_operator(&authed)?;
+    ensure_not_operator(&db, &w_id, &authed).await?;
     validate_datatable_path_segment(&datatable_name)?;
     validate_migration_name(&payload.name)?;
+    let scope = parse_migration_schemas(&payload.code_up)?;
     ensure_datatable_migrations_enabled(&db, &w_id, &datatable_name).await?;
     ensure_may_edit_migration(
         &db,
@@ -1379,6 +1713,7 @@ async fn create_datatable_migration(
     .await?;
 
     windmill_common::feature_usage::log_feature_usage("datatable", "migration_created", "manual");
+    log_migration_scope(&scope);
 
     Ok(Json(DatatableMigration {
         datatable: datatable_name,
@@ -1395,7 +1730,7 @@ async fn delete_datatable_migration(
     Extension(db): Extension<DB>,
     Path((w_id, datatable_name, timestamp)): Path<(String, String, i64)>,
 ) -> Result<String> {
-    ensure_not_operator(&authed)?;
+    ensure_not_operator(&db, &w_id, &authed).await?;
     let deleted_message = format!("Deleted migration {} from {}", timestamp, datatable_name);
 
     // A definition already gone is not an error: `wmill sync push` deletes whatever the repo
@@ -1532,19 +1867,17 @@ async fn upsert_datatable_migration(
     Path((w_id, datatable_name)): Path<(String, String)>,
     Json(payload): Json<UpsertDatatableMigration>,
 ) -> Result<String> {
-    ensure_not_operator(&authed)?;
+    ensure_not_operator(&db, &w_id, &authed).await?;
     validate_datatable_path_segment(&datatable_name)?;
     validate_migration_name(&payload.name)?;
     ensure_datatable_migrations_enabled(&db, &w_id, &datatable_name).await?;
 
-    // Guard against silently rewriting a migration that has already run in the
-    // data table's database: its `_wm_migrations` record would no longer match
-    // its SQL, so a later `migrate up` would skip it and a rollback would run a
-    // `down` that doesn't correspond to what was applied. Only an actual change
-    // to an existing migration is guarded; unchanged re-pushes (e.g.
-    // `wmill sync push`) always proceed, and so does filling in a down migration
-    // that was missing — the up that ran is untouched, and that is the only way
-    // to make an already-applied migration revertable.
+    // A migration that has already run in the data table's database is never run
+    // again, so rewriting it leaves that database on the SQL it ran. The rewrite is
+    // allowed only where `_wm_migrations` records the checksum of that SQL, so the
+    // status can show the migration as modified since it ran. Unchanged re-pushes
+    // (e.g. `wmill sync push`) always proceed, and so does filling in a down
+    // migration that was missing, without the lock.
     let existing = sqlx::query!(
         "SELECT name, code_up, code_down FROM datatable_migrations \
          WHERE workspace_id = $1 AND datatable = $2 AND timestamp = $3",
@@ -1581,6 +1914,16 @@ async fn upsert_datatable_migration(
     if unchanged {
         return Ok(upserted_message);
     }
+    // Only up SQL being written is held to the annotation: a stored up that opens with prose
+    // starting with the word `schemas` predates scopes, and must still accept a down added to it.
+    let up_changed = existing
+        .as_ref()
+        .is_none_or(|existing| existing.code_up != payload.code_up);
+    let scope = if up_changed {
+        parse_migration_schemas(&payload.code_up)?
+    } else {
+        None
+    };
     ensure_may_edit_migration(
         &db,
         &w_id,
@@ -1604,7 +1947,7 @@ async fn upsert_datatable_migration(
         )
         .await?;
     }
-    let _run_lock = match existing.as_ref() {
+    let (_run_lock, rewrites_applied) = match existing.as_ref() {
         Some(_) if !only_adds_down => {
             // Fail closed: if we can't lock/read the applied set (e.g. the
             // data-table database is temporarily unreachable), refuse the change
@@ -1629,16 +1972,45 @@ async fn upsert_datatable_migration(
             let applied = read_applied_versions_on_client(&client, &datatable_name)
                 .await
                 .map_err(unreachable)?;
-            if applied.contains(&payload.timestamp) {
-                return Err(Error::BadRequest(format!(
-                    "Migration {} on data table '{}' has already been applied and cannot be modified. \
-                     Revert it first, or add a new migration instead.",
-                    payload.timestamp, datatable_name
-                )));
+            let rewrites_applied = applied.contains(&payload.timestamp);
+            if rewrites_applied {
+                // The rewrite is allowed only where the database keeps a record of the SQL
+                // it ran: that record is what shows the migration as modified since.
+                if !ensure_wm_migrations_schema(&client).await? {
+                    return Err(Error::BadRequest(format!(
+                        "Migration {} on data table '{}' has already been applied and cannot be \
+                         modified: its database cannot record which SQL ran, as this data \
+                         table's user may not add columns to _wm_migrations. Have the table's \
+                         owner run `ALTER TABLE _wm_migrations {}`, or revert the migration first.",
+                        payload.timestamp, datatable_name, WM_MIGRATIONS_CHECKSUM_COLUMNS
+                    )));
+                }
+                // A row recorded before checksums existed: the SQL stored until now is what
+                // ran, since applied migrations could not be rewritten before.
+                if let Some(existing) = existing.as_ref() {
+                    client
+                        .execute_typed(
+                            "UPDATE _wm_migrations SET checksum = $3 \
+                             WHERE datatable = $1 AND version = $2 AND checksum IS NULL",
+                            &[
+                                typed(&datatable_name),
+                                typed(&payload.timestamp),
+                                typed(&migration_checksum(&existing.code_up)),
+                            ],
+                        )
+                        .await
+                        .map_err(|e| {
+                            Error::internal_err(format!(
+                                "Failed to record the checksum of migration {}: {}",
+                                payload.timestamp,
+                                pg_error_message(&e)
+                            ))
+                        })?;
+                }
             }
-            Some(client)
+            (Some(client), rewrites_applied)
         }
-        _ => None,
+        _ => (None, false),
     };
 
     // The role checks, and the exemptions from the lock, all judged the row from the unlocked read
@@ -1682,7 +2054,11 @@ async fn upsert_datatable_migration(
     audit_log(
         &db,
         &authed,
-        "workspaces.upsert_datatable_migration",
+        if rewrites_applied {
+            "workspaces.rewrite_applied_datatable_migration"
+        } else {
+            "workspaces.upsert_datatable_migration"
+        },
         ActionKind::Update,
         &w_id,
         Some(datatable_name.as_str()),
@@ -1709,6 +2085,9 @@ async fn upsert_datatable_migration(
             "edited"
         },
     );
+    if existing.is_none() {
+        log_migration_scope(&scope);
+    }
 
     Ok(upserted_message)
 }
@@ -1723,7 +2102,7 @@ async fn generate_initial_datatable_migration(
     Extension(db): Extension<DB>,
     Path((w_id, datatable_name)): Path<(String, String)>,
 ) -> JsonResult<DatatableMigration> {
-    ensure_not_operator(&authed)?;
+    ensure_not_operator(&db, &w_id, &authed).await?;
     // Returns a `pg_dump` of the whole schema and writes into the data table's own bookkeeping, so
     // it answers to the workspace that governs it rather than to whoever is asking.
     ensure_datatable_admin_access(
@@ -1771,6 +2150,7 @@ async fn generate_initial_datatable_migration(
             exclude_tables: &["_wm_migrations"],
             no_owner: true,
             no_acl,
+            ..Default::default()
         },
     )
     .await?;
@@ -1790,7 +2170,8 @@ async fn generate_initial_datatable_migration(
             .await?;
     tx.commit().await?;
 
-    if let Err(e) = mark_datatable_version_installed(&db, &pg_db, &datatable_name, timestamp).await
+    if let Err(e) =
+        mark_datatable_version_installed(&db, &pg_db, &datatable_name, timestamp, &code_up).await
     {
         let _ = sqlx::query!(
             "DELETE FROM datatable_migrations \
@@ -1945,9 +2326,9 @@ async fn remote_forget_datatable_migrations(db: &DB, w_id: &str, datatable: &str
         let _ = connection.await;
     });
     client
-        .execute(
+        .execute_typed(
             "DELETE FROM _wm_migrations WHERE datatable = $1",
-            &[&datatable],
+            &[typed(&datatable)],
         )
         .await
         .map(|_| ())
@@ -1972,9 +2353,9 @@ async fn remote_rename_datatable_migrations(
         let _ = connection.await;
     });
     client
-        .execute(
+        .execute_typed(
             "UPDATE _wm_migrations SET datatable = $2 WHERE datatable = $1",
-            &[&from, &to],
+            &[typed(&from), typed(&to)],
         )
         .await
         .map(|_| ())
@@ -2145,7 +2526,7 @@ mod tests {
         tokio::spawn(connection);
         hold_migration_lock(&holder, "main", 1).await.unwrap();
         let holder_pid = holder
-            .query_one("SELECT pg_backend_pid()", &[])
+            .query_typed_one("SELECT pg_backend_pid()", &[])
             .await
             .unwrap()
             .get::<_, i32>(0);
@@ -2157,6 +2538,39 @@ mod tests {
             busy.to_string().contains(&format!("pid {holder_pid}:")),
             "{busy}"
         );
+    }
+
+    // The lock's transaction stays idle while the migration jobs run elsewhere.
+    #[sqlx::test(migrations = false)]
+    async fn the_migration_lock_outlives_the_roles_idle_timeouts(pool: DB) {
+        let mut config: tokio_postgres::Config =
+            std::env::var("DATABASE_URL").unwrap().parse().unwrap();
+        config.dbname(pool.connect_options().get_database().unwrap());
+        let (holder, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let (waiter, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        let version: i32 = holder
+            .query_typed_one("SELECT current_setting('server_version_num')::int", &[])
+            .await
+            .unwrap()
+            .get(0);
+        holder
+            .batch_execute("SET idle_in_transaction_session_timeout = '1s'")
+            .await
+            .unwrap();
+        if version >= 170000 {
+            holder
+                .batch_execute("SET transaction_timeout = '1s'")
+                .await
+                .unwrap();
+        }
+        hold_migration_lock(&holder, "main", 1).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let busy = hold_migration_lock(&waiter, "main", 1).await.unwrap_err();
+        assert!(is_migration_lock_busy(&busy), "{busy:?}");
     }
 
     #[test]

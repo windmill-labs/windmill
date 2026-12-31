@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE workspace_settings\n         SET slack_team_id = NULL, slack_name = NULL, slack_app_id = NULL,\n             slack_connection_kind = NULL, slack_command_script = NULL,\n             slack_connection_notice = 'The Slack connection made with this workspace''s own Slack app was removed with that app''s settings. Connect Slack again, then choose the command script again.'\n         WHERE workspace_id = $1 AND slack_connection_kind = 'own'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a03727657514e149cc67eace3497285c1f2b75c3ba60724d4e041b35bbde9ffa"
+}

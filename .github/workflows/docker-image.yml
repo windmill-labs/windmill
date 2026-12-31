@@ -4,11 +4,15 @@ env:
     'workflow_dispatch' && github.repository || 'windmill-labs/windmill-test' }}
   DEV_SHA: ${{ github.event_name != 'pull_request' && github.event_name !=
     'workflow_dispatch' && 'dev' || github.event.inputs.tag || github.sha }}
+  # CE has its own Depot project; EE uses the one in depot.json. Both autoscale past one build per
+  # builder, and Depot discards what the extra builders cache. In one project, CE and EE start
+  # together on every push, so one of them would always lose its cache.
+  DEPOT_PROJECT_CE: k161qz86fg
 name: Build windmill:main
 on:
   push:
     branches: [main]
-    tags: ["*"]
+    tags: ["v*"]
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
@@ -33,11 +37,19 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: false
 
-permissions: write-all
+# Jobs that hold write tokens, sign or publish run on GitHub-hosted runners only: the builds
+# themselves run on Depot, so these runners do little work. Third-party runners get read-only tokens.
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     if: (github.event_name != 'workflow_dispatch') || (github.event.inputs &&
       !github.event.inputs.ee)
     # Jobs that build from, extract or retag this image must reference it by
@@ -46,29 +58,31 @@ jobs:
     outputs:
       digest: ${{ steps.docker_build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           ref: ${{ github.ref }}
+          # GIT_VERSION is `git describe --tags`, which needs the history and
+          # tags but no file contents beyond the checked-out tree
           fetch-depth: 0
+          filter: blob:none
 
       - name: Read EE repo commit hash
         run: |
           echo "ee_repo_ref=$(cat ./backend/ee-repo-ref.txt)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           repository: windmill-labs/windmill-ee-private
           path: ./windmill-ee-private
           ref: ${{ env.ee_repo_ref }}
           token: ${{ secrets.WINDMILL_EE_PRIVATE_ACCESS }}
-          fetch-depth: 0
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -80,7 +94,7 @@ jobs:
 
       - name: Docker meta
         id: meta-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
@@ -92,8 +106,9 @@ jobs:
 
       - name: Build and push publicly
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
@@ -107,54 +122,67 @@ jobs:
           labels: |
             ${{ steps.meta-public.outputs.labels }}
 
-      - name: Sign and attest release image
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+      # main builds are signed too (with the main branch as identity); a signing outage must not
+      # block them, unlike a release
+      - name: Sign and attest image
+        if: github.event_name == 'push'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_ee:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     if: (github.event_name != 'workflow_dispatch') || github.event.inputs.ee
     outputs:
-      digest: ${{ steps.docker_build.outputs.digest }}
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           ref: ${{ github.ref }}
+          # GIT_VERSION is `git describe --tags`, which needs the history and
+          # tags but no file contents beyond the checked-out tree
           fetch-depth: 0
+          filter: blob:none
 
       - name: Read EE repo commit hash
         run: |
           echo "ee_repo_ref=$(cat ./backend/ee-repo-ref.txt)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           repository: windmill-labs/windmill-ee-private
           path: ./windmill-ee-private
           ref: ${{ env.ee_repo_ref }}
           token: ${{ secrets.WINDMILL_EE_PRIVATE_ACCESS }}
-          fetch-depth: 0
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Docker meta
         id: meta-ee-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee
           flavor: |
             latest=false
           tags: |
+            type=raw,value=${{ env.DEV_SHA }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+          labels: |
+            org.opencontainers.image.licenses=Windmill-Enterprise-License
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -166,132 +194,129 @@ jobs:
 
       - name: Build and push publicly ee
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/bake-action@v1.13.0
+        env:
+          WM_BUILD_VERSION: ${{ github.sha }}
+          SBOM: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          build-args: |
-            features=ee
-            WM_BUILD_VERSION=${{ github.sha }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:${{ env.DEV_SHA }}
-            ${{ steps.meta-ee-public.outputs.tags }}
-          labels: |
-            ${{ steps.meta-ee-public.outputs.labels }}
-            org.opencontainers.image.licenses=Windmill-Enterprise-License
+          files: |
+            ./.github/docker-bake-ee.hcl
+            ${{ steps.meta-ee-public.outputs.bake-file-tags }}
+            ${{ steps.meta-ee-public.outputs.bake-file-labels }}
+          targets: ${{ (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && 'image,debuginfo,frontend' || 'image' }}
 
-      - name: Sign and attest release image
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+      - name: Read image digest
+        id: digest
+        env:
+          METADATA: ${{ steps.docker_build.outputs.metadata }}
+        run: |
+          digest=$(jq -er '.image["containerimage.digest"]' <<<"$METADATA")
+          echo "digest=$digest" | tee -a "$GITHUB_OUTPUT"
+
+      # main builds are signed too (with the main branch as identity); a signing outage must not
+      # block them, unlike a release
+      - name: Sign and attest image
+        if: github.event_name == 'push'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee
-          digest: ${{ steps.docker_build.outputs.digest }}
+          digest: ${{ steps.digest.outputs.digest }}
+
+      # The role only accepts runs on v* tags.
+      - name: Log in to AWS
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::976079455550:role/github-windmill-release-uploads
+          aws-region: us-east-1
+
+      # The debug file names every EE function with its source file and line, so it
+      # goes to a private bucket, never to the public release. A failed upload must
+      # not fail build_ee: every EE image and the release binary wait on it.
+      - name: Upload debug files to private bucket
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          trap 'echo "::error::EE debug files were not uploaded for $TAG"' ERR
+          ls -l ./debuginfo/linux_amd64/windmill.debug ./debuginfo/linux_arm64/windmill.debug
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || exit 0
+          aws configure set default.s3.multipart_chunksize 64MB
+          for arch in amd64 arm64; do
+            aws s3 cp "./debuginfo/linux_$arch/windmill.debug" \
+              "s3://windmill-ee-debuginfo/$TAG/windmill-ee-$arch.debug" \
+              --storage-class GLACIER_IR --only-show-errors
+          done
+
+      # A failure here surfaces in publish_frontend_s3, which cannot download the artifact,
+      # rather than failing build_ee and every release job that waits on it.
+      - name: Hand the frontend build to publish_frontend_s3
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: frontend
+          path: ./frontend_export/
+          if-no-files-found: error
+          retention-days: 1
 
   attach_amd64_binary_to_release:
     needs: [build, build_ee]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: read
+      id-token: write
+      attestations: write
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     env:
       ARCH: amd64
     steps:
-      - uses: actions/checkout@v4
-      - run: |
-          # pulling docker image with desired arch so that actions-docker-extract doesn't do it
-          docker pull --platform "linux/$ARCH" ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
-          docker pull --platform "linux/$ARCH" ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+      - uses: actions/checkout@v4.4.0
 
-      - run: |
-          # Checks the image is in docker prior to running actions-docker-extract. It fails if not
-          # Also useful to visually check that the arch is the right opencontainers
-          docker image inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
-          docker image inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
-
-      - uses: shrink/actions-docker-extract@v3
-        id: extract
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
-          path: "/usr/src/app/windmill"
-
-      - uses: shrink/actions-docker-extract@v3
-        id: extract-duckdb-ffi-internal
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
-          path: "/usr/src/app/libwindmill_duckdb_ffi_internal.so"
-
-      - uses: shrink/actions-docker-extract@v3
-        id: extract-ee
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
-          path: "/usr/src/app/windmill"
-
-      - name: Rename binary with corresponding architecture
+      # The runner disk cannot hold the CE and EE images at once, so each image
+      # is pulled, extracted from and removed before the next one is pulled.
+      - name: Extract binaries
+        env:
+          CE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+          EE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
         run: |
-          mv "${{ steps.extract.outputs.destination }}/windmill" "${{ steps.extract.outputs.destination }}/windmill-${ARCH}"
-          mv "${{ steps.extract-ee.outputs.destination }}/windmill" "${{ steps.extract-ee.outputs.destination }}/windmill-ee-${ARCH}"
+          set -euo pipefail
+          mkdir -p release
+          # extract <image> (<path in image> <release file name>)...
+          extract() {
+            local image=$1 cid
+            shift
+            docker pull --platform "linux/$ARCH" "$image"
+            docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image"
+            cid=$(docker create --platform "linux/$ARCH" "$image")
+            while [ $# -gt 0 ]; do
+              docker cp "$cid:$1" "release/$2"
+              shift 2
+            done
+            docker rm "$cid"
+            docker rmi "$image"
+            df -h /
+          }
+          extract "$CE_IMAGE" \
+            /usr/src/app/windmill "windmill-$ARCH" \
+            /usr/src/app/windmill_duckdb_runner windmill_duckdb_runner
+          extract "$EE_IMAGE" /usr/src/app/windmill "windmill-ee-$ARCH"
+          ls -la release
+
+      - name: Attest binaries
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: release/*
 
       - name: Attach binary to release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            ${{ steps.extract.outputs.destination }}/*
-            ${{ steps.extract-ee.outputs.destination }}/*
-            ${{ steps.extract-duckdb-ffi-internal.outputs.destination }}/*
-
-  attach_ee_debug_to_release:
-    needs: [build_ee]
-    runs-on: ubicloud
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    strategy:
-      matrix:
-        platform: [linux/amd64, linux/arm64]
-        include:
-          - platform: linux/amd64
-            arch: amd64
-          - platform: linux/arm64
-            arch: arm64
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-
-      - name: Read EE repo commit hash
-        run: |
-          echo "ee_repo_ref=$(cat ./backend/ee-repo-ref.txt)" >> "$GITHUB_ENV"
-
-      - uses: actions/checkout@v4
-        with:
-          repository: windmill-labs/windmill-ee-private
-          path: ./windmill-ee-private
-          ref: ${{ env.ee_repo_ref }}
-          token: ${{ secrets.WINDMILL_EE_PRIVATE_ACCESS }}
-
-      - name: Substitute EE code
-        run: |
-          ./backend/substitute_ee_code.sh --copy --dir ./windmill-ee-private
-
-      - uses: depot/setup-action@v1
-
-      - name: Extract EE debug info from builder stage (depot cache hit)
-        uses: depot/build-push-action@v1
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          target: debuginfo
-          build-args: |
-            features=ee
-            WM_BUILD_VERSION=${{ github.sha }}
-          outputs: type=local,dest=./debuginfo
-
-      - name: Rename debug file with corresponding architecture
-        run: |
-          mv ./debuginfo/windmill.debug ./debuginfo/windmill-ee-${{ matrix.arch }}.debug
-
-      - name: Attach debug file to release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: ./debuginfo/windmill-ee-${{ matrix.arch }}.debug
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber release/*
 
   # attach_arm64_binary_to_release:
   #   needs: [build, build_ee]
@@ -338,10 +363,10 @@ jobs:
   #           ${{ steps.extract-ee.outputs.destination }}/*
 
   run_integration_test:
-    runs-on: ubicloud
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/v') && 'ubuntu-latest' || 'ubicloud' }}
     needs: [build_ee]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
@@ -355,7 +380,7 @@ jobs:
           LICENSE_KEY: ${{ secrets.WM_LICENSE_KEY_CI }}
         run: cd integration_tests && ./run.sh
       - name: Archive logs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v4.6.2
         if: always()
         with:
           name: Windmill Integration Tests Logs
@@ -363,32 +388,45 @@ jobs:
             integration_tests/logs
 
   tag_latest:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     needs: [run_integration_test, build]
     if:
       github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v'))  && (github.event_name != 'workflow_dispatch')
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4.4.0
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag main and latest
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+        # :latest is the newest release. A patch release of an older version moves neither tag.
         run: |
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main
+          set -euo pipefail
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          tags=()
+          case "$GITHUB_REF" in
+            refs/heads/main) tags=(main) ;;
+            "refs/tags/$newest") tags=(main latest) ;;
+          esac
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create "$IMAGE@$DIGEST" --tag "$IMAGE:$tag"
+          done
 
       - uses: sigstore/cosign-installer@v4.1.2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           cosign-release: "v2.6.5"
       # end-to-end release guard: the version tag pushed by this run must
-      # verify against this exact run's identity (the mutable :latest/:dev
+      # verify against this exact run's identity (the mutable :main/:dev
       # tags race with concurrent main builds, so they are not asserted here)
       - name: Verify release image is signed
         if: startsWith(github.ref, 'refs/tags/v')
@@ -399,32 +437,45 @@ jobs:
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${GITHUB_REF_NAME#v}"
 
   tag_latest_ee:
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     needs: [run_integration_test, build_ee]
     if:
       github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch') && (github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v'))
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4.4.0
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Tag main and latest for ee
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee
+          DIGEST: ${{ needs.build_ee.outputs.digest }}
+        # :latest is the newest release. A patch release of an older version moves neither tag.
         run: |
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:latest
-          docker buildx imagetools create ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }} --tag ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:main
+          set -euo pipefail
+          newest=$(git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||' | grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          tags=()
+          case "$GITHUB_REF" in
+            refs/heads/main) tags=(main) ;;
+            "refs/tags/$newest") tags=(main latest) ;;
+          esac
+          for tag in "${tags[@]}"; do
+            docker buildx imagetools create "$IMAGE@$DIGEST" --tag "$IMAGE:$tag"
+          done
 
       - uses: sigstore/cosign-installer@v4.1.2
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           cosign-release: "v2.6.5"
       # end-to-end release guard: the version tag pushed by this run must
-      # verify against this exact run's identity (the mutable :latest/:dev
+      # verify against this exact run's identity (the mutable :main/:dev
       # tags race with concurrent main builds, so they are not asserted here)
       - name: Verify release ee image is signed
         if: startsWith(github.ref, 'refs/tags/v')
@@ -434,38 +485,138 @@ jobs:
             --certificate-identity "https://github.com/windmill-labs/windmill/.github/workflows/docker-image.yml@${GITHUB_REF}" \
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:${GITHUB_REF_NAME#v}"
 
-  verify_ee_image_vulnerabilities:
-    runs-on: ubicloud
-    needs: [tag_latest_ee]
-    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name != 'workflow_dispatch')
+  # Scans the digests this run built, never a tag: :main and :dev race with concurrent main
+  # builds. Release artifacts are uploaded before the gate so a failing gate still publishes them.
+  # Runs even if a build failed (build_ee_full fails on flaky downloads), so the images that were
+  # published still get scanned; the entry of an image that was not built fails on its digest.
+  scan_release_images:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      security-events: write
+    needs: [build, build_ee, build_slim, build_ee_slim, build_ee_full]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: windmill
+            suffix: ""
+            digest: ${{ needs.build.outputs.digest }}
+          - image: windmill-ee
+            suffix: "-ee"
+            digest: ${{ needs.build_ee.outputs.digest }}
+          - image: windmill-slim
+            suffix: "-slim"
+            digest: ${{ needs.build_slim.outputs.digest }}
+          - image: windmill-ee-slim
+            suffix: "-ee-slim"
+            digest: ${{ needs.build_ee_slim.outputs.digest }}
+          - image: windmill-ee-full
+            suffix: "-ee-full"
+            digest: ${{ needs.build_ee_full.outputs.digest }}
+    env:
+      # 0.69.3, pinned by digest so a republished tag cannot change what runs with release credentials.
+      TRIVY_IMAGE: aquasec/trivy@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Analyze for critical and high CVEs
-        id: docker-scout-cves
-        if: ${{ github.event_name != 'pull_request_target' }}
-        uses: docker/scout-action@v1
+      - uses: actions/checkout@v4.4.0
+
+      - name: Login to registry
+        uses: docker/login-action@v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image reference
+        env:
+          DIGEST: ${{ matrix.digest }}
+        run: |
+          if [ -z "$DIGEST" ]; then
+            echo "::error::no digest for ${{ matrix.image }}: its build job did not push an image in this run"
+            exit 1
+          fi
+          echo "IMAGE_REF=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}${{ matrix.suffix }}@$DIGEST" >> "$GITHUB_ENV"
+
+      # The VEX must be built from an unfiltered scan: a statement covers only the CVEs listed in it.
+      # amd64 only: both arches install the same package versions from the same sources.
+      - name: Trivy scan
+        run: |
+          mkdir -p scan
+          trivy() { docker run --rm -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" -v "$PWD/scan:/out" "$TRIVY_IMAGE" "$@"; }
+          trivy image -q --platform linux/amd64 --timeout 15m \
+            --scanners vuln --format json -o /out/full.json "$IMAGE_REF"
+          .github/scripts/image-vex.sh \
+            "https://github.com/windmill-labs/windmill/releases/tag/${GITHUB_REF_NAME}#${{ matrix.image }}" \
+            scan/full.json > "scan/${{ matrix.image }}.openvex.json"
+          trivy image -q --platform linux/amd64 --timeout 15m \
+            --scanners vuln --vex "/out/${{ matrix.image }}.openvex.json" \
+            --format json -o "/out/${{ matrix.image }}.trivy.json" "$IMAGE_REF"
+          trivy convert --format table \
+            --severity CRITICAL,HIGH -o "/out/${{ matrix.image }}.cves.txt" "/out/${{ matrix.image }}.trivy.json"
+
+      - name: Attach scan results to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "scan/${{ matrix.image }}.openvex.json" "scan/${{ matrix.image }}.trivy.json" "scan/${{ matrix.image }}.cves.txt"
+
+      - uses: sigstore/cosign-installer@v4.1.2
+        with:
+          cosign-release: "v2.6.5"
+
+      # Lets `trivy image --vex oci` apply the statements without the release page. `cosign
+      # attest` has no --recursive, and a scanner may resolve either the index or the platform
+      # manifest, so each digest gets its own attestation.
+      - name: Attest VEX
+        run: |
+          repo="${IMAGE_REF%@*}"
+          digests="${{ matrix.digest }} $(docker buildx imagetools inspect --raw "$IMAGE_REF" \
+            | jq -r '.manifests[]? | select(.platform.os != "unknown") | .digest')"
+          for d in $digests; do
+            for attempt in 1 2 3; do
+              cosign attest --yes --type openvex \
+                --predicate "scan/${{ matrix.image }}.openvex.json" "$repo@$d" && continue 2
+              echo "::warning::cosign attest of $d failed (attempt $attempt/3)"
+              [ "$attempt" -lt 3 ] && sleep $((attempt * 30))
+            done
+            exit 1
+          done
+
+      - name: Docker Scout report
+        uses: docker/scout-action@v1.28.0
         with:
           command: cves
           only-severities: critical,high
-          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee:main
-          sarif-file: sarif.output.json
+          image: ${{ env.IMAGE_REF }}
+          sarif-file: scout.sarif.json
           summary: true
           dockerhub-user: windmilllabs
           dockerhub-password: ${{ secrets.DOCKER_PAT }}
 
-      # Filed under main, not under the release tag this job runs on. The scanned image is
-      # `-ee:main` and the Security tab only reads the default branch, so tag-only uploads
-      # left main's last Docker Scout result at 2025-01-29: the tool showed as failing and
-      # its alerts could never close. `sha` is the release commit, which is on main.
+      # Filed under main: the Security tab only reads the default branch, so tag-only uploads
+      # never close their alerts. `sha` is the release commit, which is on main.
       - name: Upload SARIF result
-        id: upload-sarif
-        if: ${{ github.event_name != 'pull_request_target' }}
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@v4.39.3
         with:
-          sarif_file: sarif.output.json
+          sarif_file: scout.sarif.json
+          category: docker-scout-${{ matrix.image }}
           ref: refs/heads/main
           sha: ${{ github.sha }}
+
+      # Gates on the VEX-filtered report attached to the release, so the gate and the published
+      # results agree on what is not_affected.
+      - name: Fail on fixable critical CVEs
+        run: |
+          fixable="$(jq -r '.Results[]? | (.Vulnerabilities // [])[]
+            | select(.Severity == "CRITICAL" and .Status == "fixed")
+            | "\(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion)"' \
+            "scan/${{ matrix.image }}.trivy.json" | sort -u)"
+          if [ -n "$fixable" ]; then
+            echo "$fixable" | sed 's/^/::error::fixable critical CVE: /'
+            exit 1
+          fi
 
   # docker_scout_ee:
   #   runs-on: ubicloud
@@ -482,63 +633,62 @@ jobs:
   #         ignore-unchanged: true
   #         only-fixed: true
 
-  publish_ecr_s3:
-    needs: [build_ee_full]
-    runs-on: ubicloud-standard-2-arm
+  bump_helm_chart:
+    needs: [build_ee]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
+    uses: ./.github/workflows/helmchart_on_release.yml
+    secrets:
+      INTERNAL_APP_KEY: ${{ secrets.INTERNAL_APP_KEY }}
+
+  publish_frontend_s3:
+    needs: [build_ee]
+    runs-on: ubuntu-latest
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+    permissions:
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
-          fetch-depth: 0
+          name: frontend
+          path: ./frontend
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
-
-      - name: Login to registry
-        uses: docker/login-action@v3
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          role-to-assume: arn:aws:iam::976079455550:role/github-windmill-release-uploads
+          aws-region: us-east-1
 
-      - name: Get version from tag
-        id: version
-        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      - uses: shrink/actions-docker-extract@v3
-        id: extract
+      # CloudFront serves /ui_builder/assets/* from this bucket with no fallback, and tabs
+      # still open on an older release load that release's files from it: upload without
+      # deleting.
+      - uses: reggionick/s3-deploy@v4.0.0
         with:
-          image: |-
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-full:${{ steps.version.outputs.VERSION }}
-          path: "/static_frontend/."
-
-      - uses: reggionick/s3-deploy@v4
-        with:
-          folder: ${{ steps.extract.outputs.destination }}
+          folder: ./frontend
           bucket: windmill-frontend
           bucket-region: us-east-1
 
   build_ee_cuda:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build_ee]
-    runs-on: ubicloud
+    # After build_ee_full, the more urgent image. See build_full for why the two must not overlap.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
+    needs: [build_ee, build_ee_full]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
         with:
-          fetch-depth: 0
           ref: ${{ github.ref }}
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
 
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Docker meta
         id: meta-ee-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-cuda
@@ -547,7 +697,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -555,7 +705,7 @@ jobs:
 
       - name: Build and push publicly ee
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/build-push-action@v1.19.0
         with:
           context: .
           platforms: linux/amd64
@@ -572,7 +722,7 @@ jobs:
 
       - name: Sign and attest release image
         if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-cuda
           digest: ${{ steps.docker_build.outputs.digest }}
@@ -580,20 +730,25 @@ jobs:
   build_slim:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     needs: [build]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.docker_build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4.4.0
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
 
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Docker meta
         id: meta-ee-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-slim
@@ -602,7 +757,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -610,15 +765,18 @@ jobs:
 
       - name: Build and push publicly ee
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileSlim"
+          target: slim
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+            features=ce
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
@@ -626,29 +784,34 @@ jobs:
 
       - name: Sign and attest release image
         if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-slim
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_ee_slim:
     needs: [build_ee]
-    runs-on: ubicloud
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     if: (github.event_name != 'pull_request') && ((github.event_name != 'workflow_dispatch') || (github.event.inputs.ee || github.event.inputs.slim))
+    outputs:
+      digest: ${{ steps.docker_build.outputs.digest }}
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4.4.0
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
 
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Docker meta
         id: meta-ee-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-slim
@@ -658,7 +821,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -666,45 +829,55 @@ jobs:
 
       - name: Build and push publicly ee
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/build-push-action@v1.19.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileSlimEe"
+          target: slim
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+            features=ee
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
             ${{ steps.meta-ee-public.outputs.labels }}
             org.opencontainers.image.licenses=Windmill-Enterprise-License
 
-      - name: Sign and attest release image
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+      # main builds are signed too (with the main branch as identity); a signing outage must not
+      # block them, unlike a release
+      - name: Sign and attest image
+        if: github.event_name == 'push'
+        continue-on-error: ${{ github.ref == 'refs/heads/main' }}
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-slim
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_full:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build]
-    runs-on: ubicloud
+    # Waits for the project's other builds: an overlapping one loses its cache writes, and the full
+    # toolchain layers rebuilt next release would be downloaded again. Their failure must not block it.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
+    needs: [build, build_slim]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4.4.0
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
 
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Docker meta
         id: meta-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-full
@@ -713,7 +886,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -721,15 +894,18 @@ jobs:
 
       - name: Build and push publicly
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/build-push-action@v1.19.0
         with:
+          project: ${{ env.DEPOT_PROJECT_CE }}
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileFull"
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
+            IMAGE_RUNTIME=full_runtime
+            features=ce
           tags: |
             ${{ steps.meta-public.outputs.tags }}
           labels: |
@@ -737,28 +913,34 @@ jobs:
 
       - name: Sign and attest release image
         if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-full
           digest: ${{ steps.docker_build.outputs.digest }}
 
   build_ee_full:
-    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [build_ee]
-    runs-on: ubicloud
+    # See build_full.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build_ee.result == 'success' }}
+    needs: [build_ee, build_ee_slim]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.docker_build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4.4.0
 
       # - name: Set up Docker Buildx
       #   uses: docker/setup-buildx-action@v2
 
-      - uses: depot/setup-action@v1
+      - uses: depot/setup-action@v1.7.2
 
       - name: Docker meta
         id: meta-ee-public
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v5.10.0
         with:
           images: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-full
@@ -767,7 +949,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Login to registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v3.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -775,15 +957,17 @@ jobs:
 
       - name: Build and push publicly ee
         id: docker_build
-        uses: depot/build-push-action@v1
+        uses: depot/build-push-action@v1.19.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          file: "./docker/DockerfileFullEe"
           build-args: |
+            BINARIES=image
             BASE_IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee@${{ needs.build_ee.outputs.digest }}
+            IMAGE_RUNTIME=full_ee_runtime
+            features=ee
           tags: |
             ${{ steps.meta-ee-public.outputs.tags }}
           labels: |
@@ -792,7 +976,7 @@ jobs:
 
       - name: Sign and attest release image
         if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: ./.github/actions/sign-attest-image
+        uses: $/.github/actions/sign-attest-image
         with:
           image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-ee-full
           digest: ${{ steps.docker_build.outputs.digest }}

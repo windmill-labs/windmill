@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO resource\n                (workspace_id, path, value, description, resource_type, created_by, edited_at, labels)\n                VALUES ($1, $2, $3, $4, $5, $6, now(), $7) ON CONFLICT (workspace_id, path)\n                DO UPDATE SET value = EXCLUDED.value, description = EXCLUDED.description, resource_type = EXCLUDED.resource_type, edited_at = now(), labels = EXCLUDED.labels\n                WHERE resource.resource_type = EXCLUDED.resource_type\n                    OR NOT (resource.resource_type = ANY($8) OR EXCLUDED.resource_type = ANY($8))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Varchar",
+        "Varchar",
+        "Jsonb",
+        "Text",
+        "Varchar",
+        "Varchar",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0e7947581a6b62296d264491ce72a11d6105527e7bbfdb7a43341085e4cef127"
+}

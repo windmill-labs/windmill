@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT l.value AS \"value!: Json<Box<RawValue>>\"\n                FROM flow_version_lite l JOIN flow_version v ON v.id = l.id\n                WHERE l.id = $1 AND v.workspace_id = $2 LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "value!: Json<Box<RawValue>>",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "cd85c38f1db726cd4fadc792a3d5592f551be6196979c420ad883c35fbf495ad"
+}

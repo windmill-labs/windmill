@@ -12,10 +12,15 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sql_builder::{bind::Bind, SqlBuilder};
 use sqlx::{FromRow, PgConnection};
 use std::fmt::Debug;
-use windmill_api_auth::{build_scope_path_predicate, check_scopes, ApiAuthed};
+use windmill_api_auth::{
+    build_scope_path_predicate, check_run_scopes, check_scopes,
+    composed::{check_builder_can_name_hub, check_new_hub_paths, resolve_hub_naming},
+    ApiAuthed,
+};
 use windmill_common::{
     db::UserDB,
     error::{Error, JsonResult, Result},
+    runnable_ref::RunnableRef,
     trigger_history::{self, TriggerHistoryEvent, TriggerOperation, TriggerSource},
     user_drafts::{
         delete_all_drafts_for_path, delete_draft_only_for_path, delete_own_draft_for_path,
@@ -24,6 +29,7 @@ use windmill_common::{
     },
     utils::{check_proper_path, paginate, Pagination, StripPath},
     worker::CLOUD_HOSTED,
+    workspaces::require_deploy_of_kind_allowed,
     DB,
 };
 use windmill_git_sync::DeployedObject;
@@ -135,6 +141,13 @@ pub trait TriggerCrud: Send + Sync + 'static {
         _workspace_id: &str,
     ) -> Result<()> {
         Ok(())
+    }
+
+    /// The runnables this kind's config names besides its target and error handler, read from
+    /// JSON: a request serializes, and a stored row's `to_jsonb` reads, under the same field names.
+    /// A path that does not parse is left out, as it never runs.
+    fn config_runnables(_config: &serde_json::Value) -> Vec<RunnableRef> {
+        Vec::new()
     }
 
     fn scope_domain_name() -> &'static str {
@@ -476,6 +489,50 @@ pub trait TriggerCrud: Send + Sync + 'static {
     }
 }
 
+fn trigger_runnables<T: TriggerCrud>(trigger: &serde_json::Value) -> Vec<RunnableRef> {
+    let str_field = |name| trigger.get(name).and_then(|v| v.as_str());
+    let is_flow = trigger
+        .get("is_flow")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut runnables = T::config_runnables(trigger);
+    runnables
+        .extend(str_field("script_path").and_then(|p| RunnableRef::from_path(p, is_flow).ok()));
+    runnables.extend(
+        str_field("error_handler_path").and_then(|p| RunnableRef::from_path(p, false).ok()),
+    );
+    runnables
+}
+
+/// The runnables a trigger save names, for `check_new_hub_paths`.
+pub fn trigger_save_runnables<T: TriggerCrud>(
+    trigger: &TriggerData<T::TriggerConfigRequest>,
+) -> Result<Vec<RunnableRef>> {
+    Ok(trigger_runnables::<T>(&serde_json::to_value(trigger)?))
+}
+
+/// The runnables a trigger save newly names (its target, its error handler, and any its config
+/// names), held to the rule a flow save applies. `tx` must have been begun as the caller.
+pub async fn authorize_trigger_runnables(
+    db: &DB,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    authed: &ApiAuthed,
+    workspace_id: &str,
+    new: &[RunnableRef],
+    old: &[RunnableRef],
+) -> Result<()> {
+    windmill_api_auth::composed::authorize_new_runnables(
+        db,
+        tx,
+        authed,
+        workspace_id,
+        new,
+        old,
+        "Trigger: ",
+    )
+    .await
+}
+
 /// Append this mutation to `trigger_history`, diffing the row at `path` against
 /// `before`.
 ///
@@ -532,6 +589,17 @@ pub fn trigger_routes<T: TriggerCrud + 'static>() -> Router {
     router
 }
 
+/// Every route that saves, enables or connects a trigger applies this, not only creation.
+fn ensure_available_on_instance<T: TriggerCrud>() -> Result<()> {
+    if *CLOUD_HOSTED && !T::IS_ALLOWED_ON_CLOUD {
+        return Err(Error::BadRequest(format!(
+            "{} triggers are not supported on multi-tenant cloud, use dedicated cloud or self-host",
+            T::TRIGGER_TYPE
+        )));
+    }
+    Ok(())
+}
+
 async fn create_trigger<T: TriggerCrud>(
     Extension(handler): Extension<Arc<T>>,
     authed: ApiAuthed,
@@ -548,21 +616,30 @@ async fn create_trigger<T: TriggerCrud>(
         )
     })?;
     check_proper_path(&new_trigger.base.path)?;
+    require_deploy_of_kind_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        T::DRAFT_KIND,
+        &db,
+    )
+    .await?;
 
-    if *CLOUD_HOSTED && !T::IS_ALLOWED_ON_CLOUD {
-        return Err(Error::BadRequest(format!(
-            "{} triggers are not supported on multi-tenant cloud, use dedicated cloud or self-host",
-            T::TRIGGER_TYPE
-        )));
-    }
+    ensure_available_on_instance::<T>()?;
 
     new_trigger.error_handling.validate()?;
+    new_trigger.base.normalize_script_path()?;
 
     handler
         .validate_new(&db, &workspace_id, &new_trigger.config)
         .await?;
+    let new = trigger_save_runnables::<T>(&new_trigger)?;
+    check_run_scopes(&authed, &new)?;
+    check_builder_can_name_hub(&new, &authed, &db, &workspace_id).await?;
 
     let mut tx = user_db.begin(&authed).await?;
+    authorize_trigger_runnables(&db, &mut tx, &authed, &workspace_id, &new, &[]).await?;
 
     // Writing into a fork never sets operational state: force `disabled` so a
     // cloned / synced / merged / UI-created trigger can't compete with the
@@ -695,12 +772,18 @@ async fn list_triggers<T: TriggerCrud>(
     // Best-effort: the editor's TriggerData shape overlaps T::Trigger but a per-kind
     // config can deviate, so drop a row on deserialize failure rather than fail the list.
     if query.include_draft_only.unwrap_or(false)
-        && !authed.is_operator
         && query.page.unwrap_or(0) == 0
         && query.path.is_none()
         && query.is_flow.is_none()
         && query.path_start.is_none()
         && query.label.is_none()
+        && windmill_common::workspaces::operator_can_draft(
+            &db,
+            &workspace_id,
+            &authed,
+            T::user_draft_item_kind(),
+        )
+        .await?
     {
         let draft_only_rows = fetch_draft_only_list_rows(
             &db,
@@ -818,15 +901,36 @@ async fn update_trigger<T: TriggerCrud>(
             &edit_trigger.base.path
         )
     })?;
+    require_deploy_of_kind_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        T::DRAFT_KIND,
+        &db,
+    )
+    .await?;
     if edit_trigger.base.path != path {
         check_proper_path(&edit_trigger.base.path)?;
+        windmill_api_auth::require_rename_destination_writer(
+            &authed,
+            &edit_trigger.base.path,
+            &workspace_id,
+            &db,
+        )
+        .await?;
     }
+    ensure_available_on_instance::<T>()?;
 
     edit_trigger.error_handling.validate()?;
+    edit_trigger.base.normalize_script_path()?;
 
     handler
         .validate_edit(&db, &workspace_id, &edit_trigger.config, path)
         .await?;
+    let new_runnables = trigger_save_runnables::<T>(&edit_trigger)?;
+    check_run_scopes(&authed, &new_runnables)?;
+    let hub = resolve_hub_naming(&new_runnables, &authed, &db, &workspace_id).await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -839,19 +943,24 @@ async fn update_trigger<T: TriggerCrud>(
     //     the parent on a fork→parent merge.
     // Read half of the rule: parent-value substitution on fork export in
     // workspaces_export.rs.
+    let existing_mode: Option<TriggerMode> = sqlx::query_scalar(&format!(
+        "SELECT mode FROM {} WHERE workspace_id = $1 AND path = $2",
+        T::TABLE_NAME
+    ))
+    .bind(&workspace_id)
+    .bind(path)
+    .fetch_optional(&mut *tx)
+    .await?;
     if workspace_is_fork(&db, &workspace_id).await? || edit_trigger.base.is_mode_unspecified() {
-        let existing_mode: Option<TriggerMode> = sqlx::query_scalar(&format!(
-            "SELECT mode FROM {} WHERE workspace_id = $1 AND path = $2",
-            T::TABLE_NAME
-        ))
-        .bind(&workspace_id)
-        .bind(path)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(m) = existing_mode {
+        if let Some(m) = existing_mode.clone() {
             edit_trigger.base.set_mode(m);
         }
     }
+    let new_mode = existing_mode
+        .filter(|_| edit_trigger.base.apply_mode.unwrap_or(false))
+        .map(|existing| (existing, edit_trigger.base.mode().clone()))
+        .filter(|(existing, stated)| existing != stated)
+        .map(|(_, stated)| stated);
 
     let new_path = edit_trigger.base.path.to_string();
     let labels = edit_trigger.base.labels.clone();
@@ -870,10 +979,41 @@ async fn update_trigger<T: TriggerCrud>(
 
     let before =
         trigger_history::snapshot_row(&mut *tx, T::TABLE_NAME, &workspace_id, path).await?;
+    let old_runnables = before
+        .as_ref()
+        .map(trigger_runnables::<T>)
+        .unwrap_or_default();
+    check_new_hub_paths(&hub, &new_runnables, &old_runnables)?;
+    authorize_trigger_runnables(
+        &db,
+        &mut tx,
+        &authed,
+        &workspace_id,
+        &new_runnables,
+        &old_runnables,
+    )
+    .await?;
 
     handler
         .update_trigger(&db, &mut *tx, &authed, &workspace_id, path, edit_trigger)
         .await?;
+
+    // Authorized against the config just written, as `setmode` would.
+    if let Some(mode) = new_mode {
+        handler
+            .authorize_set_trigger_mode(&authed, &mut *tx, &workspace_id, &new_path, &mode)
+            .await?;
+        // SAFETY: T::TABLE_NAME is a compile-time constant.
+        sqlx::query(&format!(
+            "UPDATE {} SET mode = $1 WHERE workspace_id = $2 AND path = $3",
+            T::TABLE_NAME
+        ))
+        .bind(&mode)
+        .bind(&workspace_id)
+        .bind(&new_path)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     if let Some(ref labels) = labels {
         // SAFETY: T::TABLE_NAME is a compile-time constant.
@@ -976,6 +1116,15 @@ async fn delete_trigger<T: TriggerCrud>(
     check_scopes(&authed, || {
         format!("{}:write:{}", T::scope_domain_name(), &path)
     })?;
+    require_deploy_of_kind_allowed(
+        &workspace_id,
+        &authed.username,
+        &authed.groups,
+        authed.is_admin,
+        T::DRAFT_KIND,
+        &db,
+    )
+    .await?;
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1117,6 +1266,19 @@ async fn set_trigger_mode<T: TriggerCrud>(
 ) -> Result<String> {
     let path = path.to_path();
     check_scopes(&authed, || format!("{}:write", T::scope_domain_name()))?;
+    // Disabling stays open to every writer: it only stops runs, and it is what an incident needs.
+    if payload.mode != TriggerMode::Disabled {
+        ensure_available_on_instance::<T>()?;
+        require_deploy_of_kind_allowed(
+            &workspace_id,
+            &authed.username,
+            &authed.groups,
+            authed.is_admin,
+            T::DRAFT_KIND,
+            &db,
+        )
+        .await?;
+    }
 
     let mut tx = user_db.begin(&authed).await?;
 
@@ -1217,6 +1379,7 @@ async fn test_connection<T: TriggerCrud>(
     // Test connection opens an outbound connection to a caller-supplied target,
     // so gate it behind write access like the other mutating trigger routes.
     check_scopes(&authed, || format!("{}:write", T::scope_domain_name()))?;
+    ensure_available_on_instance::<T>()?;
 
     let connect_f = async move {
         handler

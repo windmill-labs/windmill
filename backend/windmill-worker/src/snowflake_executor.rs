@@ -127,7 +127,7 @@ async fn poll_snowflake_async_query(
         tracing::debug!(
             "Snowflake poll response status: {}, body: {}",
             status,
-            &body[..body.len().min(500)]
+            windmill_common::utils::truncate_chars(&body, 500)
         );
 
         if status == reqwest::StatusCode::ACCEPTED {
@@ -141,7 +141,7 @@ async fn poll_snowflake_async_query(
             return Err(Error::ExecutionErr(format!(
                 "Snowflake poll returned error status {}: {}",
                 status,
-                &body[..body.len().min(500)]
+                windmill_common::utils::truncate_chars(&body, 500)
             )));
         }
 
@@ -151,7 +151,7 @@ async fn poll_snowflake_async_query(
                 "error decoding poll response: {}. Status: {}. Body preview: {}",
                 e,
                 status,
-                &body[..body.len().min(500)]
+                windmill_common::utils::truncate_chars(&body, 500)
             ))
         })?;
 
@@ -256,7 +256,7 @@ fn do_snowflake_inner<'a>(
                         Error::ExecutionErr(format!(
                             "error decoding async response: {}. Body preview: {}",
                             e,
-                            &body[..body.len().min(500)]
+                            windmill_common::utils::truncate_chars(&body, 500)
                         ))
                     })?;
 
@@ -290,7 +290,7 @@ fn do_snowflake_inner<'a>(
             tracing::debug!(
                 "Snowflake response status: {}, body: {}",
                 status,
-                &body[..body.len().min(1000)]
+                windmill_common::utils::truncate_chars(&body, 1000)
             );
 
             let response = if status == reqwest::StatusCode::ACCEPTED {
@@ -300,7 +300,7 @@ fn do_snowflake_inner<'a>(
                         Error::ExecutionErr(format!(
                             "error decoding async response: {}. Body preview: {}",
                             e,
-                            &body[..body.len().min(500)]
+                            windmill_common::utils::truncate_chars(&body, 500)
                         ))
                     })?;
 
@@ -325,7 +325,7 @@ fn do_snowflake_inner<'a>(
                         "error decoding response body: {}. Status: {}. Body preview: {}",
                         e,
                         status,
-                        &body[..body.len().min(500)]
+                        windmill_common::utils::truncate_chars(&body, 500)
                     ))
                 })?
             };
@@ -452,7 +452,7 @@ fn do_snowflake_inner<'a>(
                                 if !poll_status.is_success() {
                                     yield Err(Error::ExecutionErr(format!(
                                         "partition poll returned error: {}",
-                                        &poll_body[..poll_body.len().min(500)]
+                                        windmill_common::utils::truncate_chars(&poll_body, 500)
                                     )));
                                     return;
                                 }
@@ -475,7 +475,7 @@ fn do_snowflake_inner<'a>(
                                     yield Err(Error::ExecutionErr(format!(
                                         "error decoding partition response: {}. Body: {}",
                                         e,
-                                        &body[..body.len().min(500)]
+                                        windmill_common::utils::truncate_chars(&body, 500)
                                     )));
                                     return;
                                 }

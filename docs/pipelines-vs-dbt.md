@@ -217,25 +217,24 @@ injected by Windmill ("resolve-and-inject"):
   `// use` declarations are honored transitively: consuming a macro from lib B
   pulls in whatever B `// use`s, so a dynamic dependency stays encapsulated in
   the library instead of leaking to every consumer.
-- Deploy-time validation: builtin-shadow rejection (DuckDB silently allows
-  shadowing `concat`!), within-file forward references, cross-lib name
-  collisions, non-setup statements, managed-ATTACH setup.
+- Deploy-time validation: names that are DuckDB built-ins (DuckDB silently
+  allows shadowing `concat`!), keywords or extension functions, within-file
+  forward references, cross-lib name collisions, non-setup statements,
+  managed-ATTACH setup.
 - Graph surface: the library renders as a node ("defines N macros" badge +
   signature strip in the details pane) with violet lib→consumer edges from
   deploy-recorded call detection (`macro_usage`) and `// use` annotations.
 
-**Trust model (deliberate, dbt-package-like).** Macro libraries are
-workspace-trusted code: anyone who can deploy a script can publish macros,
-and implicit call detection injects them into other users' DuckDB jobs with
-the *consuming* job's credentials — the same trust boundary as a dbt package
-in the project (any committer changes every model). Two guardrails bound it:
-a script's **own** macro definitions always win (a library deploy can never
-replace a local `CREATE MACRO` — the name is excluded from injection
-entirely), and names are workspace-unique with built-in shadowing rejected
-at deploy. A call to a macro that doesn't exist yet is the residual surface
-(whoever first deploys a lib defining that name "captures" the call) — if
-workspaces ever need finer trust, per-consumer opt-in/opt-out or
-ACL-filtered injection can be layered on the same seam.
+**Who publishes macros.** A library's macros and setup statements run inside
+every DuckDB job of the workspace that calls one, with that job's identity,
+attached databases and storage credentials, so deploying, changing or
+removing a library is reserved to workspace admins and members of the
+`wm_macros` group (only admins manage its members). Jobs load a library only
+from a version such a publisher deployed, and only macros whose names are not
+DuckDB built-ins, keywords or functions of the extensions Windmill loads; a
+call to any other macro is named in the job's log and on the script's page.
+A script's **own** macro definitions always win: a library deploy can never
+replace a local `CREATE MACRO`.
 
 Table macros + `query_table(src)` cover most of dbt's *model factory*
 pattern (one parameterized transform, N thin per-asset scripts); DuckDB's

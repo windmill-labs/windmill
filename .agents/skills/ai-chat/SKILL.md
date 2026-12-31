@@ -1,6 +1,6 @@
 ---
 name: ai-chat
-description: Guidance for improving the Windmill AI chat (copilot), especially global mode — tools, prompts, and context-window discipline. Use when editing chat tools, system prompts, or tool-result shapes under frontend/src/lib/components/copilot/chat, or when changing how the chat manages its context window.
+description: Guidance for improving the Windmill AI chat (copilot) — tools, prompts, and context-window discipline. Use when editing chat tools, system prompts, or tool-result shapes under frontend/src/lib/components/copilot/chat, or when changing how the chat manages its context window.
 ---
 
 ## Always benchmark before and after
@@ -36,7 +36,7 @@ tool schema** is re-sent on every loop iteration. So:
 - **Tool results return the minimum.** Never echo content the model already has. The
   canonical mistake: a write tool that returns the whole edited artifact right after
   the model authored it — return `{ success, message }` instead. When you touch a
-  *shared* write helper (e.g. `finishAppDraftWrite` in `global/core.ts`), re-check
+  *shared* write helper (e.g. `finish_draft_write` in `backend/windmill-api/src/ai_session_tools/workspace.rs`), re-check
   this invariant for **all** the write tools routing through it — the echo has
   regressed before via a shared refactor.
 

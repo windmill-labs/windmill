@@ -12,14 +12,17 @@ use windmill_common::{
     error::Result,
     flows::{FlowModuleValue, Retry},
     get_latest_deployed_hash_for_path, get_latest_flow_version_info_for_path,
-    jobs::{get_has_preprocessor_from_content_and_lang, script_path_to_payload, JobPayload},
-    scripts::{get_full_hub_script_by_path, ScriptHash, ScriptLang},
+    jobs::{
+        get_has_preprocessor_from_content_and_lang, script_path_to_payload, ChosenBy, JobPayload,
+    },
+    runnable_ref::RunnableRef,
+    scripts::{get_full_hub_script_by_id, ScriptHash, ScriptLang},
     triggers::{
         HubOrWorkspaceId, RunnableFormat, RunnableFormatVersion, TriggerKind, TriggerMetadata,
-        RUNNABLE_FORMAT_VERSION_CACHE,
+        RUNNABLE_FORMAT_FAILURE_CACHE, RUNNABLE_FORMAT_VERSION_CACHE,
     },
     users::username_to_permissioned_as,
-    utils::{StripPath, HTTP_CLIENT},
+    utils::HTTP_CLIENT,
     worker::to_raw_value,
 };
 use windmill_queue::{push, PushArgs, PushArgsOwned, PushIsolationLevel};
@@ -30,8 +33,8 @@ use windmill_api_jobs::execution::check_license_key_valid;
 use windmill_api_jobs::{
     execution::{
         check_tag_available_for_workspace, delete_job_metadata_after_use,
-        push_flow_job_by_path_into_queue, push_script_job_by_path_into_queue, result_to_response,
-        run_wait_result_internal, schedule_job_deletion,
+        push_flow_job_by_path_into_queue, push_script_job_by_path_into_queue,
+        result_to_http_response, run_wait_result_internal, schedule_job_deletion,
     },
     types::RunJobQuery,
 };
@@ -57,7 +60,7 @@ struct PartialSchema {
 pub enum RunnableId {
     FlowId(FlowId),
     ScriptId(ScriptId),
-    HubScript(String),
+    HubScript(RunnableRef),
 }
 
 impl RunnableId {
@@ -65,16 +68,15 @@ impl RunnableId {
         Self::ScriptId(ScriptId::ScriptHash(hash))
     }
 
-    pub fn from_script_path(path: &str) -> Self {
-        if path.starts_with("hub/") {
-            Self::HubScript(path.to_string())
+    pub fn from_ref(runnable: &RunnableRef) -> Self {
+        let runnable = runnable.clone();
+        if runnable.is_flow() {
+            Self::FlowId(FlowId::FlowPath(runnable))
+        } else if runnable.hub_id().is_some() {
+            Self::HubScript(runnable)
         } else {
-            Self::ScriptId(ScriptId::ScriptPath(path.to_string()))
+            Self::ScriptId(ScriptId::ScriptPath(runnable))
         }
-    }
-
-    pub fn from_flow_path(path: &str) -> Self {
-        Self::FlowId(FlowId::FlowPath(path.to_string()))
     }
 
     pub fn from_flow_version(version: i64) -> Self {
@@ -84,17 +86,22 @@ impl RunnableId {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub enum FlowId {
-    FlowPath(String),
+    FlowPath(RunnableRef),
     FlowVersion(i64),
 }
 
 impl FlowId {
     async fn get_flow_version_id(self, workspace_id: &str, db: &DB) -> Result<i64> {
         let version_id = match self {
-            FlowId::FlowPath(path) => {
-                let info =
-                    get_latest_flow_version_info_for_path(None, db, workspace_id, &path, true)
-                        .await?;
+            FlowId::FlowPath(flow) => {
+                let info = get_latest_flow_version_info_for_path(
+                    None,
+                    db,
+                    workspace_id,
+                    flow.path(),
+                    true,
+                )
+                .await?;
                 info.version
             }
             FlowId::FlowVersion(version) => version,
@@ -106,16 +113,21 @@ impl FlowId {
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub enum ScriptId {
-    ScriptPath(String),
+    ScriptPath(RunnableRef),
     ScriptHash(ScriptHash),
 }
 
 impl ScriptId {
     async fn get_script_hash(self, workspace_id: &str, db: &DB) -> Result<i64> {
         let hash = match self {
-            ScriptId::ScriptPath(path) => {
-                let info = get_latest_deployed_hash_for_path(None, db.clone(), workspace_id, &path)
-                    .await?;
+            ScriptId::ScriptPath(script) => {
+                let info = get_latest_deployed_hash_for_path(
+                    None,
+                    db.clone(),
+                    workspace_id,
+                    script.path(),
+                )
+                .await?;
                 info.hash
             }
             ScriptId::ScriptHash(hash) => hash.0,
@@ -139,34 +151,35 @@ fn runnable_format_from_schema_without_preprocessor(
     trigger_kind: &TriggerKind,
     schema: Option<sqlx::types::Json<PartialSchema>>,
 ) -> RunnableFormat {
-    match trigger_kind {
+    let properties = schema
+        .as_ref()
+        .and_then(|schema| schema.properties.as_ref());
+    let version = match trigger_kind {
         TriggerKind::Mqtt | TriggerKind::Amqp
-            if schema.as_ref().is_some_and(|schema| {
-                schema.properties.as_ref().is_some_and(|properties| {
-                    properties.iter().any(|(key, def)| {
-                        key == "payload"
-                            && def.r#type.as_ref().is_some_and(|t| {
-                                let typ = t.get().trim();
-                                typ == "array" || (typ.starts_with('[') && typ.ends_with(']'))
-                            })
-                    })
+            if properties.is_some_and(|properties| {
+                properties.iter().any(|(key, def)| {
+                    key == "payload"
+                        && def.r#type.as_ref().is_some_and(|t| {
+                            let typ = t.get().trim();
+                            typ == "array" || (typ.starts_with('[') && typ.ends_with(']'))
+                        })
                 })
             }) =>
         {
-            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false }
+            RunnableFormatVersion::V1
         }
         TriggerKind::Kafka | TriggerKind::Nats
-            if schema.as_ref().is_some_and(|schema| {
-                schema
-                    .properties
-                    .as_ref()
-                    .is_some_and(|properties| properties.keys().any(|key| key == "msg"))
-            }) =>
+            if properties.is_some_and(|properties| properties.keys().any(|key| key == "msg")) =>
         {
-            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: false }
+            RunnableFormatVersion::V1
         }
-        _ => RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: false },
-    }
+        _ => RunnableFormatVersion::V2,
+    };
+    // A runnable without a preprocessor (the only option in SQL, Bash, ...) reads the
+    // trigger's metadata (headers, topic, ...) by declaring a `wm_event_meta` argument.
+    let takes_wm_event_meta =
+        properties.is_some_and(|properties| properties.keys().any(|key| key == "wm_event_meta"));
+    RunnableFormat { version, has_preprocessor: false, takes_wm_event_meta }
 }
 
 fn runnable_format_from_preprocessor_args(
@@ -176,12 +189,24 @@ fn runnable_format_from_preprocessor_args(
         if args.iter().any(|arg| arg.name == "wm_trigger")
             || (args.len() > 0 && args.iter().all(|arg| arg.name != "event"))
         {
-            RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor: true }
+            RunnableFormat {
+                version: RunnableFormatVersion::V1,
+                has_preprocessor: true,
+                takes_wm_event_meta: false,
+            }
         } else {
-            RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: true }
+            RunnableFormat {
+                version: RunnableFormatVersion::V2,
+                has_preprocessor: true,
+                takes_wm_event_meta: false,
+            }
         }
     } else {
-        RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor: true }
+        RunnableFormat {
+            version: RunnableFormatVersion::V2,
+            has_preprocessor: true,
+            takes_wm_event_meta: false,
+        }
     }
 }
 
@@ -196,27 +221,33 @@ struct FlowInfo {
     schema: Option<sqlx::types::Json<PartialSchema>>,
 }
 
-fn get_preprocessor_args_from_content_and_language(
+async fn get_preprocessor_args_from_content_and_language(
+    workspace_id: &str,
     content: &str,
     language: &ScriptLang,
-) -> Result<Option<Vec<windmill_parser::Arg>>> {
+) -> anyhow::Result<Option<Vec<windmill_parser::Arg>>> {
+    let ctx = windmill_parse_helper::ParseCtx::workspace(workspace_id);
     let args = match language {
         ScriptLang::Bun | ScriptLang::Bunnative | ScriptLang::Deno | ScriptLang::Nativets => {
-            let args = windmill_parser_ts::parse_deno_signature(
+            let args = windmill_parse_helper::ts_signature(
+                &ctx,
                 &content,
                 true,
                 false,
                 Some("preprocessor".to_string()),
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         #[cfg(feature = "python")]
         ScriptLang::Python3 => {
-            let args = windmill_parser_py::parse_python_signature(
+            let args = windmill_parse_helper::py_signature(
+                &ctx,
                 &content,
                 Some("preprocessor".to_string()),
                 false,
-            )?;
+            )
+            .await?;
             Some(args.args)
         }
         _ => None,
@@ -231,39 +262,28 @@ pub async fn get_runnable_format(
     trigger_kind: &TriggerKind,
 ) -> Result<RunnableFormat> {
     let (key, preprocessor_info) = match runnable_id {
-        RunnableId::HubScript(path) => {
-            let Some(version) = path.split("/").nth(1) else {
-                return Err(windmill_common::error::Error::internal_err(
-                    "Invalid hub script path".to_string(),
-                ));
-            };
+        RunnableId::HubScript(script) => {
+            let version = script.hub_id().ok_or_else(|| {
+                windmill_common::error::Error::internal_err("Hub script without a Hub id")
+            })?;
 
-            let version = match version.parse::<i64>() {
-                Ok(version) => version,
-                Err(_) => {
-                    return Err(windmill_common::error::Error::internal_err(
-                        "Invalid hub script version".to_string(),
-                    ));
-                }
-            };
-
-            let key = (HubOrWorkspaceId::Hub, version, trigger_kind.clone());
+            let key = (HubOrWorkspaceId::Hub, version as i64, trigger_kind.clone());
 
             let runnable_format = RUNNABLE_FORMAT_VERSION_CACHE.get(&key);
 
             if let Some(runnable_format) = runnable_format {
-                tracing::debug!("Using cached runnable format for hub script {path}");
+                tracing::debug!("Using cached runnable format for hub script {version}");
                 return Ok(runnable_format);
             }
 
-            let hub_script =
-                get_full_hub_script_by_path(StripPath(path.to_string()), &HTTP_CLIENT, Some(db))
-                    .await?;
+            let hub_script = get_full_hub_script_by_id(version, &HTTP_CLIENT, Some(db)).await?;
 
             let has_preprocessor = get_has_preprocessor_from_content_and_lang(
+                workspace_id,
                 &hub_script.content,
                 &hub_script.language,
-            )?;
+            )
+            .await?;
 
             let partial_schema = serde_json::from_str(hub_script.schema.get())?;
 
@@ -325,7 +345,7 @@ pub async fn get_runnable_format(
                                 None,
                                 db.clone(),
                                 workspace_id,
-                                &path,
+                                RunnableRef::from_path(&path, false)?.path(),
                             )
                             .await?;
                             script_hash.hash
@@ -387,7 +407,28 @@ pub async fn get_runnable_format(
 
     let runnable_format = match preprocessor_info {
         PreprocessorInfo::Preprocessor { content, language } => {
-            let args = get_preprocessor_args_from_content_and_language(&content, &language)?;
+            if let Some(failure) = RUNNABLE_FORMAT_FAILURE_CACHE.get(&key) {
+                return Err(windmill_common::error::Error::ExecutionErr(failure));
+            }
+            let args = match get_preprocessor_args_from_content_and_language(
+                workspace_id,
+                &content,
+                &language,
+            )
+            .await
+            {
+                Ok(args) => args,
+                Err(e) => {
+                    let transient = e
+                        .downcast_ref::<windmill_parse_helper::ParseStopped>()
+                        .is_some_and(|s| s.is_transient());
+                    let failure = format!("cannot read the preprocessor's arguments: {e:#}");
+                    if !transient {
+                        RUNNABLE_FORMAT_FAILURE_CACHE.insert(key, failure.clone());
+                    }
+                    return Err(windmill_common::error::Error::ExecutionErr(failure));
+                }
+            };
             runnable_format_from_preprocessor_args(args)
         }
         PreprocessorInfo::NoPreprocessor { schema } => {
@@ -452,20 +493,21 @@ pub trait TriggerJobArgs {
     }
 
     fn build_job_args(
-        runnable_path: &str,
-        is_flow: bool,
+        runnable: &RunnableRef,
         w_id: &str,
         db: &DB,
         payload: Self::Payload,
         info: HashMap<String, Box<RawValue>>,
     ) -> impl Future<Output = Result<PushArgsOwned>> + Send {
         async move {
-            let runnable_id = if is_flow {
-                RunnableId::from_flow_path(runnable_path)
-            } else {
-                RunnableId::from_script_path(runnable_path)
-            };
-            Self::build_job_args_from_runnable_id(runnable_id, w_id, db, payload, info).await
+            Self::build_job_args_from_runnable_id(
+                RunnableId::from_ref(runnable),
+                w_id,
+                db,
+                payload,
+                info,
+            )
+            .await
         }
     }
 
@@ -480,17 +522,33 @@ pub trait TriggerJobArgs {
             tracing::debug!("Building job args for {runnable_id:?}");
             let runnable_format =
                 get_runnable_format(runnable_id, w_id, db, &Self::TRIGGER_KIND).await?;
-            let job_args = match runnable_format {
-                RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor } => {
+            let wm_event_meta = runnable_format
+                .takes_wm_event_meta
+                .then(|| Self::wm_event_meta(&trigger_info));
+            let mut job_args = match runnable_format {
+                RunnableFormat { version: RunnableFormatVersion::V1, has_preprocessor, .. } => {
                     Self::build_job_args_v1(has_preprocessor, &payload, trigger_info)
                 }
-                RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor } => {
+                RunnableFormat { version: RunnableFormatVersion::V2, has_preprocessor, .. } => {
                     Self::build_job_args_v2(has_preprocessor, &payload, trigger_info)
                 }
             };
+            if let Some(wm_event_meta) = wm_event_meta {
+                job_args.insert_wm_event_meta(wm_event_meta);
+            }
 
-            Ok(job_args)
+            Ok(job_args.omit_untrusted_interpolation())
         }
+    }
+
+    /// See [`RunnableFormat::takes_wm_event_meta`].
+    fn wm_event_meta(info: &HashMap<String, Box<RawValue>>) -> Box<RawValue> {
+        let mut event = info.clone();
+        event.insert(
+            "kind".to_string(),
+            to_raw_value(&Self::TRIGGER_KIND.to_key()),
+        );
+        to_raw_value(&event)
     }
 
     fn build_capture_payloads(
@@ -501,6 +559,49 @@ pub trait TriggerJobArgs {
         let preprocessor_args = Self::build_job_args_v2(true, payload, info);
         (main_args, preprocessor_args)
     }
+
+    /// [`Self::build_capture_payloads`], with `wm_event_meta` in the main args when the deployed
+    /// runnable declares it, so testing with the capture matches a live run.
+    fn build_capture_payloads_for(
+        db: &DB,
+        w_id: &str,
+        runnable_path: &str,
+        is_flow: bool,
+        payload: &Self::Payload,
+        info: HashMap<String, Box<RawValue>>,
+    ) -> impl Future<Output = (PushArgsOwned, PushArgsOwned)> + Send {
+        async move {
+            let wm_event_meta =
+                runnable_takes_wm_event_meta(db, w_id, runnable_path, is_flow, &Self::TRIGGER_KIND)
+                    .await
+                    .then(|| Self::wm_event_meta(&info));
+            let (mut main_args, preprocessor_args) = Self::build_capture_payloads(payload, info);
+            if let Some(wm_event_meta) = wm_event_meta {
+                main_args.insert_wm_event_meta(wm_event_meta);
+            }
+            (main_args, preprocessor_args)
+        }
+    }
+}
+
+/// Whether the deployed runnable at `runnable_path` declares `wm_event_meta` and has no
+/// preprocessor. A runnable that is not deployed (being edited) does not.
+///
+/// Reads the schema without the caller's permissions: call it only once the request is
+/// authorized for that runnable, as a capture is by its active capture config.
+pub async fn runnable_takes_wm_event_meta(
+    db: &DB,
+    w_id: &str,
+    runnable_path: &str,
+    is_flow: bool,
+    trigger_kind: &TriggerKind,
+) -> bool {
+    let Ok(runnable) = RunnableRef::from_path(runnable_path, is_flow) else {
+        return false;
+    };
+    get_runnable_format(RunnableId::from_ref(&runnable), w_id, db, trigger_kind)
+        .await
+        .is_ok_and(|format| format.takes_wm_event_meta)
 }
 
 #[allow(dead_code)]
@@ -509,10 +610,10 @@ pub async fn trigger_runnable_inner<'c>(
     tx_o: Option<sqlx::Transaction<'c, sqlx::Postgres>>,
     user_db: Option<UserDB>,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    runnable_path: &str,
-    is_flow: bool,
-    args: PushArgsOwned,
+    runnable: &RunnableRef,
+    mut args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
     error_handler_args: Option<&sqlx::types::Json<HashMap<String, serde_json::Value>>>,
@@ -527,6 +628,18 @@ pub async fn trigger_runnable_inner<'c>(
     bool,
     Option<sqlx::Transaction<'c, sqlx::Postgres>>,
 )> {
+    // A trigger's args are built from a third party's payload — for an HTTP route without
+    // preprocessor the request body's keys *are* the job's top-level args — and the job runs
+    // as the trigger's owner, not as whoever sent that payload. So the sender may not steer
+    // how the runnable runs: pick the function called instead of `main` (and skip whatever
+    // `main` authenticates, e.g. the signature check of a `custom_script` route), plant
+    // module files in the job directory, or redirect where its workspace imports resolve.
+    // Every trigger kind funnels through here on its way to `push`, and none of them sets
+    // one of those keys itself, so this is the single place to do it rather than each args
+    // builder. It does not restrict what the runnable is *given*: ordinary inputs pass
+    // through untouched.
+    args.sanitize_untrusted();
+
     let error_handler_args = error_handler_args.map(|args| {
         let args = args
             .0
@@ -537,16 +650,17 @@ pub async fn trigger_runnable_inner<'c>(
     });
 
     let user_db = user_db.unwrap_or_else(|| UserDB::new(db.clone()));
-    let (uuid, resolved_delete_secs, early_return, has_failure_module, tx_out) = if is_flow {
+    let (uuid, resolved_delete_secs, early_return, has_failure_module, tx_out) = if runnable
+        .is_flow()
+    {
         let run_query = RunJobQuery { job_id, suspended_mode, ..Default::default() };
-        let path = StripPath(runnable_path.to_string());
         let (uuid, early_return, has_failure_module, tx_out) = push_flow_job_by_path_into_queue(
             authed,
             db.clone(),
             tx_o,
             user_db,
             workspace_id.to_string(),
-            path,
+            runnable,
             run_query,
             args,
             Some(trigger),
@@ -559,8 +673,9 @@ pub async fn trigger_runnable_inner<'c>(
             tx_o,
             user_db,
             authed,
+            chosen_by,
             workspace_id,
-            runnable_path,
+            runnable,
             args,
             retry,
             error_handler_path,
@@ -588,9 +703,9 @@ pub async fn trigger_runnable(
     db: &DB,
     user_db: Option<UserDB>,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    runnable_path: &str,
-    is_flow: bool,
+    runnable: &RunnableRef,
     args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
@@ -605,9 +720,9 @@ pub async fn trigger_runnable(
         None,
         user_db,
         authed,
+        chosen_by,
         workspace_id,
-        runnable_path,
-        is_flow,
+        runnable,
         args,
         retry,
         error_handler_path,
@@ -627,9 +742,9 @@ pub async fn trigger_runnable_and_wait_for_result(
     db: &DB,
     user_db: Option<UserDB>,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    runnable_path: &str,
-    is_flow: bool,
+    runnable: &RunnableRef,
     args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
@@ -643,9 +758,9 @@ pub async fn trigger_runnable_and_wait_for_result(
         None,
         user_db,
         authed,
+        chosen_by,
         workspace_id,
-        runnable_path,
-        is_flow,
+        runnable,
         args,
         retry,
         error_handler_path,
@@ -672,7 +787,7 @@ pub async fn trigger_runnable_and_wait_for_result(
         None => {}
     }
 
-    result_to_response(result, success)
+    result_to_http_response(&db, &workspace_id, result, success).await
 }
 
 #[allow(dead_code)]
@@ -680,9 +795,9 @@ pub async fn trigger_runnable_and_wait_for_raw_result(
     db: &DB,
     user_db: Option<UserDB>,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    runnable_path: &str,
-    is_flow: bool,
+    runnable: &RunnableRef,
     args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
@@ -690,15 +805,47 @@ pub async fn trigger_runnable_and_wait_for_raw_result(
     trigger_path: String,
     trigger: TriggerMetadata,
 ) -> Result<(Box<RawValue>, bool)> {
+    let (_, result, success) = trigger_runnable_and_wait_for_job(
+        db,
+        user_db,
+        authed,
+        chosen_by,
+        workspace_id,
+        runnable,
+        args,
+        retry,
+        error_handler_path,
+        error_handler_args,
+        trigger_path,
+        trigger,
+    )
+    .await?;
+    Ok((result, success))
+}
+
+async fn trigger_runnable_and_wait_for_job(
+    db: &DB,
+    user_db: Option<UserDB>,
+    authed: ApiAuthed,
+    chosen_by: ChosenBy,
+    workspace_id: &str,
+    runnable: &RunnableRef,
+    args: PushArgsOwned,
+    retry: Option<&sqlx::types::Json<Retry>>,
+    error_handler_path: Option<&str>,
+    error_handler_args: Option<&sqlx::types::Json<HashMap<String, serde_json::Value>>>,
+    trigger_path: String,
+    trigger: TriggerMetadata,
+) -> Result<(Uuid, Box<RawValue>, bool)> {
     let username = authed.username.clone();
     let (uuid, resolved_delete_secs, early_return, has_failure_module, _) = trigger_runnable_inner(
         db,
         None,
         user_db,
         authed,
+        chosen_by,
         workspace_id,
-        runnable_path,
-        is_flow,
+        runnable,
         args,
         retry,
         error_handler_path,
@@ -721,9 +868,10 @@ pub async fn trigger_runnable_and_wait_for_raw_result(
     .await
     .with_context(|| {
         format!(
-            "Error fetching job result for {} {}",
-            if is_flow { "flow" } else { "script" },
-            runnable_path
+            "Error fetching job result for {} {} (job {})",
+            if runnable.is_flow() { "flow" } else { "script" },
+            runnable.path(),
+            uuid
         )
     })?;
 
@@ -733,16 +881,16 @@ pub async fn trigger_runnable_and_wait_for_raw_result(
         None => {}
     }
 
-    Ok((result, success))
+    Ok((uuid, result, success))
 }
 
 pub async fn trigger_runnable_and_wait_for_raw_result_with_error_ctx(
     db: &DB,
     user_db: Option<UserDB>,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    runnable_path: &str,
-    is_flow: bool,
+    runnable: &RunnableRef,
     args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
@@ -750,13 +898,13 @@ pub async fn trigger_runnable_and_wait_for_raw_result_with_error_ctx(
     trigger_path: String,
     trigger: TriggerMetadata,
 ) -> Result<Box<RawValue>> {
-    let (result, success) = trigger_runnable_and_wait_for_raw_result(
+    let (uuid, result, success) = trigger_runnable_and_wait_for_job(
         db,
         user_db,
         authed,
+        chosen_by,
         workspace_id,
-        runnable_path,
-        is_flow,
+        runnable,
         args,
         retry,
         error_handler_path,
@@ -768,9 +916,10 @@ pub async fn trigger_runnable_and_wait_for_raw_result_with_error_ctx(
 
     if !success {
         Err(windmill_common::error::Error::internal_err(format!(
-            "{} {runnable_path} failed: {:?}",
-            if is_flow { "Flow" } else { "Script" },
-            result
+            "{} {} failed (job {uuid}): {}",
+            if runnable.is_flow() { "Flow" } else { "Script" },
+            runnable.path(),
+            result.get()
         )))
     } else {
         Ok(result)
@@ -782,8 +931,9 @@ async fn trigger_script_internal<'c>(
     tx_o: Option<sqlx::Transaction<'c, sqlx::Postgres>>,
     user_db: UserDB,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    script_path: &str,
+    script: &RunnableRef,
     args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
@@ -799,14 +949,14 @@ async fn trigger_script_internal<'c>(
 )> {
     if retry.is_none() && error_handler_path.is_none() {
         let run_query = RunJobQuery { job_id, suspended_mode, ..Default::default() };
-        let path = StripPath(script_path.to_string());
         let (uuid, resolved_delete_secs, tx_out) = push_script_job_by_path_into_queue(
             authed,
+            chosen_by,
             db.clone(),
             tx_o,
             user_db,
             workspace_id.to_string(),
-            path,
+            script,
             run_query,
             args,
             Some(trigger),
@@ -819,8 +969,9 @@ async fn trigger_script_internal<'c>(
             tx_o,
             user_db,
             authed,
+            chosen_by,
             workspace_id,
-            script_path,
+            script,
             args,
             retry,
             error_handler_path,
@@ -840,8 +991,9 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
     tx_o: Option<sqlx::Transaction<'c, sqlx::Postgres>>,
     user_db: UserDB,
     authed: ApiAuthed,
+    chosen_by: ChosenBy,
     workspace_id: &str,
-    script_path: &str,
+    script: &RunnableRef,
     args: PushArgsOwned,
     retry: Option<&sqlx::types::Json<Retry>>,
     error_handler_path: Option<&str>,
@@ -858,16 +1010,20 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
     #[cfg(feature = "enterprise")]
     check_license_key_valid().await?;
 
-    check_scopes(&authed, || format!("jobs:run:scripts:{script_path}"))?;
+    check_scopes(&authed, || format!("jobs:run:scripts:{}", script.path()))?;
 
     let retry = retry.map(|r| r.0.clone());
-    let error_handler_path = error_handler_path.map(|p| p.to_string());
+    // A stored handler that does not parse fails when it fires; it must not stop the target.
+    let error_handler_path = error_handler_path.map(|p| {
+        RunnableRef::from_path(p, false).map_or_else(|_| p.to_string(), |r| r.path().to_string())
+    });
     let error_handler_args = error_handler_args.map(|args| args.0.clone());
 
-    let (job_payload, tag, delete_after_use, delete_after_secs, timeout, on_behalf_of) = {
+    let (job_payload, tag, delete_after_use, delete_after_secs, timeout, _) = {
         let db_authed = UserDbWithAuthed { db: user_db.clone(), authed: &authed.to_authed_ref() };
         script_path_to_payload(
-            script_path,
+            script,
+            chosen_by.origin(authed.to_authed_ref()),
             Some(db_authed),
             db.clone(),
             &workspace_id,
@@ -892,14 +1048,9 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
             Some(authed.clone().into()),
             PushIsolationLevel::Transaction(tx),
         )
-    } else if let Some(on_behalf_of) = on_behalf_of.as_ref() {
-        (
-            on_behalf_of.email.as_str(),
-            on_behalf_of.permissioned_as.clone(),
-            None,
-            PushIsolationLevel::IsolatedRoot(db.clone()),
-        )
     } else {
+        // The wrapper can run the trigger author's error handler, so it runs as the trigger:
+        // the script step still takes the script's own `on_behalf_of`.
         (
             authed.email.as_str(),
             username_to_permissioned_as(&authed.username),
@@ -938,6 +1089,25 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
             trigger_path: Some(trigger_path.clone()),
             concurrency_settings,
             debouncing_settings,
+        },
+        JobPayload::ScriptHub { path, apply_preprocessor } => JobPayload::SingleStepFlow {
+            path,
+            hash: None,
+            flow_version: None,
+            language: None,
+            args: HashMap::from(&push_args),
+            retry,
+            error_handler_path,
+            error_handler_args,
+            skip_handler: None,
+            cache_ttl: None,
+            cache_ignore_s3_path: None,
+            priority: None,
+            tag_override: tag.clone(),
+            apply_preprocessor,
+            trigger_path: Some(trigger_path.clone()),
+            concurrency_settings: Default::default(),
+            debouncing_settings: Default::default(),
         },
         _ => {
             return Err(windmill_common::error::Error::internal_err(format!(
@@ -986,5 +1156,112 @@ async fn trigger_script_with_retry_and_error_handler<'c>(
     } else {
         tx.commit().await?;
         Ok((uuid, resolved_delete_secs, None))
+    }
+}
+
+/// Private hosts the database or broker of a trigger may be on: `true`, `false`, or a
+/// comma-separated list of hosts, `host:port`, IP addresses and CIDR ranges.
+/// Unset, it admits [`windmill_common::ssrf::DEFAULT_PRIVATE_NETWORKS`] on a self-hosted
+/// instance.
+pub const ALLOW_PRIVATE_TRIGGER_HOSTS_ENV: &str = "ALLOW_PRIVATE_TRIGGER_HOSTS";
+
+lazy_static::lazy_static! {
+    static ref TRIGGER_HOST_ALLOWANCE: windmill_common::ssrf::PrivateHostAllowance =
+        windmill_common::ssrf::workspace_endpoint_allowance(
+            ALLOW_PRIVATE_TRIGGER_HOSTS_ENV,
+            std::env::var(ALLOW_PRIVATE_TRIGGER_HOSTS_ENV).ok().as_deref(),
+            *windmill_common::worker::CLOUD_HOSTED,
+        );
+}
+
+/// [`check_trigger_host`] for an address given as a URL (`https://host/path`, `nats://host:port`)
+/// or as `host:port`, with `default_port` when it names none.
+pub async fn check_trigger_address(address: &str, default_port: u16) -> Result<()> {
+    let url = if address.contains("://") {
+        address.to_string()
+    } else {
+        format!("tcp://{address}")
+    };
+    let parsed = reqwest::Url::parse(&url).map_err(|e| {
+        windmill_common::error::Error::BadRequest(format!("Invalid address {address}: {e}"))
+    })?;
+    let host = parsed.host_str().unwrap_or_default();
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    check_trigger_host(host, port).await
+}
+
+/// Checks the database or broker host a trigger connects to.
+pub async fn check_trigger_host(host: &str, port: u16) -> Result<()> {
+    use windmill_common::ssrf::{PrivateHostAllowance, SsrfValidationError};
+    // A Unix socket has no address to judge.
+    if host.starts_with('/') {
+        return if *TRIGGER_HOST_ALLOWANCE == PrivateHostAllowance::All {
+            Ok(())
+        } else {
+            Err(windmill_common::error::Error::BadRequest(format!(
+                "The host {host} cannot be used: a Unix socket is only reachable when \
+                 {ALLOW_PRIVATE_TRIGGER_HOSTS_ENV}=true"
+            )))
+        };
+    }
+    windmill_common::ssrf::validate_host_allowing(host, port, &TRIGGER_HOST_ALLOWANCE)
+        .await
+        .map_err(|e| {
+            // A name that does not resolve for now is retried by a listener, not given up on.
+            if matches!(
+                e,
+                SsrfValidationError::ResolutionFailed { .. } | SsrfValidationError::NoAddresses(_)
+            ) {
+                return crate::listener::transient_error(e.to_string());
+            }
+            let reason = match e {
+                SsrfValidationError::Private { .. } => {
+                    let hint = if *windmill_common::worker::CLOUD_HOSTED {
+                        String::new()
+                    } else {
+                        format!(
+                            ". To use one on a private network, add its host (host, host:port \
+                             or CIDR range) to the comma-separated \
+                             {ALLOW_PRIVATE_TRIGGER_HOSTS_ENV} environment variable of the \
+                             Windmill servers"
+                        )
+                    };
+                    format!("it is a private address{hint}")
+                }
+                e => e.to_string(),
+            };
+            windmill_common::error::Error::BadRequest(format!(
+                "The host {host} cannot be used: {reason}"
+            ))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format_for(kind: TriggerKind, schema: &str) -> RunnableFormat {
+        let schema = serde_json::from_str::<PartialSchema>(schema).unwrap();
+        runnable_format_from_schema_without_preprocessor(&kind, Some(sqlx::types::Json(schema)))
+    }
+
+    #[test]
+    fn wm_event_meta_argument_is_detected_from_the_schema() {
+        let with_arg =
+            r#"{"properties":{"msg":{"type":"string"},"wm_event_meta":{"type":"object"}}}"#;
+        let without = r#"{"properties":{"msg":{"type":"string"}}}"#;
+
+        for kind in [
+            TriggerKind::Http,
+            TriggerKind::Webhook,
+            TriggerKind::Websocket,
+        ] {
+            let format = format_for(kind.clone(), with_arg);
+            assert!(format.takes_wm_event_meta && format.version == RunnableFormatVersion::V2);
+            assert!(!format_for(kind, without).takes_wm_event_meta);
+        }
+        // The legacy `msg` payload keeps its format beside `wm_event_meta`.
+        let kafka = format_for(TriggerKind::Kafka, with_arg);
+        assert!(kafka.takes_wm_event_meta && kafka.version == RunnableFormatVersion::V1);
     }
 }

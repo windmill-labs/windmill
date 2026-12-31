@@ -81,6 +81,10 @@ function stepValue(id: unknown, v: any, steps: Record<string, string>) {
     case "branchall":
       for (const b of v.branches ?? []) inlineSteps(b?.modules, steps);
       break;
+    case "trycatch":
+      inlineSteps(v.try, steps);
+      inlineSteps(v.catch, steps);
+      break;
     case "aiagent":
       for (const t of v.tools ?? []) {
         if (t?.value?.tool_type === "flowmodule") stepValue(t.id, t.value, steps);
@@ -143,7 +147,7 @@ export async function scriptDigest(
   // from the metadata file. Only bundling tells whether push adds `.tar`, so a pulled
   // value that is this digest plus `.tar` is taken as is.
   const codebase = language == "bun" ? findCodebase(contentFile, codebases) : undefined;
-  let codebaseDigest = codebase ? await codebase.getDigest() : undefined;
+  let codebaseDigest = codebase ? await codebase.getDigest(contentFile) : undefined;
   if (codebaseDigest && meta?.codebase === codebaseDigest + ".tar") {
     codebaseDigest = meta.codebase;
   }

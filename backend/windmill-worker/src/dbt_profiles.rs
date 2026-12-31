@@ -53,6 +53,9 @@ struct AdapterSpec {
     dbt_type: &'static str,
     /// The dbt-core 1.x pip package; empty when the adapter is Fusion-only.
     pip_package: &'static str,
+    /// Extras installed with `pip_package`, as `[a,b]`, for an adapter whose
+    /// database driver is optional and which cannot connect without one.
+    pip_extras: &'static str,
     default_port: i64,
     database_key: &'static str,
     requires_enterprise: bool,
@@ -66,6 +69,7 @@ impl AdapterSpec {
         name: "postgres",
         dbt_type: "postgres",
         pip_package: "dbt-postgres",
+        pip_extras: "",
         default_port: 5432,
         database_key: "dbname",
         requires_enterprise: false,
@@ -122,7 +126,7 @@ impl KnownAdapter {
             "duckdb" => Some(KnownAdapter::Duckdb),
             "clickhouse" => Some(KnownAdapter::Clickhouse),
             "snowflake" | "snowflake_oauth" => Some(KnownAdapter::Snowflake),
-            "bigquery" | "gcp_service_account" => Some(KnownAdapter::Bigquery),
+            "bigquery" | "google_service_account" | "gcp_service_account" => Some(KnownAdapter::Bigquery),
             "databricks" => Some(KnownAdapter::Databricks),
             "salesforce" => Some(KnownAdapter::Salesforce),
             "ms_sql_server" | "mssql" | "sqlserver" | "fabric" => Some(KnownAdapter::Mssql),
@@ -199,6 +203,9 @@ impl KnownAdapter {
                 name: "mssql",
                 dbt_type: "sqlserver",
                 pip_package: "dbt-sqlserver",
+                // Since 1.12 neither driver is a dependency, so the bare package
+                // fails every run whichever `backend` the profile names.
+                pip_extras: "[mssql,pyodbc]",
                 requires_enterprise: true,
                 display_name: Some("Microsoft SQL server"),
                 ..AdapterSpec::PG
@@ -278,6 +285,10 @@ impl KnownAdapter {
         self.spec().pip_package
     }
 
+    fn pip_extras(&self) -> &'static str {
+        self.spec().pip_extras
+    }
+
     /// Only meaningful for the host/port adapters rendered from a resource.
     fn default_port(&self) -> i64 {
         self.spec().default_port
@@ -336,7 +347,7 @@ impl KnownAdapter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbtAdapter {
     known: Option<KnownAdapter>,
-    /// dbt's own `type:` spelling, lowercased. Also the pip package's suffix.
+    /// dbt's own `type:` spelling, lowercased. `pip_package` derives the package from it.
     name: String,
 }
 
@@ -400,8 +411,20 @@ impl DbtAdapter {
     pub fn pip_package(&self) -> String {
         match self.known {
             Some(k) => k.pip_package().to_string(),
+            // SAP names its package apart from its `type:`. Not a `KnownAdapter`: those
+            // install unasked, and this name is unclaimed on PyPI, so an admin must
+            // vouch for it through `DBT_EXTRA_ADAPTERS`.
+            None if self.name == "saphanacloud" => "dbt-sap-hana-cloud".to_string(),
             None => format!("dbt-{}", self.name),
         }
+    }
+
+    /// The requirement the dbt-core 1.x venv installs: the package with its
+    /// extras. `pip_package` stays the bare distribution name, which is what
+    /// its installed `.dist-info` is named after.
+    pub fn pip_requirement(&self) -> String {
+        let extras = self.known.map_or("", |k| k.pip_extras());
+        format!("{}{extras}", self.pip_package())
     }
 
     /// The keys a target block spells its database and schema with.
@@ -1098,6 +1121,21 @@ mod tests {
             KnownAdapter::from_resource_type("fabric"),
             Some(KnownAdapter::Mssql)
         );
+        assert_eq!(
+            KnownAdapter::from_resource_type("google_service_account"),
+            Some(KnownAdapter::Bigquery)
+        );
+    }
+
+    // dbt-sqlserver 1.12 made both of its drivers optional: the bare package
+    // installs, then fails every run with "optional dependency is not installed".
+    #[test]
+    fn sqlserver_installs_its_drivers() {
+        let mssql = DbtAdapter::from_dbt_type("sqlserver").unwrap();
+        assert_eq!(mssql.pip_requirement(), "dbt-sqlserver[mssql,pyodbc]");
+        assert_eq!(mssql.pip_package(), "dbt-sqlserver");
+        let pg = DbtAdapter::from_dbt_type("postgres").unwrap();
+        assert_eq!(pg.pip_requirement(), "dbt-postgres");
     }
 
     // `PartialEq` covers the carried name, so two spellings of one adapter must
@@ -1125,6 +1163,16 @@ mod tests {
         assert!(stated.known().is_none());
         // A block with no adapter cannot be rendered, and says which key is missing.
         assert!(DbtAdapter::stated_by_dbt_profile(&json!({"host": "h"})).is_err());
+    }
+
+    // Its package is not `dbt-<type>`, and it must stay unknown: a known adapter
+    // skips the install gate, and nobody owns this package name on PyPI.
+    #[test]
+    fn sap_hana_cloud_installs_its_own_package_name() {
+        let hana = DbtAdapter::from_dbt_type("saphanacloud").unwrap();
+        assert_eq!(hana.dbt_type(), "saphanacloud");
+        assert_eq!(hana.pip_requirement(), "dbt-sap-hana-cloud");
+        assert!(hana.known().is_none());
     }
 
     // A block whose CA is a path on the worker keeps it: Windmill only takes the

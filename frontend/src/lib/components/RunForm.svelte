@@ -14,20 +14,19 @@
 
 	import TimeAgo from './TimeAgo.svelte'
 	import Popover from './meltComponents/Popover.svelte'
-	import { Calendar, Check, CornerDownLeft } from 'lucide-svelte'
+	import { Calendar, CornerDownLeft } from 'lucide-svelte'
 	import RunFormAdvancedPopup from './RunFormAdvancedPopup.svelte'
 	import { page } from '$app/state'
 	import { replaceState } from '$app/navigation'
 	import JsonInputs from '$lib/components/JsonInputs.svelte'
 	import { argsToJsonPayload } from '$lib/schema'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
-	import InputSelectedBadge from './schema/InputSelectedBadge.svelte'
 	import { tick, untrack } from 'svelte'
 	import { processSecretArgs } from './secretArgUtils'
 	import { enforceDisabledDefaults, resetKeysToast } from './job_args'
 	import PowerShellCommonParams from './PowerShellCommonParams.svelte'
 	import { anyEditorUnparseable, flushAllPendingEditorChanges } from './pendingEditorFlush'
 	import { useOperatingWorkspace } from './operatingWorkspace.svelte'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 
 	// The ephemeral secret variable a password argument mints has to be created in the same
 	// workspace the job runs in: a form embedded in a session runs the job in the session's
@@ -38,8 +37,6 @@
 	let reloadArgs = $state(0)
 	let jsonEditor: JsonInputs | undefined = $state(undefined)
 	let schemaHeight = $state(0)
-	let showInputSelectedBadge = $state(false)
-	let savedPreviousArgs: Record<string, any> | undefined = $state(undefined)
 	let psCommonParams: Record<string, any> = $state({})
 	// Reset on a view switch, where the editor that refused the run is gone, and on a form
 	// validity change, where the field's own error and the disabled button take over.
@@ -75,6 +72,17 @@
 	}
 
 	export async function run(overrideScheduledForStr?: string | undefined | null) {
+		// Ahead of everything, including the flush below: the secret processing further down
+		// creates a variable per `password` argument, so a refusal that waits for `runAction`
+		// has already written. The keybinding reaches here without the button.
+		if (runRefusal) {
+			sendUserToast(runRefusal, true)
+			return
+		}
+		if (!$roleCaps.run) {
+			sendUserToast('Your role cannot run scripts, flows or AI agents in this workspace', true)
+			return
+		}
 		// An editor whose text does not parse never wrote it to `args`, so running now would send
 		// the last value that did parse. Flush first: a keystroke still inside the editor debounce
 		// has not been parsed yet, and per-field editors parse it in an effect, hence the tick.
@@ -127,6 +135,15 @@
 					extra_perms?: Record<string, boolean>
 			  }
 			| undefined
+		/** Set to refuse every write this form can make, and to say so when a run is
+		 * attempted: the fields are disabled, the dynamic-select helper is not wired, the JSON
+		 * editor is read-only, and `run()` refuses before it mints the `password` arguments it
+		 * would send — so a caller cannot gate this in `runAction`, which comes after that
+		 * mint. For a form standing in for a chat card under plan mode, which promised none of
+		 * it. The caller must also leave this form on the side it is showing: swapping fields
+		 * for JSON or back mounts a `password` widget, which mints from the literal it opens
+		 * on regardless of being disabled. */
+		runRefusal?: string
 		runAction: (
 			scheduledForStr: string | undefined,
 			args: Record<string, any>,
@@ -160,6 +177,7 @@
 	let {
 		runnable,
 		runAction,
+		runRefusal = undefined,
 		buttonText = 'Run',
 		schedulable = true,
 		detailed = true,
@@ -177,6 +195,10 @@
 		syncArgsToUrl = true,
 		actions = undefined
 	}: Props = $props()
+
+	const argsReadonly = $derived(!!runRefusal)
+	const roleCaps = useRoleCapabilities()
+	const runDisabled = $derived((!isValid && !jsonView) || argsReadonly || !$roleCaps.run)
 
 	let showPsCommonParams = $derived(
 		runnable?.language === 'powershell' && runnable?.schema?.['x-windmill-ps-cmd-binding'] === true
@@ -229,53 +251,6 @@
 	})
 </script>
 
-<!-- Standalone triggerable registration for the run form -->
-<div
-	style="display: none"
-	use:triggerableByAI={{
-		id: `run-form-${runnable?.path ?? ''}`,
-		description: `Form to fill the inputs to run ${runnable?.summary && runnable?.summary.length > 0 ? runnable?.summary : runnable?.path}.
-	## Script description: ${runnable?.description ?? ''}.
-	## Schema used: ${JSON.stringify(runnable?.schema)}.
-	## Current args: ${JSON.stringify(args)}}`,
-		callback: (value) => {
-			savedPreviousArgs = args
-			setArgs(JSON.parse(value ?? '{}'))
-			showInputSelectedBadge = true
-		},
-		showAnimation: false
-	}}
-></div>
-
-{#snippet acceptButton()}
-	<Button
-		startIcon={{
-			icon: Check
-		}}
-		size="xs2"
-		btnClasses="border border-gray-200 dark:border-gray-600 !bg-surface text-primary"
-		on:click={() => {
-			showInputSelectedBadge = false
-			savedPreviousArgs = undefined
-		}}
-	>
-		Accept
-	</Button>
-{/snippet}
-
-{#if showInputSelectedBadge}
-	<InputSelectedBadge
-		inputSelected="ai"
-		labelColor="text-violet-800 dark:text-primary"
-		className="dark:!bg-violet-800 !bg-violet-200 !border-violet-200 dark:!border-violet-800"
-		{acceptButton}
-		onReject={() => {
-			setArgs(savedPreviousArgs ?? {})
-			savedPreviousArgs = undefined
-			showInputSelectedBadge = false
-		}}
-	/>
-{/if}
 <div bind:this={formEl} class="max-w-3xl">
 	{#if detailed}
 		{#if runnable}
@@ -316,12 +291,7 @@
 				</div>
 			</div>
 		{:else}
-			<h1
-				use:triggerableByAI={{
-					id: 'run-form-loading',
-					description: 'Run form is loading, should scan the page until this is gone'
-				}}>Loading...</h1
-			>
+			<h1>Loading...</h1>
 		{/if}
 	{/if}
 	{#if runnable?.schema}
@@ -333,7 +303,10 @@
 			>
 				<JsonInputs
 					bind:this={jsonEditor}
+					readOnly={argsReadonly}
 					on:select={(e) => {
+						// The other way into the arguments, and the one disabling the fields misses.
+						if (argsReadonly) return
 						blockedByUnparseable = false
 						if (e.detail) {
 							args = enforceDisabledDefaults(e.detail, runnable?.schema).args
@@ -350,11 +323,14 @@
 			{#key reloadArgs}
 				<div bind:clientHeight={schemaHeight}>
 					<SchemaForm
-						helperScript={{
-							source: 'deployed',
-							path: runnable.path!,
-							runnable_kind: runnable.hash ? 'script' : 'flow'
-						}}
+						helperScript={argsReadonly
+							? undefined
+							: {
+									source: 'deployed',
+									path: runnable.path!,
+									runnable_kind: runnable.hash ? 'script' : 'flow'
+								}}
+						disabled={argsReadonly}
 						prettifyHeader
 						{noVariablePicker}
 						{autofocus}
@@ -382,7 +358,7 @@
 					variant="accent"
 					unifiedSize="md"
 					btnClasses="!inline-flex"
-					disabled={!isValid && !jsonView}
+					disabled={runDisabled}
 					on:click={() => run()}
 					shortCut={{ Icon: CornerDownLeft, hide: !viewKeybinding }}
 				>
@@ -431,7 +407,7 @@
 				variant="accent"
 				unifiedSize="md"
 				btnClasses="!inline-flex"
-				disabled={!isValid && !jsonView}
+				disabled={runDisabled}
 				on:click={() => run(null)}
 				shortCut={{ Icon: CornerDownLeft, hide: !viewKeybinding }}
 			>
@@ -444,7 +420,7 @@
 		<Button
 			btnClasses="!px-6 !py-1 w-full"
 			variant="accent"
-			disabled={!isValid && !jsonView}
+			disabled={runDisabled}
 			on:click={() => run(null)}
 			shortCut={{ Icon: CornerDownLeft, hide: !viewKeybinding }}
 		>
@@ -455,6 +431,11 @@
 </div>
 
 {#snippet unparseableError()}
+	{#if !$roleCaps.run}
+		<div class="flex-row-reverse flex w-full text-secondary text-xs mt-1">
+			Your role can view runs but not start them in this workspace.
+		</div>
+	{/if}
 	{#if blockedByUnparseable}
 		<div class="flex-row-reverse flex w-full text-red-600 dark:text-red-400 text-xs mt-1">
 			Some input is not valid JSON. Fix it before running.

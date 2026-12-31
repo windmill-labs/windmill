@@ -243,10 +243,11 @@ fn validate_retry(retry: &Retry, module_id: &str) -> anyhow::Result<()> {
 }
 
 /// Script/sub-flow step references must be workspace paths (`u/`, `f/`, `g/`) or a hub
-/// reference (`hub/`). Empty is tolerated for intermediate/incomplete steps. This blocks
+/// reference (`hub/`). Empty is tolerated for intermediate/incomplete steps. This keeps
 /// absolute or local filesystem paths (e.g. `/tmp/.../ops/scripts/...` baked in by a
-/// `wmill sync push` from a feature-branch checkout) from being persisted into a flow,
-/// where they silently mis-resolve to an unrelated script at runtime (#9751).
+/// `wmill sync push` from a feature-branch checkout) out of stored flows (#9751). Refuses a
+/// leading `/`, which `RunnableRef` tolerates, so stored paths keep the canonical spelling; it
+/// is not a substitute for the parse, which refuses some paths this accepts.
 fn is_workspace_runnable_path(path: &str) -> bool {
     path.is_empty()
         || path.starts_with("u/")
@@ -300,7 +301,113 @@ where
     Ok(raw_value)
 }
 
+/// The deepest nesting of JSON objects and arrays a flow value may have. Steps are kept as raw
+/// JSON and parsed again at each level by whatever walks the tree, so the parser's own recursion
+/// limit never sees how deep they go, and each level holds a copy of everything under it. A step
+/// nested in a loop, branch or AI agent tool adds 3 to 5 levels.
+pub const MAX_FLOW_VALUE_DEPTH: usize = 128;
+
+/// [`MAX_FLOW_VALUE_DEPTH`], raised or lowered by `FLOW_MAX_VALUE_DEPTH`.
+pub fn max_flow_value_depth() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FLOW_MAX_VALUE_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MAX_FLOW_VALUE_DEPTH)
+    })
+}
+
+/// The most bytes walking a flow value may decode, counting each byte once per object or
+/// array it sits in: an upper bound on what parsing it again at each level copies and holds.
+/// Flows in the repository examples and fixtures weigh at most 6.5 times their length, so this
+/// takes a flow up to the 200 MB request limit at 5 times its length.
+pub const MAX_FLOW_VALUE_WEIGHTED_BYTES: u64 = 1 << 30;
+
+/// [`MAX_FLOW_VALUE_WEIGHTED_BYTES`], raised or lowered by `FLOW_MAX_VALUE_WEIGHTED_BYTES`.
+pub fn max_flow_value_weighted_bytes() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FLOW_MAX_VALUE_WEIGHTED_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MAX_FLOW_VALUE_WEIGHTED_BYTES)
+    })
+}
+
+/// The deepest nesting of objects and arrays in `json`, which must be valid JSON, and its
+/// length with each byte counted once per object or array it sits in.
+fn json_nesting(json: &str) -> (usize, u64) {
+    let (mut depth, mut deepest, mut weighted) = (0usize, 0usize, 0u64);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in json.bytes() {
+        weighted += depth as u64;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    (deepest, weighted)
+}
+
+// Every flow value read from a caller, the database or a job goes through this, before anything
+// walks its steps.
+impl<'de> Deserialize<'de> for FlowValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        let (depth, weighted) = json_nesting(raw.get());
+        let limit = max_flow_value_depth();
+        if depth > limit {
+            tracing::warn!(
+                "refused a flow value nesting {depth} levels, over FLOW_MAX_VALUE_DEPTH ({limit})"
+            );
+            return Err(serde::de::Error::custom(format!(
+                "the flow value nests {depth} levels of objects and arrays, over the limit of \
+                 {limit} (each step inside a loop, branch or AI agent tool adds 3 to 5 levels)"
+            )));
+        }
+        let limit = max_flow_value_weighted_bytes();
+        if weighted > limit {
+            tracing::warn!(
+                "refused a flow value of {} bytes weighing {weighted} bytes, over \
+                 FLOW_MAX_VALUE_WEIGHTED_BYTES ({limit})",
+                raw.get().len()
+            );
+            return Err(serde::de::Error::custom(format!(
+                "the flow value is too large to read: its {} bytes, counted once for each \
+                 object or array they are in, come to {weighted}, over the limit of {limit}. \
+                 Move large inline content into scripts, or flatten nested steps",
+                raw.get().len()
+            )));
+        }
+        FlowValue::deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for FlowValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FlowValue::serialize(self, serializer)
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
+#[serde(remote = "Self")]
 pub struct FlowValue {
     pub modules: Vec<FlowModule>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,7 +422,8 @@ pub struct FlowValue {
     // When the flow runs on a custom worker tag, by default that tag is propagated to
     // (and overrides) every step, script and nested sub-flow. Set this to true to instead
     // let steps that declare their own non-empty tag run on it; steps without their own tag
-    // still inherit the flow's tag. Defaults to false to preserve the historical behavior.
+    // still inherit the flow's tag. A subflow without a tag of its own runs on the flow's tag and
+    // follows this setting too. Defaults to false to preserve the historical behavior.
     #[serde(default)]
     #[serde(skip_serializing_if = "is_default")]
     pub preserve_step_tags: bool,
@@ -342,6 +450,8 @@ pub struct FlowValue {
     pub delete_after_use: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_after_secs: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<i32>,
 }
 
 impl FlowValue {
@@ -386,8 +496,9 @@ impl FlowValue {
                     for tool in tools {
                         match &tool.value {
                             ToolValue::FlowModule(module_value) => cb(module_value, &tool.id)?,
-                            ToolValue::Mcp(_) => {}
-                            ToolValue::Websearch(_) => {}
+                            ToolValue::Mcp(_)
+                            | ToolValue::Websearch(_)
+                            | ToolValue::Question(_) => {}
                         }
                     }
                 }
@@ -401,6 +512,9 @@ impl FlowValue {
                     for branch in branches {
                         Self::traverse_leafs(branch.modules.iter().collect(), cb)?;
                     }
+                }
+                TryCatch { try_modules, catch, .. } => {
+                    Self::traverse_leafs(try_modules.iter().chain(&catch).collect(), cb)?;
                 }
             }
         }
@@ -536,9 +650,41 @@ pub struct ConstantDelay {
 #[serde(default)]
 pub struct ExponentialDelay {
     pub attempts: u32,
+    #[serde(deserialize_with = "deserialize_multiplier")]
     pub multiplier: u16,
     pub seconds: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub random_factor: Option<i8>,
+}
+
+/// Accepts exactly the integers `u16` does: older workers parse the stored retry as `u16`, so
+/// even `1.0` must stay refused. Only the error is reworded.
+fn deserialize_multiplier<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    struct Multiplier;
+    impl<'de> serde::de::Visitor<'de> for Multiplier {
+        type Value = u16;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a whole number from 0 to 65535")
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u16, E> {
+            u16::try_from(v).map_err(|_| E::custom(multiplier_error(v)))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u16, E> {
+            u16::try_from(v).map_err(|_| E::custom(multiplier_error(v)))
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<u16, E> {
+            Err(E::custom(multiplier_error(v)))
+        }
+    }
+    deserializer.deserialize_any(Multiplier)
+}
+
+fn multiplier_error(got: impl std::fmt::Display) -> String {
+    format!(
+        "exponential retry multiplier must be a whole number from 0 to 65535, got {got}. \
+         The delay before retry n is multiplier * seconds^n: the multiplier scales every delay, \
+         seconds sets how fast they grow"
+    )
 }
 
 impl Default for ExponentialDelay {
@@ -567,6 +713,10 @@ pub struct Suspend {
     pub continue_on_disapprove_timeout: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skin: Option<ApprovalSkin>,
+    /// Lists the waiting step on its approvers' Home. Off unless set: an approval announced
+    /// elsewhere (a resume link sent to a chat) would otherwise sit there unanswered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_on_home: Option<bool>,
 }
 
 /// How an approval request is presented, on the approval page and in Slack/Teams messages.
@@ -590,6 +740,9 @@ pub struct Mock {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub return_value: Option<serde_json::Value>,
+    /// Absent means every run, which is what a mock meant before the key existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview_only: bool,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
@@ -663,6 +816,8 @@ pub struct FlowModuleValueWithParallel {
 #[derive(Deserialize)]
 pub struct FlowModuleValueWithSkipFailures {
     pub skip_failures: Option<bool>,
+    pub max_iterations: Option<u32>,
+    pub max_duration_secs: Option<u32>,
     pub parallel: Option<bool>,
     #[serde(
         default,
@@ -703,6 +858,20 @@ impl FlowModule {
 
     pub fn is_flow(&self) -> bool {
         self.get_type().is_ok_and(|x| x == "flow")
+    }
+
+    pub fn is_trycatch(&self) -> bool {
+        self.get_type().is_ok_and(|x| x == "trycatch")
+    }
+
+    /// The `catch_if` of a `trycatch` step.
+    pub fn catch_if(&self) -> anyhow::Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct WithCatchIf {
+            catch_if: Option<String>,
+        }
+        let value = serde_json::from_str::<WithCatchIf>(self.value.get())?;
+        Ok(value.catch_if.filter(|e| !e.trim().is_empty()))
     }
 
     pub fn get_value_with_parallel(&self) -> anyhow::Result<FlowModuleValueWithParallel> {
@@ -777,6 +946,10 @@ impl FlowModule {
                     Self::traverse_modules(&branch.modules, cb)?;
                 }
             }
+            FlowModuleValue::TryCatch { try_modules, catch, .. } => {
+                Self::traverse_modules(try_modules, cb)?;
+                Self::traverse_modules(catch, cb)?;
+            }
             FlowModuleValue::AIAgent { tools, .. } => {
                 for tool in tools {
                     let Some(tool_module) = Option::<FlowModule>::from(tool) else {
@@ -842,6 +1015,19 @@ impl InputTransform {
 
     pub fn new_javascript_expr(expr: &str) -> InputTransform {
         InputTransform::Javascript { expr: expr.to_owned() }
+    }
+
+    /// Whether this transform fills its input. On an agent tool, an input it does not fill is
+    /// left to the model, which sees only those.
+    pub fn is_completed(&self) -> bool {
+        match self {
+            InputTransform::Static { value } => {
+                let val = value.get().trim();
+                !val.is_empty() && val != "null"
+            }
+            InputTransform::Javascript { expr } => !expr.trim().is_empty(),
+            InputTransform::Ai => false,
+        }
     }
 }
 
@@ -911,7 +1097,9 @@ pub struct Branch {
     pub modules: Vec<FlowModule>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modules_node: Option<FlowNodeId>,
-    #[serde(default = "default_true")]
+    // The worker reads an absent skip_failure as false (BranchWithSkipFailures),
+    // so a round-trip through this struct must not turn it into true.
+    #[serde(default)]
     pub skip_failure: bool,
     #[serde(default = "default_true")]
     pub parallel: bool,
@@ -930,6 +1118,18 @@ pub struct AgentTool {
     /// Caps the token of this tool's jobs, on top of the agent step's own restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_token_scopes: Option<Vec<String>>,
+    /// A person approves each call before it runs; the agent waits without holding a worker.
+    /// Flow module and MCP tools only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_approval: bool,
+    /// The agent is answered as soon as the tool's job starts, and gets its result in a later
+    /// message once it finishes. Only a flow module tool can run in the background.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    /// With `background` unset, the agent waits this many seconds for the tool's job, then is
+    /// answered as for a background tool. Flow module tools only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_after_secs: Option<u32>,
     pub value: ToolValue,
 }
 
@@ -959,8 +1159,7 @@ impl From<&AgentTool> for Option<FlowModule> {
                 job_token_scopes: tool.job_token_scopes.clone(),
                 ..Default::default()
             }),
-            ToolValue::Mcp(_) => None,
-            ToolValue::Websearch(_) => None,
+            ToolValue::Mcp(_) | ToolValue::Websearch(_) | ToolValue::Question(_) => None,
         }
     }
 }
@@ -971,6 +1170,7 @@ pub enum ToolValue {
     FlowModule(FlowModuleValue),
     Mcp(McpToolValue),
     Websearch(WebsearchToolValue),
+    Question(QuestionToolValue),
 }
 
 // Custom deserializer for backward compatibility with old flows
@@ -989,6 +1189,7 @@ impl<'de> Deserialize<'de> for ToolValue {
             FlowModule(FlowModuleValue),
             Mcp(McpToolValue),
             Websearch(WebsearchToolValue),
+            Question(QuestionToolValue),
         }
 
         if let Ok(tagged) = TaggedToolValue::deserialize(&content) {
@@ -996,6 +1197,7 @@ impl<'de> Deserialize<'de> for ToolValue {
                 TaggedToolValue::FlowModule(v) => ToolValue::FlowModule(v),
                 TaggedToolValue::Mcp(v) => ToolValue::Mcp(v),
                 TaggedToolValue::Websearch(v) => ToolValue::Websearch(v),
+                TaggedToolValue::Question(v) => ToolValue::Question(v),
             });
         }
 
@@ -1016,10 +1218,27 @@ pub struct McpToolValue {
     pub include_tools: Vec<String>,
     #[serde(default)]
     pub exclude_tools: Vec<String>,
+    /// The agent step input each run passes its own MCP resource in, so every caller acts with
+    /// their own credentials. `resource_path` then only names the tool and lists its tools in the
+    /// editor: the run never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Who serves `resource_path`'s server, as the frontend's `providerKey` names it, so the chat
+    /// can offer each caller their own servers of that provider. Unused by the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct WebsearchToolValue {}
+
+/// Lets the agent stop and wait for a person to answer a question it asks.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct QuestionToolValue {
+    /// Seconds to wait for an answer before the question is reported to the model as timed out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
+}
 
 fn is_none_or_empty_vec<T>(expr: &Option<Vec<T>>) -> bool {
     expr.is_none() || expr.as_ref().unwrap().is_empty()
@@ -1051,6 +1270,8 @@ pub enum FlowModuleValue {
         input_transforms: HashMap<String, InputTransform>,
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
+        tag_override: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         pass_flow_input_directly: Option<bool>,
     },
     ForloopFlow {
@@ -1065,6 +1286,13 @@ pub enum FlowModuleValue {
         parallelism: Option<InputTransform>,
         #[serde(skip_serializing_if = "Option::is_none")]
         squash: Option<bool>,
+        /// Evaluated once per iteration, with `flow_input.iter` set, into the text the run
+        /// viewers show for that iteration. Never fails the iteration.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iteration_label: Option<InputTransform>,
+        /// With `skip_failures`, the loop fails as soon as this many iterations have failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<InputTransform>,
     },
     WhileloopFlow {
         modules: Vec<FlowModule>,
@@ -1074,6 +1302,13 @@ pub enum FlowModuleValue {
         skip_failures: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         squash: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_iterations: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_duration_secs: Option<u32>,
+        /// With `skip_failures`, the loop fails as soon as this many iterations have failed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        failure_threshold: Option<InputTransform>,
     },
     BranchOne {
         branches: Vec<Branch>,
@@ -1085,6 +1320,22 @@ pub enum FlowModuleValue {
         branches: Vec<Branch>,
         #[serde(default = "default_true")]
         parallel: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        parallelism: Option<InputTransform>,
+    },
+    /// Runs `try_modules`, and `catch` when they fail with an error `catch_if` accepts (any
+    /// error when unset). Neither side inherits the flow's failure module: an error that is not
+    /// caught, or raised by `catch`, reaches it once, as this step's own failure.
+    TryCatch {
+        #[serde(rename = "try")]
+        try_modules: Vec<FlowModule>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        try_node: Option<FlowNodeId>,
+        catch: Vec<FlowModule>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        catch_node: Option<FlowNodeId>,
+        #[serde(skip_serializing_if = "is_none_or_empty")]
+        catch_if: Option<String>,
     },
     RawScript {
         #[serde(default)]
@@ -1178,6 +1429,12 @@ struct UntaggedFlowModuleValue {
     id: Option<FlowNodeId>,
     default_node: Option<FlowNodeId>,
     modules_node: Option<FlowNodeId>,
+    #[serde(rename = "try")]
+    try_modules: Option<Vec<FlowModule>>,
+    try_node: Option<FlowNodeId>,
+    catch: Option<Vec<FlowModule>>,
+    catch_node: Option<FlowNodeId>,
+    catch_if: Option<String>,
     assets: Option<Vec<AssetWithAltAccessType>>,
     tools: Option<Vec<AgentTool>>,
     omit_output_from_conversation: Option<bool>,
@@ -1185,6 +1442,11 @@ struct UntaggedFlowModuleValue {
     tool_inputs: Option<HashMap<String, HashMap<String, InputTransform>>>,
     pass_flow_input_directly: Option<bool>,
     squash: Option<bool>,
+    iteration_label: Option<InputTransform>,
+    #[serde(default, deserialize_with = "raw_value_to_input_transform::<_, u32>")]
+    failure_threshold: Option<InputTransform>,
+    max_iterations: Option<u32>,
+    max_duration_secs: Option<u32>,
     #[serde(flatten)]
     concurrency_settings: ConcurrencySettingsWithCustom,
 }
@@ -1212,6 +1474,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 path: untagged
                     .path
                     .ok_or_else(|| serde::de::Error::missing_field("path"))?,
+                tag_override: untagged.tag_override,
                 pass_flow_input_directly: untagged.pass_flow_input_directly,
             }),
             "forloopflow" => Ok(FlowModuleValue::ForloopFlow {
@@ -1226,6 +1489,8 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 parallel: untagged.parallel.unwrap_or(false),
                 parallelism: untagged.parallelism,
                 squash: untagged.squash,
+                iteration_label: untagged.iteration_label,
+                failure_threshold: untagged.failure_threshold,
             }),
             "whileloopflow" => Ok(FlowModuleValue::WhileloopFlow {
                 modules: untagged
@@ -1234,6 +1499,9 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                 modules_node: untagged.modules_node,
                 skip_failures: untagged.skip_failures.unwrap_or(false),
                 squash: untagged.squash,
+                max_iterations: untagged.max_iterations,
+                max_duration_secs: untagged.max_duration_secs,
+                failure_threshold: untagged.failure_threshold,
             }),
             "branchone" => Ok(FlowModuleValue::BranchOne {
                 branches: untagged
@@ -1249,6 +1517,18 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                     .branches
                     .ok_or_else(|| serde::de::Error::missing_field("branches"))?,
                 parallel: untagged.parallel.unwrap_or(true),
+                parallelism: untagged.parallelism,
+            }),
+            "trycatch" => Ok(FlowModuleValue::TryCatch {
+                try_modules: untagged
+                    .try_modules
+                    .ok_or_else(|| serde::de::Error::missing_field("try"))?,
+                try_node: untagged.try_node,
+                catch: untagged
+                    .catch
+                    .ok_or_else(|| serde::de::Error::missing_field("catch"))?,
+                catch_node: untagged.catch_node,
+                catch_if: untagged.catch_if.filter(|e| !e.trim().is_empty()),
             }),
             "rawscript" => Ok(FlowModuleValue::RawScript {
                 input_transforms: untagged.input_transforms.unwrap_or_default(),
@@ -1304,6 +1584,7 @@ impl<'de> Deserialize<'de> for FlowModuleValue {
                     "whileloopflow",
                     "branchone",
                     "branchall",
+                    "trycatch",
                     "rawscript",
                     "identity",
                     "aiagent",
@@ -1382,6 +1663,47 @@ pub fn add_virtual_items_if_necessary(modules: &mut Vec<FlowModule>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn loops_in_branches(levels: usize) -> String {
+        let mut module =
+            r#"{"id":"leaf","summary":"[[{{","value":{"type":"identity"}}"#.to_string();
+        for i in 0..levels {
+            module = if i % 2 == 0 {
+                format!(
+                    r#"{{"id":"l{i}","value":{{"type":"forloopflow","iterator":{{"type":"javascript","expr":"[1]"}},"skip_failures":false,"modules":[{module}]}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"id":"b{i}","value":{{"type":"branchone","branches":[{{"expr":"true","modules":[{module}]}}],"default":[]}}}}"#
+                )
+            };
+        }
+        format!(r#"{{"modules":[{module}]}}"#)
+    }
+
+    #[test]
+    fn flow_value_nesting_is_bounded() {
+        let nested: FlowValue = serde_json::from_str(&loops_in_branches(24)).unwrap();
+        let mut steps = 0;
+        FlowModule::traverse_modules(&nested.modules, &mut |_| {
+            steps += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(steps, 25);
+        assert_eq!(
+            serde_json::to_value(&nested).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&loops_in_branches(24)).unwrap()
+        );
+
+        let err = serde_json::from_str::<FlowValue>(&loops_in_branches(4000)).unwrap_err();
+        assert!(err.to_string().contains("over the limit of 128"), "{err}");
+        assert_eq!(json_nesting(r#"{"a":[1,"]"],"b":2}"#), (2, 24));
+        let body = json!({ "path": "f/a/b", "summary": "", "value": { "modules": [] } })
+            .to_string()
+            .replace(r#"{"modules":[]}"#, &loops_in_branches(4000));
+        assert!(serde_json::from_str::<NewFlow>(&body).is_err());
+    }
 
     #[test]
     fn edit_flow_defaults_path_from_url_and_renames_when_given() {
@@ -1670,6 +1992,78 @@ mod tests {
         // A fully-default retry serializes to an empty object.
         let empty = serde_json::to_value(&Retry::default()).unwrap();
         assert_eq!(empty, json!({}));
+    }
+
+    #[test]
+    fn exponential_retry_without_random_factor_omits_it() {
+        // A non-default exponential retry with no random_factor must not gain
+        // random_factor:null on a round-trip (the flow-dependencies job writes
+        // that value back to flow.yaml, and the CLI linter rejects null).
+        let input = json!({ "exponential": { "attempts": 3, "multiplier": 1, "seconds": 2 } });
+        let retry: Retry = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&retry).unwrap(), input);
+
+        // A set random_factor still round-trips.
+        let input = json!({
+            "exponential": { "attempts": 3, "multiplier": 1, "seconds": 2, "random_factor": 10 }
+        });
+        let retry: Retry = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&retry).unwrap(), input);
+    }
+
+    #[test]
+    fn exponential_retry_multiplier_error_is_clear() {
+        for multiplier in [json!(0.4), json!(1.0), json!(70000), json!(-1)] {
+            let input =
+                json!({ "exponential": { "attempts": 3, "multiplier": multiplier, "seconds": 2 } });
+            let err = serde_json::from_value::<Retry>(input)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("retry multiplier must be a whole number"),
+                "{err}"
+            );
+        }
+        let input = json!({ "exponential": { "attempts": 3, "multiplier": 65535, "seconds": 2 } });
+        assert_eq!(
+            serde_json::from_value::<Retry>(input)
+                .unwrap()
+                .exponential
+                .multiplier,
+            65535
+        );
+    }
+
+    #[test]
+    fn branch_without_skip_failure_keeps_failing_the_flow() {
+        // An absent skip_failure means "a failing branch fails the flow" to the
+        // worker and the flow editor; a round-trip must preserve that.
+        let input = json!({
+            "type": "branchall",
+            "branches": [{ "modules": [] }, { "modules": [], "skip_failure": true }]
+        });
+        let val: FlowModuleValue = serde_json::from_value(input).unwrap();
+        let output = serde_json::to_value(&val).unwrap();
+        let reparsed: FlowModuleWithBranches = serde_json::from_value(output).unwrap();
+        let skips: Vec<bool> = reparsed
+            .branches
+            .iter()
+            .map(|b| b.skip_failure.unwrap_or(false))
+            .collect();
+        assert_eq!(skips, vec![false, true]);
+    }
+
+    #[test]
+    fn branchall_parallelism_round_trips() {
+        // Deploying a flow re-serializes every module value; a dropped cap would start
+        // every branch at once.
+        let input = json!({ "type": "branchall", "branches": [], "parallelism": 2 });
+        let val: FlowModuleValue = serde_json::from_value(input).unwrap();
+        let output = serde_json::to_value(&val).unwrap();
+        assert_eq!(
+            output["parallelism"],
+            json!({ "type": "static", "value": 2 })
+        );
     }
 
     #[test]

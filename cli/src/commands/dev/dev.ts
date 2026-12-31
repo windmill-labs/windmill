@@ -9,7 +9,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import * as open from "open";
 import { access, readdir, realpath, stat, unlink, writeFile } from "node:fs/promises";
-import { readTextFile } from "../../utils/utils.ts";
+import { inlinePathWithin, readTextFile } from "../../utils/utils.ts";
 import { watch } from "node:fs";
 import { getTypeStrFromPath, GlobalOptions } from "../../types.ts";
 import { ignoreF } from "../sync/sync.ts";
@@ -30,8 +30,8 @@ import type { ScriptModule } from "../../../gen/types.gen.ts";
 import {
   DBT_DESCRIPTOR_NAME,
   DBT_MODULE_SUFFIX,
+  getModuleFolderSuffix,
   getScriptBasePathFromModulePath,
-  isDbtModulePath,
 } from "../../utils/resource_folders.ts";
 import { inferContentTypeFromFilePath } from "../../utils/script_common.ts";
 import { OpenFlow } from "../../../gen/types.gen.ts";
@@ -51,6 +51,12 @@ import * as fs from "node:fs";
 import { listSyncCodebases } from "../../utils/codebase.ts";
 import { createPreviewLocalScriptReader } from "../../utils/local_path_scripts.ts";
 import { resolveBindPort, BIND_HOST } from "../../utils/port-probe.ts";
+import {
+  bindsLocalhost,
+  isAllowedDevPageOrigin,
+  isAllowedHostHeader,
+  isWithinFolder,
+} from "../../utils/dev_server_access.ts";
 import {
   snapshotPathScripts,
   tagReplacedPathScripts,
@@ -148,6 +154,19 @@ export async function listWorkspacePaths(): Promise<WmPathItem[]> {
           items.push({ path: stripFolderSuffix(childRel, APP_SUFFIXES), kind: "raw_app" });
           continue;
         }
+        // A script's own bundle, whose files are its modules rather than
+        // scripts. In folder layout the script itself is its `script.*`.
+        if (entry.name.endsWith(getModuleFolderSuffix())) {
+          const files = await readdir(childAbs).catch(() => [] as string[]);
+          if (files.some((f) => f.startsWith("script.") && hasScriptExt(f))) {
+            items.push({
+              path: childRel.slice(0, -getModuleFolderSuffix().length),
+              kind: "script",
+              _metaPath: path.join(childAbs, "script.yaml"),
+            });
+          }
+          continue;
+        }
         // A dbt script IS the project directory: its descriptor is optional, so
         // there may be no file here to recognize it by. Not descended into
         // either — the project's own `.sql` models would otherwise each be
@@ -199,6 +218,7 @@ export interface DevOpts {
   proxyPort?: number;
   path?: string;
   open?: boolean;
+  host?: string;
 }
 
 export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
@@ -252,6 +272,32 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
   const base = await realpath(".");
   const ignore = await ignoreF(opts);
   const codebases = await listSyncCodebases(opts);
+
+  // Paths the dev socket reads and writes come from its client: a message
+  // names a file, and a flow.yaml (which a message can rewrite) names its
+  // `!inline` files and the scripts it calls. None may resolve outside the
+  // checkout. Relative paths resolve against the cwd, which can spell the
+  // checkout differently from its realpath (a Windows 8.3 short name such as
+  // `RUNNER~1`, a symlinked parent), so either spelling counts as inside.
+  const cwd = process.cwd();
+  const isInCheckout = (p: string) =>
+    isWithinFolder(base, p) || isWithinFolder(cwd, p);
+  function inCheckout(p: string): string {
+    if (!isInCheckout(p)) {
+      throw new Error(`${p} is outside of ${base}`);
+    }
+    return p;
+  }
+  const createLocalScriptReader = () => {
+    const read = createPreviewLocalScriptReader({
+      exts,
+      defaultTs: opts.defaultTs,
+      codebases,
+    });
+    // Outside the checkout is not a local script: the deployed one is used.
+    return (p: string) =>
+      isInCheckout(p) ? read(p) : Promise.resolve(undefined);
+  };
 
   // Resolve relative imports from local (not-yet-deployed) content so dev-page
   // previews use locally-edited workspace scripts instead of the deployed
@@ -307,30 +353,26 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
   const flowMetadataFile = getMetadataFileName("flow", "yaml");
   async function loadPaths(pathsToLoad: string[]) {
-    // A change ANYWHERE inside a dbt project is a change to that script: the
-    // bundle is the project, so the whole thing is re-read and rebroadcast.
-    // Treating the file as a script of its own would drop the edit — a bare
-    // `.sql` has no language to infer, and a `.yml` or `.csv` is filtered out
-    // below — leaving the browser previewing the snapshot taken at startup.
+    // Module edits belong to the parent script's bundle, even when the file
+    // has no standalone script extension, as with dbt's `.yml` and `.csv`.
     const rest: string[] = [];
-    const dbtProjects = new Set<string>();
+    const scriptsWithModules = new Set<string>();
     for (const raw of pathsToLoad) {
+      inCheckout(raw);
       const rel = (await realpath(raw).catch(() => raw))
         .replace(base + SEP, "")
         .replaceAll("\\", "/");
-      const wmPath = isDbtModulePath(rel)
-        ? getScriptBasePathFromModulePath(rel)
-        : undefined;
+      const wmPath = getScriptBasePathFromModulePath(rel);
       // Every project in the batch, and each only once: a save-all or a
       // `git checkout` touches many files at once, and returning on the first
       // would drop both the other projects and whatever else changed with them.
-      if (wmPath) dbtProjects.add(wmPath);
+      if (wmPath) scriptsWithModules.add(wmPath);
       else rest.push(raw);
     }
-    for (const wmPath of dbtProjects) {
+    for (const wmPath of scriptsWithModules) {
       const edit = await loadWmPath(wmPath);
       if (edit) {
-        log.info("Updated " + wmPath + " (dbt project)");
+        log.info("Updated " + wmPath + " (script modules)");
         broadcastChanges(edit);
       }
     }
@@ -372,7 +414,8 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         )) as FlowFile;
         await replaceInlineScripts(
           localFlow.value.modules,
-          async (path: string) => await readTextFile(localPath + path),
+          async (path: string) =>
+            await readTextFile(inlinePathWithin(path, localPath)),
           log,
           localPath,
           SEP,
@@ -382,12 +425,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         // Helpers walk `flowValue` (modules/failure_module/preprocessor_module),
         // so pass `.value`, not the FlowFile wrapper.
         snapshotPathScripts(localFlow.value);
-        const localScriptReader = createPreviewLocalScriptReader({
-          exts,
-          defaultTs: opts.defaultTs,
-          codebases,
-        });
-        await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
+        await replaceAllPathScriptsWithLocal(localFlow.value, createLocalScriptReader(), log);
         tagReplacedPathScripts(localFlow.value);
         currentLastEdit = {
           type: "flow",
@@ -399,8 +437,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         log.info("Updated " + wmFlowPath);
         broadcastChanges(currentLastEdit);
       } else if (typ == "script") {
-        const splitted = cpath.split(".");
-        const wmPath = splitted[0];
+        const wmPath = removeExtensionToPath(cpath);
         const content = await readTextFile(cpath);
         const lang = inferContentTypeFromFilePath(cpath, opts.defaultTs);
         const typed =
@@ -419,6 +456,9 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
           tag: typed?.tag,
           lock: typed?.lock,
           temp_script_refs: tempScriptRefs,
+          modules: await readModulesFromDisk(
+            wmPath + getModuleFolderSuffix(lang), opts.defaultTs, lang === "dbt", lang === "dbt"
+          ),
         };
         log.info("Updated " + wmPath);
         broadcastChanges(currentLastEdit);
@@ -433,9 +473,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     tag?: string;
     lock?: string;
     temp_script_refs?: Record<string, string>;
-    /** The bundle the dev page forwards to a preview run. A dbt project cannot
-     *  run without it: the worker looks for `dbt_project.yml` in the bundle and
-     *  refuses the job when it is not there. */
+    /** Module bundle forwarded by the dev page to preview runs. */
     modules?: Record<string, ScriptModule>;
   };
 
@@ -449,7 +487,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
   // Load a resource by its windmill path (e.g., "u/admin/my_script" or "f/my_flow")
   async function loadWmPath(wmPath: string): Promise<LastEditScript | LastEditFlow | undefined> {
-    wmPath = normalizeWmPath(wmPath);
+    wmPath = inCheckout(normalizeWmPath(wmPath));
     // Try as flow — check both dotted and non-dotted suffixes
     let flowDir: string | undefined;
     let flowYaml: string | undefined;
@@ -467,19 +505,14 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       const localFlow = (await yamlParseFile(flowYaml)) as FlowFile;
       await replaceInlineScripts(
         localFlow.value.modules,
-        async (p: string) => await readTextFile(flowDir + p),
+        async (p: string) => await readTextFile(inlinePathWithin(p, flowDir)),
         log,
         flowDir,
         SEP,
         undefined,
       );
       snapshotPathScripts(localFlow.value);
-      const localScriptReader = createPreviewLocalScriptReader({
-        exts,
-        defaultTs: opts.defaultTs,
-        codebases,
-      });
-      await replaceAllPathScriptsWithLocal(localFlow.value, localScriptReader, log);
+      await replaceAllPathScriptsWithLocal(localFlow.value, createLocalScriptReader(), log);
       tagReplacedPathScripts(localFlow.value);
       const edit: LastEditFlow = {
         type: "flow",
@@ -494,9 +527,14 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       // Not a flow, try as script
     }
 
-    // Try as script
-    for (const ext of exts) {
-      const filePath = wmPath + ext;
+    // Try as script: flat `<path>.<ext>`, then folder layout `<path>__mod/script.<ext>`
+    const candidates = [
+      ...exts.map((ext) => ({ ext, filePath: wmPath + ext, folderLayout: false })),
+      ...exts
+        .filter((ext) => !ext.includes("/"))
+        .map((ext) => ({ ext, filePath: wmPath + getModuleFolderSuffix() + "/script" + ext, folderLayout: true })),
+    ];
+    for (const { ext, filePath, folderLayout } of candidates) {
       try {
         // A dbt project's descriptor is optional, so what says "this is a dbt
         // script" is the project beside it. Requiring the descriptor to exist
@@ -516,7 +554,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         }
         const content = isAbsentDbtDescriptor ? "" : await readTextFile(filePath);
         const lang = inferContentTypeFromFilePath(filePath, opts.defaultTs);
-        const typed = (await parseMetadataFile(removeExtensionToPath(filePath), undefined))?.payload;
+        const typed = (await parseMetadataFile(wmPath, undefined))?.payload;
         const edit: LastEditScript = {
           type: "script",
           content,
@@ -528,15 +566,12 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
           // Read VERBATIM for dbt, the way push does: the project's `.sql` and
           // `.yml` files are dbt's, and inferring a language for each would
           // drop the ones that are not Windmill scripts.
-          modules:
+          modules: await readModulesFromDisk(
+            wmPath + getModuleFolderSuffix(lang),
+            opts.defaultTs,
+            folderLayout || lang === "dbt",
             lang === "dbt"
-              ? await readModulesFromDisk(
-                  wmPath + DBT_MODULE_SUFFIX,
-                  opts.defaultTs,
-                  true,
-                  true
-                )
-              : undefined,
+          ),
         };
         currentLastEdit = edit;
         return edit;
@@ -566,6 +601,10 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     if (!flowDir.endsWith("/")) flowDir += "/";
     if (flowDir.includes("://")) {
       flowDir = new URL(flowDir).pathname;
+    }
+    inCheckout(flowDir);
+    if (!isFlowFolderName(path.basename(flowDir))) {
+      throw new Error(`${flowDir} is not a flow folder`);
     }
 
     // Restore PathScripts BEFORE extracting so we don't write a file for the
@@ -627,6 +666,12 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       ));
     }
 
+    // Checked before any write, so a refused edit leaves the folder untouched.
+    for (const s of allExtracted) {
+      if (!isWithinFolder(flowDir, flowDir + s.path)) {
+        throw new Error(`${s.path} is outside of ${flowDir}`);
+      }
+    }
     for (const s of allExtracted) {
       const filePath = flowDir + s.path;
       // `!inline foo.ts` is a YAML directive that points at another file —
@@ -687,6 +732,32 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
   const connectedClients: Set<WebSocket> = new Set();
 
+  const bindHost = opts.host ?? BIND_HOST;
+  if (!bindsLocalhost(bindHost)) {
+    throw new Error(
+      `--host ${bindHost}: the dev page connects to localhost, so bind to a loopback address or to 0.0.0.0 (every interface)`
+    );
+  }
+
+  // The socket ships the checkout's sources and writes flow edits back to
+  // disk, and any browser tab can open `ws://localhost:<port>`. The dev page
+  // is served by the workspace remote (or, with --proxy-port, by this
+  // machine), and a page cannot forge the Origin it states.
+  function verifyDevClient(info: { req: http.IncomingMessage }): boolean {
+    const { origin, host } = info.req.headers;
+    if (
+      isAllowedDevPageOrigin(origin, workspace.remote) &&
+      isAllowedHostHeader(host, bindHost)
+    ) {
+      return true;
+    }
+    log.warn(
+      `Refused a dev WebSocket connection from origin ${JSON.stringify(origin)} (host ${JSON.stringify(host)}): ` +
+        `the dev page is served from ${new URL(workspace.remote).origin} or localhost`
+    );
+    return false;
+  }
+
   // Send a message to all connected clients, gated by --path when set so we
   // don't spam clients (or risk yanking their view) with edits to unrelated files.
   function broadcastChanges(lastEdit: LastEditScript | LastEditFlow) {
@@ -742,7 +813,9 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
         }
 
         if (data.type === "load") {
-          loadPaths([data.path]);
+          loadPaths([data.path]).catch((err) => {
+            log.error(`Failed to load ${data.path}: ${err}`);
+          });
         } else if (data.type === "flow") {
           pendingFlowMessage = data;
           if (flowDebounceTimer) {
@@ -823,12 +896,19 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     const remotePort = remote.port ? parseInt(remote.port) : (isHttps ? 443 : 80);
     const httpModule = isHttps ? https : http;
 
-    const devWss = new WebSocketServer({ noServer: true });
+    const devWss = new WebSocketServer({ noServer: true, verifyClient: verifyDevClient });
     setupDevWs(devWss);
 
     const proxyWss = new WebSocketServer({ noServer: true });
 
     const proxyServer = http.createServer((clientReq, clientRes) => {
+      // `/` hands out the workspace token: refuse a name DNS could have
+      // re-pointed at this machine.
+      if (!isAllowedHostHeader(clientReq.headers.host, bindHost)) {
+        clientRes.writeHead(403);
+        clientRes.end("Forbidden host");
+        return;
+      }
       const parsedUrl = new URL(clientReq.url ?? "/", `http://localhost`);
       if (parsedUrl.pathname === "/" || parsedUrl.pathname === "") {
         let devUrl = `/dev?workspace=${workspace.workspaceId}&local=true&wm_token=${workspace.token}&port=${proxyPort}`;
@@ -879,6 +959,10 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
 
     // WebSocket upgrades
     proxyServer.on("upgrade", (req, socket, head) => {
+      if (!isAllowedHostHeader(req.headers.host, bindHost)) {
+        socket.destroy();
+        return;
+      }
       const pathname = req.url?.split("?")[0] ?? "";
 
       if (pathname === "/ws_dev" || pathname === "/ws") {
@@ -926,7 +1010,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
     });
 
     return new Promise<void>((resolve) => {
-      proxyServer.listen(proxyPort, BIND_HOST, () => {
+      proxyServer.listen(proxyPort, bindHost, () => {
         console.log(`Dev proxy listening on http://localhost:${proxyPort}`);
         if (opts.path) {
           console.log(`Watching ${opts.path} — edits will live-reload in the dev page`);
@@ -960,7 +1044,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       res.writeHead(200);
       res.end();
     });
-    const wss = new WebSocketServer({ server });
+    const wss = new WebSocketServer({ server, verifyClient: verifyDevClient });
     setupDevWs(wss);
 
     // Probe both IPv4 and IPv6 stacks before binding. Same dual-stack
@@ -989,7 +1073,7 @@ export async function dev(opts: GlobalOptions & SyncOptions & DevOpts) {
       );
     }
 
-    server.listen(port, BIND_HOST, () => {
+    server.listen(port, bindHost, () => {
       console.log(`Dev WebSocket listening on ws://localhost:${port}/ws`);
     });
   }
@@ -1026,6 +1110,10 @@ const command = new Command()
   .option(
     "--no-open",
     "Do not open the browser automatically"
+  )
+  .option(
+    "--host <host:string>",
+    "Address to bind the dev server to: a loopback address or 0.0.0.0 for every interface (default: 127.0.0.1, this machine only)"
   )
   .action(dev as any);
 

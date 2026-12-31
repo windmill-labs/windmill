@@ -8,7 +8,7 @@ import { VIRTUAL_NODE_IDS } from './groupDetectionUtils'
 // Types
 // ---------------------------------------------------------------------------
 
-export type ContainerKind = 'forloopflow' | 'whileloopflow' | 'branchone' | 'branchall'
+export type ContainerKind = 'forloopflow' | 'whileloopflow' | 'branchone' | 'branchall' | 'trycatch'
 
 export type StructureBranch = {
 	label?: string

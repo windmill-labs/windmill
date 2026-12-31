@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE volume SET generation = generation + 1 - generation % 2\n         WHERE workspace_id = $1 AND name = $2 AND lease_until > now() AND leased_by = $3\n             AND read_lease_holder IS DISTINCT FROM leased_by\n         RETURNING name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "d572313389eac4996a1ce3fd429e3ca69c1c5bef520bf3c30a1a6287baa237c3"
+}

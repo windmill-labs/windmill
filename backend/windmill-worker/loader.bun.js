@@ -1,11 +1,40 @@
 // Injected by backend: maps normalized paths to temp storage hashes (or null)
 const TEMP_SCRIPT_REFS = TEMP_SCRIPT_REFS_PLACEHOLDER;
 
+// For the builders only, ahead of `p`: a build reads the script's own directory (its sources,
+// the imports fetched into it, node_modules) and the packages of NODE_PATH, no other file.
+const wmBuildSourceGuard = {
+  name: "windmill-build-source-guard",
+  setup(build) {
+    const { resolve } = require("node:path");
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const cdir = resolve("./");
+    const cdirNoPrivate = cdir.replace(/^\/private/, ""); // for macos
+    const nodePath = (process.env.NODE_PATH ?? "")
+      .split(":")
+      .filter((d) => d.startsWith("/"))
+      .map((d) => resolve(d));
+    const roots = [cdir, cdirNoPrivate, "/private" + cdirNoPrivate, ...nodePath].map(
+      (d) => `(?!${esc(d)}/)`
+    );
+    build.onLoad(
+      { filter: new RegExp(`^${roots.join("")}`) },
+      (args) => {
+        throw new Error(
+          `Cannot import ${args.path}: only files of the script and its dependencies can be imported`
+        );
+      }
+    );
+  },
+};
+
 const p = {
   name: "windmill-relative-resolver",
-  async setup(build) {
-    const { writeFileSync, readFileSync, mkdirSync } = await import("fs");
-    const { dirname, resolve, join } = await import("node:path");
+  // Synchronous: as a runtime plugin (`bun run -r loader.bun.js`), hooks registered after an
+  // `await` in setup miss the entry's imports, which bun has already resolved by then.
+  setup(build) {
+    const { writeFileSync, readFileSync, mkdirSync } = require("fs");
+    const { dirname, resolve, join } = require("node:path");
 
     const base_internal_url = "BASE_INTERNAL_URL".replace(
       "localhost",
@@ -41,7 +70,10 @@ const p = {
               imp.path.startsWith("/f/")) &&
             !imp.path.endsWith(".ts")
           ) {
-            code = code.replaceAll(imp.path, imp.path + ".ts");
+            // Whole quoted specifiers only: `./util` is also a substring of `../util_ws`.
+            for (const q of ['"', "'"]) {
+              code = code.replaceAll(q + imp.path + q, q + imp.path + ".ts" + q);
+            }
           }
         }
       }
@@ -51,6 +83,17 @@ const p = {
     }
 
     build.onLoad({ filter: filterLoad }, async (args) => {
+      const code = readFileSync(args.path, "utf8");
+      return replaceRelativeImports(code);
+    });
+
+    // Module files (written by write_module_files next to main.ts) need the same `.ts`
+    // rewrite: an extensionless relative import misses the resolve filter below, and the
+    // lockfile builder then treats it as an external package named ".".
+    const filterLoadModule = new RegExp(
+      `^${cdir}\/(?!node_modules\/)(?!_wm_)(?!main\\.ts$).*\\.ts$`
+    );
+    build.onLoad({ filter: filterLoadModule }, async (args) => {
       const code = readFileSync(args.path, "utf8");
       return replaceRelativeImports(code);
     });
@@ -109,18 +152,32 @@ const p = {
       // Check if the import resolves to a local module file (written by write_module_files).
       // Only check relative paths — absolute/bare specifiers should fall through to the
       // remote resolver, matching the Windows loader pattern.
-      if (args.path.startsWith(".")) {
-        const localPath = resolve(cdir, args.path);
+      // Only for local importers (main.ts or a module, both `.ts` in the job dir): a fetched
+      // workspace script (`.url`) resolves within its own workspace folder, where a module
+      // file of the same name would shadow its real neighbour.
+      const importer = args.importer ? resolve(args.importer) : "";
+      if (
+        args.path.startsWith(".") &&
+        importer.endsWith(".ts") &&
+        importer.startsWith(cdir + "/")
+      ) {
+        // From the importing module's own folder: a module may sit in a subfolder (`lib/a.ts`).
+        const localPath = resolve(dirname(importer), args.path);
         try {
           readFileSync(localPath);
           return { path: localPath };
         } catch {}
       }
 
+      const importerRel = args.importer.replace(cdir + "/", "");
+      // A module file stands in the job dir for a script in the entrypoint's folder, so its
+      // own relative imports resolve from that folder's workspace path, not from the job dir.
       const file_path =
         args.importer == "./main.ts" || args.importer == resolve("./main.ts")
           ? current_path
-          : args.importer.replace(cdir + "/", "");
+          : importerRel.endsWith(".ts")
+          ? join(dirname(current_path), importerRel.replace(/\.ts$/, ""))
+          : importerRel;
 
       const isRelative = !args.path.startsWith("/");
       const endExt = args.path.endsWith(".ts") ? "" : ".ts";
@@ -139,6 +196,9 @@ const p = {
       const file = isRelative
         ? resolve("./" + file_path + "/../" + args.path + ".url")
         : resolve("./" + args.path + ".url");
+      if (!file.startsWith(cdir + "/")) {
+        throw new Error(`Invalid import path: ${args.path}`);
+      }
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, url);
       return {

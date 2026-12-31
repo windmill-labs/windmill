@@ -50,6 +50,27 @@ export async function buildPermissionedAsContext(
   };
 }
 
+/**
+ * Exports never carry `permissioned_as`, and the server ignores one written without
+ * `preserve_permissioned_as`: a schedule or trigger file stating it would otherwise
+ * differ from the remote on every push. Returns whether one was dropped.
+ */
+export function dropIgnoredPermissionedAs(file: any): boolean {
+  if (file?.permissioned_as === undefined || file.preserve_permissioned_as) {
+    return false;
+  }
+  delete file.permissioned_as;
+  return true;
+}
+
+export function warnIgnoredPermissionedAs(paths: string[]) {
+  if (paths.length === 0) return;
+  log.warn(
+    `Ignoring permissioned_as in ${paths.length} schedule/trigger file(s), e.g. ${paths[0]}: ` +
+      `a push does not apply it. Remove it from the files, and change an owner with 'wmill schedule set-permissioned-as' or 'wmill trigger set-permissioned-as'.`
+  );
+}
+
 async function ensureUserCache(
   workspace: string,
   cache: Map<string, { username: string; email: string }>
@@ -250,6 +271,18 @@ export async function preCheckPermissionedAs(
       if (match) {
         currentOwner = match[1];
       }
+    } else if (typeStr === "resource") {
+      // An agent with `run_on_behalf_of` runs as someone, and the file never says who.
+      if (
+        /["']?resource_type["']?\s*:\s*["']?ai_agent\b/.test(beforeContent) &&
+        /["']?run_on_behalf_of["']?\s*:\s*true\b/.test(beforeContent)
+      ) {
+        wouldChangeItems.push({
+          path: change.path,
+          currentOwner: "(agent owner)",
+        });
+      }
+      continue;
     } else if (typeStr.endsWith("_trigger")) {
       wouldChangeItems.push({
         path: change.path,

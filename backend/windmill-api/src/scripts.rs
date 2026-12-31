@@ -15,6 +15,7 @@ use axum::{
     routing::get,
     Router,
 };
+use windmill_api_auth::{check_scopes, ApiAuthed};
 use windmill_common::{error::JsonResult, utils::StripPath, DB};
 
 /// Wraps the subcrate's workspaced_service with the trigger count route
@@ -25,9 +26,11 @@ pub fn workspaced_service() -> Router {
 }
 
 async fn get_triggers_count(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, path)): Path<(String, StripPath)>,
 ) -> JsonResult<TriggersCount> {
     let path = path.to_path();
+    check_scopes(&authed, || format!("scripts:read:{path}"))?;
     get_triggers_count_internal(&db, &w_id, &path, false).await
 }

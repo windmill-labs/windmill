@@ -4,6 +4,8 @@
  */
 
 import { VariableService, UserService } from '$lib/gen'
+import { needsSuperAdminFor } from '$lib/stores'
+import { apiPath } from '$lib/apiPathParams'
 
 /**
  * Fetch contextual variables (WM_WORKSPACE, WM_TOKEN, etc.) for the debugger.
@@ -28,7 +30,10 @@ export async function fetchContextualVariables(workspace: string): Promise<Recor
 				requestBody: {
 					label: 'debugger-token',
 					expiration: expirationDate.toISOString(),
-					workspace_id: workspace
+					workspace_id: workspace,
+					// Stands in for the job's own WM_TOKEN, which carries the user's admin rights.
+					admin: true,
+					super_admin: needsSuperAdminFor(workspace)
 				}
 			})
 			envVars['WM_TOKEN'] = freshToken
@@ -56,7 +61,7 @@ export async function signDebugRequest(
 		throw new Error('No workspace selected')
 	}
 
-	const response = await fetch(`/api/w/${workspace}/debug/sign`, {
+	const response = await fetch(apiPath`/api/w/${workspace}/debug/sign`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ code, language })
@@ -80,11 +85,26 @@ export async function signDebugRequest(
  * multiplayer server will verify before accepting the WebSocket connection.
  */
 export async function signMultiplayerRequest(workspace: string): Promise<string> {
+	return signSessionRequest(workspace, 'sign_multiplayer')
+}
+
+/**
+ * Sign a language server session request. Returns a short-lived JWT token that
+ * the windmill_extra gateway verifies before accepting the WebSocket connection.
+ */
+export async function signLspRequest(workspace: string): Promise<string> {
+	return signSessionRequest(workspace, 'sign_lsp')
+}
+
+async function signSessionRequest(
+	workspace: string,
+	endpoint: 'sign_multiplayer' | 'sign_lsp'
+): Promise<string> {
 	if (!workspace) {
 		throw new Error('No workspace selected')
 	}
 
-	const response = await fetch(`/api/w/${workspace}/debug/sign_multiplayer`, {
+	const response = await fetch(apiPath`/api/w/${workspace}/debug/${endpoint}`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({})
@@ -92,7 +112,7 @@ export async function signMultiplayerRequest(workspace: string): Promise<string>
 
 	if (!response.ok) {
 		const errorText = await response.text()
-		throw new Error(errorText || 'Failed to sign multiplayer session')
+		throw new Error(errorText || `Failed to sign session (${endpoint})`)
 	}
 
 	const data: { token: string } = await response.json()

@@ -1,4 +1,6 @@
 <script lang="ts">
+	import type { CodeSource } from '$lib/components/copilot/chat/context'
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
 	import { refreshStateStore } from '$lib/svelte5Utils.svelte'
 	import Tab from '$lib/components/common/tabs/Tab.svelte'
@@ -15,16 +17,22 @@
 
 	import type { FlowModule, FlowModuleValue, RawScript, ScriptLang } from '$lib/gen'
 	import FlowCard from '../common/FlowCard.svelte'
+	import { nextMock } from '../flowMock'
 	import FlowModuleHeader from './FlowModuleHeader.svelte'
 	import { getLatestHashForScript, scriptLangToEditorLang } from '$lib/scripts'
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
-	import { getContext, onDestroy, tick, untrack } from 'svelte'
+	import { getContext, tick, untrack } from 'svelte'
 	import type { FlowEditorContext, FlowGraphAssetContext } from '../types'
 	import FlowModuleScript from './FlowModuleScript.svelte'
+	import { hubStepDescription } from '../hubStepDescription'
+	import { useHubPicks } from '$lib/hubPicks'
 	import FlowRunSettings from './FlowRunSettings.svelte'
 	import { getFailureStepPropPicker, getStepPropPicker } from '../previousResults'
 	import { deepEqual } from 'fast-equals'
 	import Section from '$lib/components/Section.svelte'
+	import SecondsInput from '$lib/components/common/seconds/SecondsInput.svelte'
+	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 
 	import Button from '$lib/components/common/button/Button.svelte'
 	import FlowPathViewer from './FlowPathViewer.svelte'
@@ -33,14 +41,14 @@
 	import AiAgentStepInputs from './AiAgentStepInputs.svelte'
 	import AgentToolBindings from './AgentToolBindings.svelte'
 	import { getLinkedAgentTools, linkedToolsScope } from '../linkedAgentToolsStore.svelte'
-	import { flowLocalAgentSchema } from '../agentResourceUtils'
+	import { linkedAgentStepSchema } from '../agentResourceUtils'
 	import { AI_AGENT_TOOL_AI_KEYS, AI_DECISION_TOOL_AI_KEYS } from '../agentToolUtils'
 	import { setAiDecisionStep } from '../aiDecisionBranching'
 	import DiffEditor from '$lib/components/DiffEditor.svelte'
 	import type { ButtonProp } from '$lib/components/diffEditorTypes'
 	import { loadSchemaFromModule } from '../flowInfers'
 	import { type Job } from '$lib/gen'
-	import { useOperatorBuilderFlows } from '$lib/operatorWriteRights'
+	import { useRoleCapabilities } from '$lib/operatorWriteRights'
 	import { checkIfParentLoop } from '../utils.svelte'
 	import { useWorkspaceScriptSettings } from '../useWorkspaceScriptSettings.svelte'
 	import ScriptSettingsBadges from '$lib/components/ScriptSettingsBadges.svelte'
@@ -71,16 +79,16 @@
 		signDebugRequest,
 		getDebugErrorMessage
 	} from '$lib/components/debug'
-	import { Bug, Terminal } from 'lucide-svelte'
+	import { Bug, Hand, Hourglass, Terminal } from 'lucide-svelte'
+	import Popover from '$lib/components/Popover.svelte'
 	import { sendUserToast } from '$lib/utils'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
 
 	const operatingWorkspace = useOperatingWorkspace()
-	const operatorBuilderFlows = useOperatorBuilderFlows()
+	const roleCaps = useRoleCapabilities()
 
 	const {
 		selectionManager,
-		currentEditor,
 		previewArgs,
 		flowStateStore,
 		flowStore,
@@ -132,6 +140,12 @@
 		/** Lets the agent's Tools section add a tool through the graph's own insert path. */
 		flowModuleSchemaMap?: import('../map/FlowModuleSchemaMap.svelte').default
 		toolDescription?: string | undefined
+		/** The tool's `requires_approval` setting; only an agent tool has one. */
+		toolRequiresApproval?: boolean
+		/** The tool's `background` setting; only an agent tool has one. */
+		toolBackground?: boolean
+		/** The tool's `background_after_secs` setting; only an agent tool has one. */
+		toolBackgroundAfterSecs?: number
 		siblingToolNames?: string[]
 	}
 
@@ -152,8 +166,30 @@
 		staticOnly = false,
 		flowModuleSchemaMap = undefined,
 		toolDescription = $bindable(undefined),
+		toolRequiresApproval = $bindable(),
+		toolBackground = $bindable(),
+		toolBackgroundAfterSecs = $bindable(),
 		siblingToolNames = undefined
 	}: Props = $props()
+
+	// Withheld where the toolbar's own AI button is.
+	const codeSource = $derived.by((): CodeSource | undefined => {
+		if (customUi?.editorBar?.aiGen == false) return undefined
+		const agent = agentEditorHost?.()
+		return agent !== undefined
+			? { kind: 'agent', path: agent, part: flowModule.id }
+			: { kind: 'flow', path: $pathStore, part: flowModule.id }
+	})
+
+	const DEFAULT_BACKGROUND_AFTER_SECS = 30
+	type BackgroundMode = 'never' | 'after' | 'always'
+	let backgroundMode: BackgroundMode = $derived(
+		toolBackground ? 'always' : toolBackgroundAfterSecs != undefined ? 'after' : 'never'
+	)
+	function setBackgroundMode(mode: BackgroundMode) {
+		toolBackground = mode === 'always'
+		toolBackgroundAfterSecs = mode === 'after' ? DEFAULT_BACKGROUND_AFTER_SECS : undefined
+	}
 
 	setAiDecisionStep({
 		get id() {
@@ -175,7 +211,7 @@
 	let workspaceScriptTag: string | undefined = $state(undefined)
 	let workspaceScriptLang: ScriptLang | undefined = $state(undefined)
 	let diffMode = $state(false)
-	let diffButtons = $state<ButtonProp[]>([
+	const diffButtons: ButtonProp[] = [
 		{
 			text: 'Quit diff mode',
 			color: 'red',
@@ -183,7 +219,7 @@
 				hideDiffMode()
 			}
 		}
-	])
+	]
 
 	let editor: any | undefined = $state()
 	let diffEditor: DiffEditor | undefined = $state()
@@ -202,12 +238,23 @@
 	let editorScriptKind = $derived(preprocessorModule ? 'preprocessor' : scriptKind)
 
 	let selected = $state(untrack(() => preprocessorModule) ? 'test' : 'inputs')
+	const hubPicks = useHubPicks()
+	const hubPath = $derived(
+		flowModule.value.type === 'script' && flowModule.value.path?.startsWith('hub/')
+			? flowModule.value.path
+			: undefined
+	)
+	const hubDescription = $derived(
+		hubPath && customUi?.hub !== false ? hubStepDescription(hubPath, $hubPicks) : undefined
+	)
+	const canViewHubCode = $derived(
+		hubPath && !noEditor && customUi?.hubCode !== false && $roleCaps.code
+	)
 	let canShowChatTab = $derived(
 		!preprocessorModule &&
 			Boolean(flowStore.val.value?.chat_input_enabled) &&
 			flowModule.value.type === 'aiagent'
 	)
-	let visibleSelected = $derived(selected === 'chat' && !canShowChatTab ? 'inputs' : selected)
 	let runSettings: FlowRunSettings | undefined = $state()
 	let agentLinked = $derived(flowModule.value.type === 'aiagent' && Boolean(flowModule.value.agent))
 	// A tool row drills in by selecting that tool's graph node, and the graph draws tool nodes only
@@ -235,20 +282,34 @@
 		() => (flowModule.value.type === 'script' ? flowModule.value.hash : undefined),
 		() => opWs
 	)
-	// Hub scripts, hash-pinned steps, and embeddings that disable script editing
-	// can't have their settings edited from here. The drawer must also be mounted:
-	// local-dev editors (Dev.svelte / flows/dev) provide the context store but never
-	// render the drawer, so editing there would be a no-op — keep values read-only.
+	// Not for hub scripts, hash-pinned steps, embeddings that disable script editing, or roles
+	// without code (why: FlowCardHeader's edit item). The drawer must also be mounted: local-dev
+	// editors (Dev.svelte / flows/dev) provide the context store but never render the drawer.
 	let canEditWorkspaceScriptSettings = $derived(
 		flowModule.value.type === 'script' &&
 			!flowModule.value.path?.startsWith('hub/') &&
 			flowModule.value.hash == undefined &&
 			customUi?.scriptEdit != false &&
-			!$operatorBuilderFlows &&
+			$roleCaps.code &&
 			$workspaceScriptSettingsDrawer != undefined
 	)
 	// Same rule as the graph node's Run button (FlowModuleSchemaItem).
-	let builderCannotTestStep = $derived($operatorBuilderFlows && flowModule.value.type === 'script')
+	let builderCannotTestStep = $derived(
+		(flowModule.value.type === 'script' || flowModule.value.type === 'rawscript') &&
+			!($roleCaps.code && $roleCaps.run)
+	)
+	// Several paths ask for a tab that may be hidden (the editor's Ctrl+Enter, the forced test
+	// tab of an input edit or an agent tool); fall back to inputs here rather than guarding each
+	// of them. A preprocessor has no inputs tab, so it says why instead.
+	let visibleSelected = $derived(
+		selected === 'test' && builderCannotTestStep
+			? preprocessorModule
+				? 'cannot_test'
+				: 'inputs'
+			: (selected === 'chat' && !canShowChatTab) || (selected === 'code' && !canViewHubCode)
+				? 'inputs'
+				: selected
+	)
 	let workspaceScriptNoEditReason = $derived(
 		flowModule.value.type !== 'script' || canEditWorkspaceScriptSettings
 			? undefined
@@ -256,7 +317,9 @@
 				? 'Hub scripts cannot be edited from here.'
 				: flowModule.value.hash != undefined
 					? 'Steps pinned to a specific version cannot be edited from here.'
-					: 'Editing script settings is not available in this editor.'
+					: !$roleCaps.code
+						? 'Your role cannot edit scripts.'
+						: 'Editing script settings is not available in this editor.'
 	)
 	// Non-positive concurrent_limit / cache_ttl are treated as unset by the runtime (legacy rows).
 	let referencedConcurrentLimit = $derived(
@@ -309,7 +372,7 @@
 	let inputTransformSchemaForm: { setArgs: (nargs: Record<string, any>) => void } | undefined =
 		$state(undefined)
 	// The linked agent's memory, which decides which history inputs the step offers.
-	let linkedAgentMemory: { memory: unknown } | undefined = $state(undefined)
+	let linkedAgentConfig: { memory: unknown; provider?: unknown } | undefined = $state(undefined)
 
 	let reloadError: string | undefined = $state(undefined)
 	async function reload(flowModule: FlowModule) {
@@ -409,7 +472,10 @@
 		if (model == undefined) return
 		diffMode = true
 
-		diffEditor?.showWithModelAndOriginal((savedModule?.value as RawScript).content ?? '', model)
+		diffEditor?.showWithModelAndOriginal(
+			(savedModule?.value as RawScript | undefined)?.content ?? '',
+			model
+		)
 		editor?.hide()
 	}
 
@@ -441,34 +507,11 @@
 		flowStore.val && flowModule ? checkIfParentLoop(flowStore.val, flowModule.id) : undefined
 	)
 	$effect(() => {
-		if (selected === 'test') {
+		if (visibleSelected === 'test') {
 			leftPanelSize = 50
 		} else {
 			leftPanelSize = 100
 		}
-	})
-
-	$effect(() => {
-		editor &&
-			($currentEditor = {
-				type: 'script',
-				editor,
-				stepId: flowModule.id,
-				showDiffMode,
-				hideDiffMode,
-				diffMode,
-				lastDeployedCode,
-				setDiffOriginal: (code: string) => {
-					diffEditor?.setOriginal(code ?? '')
-				},
-				setDiffButtons: (buttons: ButtonProp[]) => {
-					diffButtons = buttons
-				}
-			})
-	})
-
-	onDestroy(() => {
-		$currentEditor = undefined
 	})
 
 	// Handle force test tab prop with animation
@@ -844,7 +887,7 @@
 	})
 </script>
 
-<svelte:window onkeydown={onKeyDown} />
+<HostWindow onkeydown={onKeyDown} />
 
 {#if flowModule.value}
 	<div class="h-full bg-surface" bind:clientWidth={width}>
@@ -873,7 +916,7 @@
 					module={flowModule}
 					on:tagChange={(e) => {
 						console.log('tagChange', e.detail)
-						if (flowModule.value.type == 'script') {
+						if (flowModule.value.type == 'script' || flowModule.value.type == 'flow') {
 							flowModule.value.tag_override = e.detail
 						} else if (
 							flowModule.value.type == 'rawscript' ||
@@ -892,9 +935,6 @@
 							$pathStore,
 							opWs
 						)
-						if (flowModule.value.type == 'rawscript') {
-							module.value.input_transforms = flowModule.value.input_transforms
-						}
 						flowModule = module
 						flowStateStore.val[module.id] = state
 					}}
@@ -929,6 +969,20 @@
 					</div>
 				{/if}
 
+				{#if hubDescription}
+					{#await hubDescription then description}
+						{#if description}
+							<div
+								class="shrink-0 px-4 pb-3 text-xs leading-5 text-secondary whitespace-pre-line break-words max-h-32 overflow-auto"
+							>
+								{description}
+							</div>
+						{/if}
+					{:catch}
+						<!-- The step summary remains available if the Hub is offline. -->
+					{/await}
+				{/if}
+
 				<div class="min-h-0 flex-grow" id="flow-editor-editor">
 					{#snippet topPaneContent()}
 						{#if flowModule.value.type === 'rawscript'}
@@ -938,7 +992,7 @@
 										{#if assets?.length}
 											<AssetsDropdownButton {assets} />
 										{/if}
-										{#if isDebuggableScript && customUi?.editorBar?.debug != false}
+										{#if isDebuggableScript && customUi?.editorBar?.debug != false && !builderCannotTestStep}
 											<Button
 												variant={debugMode ? 'accent' : 'default'}
 												size="xs"
@@ -1012,7 +1066,7 @@
 															{}
 														)}
 														key={`flow-inline-${opWs}-${$pathStore}-${flowModule.id}`}
-														moduleId={flowModule.id}
+														{codeSource}
 														preparedAssetsSqlQueries={preparedSqlQueries.current}
 														customTag={flowModule.value.tag}
 													/>
@@ -1073,7 +1127,7 @@
 													{}
 												)}
 												key={`flow-inline-${opWs}-${$pathStore}-${flowModule.id}`}
-												moduleId={flowModule.id}
+												{codeSource}
 												preparedAssetsSqlQueries={preparedSqlQueries.current}
 												customTag={flowModule.value.tag}
 											/>
@@ -1092,7 +1146,7 @@
 								{/key}
 							{/if}
 						{:else if flowModule.value.type === 'script'}
-							{#if !noEditor && (customUi?.hubCode != false || !flowModule?.value?.path?.startsWith('hub/'))}
+							{#if !noEditor && !hubPath}
 								<div class="border-t">
 									{#if referencedScriptSettings.settings && getActiveScriptSettingsBadges(referencedScriptSettings.settings).length > 0}
 										<div class="flex flex-row items-center gap-2 px-2 pt-2 flex-wrap">
@@ -1148,6 +1202,30 @@
 												label="Chat"
 											/>
 										{/if}
+										{#if isAgentTool}
+											<Tab value="tool_settings" label="Tool settings">
+												{#snippet extra()}
+													{#if toolRequiresApproval || backgroundMode !== 'never'}
+														<div class="flex flex-row items-center gap-1 text-secondary">
+															{#if toolRequiresApproval}
+																<Popover notClickable>
+																	<Hand size={12} />
+																	{#snippet text()}Require approval · On{/snippet}
+																</Popover>
+															{/if}
+															{#if backgroundMode !== 'never'}
+																<Popover notClickable>
+																	<Hourglass size={12} />
+																	{#snippet text()}Run in background · {backgroundMode === 'always'
+																			? 'Always'
+																			: `After ${toolBackgroundAfterSecs}s`}{/snippet}
+																</Popover>
+															{/if}
+														</div>
+													{/if}
+												{/snippet}
+											</Tab>
+										{/if}
 										{#if !preprocessorModule && !isAgentTool}
 											<Tab value="advanced" label="Run settings">
 												{#snippet extra()}
@@ -1155,7 +1233,19 @@
 												{/snippet}
 											</Tab>
 										{/if}
+										{#if canViewHubCode}
+											<Tab value="code" label="Code" />
+										{/if}
 									</Tabs>
+									{#if hubPath && canViewHubCode}
+										{#key hubPath}
+											<FlowModuleScript
+												path={hubPath}
+												bind:language={workspaceScriptLang}
+												visible={visibleSelected === 'code'}
+											/>
+										{/key}
+									{/if}
 									{#if visibleSelected === 'inputs' && (flowModule.value.type == 'rawscript' || flowModule.value.type == 'script' || flowModule.value.type == 'flow' || flowModule.value.type == 'aiagent' || flowModule.value.type == 'aidecision')}
 										<div class="flex-1 overflow-auto" id="flow-editor-step-input">
 											<!-- `sidePane` under `staticOnly`: that column only opens on a connect,
@@ -1180,7 +1270,7 @@
 														opWorkspace={opWs}
 														flowPath={$pathStore}
 														fromAgentEditor={agentEditorHost?.() != undefined}
-														bind:linkedMemory={linkedAgentMemory}
+														bind:linkedAgent={linkedAgentConfig}
 														chatInputEnabled={flowStore.val.value?.chat_input_enabled ?? false}
 														bind:agent={
 															() =>
@@ -1233,7 +1323,7 @@
 														bind:this={inputTransformSchemaForm}
 														pickableProperties={stepPropPicker.pickableProperties}
 														schema={agentLinked
-															? flowLocalAgentSchema(
+															? linkedAgentStepSchema(
 																	flowStateStore.val[flowModule.id]?.schema ?? {}
 																)
 															: (flowStateStore.val[flowModule.id]?.schema ?? {})}
@@ -1263,7 +1353,7 @@
 														chatInputEnabled={flowStore.val.value?.chat_input_enabled ?? false}
 														workspace={opWs}
 														visibilityKey={agentFieldsKey}
-														linkedMemory={agentLinked ? linkedAgentMemory : undefined}
+														linkedAgent={agentLinked ? linkedAgentConfig : undefined}
 														{agentLinked}
 														tools={agentLinked
 															? getLinkedAgentTools(
@@ -1341,7 +1431,7 @@
 												{/if}
 											</PropPickerWrapper>
 										</div>
-									{:else if visibleSelected === 'test' && !builderCannotTestStep}
+									{:else if visibleSelected === 'test'}
 										{#if debugMode && isDebuggableScript}
 											<div transition:slide={{ duration: 200 }}>
 												<DebugToolbar
@@ -1367,7 +1457,7 @@
 											mod={flowModule}
 											{noEditor}
 											schema={agentLinked
-												? flowLocalAgentSchema(flowStateStore.val[flowModule.id]?.schema ?? {})
+												? linkedAgentStepSchema(flowStateStore.val[flowModule.id]?.schema ?? {})
 												: (flowStateStore.val[flowModule.id]?.schema ?? {})}
 											bind:testJob
 											bind:testIsLoading
@@ -1394,6 +1484,66 @@
 												/>
 											</Section>
 										</div>
+									{:else if visibleSelected === 'tool_settings' && isAgentTool}
+										<div class="flex flex-1 flex-col gap-6 overflow-auto p-4">
+											<Section label="Approval">
+												<Toggle
+													size="xs"
+													textClass="text-xs font-normal text-primary"
+													disabled={noEditor}
+													bind:checked={
+														() => toolRequiresApproval ?? false, (v) => (toolRequiresApproval = v)
+													}
+													options={{
+														right: 'Require approval',
+														rightTooltip:
+															'Each call waits for someone to approve or reject it from the run page or the chat, without holding a worker. Other calls in the same turn run right away. A rejected call is reported to the agent as not run. An agent used as a tool of another agent cannot wait, so it leaves such tools out.'
+													}}
+												/>
+											</Section>
+											<Section
+												label="Run in background"
+												tooltip="A call in the background answers the agent with its job id, and the agent keeps working. The result reaches it in a later message. If it finishes its answer first, it waits for the result without holding a worker."
+											>
+												<div class="flex flex-col gap-2">
+													<ToggleButtonGroup
+														disabled={noEditor}
+														selected={backgroundMode}
+														onSelected={setBackgroundMode}
+													>
+														{#snippet children({ item })}
+															<ToggleButton
+																value="never"
+																label="Never"
+																tooltip="The agent waits for the result."
+																{item}
+															/>
+															<ToggleButton
+																value="after"
+																label="After a delay"
+																tooltip="The agent waits for the result up to a delay, then the call continues in the background."
+																{item}
+															/>
+															<ToggleButton
+																value="always"
+																label="Always"
+																tooltip="The agent is answered as soon as the job starts."
+																{item}
+															/>
+														{/snippet}
+													</ToggleButtonGroup>
+													{#if backgroundMode === 'after'}
+														<SecondsInput
+															disabled={noEditor}
+															bind:seconds={
+																() => toolBackgroundAfterSecs ?? DEFAULT_BACKGROUND_AFTER_SECS,
+																(v) => (toolBackgroundAfterSecs = Math.max(1, v ?? 1))
+															}
+														/>
+													{/if}
+												</div>
+											</Section>
+										</div>
 									{:else if visibleSelected === 'advanced'}
 										<FlowRunSettings
 											bind:this={runSettings}
@@ -1413,10 +1563,14 @@
 											{workspaceScriptNoEditReason}
 											onEditWorkspaceScript={openWorkspaceScriptSettings}
 										/>
+									{:else if visibleSelected === 'cannot_test'}
+										<div class="h-full flex items-center justify-center text-sm text-tertiary">
+											Your role cannot test this step.
+										</div>
 									{/if}
 								</div>
 							</Pane>
-							{#if selected === 'test'}
+							{#if visibleSelected === 'test'}
 								<Pane minSize={20} class="relative">
 									{#if stepHistoryLoader?.stepStates[flowModule.id]?.initial && !flowModule.mock?.enabled}
 										<!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1493,7 +1647,7 @@
 												? { type: 'inside', flow: parentLoop.type }
 												: undefined}
 											onUpdateMock={(detail) => {
-												flowModule.mock = detail
+												flowModule.mock = nextMock(flowModule.mock, detail)
 												flowModule = flowModule
 												refreshStateStore(flowStore)
 											}}
@@ -1513,11 +1667,7 @@
 						</Splitpanes>
 					{/snippet}
 
-					{#if flowModule.value.type === 'aiagent' || flowModule.value.type === 'aidecision' || (noEditor && flowModule.value.type !== 'flow')}
-						<!-- Top pane has no content to show (aiagent has no editor; rawscript/script
-						gate their content on !noEditor). Skip the Splitpanes wrapper entirely so
-						there's no orphan splitter. type === 'flow' still renders FlowPathViewer
-						even with noEditor, so it falls into the Splitpanes branch below. -->
+					{#if hubPath || flowModule.value.type === 'aiagent' || flowModule.value.type === 'aidecision' || (noEditor && flowModule.value.type !== 'flow')}
 						<div class="h-full">
 							{@render bottomPaneContent()}
 						</div>

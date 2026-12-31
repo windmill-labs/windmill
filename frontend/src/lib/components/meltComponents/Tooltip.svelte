@@ -5,7 +5,7 @@
 	import { zIndexes } from '$lib/zIndexes'
 
 	import { createTooltip, melt } from '@melt-ui/svelte'
-	import { overlayPortalTarget } from '$lib/components/common/overlayHost.svelte'
+	import { overlayPortalTarget, overlayShown } from '$lib/components/common/overlayHost.svelte'
 	import { fade } from 'svelte/transition'
 	import TooltipInner from '../TooltipInner.svelte'
 
@@ -50,6 +50,7 @@
 	// `null` is melt's "render in place" and must survive; only an absent prop defers to the host.
 	const hostPortal = overlayPortalTarget('body')
 	const effectivePortal = () => (portal === undefined ? hostPortal() : portal)
+	const shown = overlayShown()
 
 	const {
 		elements: { trigger, content },
@@ -116,21 +117,18 @@
 	})
 </script>
 
-<span bind:this={triggerEl} class={className} {style} use:melt={$trigger}>
-	{@render children?.()}
-</span>
-{#if !children}
-	<div
+<!-- No whitespace around the trigger outside the icon branch: a Tooltip wrapping a link in
+     running text would otherwise add a space before the next comma. -->
+<span bind:this={triggerEl} class={className} {style} use:melt={$trigger}
+	>{@render children?.()}</span
+>{#if !children}{' '}<div
 		class="inline-flex w-3 mx-0.5 h-3 {light
 			? 'text-primary-inverse'
 			: 'text-primary'} {className} "
 		use:melt={$trigger}
 	>
 		<InfoIcon size={small ? 12 : 14} />
-	</div>
-{/if}
-
-{#if $open && !disablePopup}
+	</div>{' '}{/if}{#if $open && !disablePopup && shown()}
 	<div use:melt={$content} transition:fade={{ duration: 100 }} style="z-index: {zIndexes.tooltip}">
 		<TooltipInner {documentationLink} {customBgClass}>
 			{#snippet children()}

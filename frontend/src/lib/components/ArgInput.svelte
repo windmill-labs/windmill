@@ -3,6 +3,7 @@
 
 	const bubble = createBubbler()
 	import type { EnumType, SchemaProperty } from '$lib/common'
+	import Urlize from './Urlize.svelte'
 	import {
 		setInputCat as computeInputCat,
 		debounce,
@@ -12,7 +13,7 @@
 		getSchemaFromProperties,
 		type DynamicInput as DynamicInputTypes
 	} from '$lib/utils'
-	import { DollarSign, Plus, X, Check, Loader2, ExternalLink } from 'lucide-svelte'
+	import { DollarSign, Plus, X, Check, Loader2, ExternalLink, AlertTriangle } from 'lucide-svelte'
 	import { createEventDispatcher, onDestroy, onMount, tick, untrack } from 'svelte'
 	import { fade } from 'svelte/transition'
 	import { Alert, Button, SecondsInput } from './common'
@@ -61,6 +62,7 @@
 		type?: string | undefined
 		oneOf?: SchemaProperty[] | undefined
 		required?: boolean
+		deferRequiredErrors?: boolean
 		pattern?: undefined | string
 		valid?: boolean
 		enum_?: EnumType
@@ -93,9 +95,17 @@
 		disablePortal?: boolean
 		showSchemaExplorer?: boolean
 		simpleTooltip?: string | undefined
+		/** Show `simpleTooltip` behind a warning icon rather than an info icon. */
+		simpleTooltipWarning?: boolean
 		customErrorMessage?: string | undefined
 		onlyMaskPassword?: boolean
 		nullable?: boolean
+		/**
+		 * Write null into an untouched nullable string/list field. Only for forms whose value is
+		 * submitted as run args: elsewhere an undefined value has its own meaning (an unset schema
+		 * default, a step input still following its expression) that a written null would override.
+		 */
+		fillNullableDefault?: boolean
 		title?: string | undefined
 		placeholder?: string | undefined
 		order?: string[] | undefined
@@ -143,6 +153,7 @@
 		type = undefined,
 		oneOf = $bindable(undefined),
 		required = false,
+		deferRequiredErrors = false,
 		pattern = $bindable(undefined),
 		valid = $bindable(undefined), // Note : this should not exist, valid and error should be one coherent state
 		enum_ = $bindable(undefined),
@@ -165,9 +176,11 @@
 		disablePortal = false,
 		showSchemaExplorer = false,
 		simpleTooltip = undefined,
+		simpleTooltipWarning = false,
 		customErrorMessage = undefined,
 		onlyMaskPassword = false,
 		nullable = false,
+		fillNullableDefault = false,
 		title = $bindable(undefined),
 		placeholder = $bindable(undefined),
 		order = $bindable(undefined),
@@ -254,6 +267,9 @@
 
 	let ignoreValueUndefined = $state(false)
 	let error: string = $state('')
+	let touched = $state(false)
+	const hideRequiredError = $derived(deferRequiredErrors && !touched && error === 'Required')
+	const visibleError = $derived(hideRequiredError ? '' : error)
 	// Parse error of the JSON editor below, which already displays it. Text that does not parse
 	// never reaches `value`, so without this the field would stay valid on its last parsed value.
 	let jsonError: string = $state('')
@@ -298,8 +314,19 @@
 			}
 		}
 
+		// A nullable field's default is a real null: left undefined, the key is dropped
+		// from the submitted args and the runnable never receives it.
+		const unsetNullable =
+			fillNullableDefault &&
+			nnullable &&
+			value === undefined &&
+			!ignoreValueUndefined &&
+			(inputCat === 'string' || inputCat === 'list')
 		if (nnullable && type === 'string' && value === '' && nvalue == null) {
 			value = null
+		} else if (unsetNullable && nvalue == null) {
+			value = null
+			lastValue = value
 		} else if (nvalue != null && !deepEqual(nvalue, value)) {
 			value = nvalue
 			lastValue = value
@@ -526,6 +553,7 @@
 
 	let { debounced, clearDebounce } = debounce(() => compareValues(value), 50)
 	let inputCat = $derived(computeInputCat(type, format, itemsType?.type, enum_, contentEncoding))
+	let fieldLabel = $derived(title && !emptyString(title) ? title : label)
 	let isNonStringSecret = $derived((password || extra?.['password'] == true) && type === 'object')
 
 	let displayJsonToggleHeader = $derived(
@@ -633,6 +661,7 @@
 						: ''
 	)}
 	data-schema-picker
+	onfocusout={deferRequiredErrors ? () => (touched = true) : undefined}
 >
 	{#if diffStatus && typeof diffStatus === 'object' && diffStatus.diff !== 'same'}
 		<div
@@ -664,15 +693,18 @@
 		<div class="flex items-end">
 			<FieldHeader
 				prettify={prettifyHeader}
-				label={title && !emptyString(title) ? title : label}
+				label={fieldLabel}
 				{disabled}
 				{required}
 				{type}
 				{contentEncoding}
 				{format}
 				{simpleTooltip}
+				SimpleTooltipIcon={simpleTooltipWarning ? AlertTriangle : undefined}
+				simpleTooltipIconClass={simpleTooltipWarning ? 'text-yellow-500' : undefined}
 				{lightHeader}
 				{displayType}
+				deprecated={extra?.deprecated === true}
 				labelClass={twMerge(lightHeaderFont ? '!font-normal text-primary' : '', css?.label?.class)}
 			/>
 			<div class="ml-auto flex gap-2">
@@ -701,7 +733,7 @@
 	{#if description}
 		<div class={twMerge('text-xs text-secondary', css?.description?.class)}>
 			<pre class="font-main whitespace-normal"
-				>{description}{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
+				><Urlize text={description} />{#if inputCat == 'ai-decision-questions' && questionsInJson}{': { <name>: { type: choice | score | noul, instructions, criteria } }'}{/if}</pre
 			>
 		</div>
 	{/if}
@@ -747,7 +779,7 @@
 							max: extra['max'],
 							step: extra['step']
 						}}
-						{error}
+						error={visibleError}
 						bind:value
 					/>
 					<!-- <input
@@ -776,7 +808,7 @@
 						e?.stopPropagation()
 					}}
 					{disabled}
-					class={valid
+					class={valid || hideRequiredError
 						? ''
 						: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-30 bg-red-100'}
 					bind:checked={value}
@@ -862,6 +894,8 @@
 					<div class="px-4 pt-4 border rounded-md w-full">
 						<SchemaForm
 							lightHeaderFont
+							{deferRequiredErrors}
+							{fillNullableDefault}
 							{onlyMaskPassword}
 							{disablePortal}
 							{disabled}
@@ -963,12 +997,13 @@
 															dispatch('blur')
 														}}
 														{defaultValue}
-														valid={valid ?? true}
+														valid={hideRequiredError || (valid ?? true)}
 														{disabled}
 														{autofocus}
 														bind:value={value[i]}
 														enum_={itemsType?.enum ?? []}
 														enumLabels={extra['enumLabels']}
+														ariaLabel={fieldLabel ? `${fieldLabel} ${i + 1}` : undefined}
 													/>
 													{@render deleteItemBtn()}
 												{:else if (itemsType?.type == 'resource' && itemsType?.resourceType && resourceTypes?.includes(itemsType.resourceType)) || (format?.startsWith('resource-') && resourceTypes?.includes(format.split('-')[1]))}
@@ -1005,6 +1040,8 @@
 													<div class="p-8 border rounded-md w-full">
 														<SchemaForm
 															lightHeaderFont
+															{deferRequiredErrors}
+															{fillNullableDefault}
 															{onlyMaskPassword}
 															{disablePortal}
 															{disabled}
@@ -1185,6 +1222,7 @@
 									{#if orderEditable}
 										<SchemaFormDnd
 											lightHeaderFont
+											{fillNullableDefault}
 											{nestedClasses}
 											{onlyMaskPassword}
 											{disablePortal}
@@ -1221,6 +1259,8 @@
 									{:else}
 										<SchemaForm
 											lightHeaderFont
+											{deferRequiredErrors}
+											{fillNullableDefault}
 											{nestedClasses}
 											{onlyMaskPassword}
 											{disablePortal}
@@ -1309,6 +1349,7 @@
 					{#if orderEditable}
 						<SchemaFormDnd
 							lightHeaderFont
+							{fillNullableDefault}
 							{nestedClasses}
 							{onlyMaskPassword}
 							{disablePortal}
@@ -1341,6 +1382,8 @@
 					{:else}
 						<SchemaForm
 							lightHeaderFont
+							{deferRequiredErrors}
+							{fillNullableDefault}
 							{nestedClasses}
 							{onlyMaskPassword}
 							{disablePortal}
@@ -1416,7 +1459,7 @@
 					}}
 					create={extra['disableCreate'] != true}
 					{defaultValue}
-					valid={valid ?? true}
+					valid={hideRequiredError || (valid ?? true)}
 					{disabled}
 					bind:value
 					{enum_}
@@ -1428,15 +1471,23 @@
 						dispatch('blur')
 					}}
 					enumLabels={extra['enumLabels']}
+					ariaLabel={fieldLabel || undefined}
 				/>
 			</div>
 		{:else if inputCat == 'date'}
 			{#if format === 'date'}
 				<DateInput {disabled} {autofocus} bind:value dateFormat={extra?.['dateFormat']} />
 			{:else if format === 'naive-date-time'}
-				<DateTimeInput {disabled} useDropdown {autofocus} bind:value timezone="naive" />
+				<DateTimeInput
+					{disabled}
+					useDropdown
+					markNoTimezone
+					{autofocus}
+					bind:value
+					timezone="naive"
+				/>
 			{:else}
-				<DateTimeInput {disabled} useDropdown {autofocus} bind:value />
+				<DateTimeInput {disabled} useDropdown markNoTimezone {autofocus} bind:value />
 			{/if}
 		{:else if isRawStringEditor(inputCat)}
 			{#if disabled}
@@ -1495,6 +1546,7 @@
 				{actions}
 				{workspace}
 				decision={format === 'ai-decision-provider'}
+				script={format === 'ai-script-provider'}
 			/>
 		{:else if inputCat == 'ai-decision-questions'}
 			<AiDecisionQuestionsEditor
@@ -1509,7 +1561,7 @@
 				onblur={bubble('blur')}
 				{disabled}
 				type="email"
-				class={valid
+				class={valid || hideRequiredError
 					? ''
 					: 'border border-red-700 border-opacity-30 focus:border-red-700 focus:border-opacity-3'}
 				placeholder={placeholder ?? defaultValue ?? ''}
@@ -1546,7 +1598,7 @@
 									rows: extra?.['minRows'] ? extra['minRows']?.toString() : '1'
 								}}
 								bind:value
-								{error}
+								error={visibleError}
 								unifiedHeight={false}
 								underlyingInputEl="textarea"
 							/>
@@ -1589,12 +1641,12 @@
 		{/if}
 	{/if}
 
-	{#if !compact || (error && error != '')}
+	{#if !compact || visibleError}
 		<div class="text-right text-xs leading-3 text-red-600 dark:text-red-400 mb-2">
-			{#if disabled || error === ''}
+			{#if disabled || !visibleError}
 				&nbsp;
 			{:else}
-				{error}
+				{visibleError}
 			{/if}
 		</div>
 	{:else if !noMargin}

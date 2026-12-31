@@ -62,6 +62,8 @@ export function isTriggerOrScheduleKind(
 export interface DeployResult {
   success: boolean;
   error?: string;
+  /** One line about how the item landed that the person deploying should read. */
+  notice?: string;
 }
 
 /**
@@ -276,6 +278,8 @@ function getSubModules(flowModule: any): any[][] {
       ...(flowModule.value.branches ?? []).map((b: any) => b.modules ?? []),
       flowModule.value.default ?? [],
     ];
+  } else if (type === "trycatch") {
+    return [flowModule.value.try ?? [], flowModule.value.catch ?? []];
   } else if (type === "aiagent") {
     if (flowModule.value.tools) {
       return [
@@ -429,6 +433,7 @@ export async function deployItem(
   onBehalfOf?: string
 ): Promise<DeployResult> {
   const preserveOnBehalfOf = onBehalfOf !== undefined;
+  let notice: string | undefined;
 
   try {
     const alreadyExists = await checkItemExists(
@@ -522,12 +527,31 @@ export async function deployItem(
       // win: known and accepted, see `users::permissioned_as_from_email` in the backend.
       const app = {
         ...rawApp,
+        // An app without an icon reads back without the field, and an update without it keeps
+        // the target's, so a removed icon is sent as null.
+        icon: rawApp.icon ?? null,
         policy: {
           ...rawApp.policy,
           on_behalf_of: undefined,
           on_behalf_of_email: onBehalfOf,
         },
       };
+      // Only an app that was not isolated when new apps started running isolated may run without it
+      // (`sandbox_optional`). A new app in the target, or one the target holds isolated, is
+      // deployed isolated, which the server would otherwise refuse, and the deploy says so.
+      if (app.policy.sandbox === false) {
+        const target = alreadyExists
+          ? await provider.getAppByPath({ workspace: workspaceTo, path })
+          : undefined;
+        if (target?.sandbox_optional !== true) {
+          app.policy.sandbox = true;
+          notice = `App ${path} runs isolated in ${workspaceTo}, as ${
+            target ? "it already does there" : "new apps do"
+          }; check that it works isolated.`;
+        }
+      }
+      // The target's marker is its own, never the source's.
+      delete (app as { sandbox_optional?: boolean }).sandbox_optional;
       if (alreadyExists) {
         if (app.raw_app) {
           const secret = await provider.getPublicSecretOfLatestVersionOfApp({
@@ -602,11 +626,19 @@ export async function deployItem(
         }
       }
     } else if (kind === "variable") {
-      const variable = await provider.getVariable({
+      // An external secret reference is copied as the reference, never as the value it resolves to.
+      let variable = await provider.getVariable({
         workspace: workspaceFrom,
         path,
-        decryptSecret: true,
+        decryptSecret: false,
       });
+      if (variable.is_secret && !variable.value?.startsWith("$external:")) {
+        variable = await provider.getVariable({
+          workspace: workspaceFrom,
+          path,
+          decryptSecret: true,
+        });
+      }
       if (alreadyExists) {
         await provider.updateVariable({
           workspace: workspaceTo,
@@ -616,7 +648,11 @@ export async function deployItem(
             value: variable.value ?? "",
             is_secret: variable.is_secret,
             description: variable.description ?? "",
+            // No `?? []`: cleared labels read back as [], while absent ones may never have been
+            // copied into the fork, so defaulting them would wipe the target's.
             labels: variable.labels,
+            // `null` clears; absent would keep the target's stored date.
+            value_valid_until: variable.value_valid_until ?? null,
           },
           alreadyEncrypted: false,
         });
@@ -629,6 +665,7 @@ export async function deployItem(
             is_secret: variable.is_secret,
             description: variable.description ?? "",
             labels: variable.labels,
+            value_valid_until: variable.value_valid_until ?? null,
           },
         });
       }
@@ -637,15 +674,27 @@ export async function deployItem(
         workspace: workspaceFrom,
         path,
       });
+      let value = resource.value ?? "";
+      // An agent's value carries the principal it runs as, as a trigger's row does: the source's
+      // names nobody in the target, so it is replaced by the chosen one or dropped, leaving the
+      // backend to make it the deployer's.
+      const agent = resource.resource_type === "ai_agent" && typeof value === "object";
+      if (agent) {
+        const { on_behalf_of: _, ...rest } = value;
+        value = onBehalfOf ? { ...rest, on_behalf_of: onBehalfOf } : rest;
+      }
+      const agentPreserve = agent ? { preserve_on_behalf_of: preserveOnBehalfOf } : {};
       if (alreadyExists) {
         await provider.updateResource({
           workspace: workspaceTo,
           path,
           requestBody: {
             path,
-            value: resource.value ?? "",
+            value,
+            resource_type: resource.resource_type,
             description: resource.description ?? "",
             labels: resource.labels,
+            ...agentPreserve,
           },
         });
       } else {
@@ -653,10 +702,11 @@ export async function deployItem(
           workspace: workspaceTo,
           requestBody: {
             path,
-            value: resource.value ?? "",
+            value,
             resource_type: resource.resource_type,
             description: resource.description ?? "",
             labels: resource.labels,
+            ...agentPreserve,
           },
         });
       }
@@ -672,6 +722,11 @@ export async function deployItem(
           requestBody: {
             schema: rt.schema,
             description: rt.description ?? "",
+            is_fileset: rt.is_fileset ?? false,
+            // An omitted extension or name is left unchanged, so an unset one is sent as null
+            // to clear what the target has.
+            format_extension: rt.format_extension ?? null,
+            display_name: rt.display_name ?? null,
           },
         });
       } else {
@@ -681,6 +736,9 @@ export async function deployItem(
             name: rt.name,
             schema: rt.schema,
             description: rt.description ?? "",
+            is_fileset: rt.is_fileset,
+            format_extension: rt.format_extension,
+            display_name: rt.display_name,
           },
         });
       }
@@ -695,6 +753,7 @@ export async function deployItem(
           workspace: workspaceTo,
           name,
           requestBody: {
+            display_name: folder.display_name,
             owners: folder.owners,
             extra_perms: folder.extra_perms,
             summary: folder.summary ?? undefined,
@@ -708,6 +767,7 @@ export async function deployItem(
           workspace: workspaceTo,
           requestBody: {
             name,
+            display_name: folder.display_name,
             owners: folder.owners,
             extra_perms: folder.extra_perms,
             summary: folder.summary ?? undefined,
@@ -807,7 +867,7 @@ export async function deployItem(
       throw new Error(`Unknown kind: ${kind}`);
     }
 
-    return { success: true };
+    return notice ? { success: true, notice } : { success: true };
   } catch (e: unknown) {
     return { success: false, error: toError(e) };
   }
@@ -893,8 +953,10 @@ export async function getItemValue(
       return {
         summary: flow.summary,
         description: flow.description,
+        schema: flow.schema,
         value: flow.value,
         job_token_scopes: flow.job_token_scopes ?? null,
+        labels: flow.labels ?? [],
       };
     } else if (kind === "script") {
       const script = await provider.getScriptByPath({ workspace, path });
@@ -903,24 +965,49 @@ export async function getItemValue(
         lock: script.lock,
         schema: script.schema,
         summary: script.summary,
+        description: script.description,
         language: script.language,
         job_token_scopes: script.job_token_scopes ?? null,
+        labels: script.labels ?? [],
       };
     } else if (kind === "app" || kind === "raw_app") {
-      return await provider.getAppByPath({ workspace, path });
+      const app = await provider.getAppByPath({ workspace, path });
+      return { ...app, labels: app.labels ?? [] };
     } else if (kind === "variable") {
       const variable = await provider.getVariable({
         workspace,
         path,
         decryptSecret: true,
       });
-      return variable.value;
+      return {
+        value: variable.value,
+        is_secret: variable.is_secret,
+        description: variable.description,
+        value_valid_until: variable.value_valid_until ?? undefined,
+        labels: variable.labels ?? [],
+      };
     } else if (kind === "resource") {
       const resource = await provider.getResource({ workspace, path });
-      return resource.value;
+      let value = resource.value;
+      // Each workspace resolves its own agent identity, which a deploy never copies.
+      if (resource.resource_type === "ai_agent" && value) {
+        const { on_behalf_of: _, ...rest } = value;
+        value = rest;
+      }
+      return {
+        value,
+        description: resource.description,
+        resource_type: resource.resource_type,
+        labels: resource.labels ?? [],
+      };
     } else if (kind === "resource_type") {
       const rt = await provider.getResourceType({ workspace, path });
-      return rt.schema;
+      return {
+        schema: rt.schema,
+        description: rt.description,
+        format_extension: rt.format_extension,
+        is_fileset: rt.is_fileset,
+      };
     } else if (kind === "folder") {
       const folder = await provider.getFolder({
         workspace,
@@ -928,9 +1015,11 @@ export async function getItemValue(
       });
       return {
         name: folder.name,
+        display_name: folder.display_name,
         owners: folder.owners,
         extra_perms: folder.extra_perms,
         summary: folder.summary,
+        labels: folder.labels ?? [],
       };
     } else if (kind === "schedule") {
       // Mirror the runtime-fields-ignore set used server-side so the diff drawer
@@ -1002,7 +1091,8 @@ function stripTriggerOrScheduleRuntimeFields(row: unknown): unknown {
 
 /**
  * Fetch the on_behalf_of value for a deployable item.
- * Returns an email for flows/scripts/apps, or undefined if not applicable.
+ * Returns an email for flows/scripts/apps, a principal (u/username, g/group) for
+ * triggers/schedules and agents, or undefined if not applicable.
  */
 export async function getOnBehalfOf(
   provider: DeployProvider,
@@ -1020,6 +1110,12 @@ export async function getOnBehalfOf(
     } else if (kind === "app" || kind === "raw_app") {
       const app = await provider.getAppByPath({ workspace, path });
       return app.policy?.on_behalf_of_email;
+    } else if (kind === "resource") {
+      // Only an agent runs as anyone, and like a trigger it records the principal.
+      const resource = await provider.getResource({ workspace, path });
+      return resource.resource_type === "ai_agent"
+        ? resource.value?.on_behalf_of
+        : undefined;
     } else if (kind === "schedule") {
       const schedule = await provider.getSchedule({ workspace, path });
       return schedule.permissioned_as;

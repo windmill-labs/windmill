@@ -7,17 +7,20 @@ time_limit: {TIMEOUT}
 
 {RLIMIT_AS}
 rlimit_cpu: 1000
-rlimit_fsize: 1000
+{RLIMIT_FSIZE}
 rlimit_nofile: 10000
 
 cwd: "/tmp"
 
-clone_newnet: false
+clone_newnet: {CLONE_NEWNET}
 clone_newuser: {CLONE_NEWUSER}
 
 skip_setsid: true
 keep_caps: false
 keep_env: true
+# The script's env vars, proto-quoted. Set here, for the jailed child only,
+# rather than on the process that execs nsjail.
+{ENVARS}
 mount_proc: true
 
 mount {
@@ -57,10 +60,12 @@ mount {
 {TMP_MOUNT_BLOCK}
 
 mount {
-    src: "{JOB_DIR}/{MAIN}.py"
-    dst: "/tmp/{MAIN}.py"
+    src: {MAIN_SRC}
+    dst: {MAIN_DST}
     is_bind: true
 }
+
+{MODULE_MOUNTS}
 
 mount {
     src: "{JOB_DIR}/loader.py"
@@ -165,7 +170,7 @@ mount {
 iface_no_lo: true
 
 envar: "LD_LIBRARY_PATH=/usr/local/lib:$LD_LIBRARY_PATH"
-envar: "PYTHONPATH={ADDITIONAL_PYTHON_PATHS}"
+envar: {PYTHONPATH}
 envar: "HOME=/tmp"
 
 mount {

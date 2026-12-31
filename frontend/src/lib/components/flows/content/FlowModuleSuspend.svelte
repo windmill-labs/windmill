@@ -13,6 +13,7 @@
 	import PropPickerWrapper from '../propPicker/PropPickerWrapper.svelte'
 	import type { FlowEditorContext } from '../types'
 	import Label from '$lib/components/Label.svelte'
+	import ManageGroupsLink from '$lib/components/ManageGroupsLink.svelte'
 	import SuspendDrawer from './SuspendDrawer.svelte'
 	import EditableSchemaDrawer from '$lib/components/schema/EditableSchemaDrawer.svelte'
 	import SchemaForm from '$lib/components/SchemaForm.svelte'
@@ -62,6 +63,23 @@
 		if ($operatingWorkspace && allUserGroups.length === 0) {
 			untrack(() => {
 				loadGroups()
+			})
+		}
+	})
+
+	// A step saved with `user_auth_required` but no group list (written by hand, the CLI or the
+	// AI) leaves the group picker with no value to edit, so it renders nothing. An empty static
+	// list is what the login toggle seeds and means the same as no list.
+	$effect(() => {
+		if (
+			suspendTabSelected === 'permissions' &&
+			flowModule.suspend?.user_auth_required &&
+			flowModule.suspend.user_groups_required === undefined
+		) {
+			untrack(() => {
+				if (flowModule.suspend) {
+					flowModule.suspend.user_groups_required = { type: 'static', value: [] }
+				}
 			})
 		}
 	})
@@ -180,6 +198,22 @@
 					<Toggle
 						size="xs"
 						textClass="text-xs font-normal text-primary"
+						disabled={!flowModule.suspend}
+						checked={Boolean(flowModule.suspend?.show_on_home)}
+						options={{
+							right: "List on approvers' home",
+							rightTooltip:
+								'A run waiting on this step shows on the home page of everyone who can approve it. Leave off when the request is sent through Slack, Discord or email.'
+						}}
+						on:change={(e) => {
+							if (flowModule.suspend) {
+								flowModule.suspend.show_on_home = e.detail
+							}
+						}}
+					/>
+					<Toggle
+						size="xs"
+						textClass="text-xs font-normal text-primary"
 						options={{
 							right: 'Continue on disapproval/timeout',
 							rightTooltip: `Instead of failing the flow and bubbling up the error, continue to the next step which would allow to put a branchone right after to handle both cases separately. 
@@ -256,10 +290,13 @@
 						<div class="mb-4"></div>
 
 						{#if Boolean(flowModule.suspend?.user_auth_required) && allUserGroups.length !== 0 && flowModule.suspend && schema.properties['groups']}
-							<span class="text-xs font-bold"
-								>Require approvers to be members of one of the following user groups (leave empty
-								for any)
-							</span>
+							<div class="flex items-center justify-between gap-2">
+								<span class="text-xs font-bold"
+									>Require approvers to be members of one of the following user groups (leave empty
+									for anyone signed in who has the approval link or can see the run)
+								</span>
+								<ManageGroupsLink onReturn={loadGroups} />
+							</div>
 							<PropPickerWrapper
 								sidePane
 								notSelectable
@@ -279,6 +316,13 @@
 									bind:editor
 								/>
 							</PropPickerWrapper>
+						{/if}
+						<!-- Every workspace is created with `all` and `wm_deployers`; neither is a group
+						     anyone made to pick approvers from. -->
+						{#if Boolean(flowModule.suspend?.user_auth_required) && allUserGroups.length > 0 && allUserGroups.every((g) => g === 'all' || g === 'wm_deployers')}
+							<ManageGroupsLink label="Go to groups" onReturn={loadGroups}>
+								Create a group to restrict approval to its members.
+							</ManageGroupsLink>
 						{/if}
 					</div>
 				</div>

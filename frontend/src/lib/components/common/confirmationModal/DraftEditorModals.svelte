@@ -16,6 +16,7 @@
 	import { UserDraftDbSyncer } from '$lib/userDraftDbSyncer.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { goto } from '$app/navigation'
+	import { navigating } from '$app/state'
 	import StaleDraftModal from './StaleDraftModal.svelte'
 	import ConfirmationModal from './ConfirmationModal.svelte'
 	import { OtherUserDraftLoad } from '$lib/components/otherUserDraftLoad.svelte'
@@ -144,7 +145,8 @@
 		// can land while it runs: the last destination reported is the one to follow.
 		let relocating = false
 		let destination: string | undefined = undefined
-		return UserDraftDbSyncer.onRelocated(query, async (newPath) => {
+		let left = false
+		const unsubscribe = UserDraftDbSyncer.onRelocated(query, async (newPath) => {
 			destination = newPath
 			if (relocating) return
 			relocating = true
@@ -160,10 +162,20 @@
 				relocating = false
 				return
 			}
+			// A rename deploy moves the draft too, and the deploy may already be leaving for
+			// the item's details page: following the draft would take the user back to the editor.
+			if (left || navigating.to) {
+				relocating = false
+				return
+			}
 			const target = destination ?? newPath
 			sendUserToast(`This item was moved to ${target}. You are now editing it there.`)
 			await goto(`/${seg}/${target}`)
 		})
+		return () => {
+			left = true
+			unsubscribe()
+		}
 	})
 </script>
 

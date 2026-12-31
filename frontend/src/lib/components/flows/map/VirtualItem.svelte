@@ -31,7 +31,7 @@
 		editMode?: boolean
 		action?: 'added' | 'removed' | 'modified' | 'shadowed' | undefined
 		icon?: import('svelte').Snippet
-		onUpdateMock?: (mock: { enabled: boolean; return_value?: unknown }) => void
+		onUpdateMock?: (mock: { enabled: boolean; return_value?: unknown; preview_only?: boolean }) => void
 		onEditInput?: (moduleId: string, key: string) => void
 		onTestFlow?: () => void
 		isRunning?: boolean
@@ -99,7 +99,7 @@
 					: undefined
 			: undefined
 	)
-	// AI action colors take priority over execution state, fallback to _VirtualItem
+	// Diff action colors take priority over execution state, fallback to _VirtualItem
 	const effectiveState = $derived(aiActionToNodeState(action) ?? outputType ?? '_VirtualItem')
 	let colorClasses = $derived(getNodeColorClasses(effectiveState, selected))
 	// The branch taken at runtime keeps its outline regardless of selection so it stays visible.

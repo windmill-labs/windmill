@@ -8,9 +8,9 @@ export function getEmailAddress(
 	local_part: string | undefined,
 	workspaced_local_part: boolean,
 	workspace_id: string,
-	emailDomain: string
+	emailDomain: string | null | undefined
 ) {
-	return `${isCloudHosted() || workspaced_local_part ? workspace_id + '-' : ''}${local_part ?? ''}@${emailDomain}`
+	return `${isCloudHosted() || workspaced_local_part ? workspace_id + '-' : ''}${local_part ?? ''}${emailDomain ? `@${emailDomain}` : ''}`
 }
 
 export async function saveEmailTriggerFromCfg(
@@ -62,10 +62,7 @@ export async function saveEmailTriggerFromCfg(
 	}
 }
 
-export async function getEmailDomain(): Promise<string> {
-	return (
-		((await SettingService.getGlobal({
-			key: 'email_domain'
-		})) as any) ?? 'mail.test.com'
-	)
+/** `null` when the instance is not set up to receive emails. */
+export async function getEmailDomain(): Promise<string | null> {
+	return ((await SettingService.getGlobal({ key: 'email_domain' })) as any) || null
 }

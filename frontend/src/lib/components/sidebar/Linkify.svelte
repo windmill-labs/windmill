@@ -1,16 +1,13 @@
 <script lang="ts">
-	let { text } = $props()
-	// Function to convert text with URLs to HTML
-	function linkifyText(text) {
-		// Regex to match URLs starting with http/https and ending with )
-		const urlRegex = /\(((https?:\/\/[^\s)]+))\)/g
+	import { splitLinks } from './linkify'
 
-		// Replace matched patterns with anchor tags
-		return text.replace(urlRegex, '(<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>)')
-	}
+	let { text }: { text: string | undefined | null } = $props()
 
-	let processedText = $derived(linkifyText(text))
+	let parts = $derived(splitLinks(text))
 </script>
 
-<!-- Use @html to render the HTML -->
-{@html processedText}
+{#each parts as part, i (i)}{#if part.kind === 'link'}<a
+			href={part.href}
+			target="_blank"
+			rel="noopener noreferrer">{part.href}</a
+		>{:else}{part.value}{/if}{/each}

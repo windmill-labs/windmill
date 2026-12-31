@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Pane, Splitpanes } from 'svelte-splitpanes'
-	import { emptyString } from '$lib/utils'
+	import { displayDate, emptyString } from '$lib/utils'
 	import { ScriptService, type ScriptHistory } from '$lib/gen'
 	import { Skeleton } from '$lib/components/common'
 	import FlowModuleScript from './flows/content/FlowModuleScript.svelte'
@@ -11,6 +11,7 @@
 	import ToggleButton from './common/toggleButton-v2/ToggleButton.svelte'
 	import VersionListItem from './VersionListItem.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { isNewTabClick } from '$lib/navigation'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -58,6 +59,10 @@
 
 	loadVersions()
 
+	function versionMeta(version: ScriptHistory): string {
+		return [version.created_by, displayDate(version.created_at)].filter(Boolean).join(' · ')
+	}
+
 	let showDiff: boolean = $state(false)
 	let previousHash: string | undefined = $state()
 </script>
@@ -92,13 +97,21 @@
 									deploymentMsgUpdateMode = false
 								}}
 							>
-								<span class="text-xs truncate">
-									{#if emptyString(version.deployment_msg)}Version {version.script_hash}{:else}{version.deployment_msg}{/if}
-								</span>
+								<div class="flex flex-col gap-0.5 truncate">
+									<span class="text-xs truncate">
+										{#if emptyString(version.deployment_msg)}Version {version.script_hash}{:else}{version.deployment_msg}{/if}
+									</span>
+									<span class="text-2xs text-tertiary truncate" title={versionMeta(version)}>
+										{versionMeta(version)}
+									</span>
+								</div>
 								{#snippet action()}
 									{#if openDetails}
 										<Button
-											on:click={() => {
+											href={`/scripts/get/${version.script_hash}?workspace=${$operatingWorkspace}`}
+											onClick={(e) => {
+												if (e instanceof MouseEvent && isNewTabClick(e)) return
+												e?.preventDefault()
 												dispatch('openDetails', { version: version.script_hash })
 											}}
 											class="mr-2 shrink-0 inline-flex gap-1 text-xs items-center"

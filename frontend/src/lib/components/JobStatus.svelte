@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { flowFailures } from './flowFailures'
 	import { displayDate, msToReadableTime } from '$lib/utils'
 	import type { CompletedJob, QueuedJob } from '$lib/gen'
 	import Badge from './common/badge/Badge.svelte'
+	import { isSuspended } from './agentRequest'
 	import { forLater } from '$lib/forLater'
 	import { Circle } from 'lucide-svelte'
 	import NoWorkerWithTagWarning from './runs/NoWorkerWithTagWarning.svelte'
@@ -13,28 +15,66 @@
 	interface Props {
 		job: QueuedJob | CompletedJob | undefined
 		large?: boolean
+		/** Its concurrency limit has held the job back, so a later due time is the next check. */
+		heldByConcurrency?: boolean
+		/** Why the step the flow is at has not started. */
+		stepWaiting?: 'sleep' | 'concurrency'
 	}
 
-	let { job, large = false }: Props = $props()
+	let { job, large = false, heldByConcurrency = false, stepWaiting }: Props = $props()
+
+	let failures = $derived(flowFailures(job?.flow_status))
+	let continuedOnError = $derived(failures.continued)
+	let caughtErrors = $derived(failures.caught)
 </script>
 
+{#snippet continuedOnErrorBadge()}
+	{#if continuedOnError.length > 0}
+		<Badge
+			{large}
+			color="orange"
+			title="Failed steps skipped by continue on error: {continuedOnError
+				.map((f) => f.id)
+				.join(', ')}"
+		>
+			{continuedOnError.length}{failures.truncated ? '+' : ''} failed step{continuedOnError.length >
+			1
+				? 's'
+				: ''} continued
+		</Badge>
+	{/if}
+	{#if caughtErrors.length > 0}
+		<Badge
+			{large}
+			color="gray"
+			title="Errors caught by a try/catch step: {caughtErrors.map((f) => f.id).join(', ')}"
+		>
+			{caughtErrors.length}{failures.truncated ? '+' : ''} error{caughtErrors.length > 1 ? 's' : ''}
+			caught
+		</Badge>
+	{/if}
+{/snippet}
+
 {#if job && 'success' in job && job.success}
-	<Badge {large} color="green">
-		Successfully ran in {msToReadableTime(job.duration_ms)}
-		{job.is_skipped ? '(Skipped)' : ''}
-		{#if job.self_wait_time_ms || job.aggregate_wait_time_ms}
-			<WaitTimeWarning
-				self_wait_time_ms={job.self_wait_time_ms}
-				aggregate_wait_time_ms={job.aggregate_wait_time_ms}
-				variant="alert"
-			/>
-		{/if}
-	</Badge>
+	<div class="flex flex-row flex-wrap gap-1 items-center">
+		<Badge {large} color="green">
+			Successfully ran in {msToReadableTime(job.duration_ms)}
+			{job.is_skipped ? '(Skipped)' : ''}
+			{#if job.self_wait_time_ms || job.aggregate_wait_time_ms}
+				<WaitTimeWarning
+					self_wait_time_ms={job.self_wait_time_ms}
+					aggregate_wait_time_ms={job.aggregate_wait_time_ms}
+					variant="alert"
+				/>
+			{/if}
+		</Badge>
+		{@render continuedOnErrorBadge()}
+	</div>
 {:else if job && 'success' in job && job.resolved}
 	<Badge {large} color="orange" title={job.resolution_note}>
 		<!-- `resolved_by` is absent both for an automatic resolution and for a manual one
 		     outside EE, so the automatic wording comes from `resolved_automatically`. -->
-		Failed after {msToReadableTime(job.duration_ms)}, resolved{job.resolved_automatically
+		{job.canceled ? 'Canceled' : 'Failed'} after {msToReadableTime(job.duration_ms)}, resolved{job.resolved_automatically
 			? ' automatically'
 			: job.resolved_by
 				? ` by ${job.resolved_by}`
@@ -49,7 +89,7 @@
 	</Badge>
 {:else if job && 'success' in job}
 	<Badge {large} color="red">
-		Failed after {msToReadableTime(job.duration_ms)}
+		{job.canceled ? 'Canceled' : 'Failed'} after {msToReadableTime(job.duration_ms)}
 		{#if job.self_wait_time_ms || job.aggregate_wait_time_ms}
 			<WaitTimeWarning
 				self_wait_time_ms={job.self_wait_time_ms}
@@ -58,7 +98,7 @@
 			/>
 		{/if}
 	</Badge>
-{:else if job && 'running' in job && job.running && job.suspend}
+{:else if job && 'running' in job && job.running && isSuspended(job)}
 	<div>
 		<Badge {large} color="violet">
 			Suspended
@@ -67,13 +107,26 @@
 			{/if}
 		</Badge>
 	</div>
-{:else if job && 'running' in job && job.running}
+{:else if job && 'running' in job && job.running && stepWaiting}
 	<div>
+		<Badge {large} color={stepWaiting === 'sleep' ? 'gray' : 'orange'}>
+			{stepWaiting === 'sleep' ? 'Sleeping' : 'Step held by concurrency limit'}
+		</Badge>
+	</div>
+{:else if job && 'running' in job && job.running}
+	<div class="flex flex-row flex-wrap gap-1 items-center">
 		<Badge {large} color="yellow">
 			Running
 			{#if job.flow_status}
 				({(job.flow_status?.step ?? 0) + 1} of {job.raw_flow?.modules?.length ?? '?'})
 			{/if}
+		</Badge>
+		{@render continuedOnErrorBadge()}
+	</div>
+{:else if job && 'running' in job && heldByConcurrency}
+	<div>
+		<Badge color="orange" {large} title="Next check by {displayDate(job.scheduled_for, true)}">
+			Held by concurrency limit
 		</Badge>
 	</div>
 {:else if job && 'running' in job && 'scheduled_for' in job && job.scheduled_for && forLater(job.scheduled_for)}

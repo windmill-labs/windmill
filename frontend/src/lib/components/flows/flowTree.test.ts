@@ -9,9 +9,7 @@ import {
 	findModuleInFlow,
 	findModuleInModules,
 	findModuleParent,
-	getModuleArrayContainer,
-	removeFlowModule,
-	replaceFlowModule
+	getModuleArrayContainer
 } from './flowTree'
 
 function makeRawModule(id: string): FlowModule {
@@ -164,33 +162,6 @@ describe('flowTree', () => {
 	expect(getModuleArrayContainer(flow, 'failure')).toBeNull()
 	expect(getModuleArrayContainer(flow, 'preprocessor')).toBeNull()
 })
-
-	it('removes nested ai agent tools from the real stored tools array', () => {
-		const lookup = makeFlowModuleTool(makeRawModule('lookup_user'))
-		const sum = makeFlowModuleTool(makeRawModule('sum'))
-		const agent = makeAiAgent('agent', [lookup, sum])
-		const flow: FlowValue = {
-			modules: [agent]
-		}
-
-		const removed = removeFlowModule(flow, 'sum')
-
-		expect(removed?.id).toBe('sum')
-		expect((((agent.value as any).tools ?? []) as FlowModule[]).map((module) => module.id)).toEqual([
-			'lookup_user'
-		])
-	})
-
-	it('replaces module content while preserving the original object reference', () => {
-		const original = makeRawModule('sum')
-		const replacement = makeRawModule('sum')
-		;(replacement.value as any).content = 'updated'
-
-		const result = replaceFlowModule(original, replacement)
-
-		expect(result).toBe(original)
-		expect((original.value as any).content).toBe('updated')
-	})
 
 	it('collectAllFlowModuleIds includes all aiagent tool IDs including non-flowmodule', () => {
 		const lookup = makeFlowModuleTool(makeRawModule('lookup_user'))

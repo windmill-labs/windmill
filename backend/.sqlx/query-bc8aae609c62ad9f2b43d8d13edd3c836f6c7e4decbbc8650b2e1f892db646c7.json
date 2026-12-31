@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM draft WHERE starts_with(path, 'u/' || $1 || '/') AND workspace_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bc8aae609c62ad9f2b43d8d13edd3c836f6c7e4decbbc8650b2e1f892db646c7"
+}

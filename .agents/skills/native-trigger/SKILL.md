@@ -84,7 +84,7 @@ pub trait External: Send + Sync + 'static {
     async fn prepare_webhook(&self, db, w_id, headers, body, script_path, is_flow) -> Result<PushArgsOwned>;
     fn service_config_from_create_response(&self, data, resp) -> Option<serde_json::Value>;
     fn additional_routes(&self) -> axum::Router;
-    async fn http_client_request<T, B>(&self, url, method, workspace_id, tx, db, headers, body) -> Result<T>;
+    async fn http_client_request<T, B>(&self, url, method, workspace_id, connection_path, db, headers, body) -> Result<T>;
 }
 ```
 
@@ -115,28 +115,55 @@ Use this when the external_id is known before the create call (e.g., Google gene
 
 Use this when the external_id is assigned by the remote service and the webhook URL needs to be corrected after creation.
 
-### OAuth Token Storage (Three-Table Pattern)
+### OAuth App and Connections
 
-OAuth tokens are stored across three tables, NOT in `workspace_integrations.oauth_data` directly:
+The OAuth **app** (client) is configured per workspace and service; **connections** (connected
+accounts) are many per service. Each trigger acts through one connection, named by
+`native_trigger.connection_path`:
 
 | Table | What's Stored |
 |-------|---------------|
-| `workspace_integrations` | `oauth_data` JSON with `base_url`, `client_id`, `client_secret`, `instance_shared` flag; `resource_path` pointing to the variable |
-| `variable` | Encrypted `access_token` (at the path stored in `resource_path`), linked to `account` via `account` column |
-| `account` | `refresh_token`, keyed by `workspace_id` + `client` (service name) + `is_workspace_integration = true` |
+| `workspace_integrations` | `oauth_data` JSON with the workspace's own app: `base_url`, `client_id`, `client_secret` and its registered `redirect_uri`. NULL when the workspace has none and the row only holds the shared `resource_path`. Rows with `instance_shared` are legacy, kept for accounts made before connections went through the resource connect |
+| `variable` | Encrypted `access_token` at the connection path, linked to `account` via its `account` column |
+| `account` | `refresh_token` and the requested `scopes`. A token issued by the workspace app has `client` = service name and `is_workspace_integration = true`; one issued by the instance connect client has `client` = resource type |
+| `resource` | The connection's resource at the same path, of the service's resource type, `{ "token": "$var:<path>" }` |
 
-The `decrypt_oauth_data()` function in `lib.rs` assembles these into a unified struct:
+A connection is any resource of the service's resource type with a variable at the same path, and
+there is one way to make one: the resource connect drawer (`AppConnectInner.svelte`), opened from
+Resources or the trigger picker with the service's `required_scopes` added. It connects through the
+workspace's app when there is one (`generate_connect_url` and `callback` here, which only build the
+authorize URL with a signed state and exchange the code), otherwise through the instance connect
+client (`/oauth/connect/{client}`). Either way the drawer saves the token with `createAccount`.
+`http_client_request` refreshes a workspace-app account with the workspace's client and any other
+through the variable store (`windmill_store`'s `_refresh_token`). A connection whose account lacks
+some of `ServiceName::oauth_scopes` reports them as `missing_scopes`. Reconnecting opens the drawer
+on the existing path with those plus the account's own scopes, and `createAccount` with `replace`
+swaps the token and account in place.
+
+A user may use a connection when they can read its variable (checked with a user transaction,
+so the variable's row-level security decides): `resolve_usable_connection` /
+`list_usable_connections` in `lib.rs`. The exception is the **workspace connection**: an admin
+may share one connection per service (`workspace_integrations.resource_path`, set by
+`POST .../workspace_connection`), and every member may then use it without reading its token.
+Renames carry the marker along; disconnecting clears it. Background work (sync, renewal, rename re-registration,
+webhook handling) uses the stored `connection_path` directly.
+
+`decrypt_oauth_data(db, w_id, service, connection_path)` assembles these into one struct, and
+every service's `OAuthData` carries `connection_path` so `http_client_request` can refresh and
+write back the right connection:
 ```rust
 pub struct OAuthConfig {
     pub base_url: String,
-    pub access_token: String,      // decrypted from variable
-    pub refresh_token: Option<String>, // from account table
+    pub access_token: String,      // decrypted from the connection's variable
+    pub refresh_token: Option<String>, // from its account
     pub client_id: String,         // from oauth_data or instance settings
     pub client_secret: String,     // from oauth_data or instance settings
+    pub connection_path: String,
 }
 ```
 
-Instance-level sharing: when `oauth_data.instance_shared == true`, `client_id` and `client_secret` are read from global settings instead of workspace_integrations.
+A refreshed token is written back by connection path and account id, never by service: providers
+like Nextcloud rotate refresh tokens, so writing one onto another account breaks its next refresh.
 
 ### URL Resolution
 
@@ -311,7 +338,7 @@ impl External for NewService {
         });
 
         let response: CreateTriggerResponse = self
-            .http_client_request(&url, Method::POST, w_id, tx, db, None, Some(&payload))
+            .http_client_request(&url, Method::POST, w_id, &oauth_data.connection_path, db, None, Some(&payload))
             .await?;
 
         Ok(response)
@@ -343,7 +370,7 @@ impl External for NewService {
         });
 
         let _: serde_json::Value = self
-            .http_client_request(&url, Method::PUT, w_id, tx, db, None, Some(&payload))
+            .http_client_request(&url, Method::PUT, w_id, &oauth_data.connection_path, db, None, Some(&payload))
             .await?;
 
         // Fetch back the updated state to get the resolved config
@@ -361,7 +388,7 @@ impl External for NewService {
         tx: &mut PgConnection,
     ) -> Result<Self::TriggerData> {
         let url = format!("{}/api/webhooks/{}", oauth_data.base_url, external_id);
-        self.http_client_request::<_, ()>(&url, Method::GET, w_id, tx, db, None, None).await
+        self.http_client_request::<_, ()>(&url, Method::GET, w_id, &oauth_data.connection_path, db, None, None).await
     }
 
     async fn delete(
@@ -374,7 +401,7 @@ impl External for NewService {
     ) -> Result<()> {
         let url = format!("{}/api/webhooks/{}", oauth_data.base_url, external_id);
         let _: serde_json::Value = self
-            .http_client_request::<_, ()>(&url, Method::DELETE, w_id, tx, db, None, None)
+            .http_client_request::<_, ()>(&url, Method::DELETE, w_id, &oauth_data.connection_path, db, None, None)
             .await
             .or_else(|e| match &e {
                 Error::InternalErr(msg) if msg.contains("404") => Ok(serde_json::Value::Null),
@@ -745,11 +772,21 @@ pub async fn prepare_native_trigger_args(service_name, db, w_id, headers, body) 
 }
 ```
 
-### Instance-Level OAuth Credentials
+### Instance and Workspace OAuth Clients
 
-When `workspace_integrations.oauth_data.instance_shared == true`, `decrypt_oauth_data()` reads `client_id` and `client_secret` from instance-level global settings instead of workspace-level. This allows admins to share OAuth app credentials across workspaces.
+Every workspace can connect through the instance's connect client for a service; there is no
+per-workspace sharing switch. A workspace app, when configured, takes precedence in the resource
+connect drawer. `workspace_integrations.oauth_data.instance_shared == true` only appears on rows
+written before connections went through the resource connect: `decrypt_oauth_data()` then reads
+`client_id` and `client_secret` from the instance settings to refresh those legacy accounts.
 
-The frontend handles this via the `generate_instance_connect_url` endpoint in `workspace_integrations.rs`.
+For a workspace app the server picks the redirect URI (`redirect_uri_for`), identically when
+exchanging the code: the `redirect_uri` it was saved with, or
+`/workspace_settings?tab=native_triggers&service=<s>` for one saved before that was stored. Every
+page a provider can send the user back to (`/oauth/callback/{client}`,
+`/user/login_callback/{client}`, the workspace settings page, the legacy
+`/oauth/callback/github/native_trigger`) recognises the signed state and hands it to
+`NativeOAuthCallback`, which exchanges the code and posts the token to the drawer that opened it.
 
 ---
 

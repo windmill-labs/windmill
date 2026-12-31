@@ -8,8 +8,9 @@
 use anyhow::Context;
 use monitor::{
     flush_pending_log_files_to_object_store, load_base_url, load_otel,
-    reload_critical_alerts_on_db_oversize, reload_delete_logs_periodically_setting,
-    reload_indexer_config, reload_instance_python_version_setting, reload_maven_repos_setting,
+    reload_cran_repo_url_setting, reload_critical_alerts_on_db_oversize,
+    reload_delete_logs_periodically_setting, reload_indexer_config,
+    reload_instance_python_version_setting, reload_maven_repos_setting,
     reload_maven_settings_xml_setting, reload_no_default_maven_setting,
     reload_nuget_config_setting, reload_powershell_repo_pat_setting,
     reload_powershell_repo_url_setting, reload_ruby_repos_setting,
@@ -38,26 +39,31 @@ use windmill_ai::ai_cache::bump_instance_ai_config_revision;
 use windmill_common::{
     agent_workers::AgentConfig,
     global_settings::{
-        AI_CONFIG_SETTING, APP_WORKSPACED_ROUTE_SETTING, AUDIT_LOG_RETENTION_DAYS_SETTING,
-        BASE_URL_SETTING, BUNFIG_INSTALL_SCOPES_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING,
-        CONCURRENCY_KEY_MAX_QUEUED_SETTING, CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING,
+        AI_CONFIG_SETTING, API_BASE_URL_APPLIES_TO_SETTING, API_BASE_URL_SETTING,
+        APP_WORKSPACED_ROUTE_SETTING, AUDIT_LOG_RETENTION_DAYS_SETTING, BASE_URL_SETTING,
+        BUNFIG_INSTALL_SCOPES_SETTING, BUN_INSTALL_MIN_RELEASE_AGE_SETTING, BUN_PRODUCTION_MODE_SETTING,
+        CARGO_REGISTRIES_SETTING, CONCURRENCY_KEY_MAX_QUEUED_SETTING,
+        CONCURRENCY_LIMIT_IN_ORDER_SETTING, CRITICAL_ALERTS_ON_DB_OVERSIZE_SETTING,
         CRITICAL_ALERTS_ON_TOKEN_EXPIRY_SETTING, CRITICAL_ALERT_MUTE_UI_SETTING,
         CRITICAL_ALERT_MUTE_ZOMBIE_JOB_RESTART_SETTING, CRITICAL_ERROR_CHANNELS_SETTING,
         CUSTOM_TAGS_SETTING, DEFAULT_TAGS_PER_WORKSPACE_SETTING, DEFAULT_TAGS_WORKSPACES_SETTING,
-        DEPENDENCY_JOB_TAG_SETTING, DISABLE_PASSWORD_LOGIN_SETTING, EMAIL_DOMAIN_SETTING,
-        ENV_SETTINGS, EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING,
-        EXTRA_PIP_INDEX_URL_SETTING, FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING,
-        HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING, HTTP_ROUTE_WORKSPACED_ROUTE_SETTING,
-        HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING, INDEXER_SETTING,
-        INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
+        DEPENDENCY_JOB_TAG_SETTING, DEV_WORKSPACE_ISOLATION_SETTING,
+        DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING, DEV_WORKSPACE_TAG_SUFFIX_SETTING,
+        DISABLE_PASSWORD_LOGIN_SETTING, EMAIL_DOMAIN_SETTING, ENV_SETTINGS,
+        EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
+        FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
+        HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING,
+        STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
+        INDEXER_SETTING, INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
         JOB_DEFAULT_TIMEOUT_SECS_SETTING, JOB_ISOLATION_SETTING, JWT_SECRET_SETTING,
         KEEP_JOB_DIR_SETTING, LICENSE_KEY_SETTING, MAVEN_REPOS_SETTING, MAVEN_SETTINGS_XML_SETTING,
         MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING, MONITOR_LOGS_ON_OBJECT_STORE_SETTING,
-        NO_DEFAULT_MAVEN_SETTING, NPM_CONFIG_REGISTRY_SETTING, NSJAIL_TMPFS_SIZE_MB_SETTING,
-        NSJAIL_TMP_BACKING_SETTING, NUGET_CONFIG_SETTING, OAUTH_SETTING, OTEL_SETTING,
-        OTEL_TRACES_RETENTION_SECS_SETTING, OTEL_TRACING_PROXY_SETTING, PIP_INDEX_URL_SETTING,
-        POWERSHELL_REPO_PAT_SETTING, POWERSHELL_REPO_URL_SETTING, PREVIEW_TAGS_OVERRIDE_SETTING,
-        REQUEST_SIZE_LIMIT_SETTING, REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING,
+        NO_DEFAULT_MAVEN_SETTING, NPMRC_SETTING, NPM_CONFIG_REGISTRY_SETTING,
+        NSJAIL_TMPFS_SIZE_MB_SETTING, NSJAIL_TMP_BACKING_SETTING, NUGET_CONFIG_SETTING,
+        OAUTH_SETTING, OTEL_SETTING, OTEL_TRACES_RETENTION_SECS_SETTING,
+        OTEL_TRACING_PROXY_SETTING, PIP_INDEX_URL_SETTING, POWERSHELL_REPO_PAT_SETTING,
+        POWERSHELL_REPO_URL_SETTING, PREVIEW_TAGS_OVERRIDE_SETTING, REQUEST_SIZE_LIMIT_SETTING,
+        REQUIRE_PREEXISTING_USER_FOR_OAUTH_SETTING, REQUIRE_TOTP_SETTING,
         RESTART_COORDINATION_SETTING, RETENTION_PERIOD_SECS_OVERRIDES_SETTING,
         RETENTION_PERIOD_SECS_SETTING, RUBY_REPOS_SETTING, SAML_METADATA_SETTING,
         SANDBOX_IMAGE_CACHE_MAX_MB_SETTING, SANDBOX_IMAGE_DEFAULT_REGISTRY_SETTING,
@@ -128,29 +134,35 @@ use windmill_worker::{
 };
 
 use crate::monitor::{
-    initial_load, load_concurrency_key_max_queued, load_dependency_job_tag,
+    initial_load, load_api_base_url, load_api_base_url_applies_to, load_concurrency_key_max_queued,
+    load_concurrency_limit_in_order, load_dependency_job_tag, load_dev_workspace_isolation,
+    load_dev_workspace_isolation_skip_non_dev_forks, load_dev_workspace_tag_suffix,
     load_disable_password_login, load_fork_workspace_tag_append_fork_suffix, load_keep_job_dir,
     load_mcp_disable_token_query_param, load_metrics_debug_enabled, load_preview_tags_override,
-    load_require_preexisting_user, load_retention_period_overrides, load_tag_per_workspace_enabled,
-    load_tag_per_workspace_workspaces, load_workspace_fairness_duration_secs,
-    load_workspace_fairness_enabled, load_workspace_fairness_max_percent,
-    load_workspace_fairness_min_total, load_workspace_max_queued_jobs, monitor_db,
-    reload_app_workspaced_route_setting, reload_audit_log_retention_days_setting,
-    reload_base_url_setting, reload_bun_install_min_release_age_setting,
-    reload_bunfig_install_scopes_setting, reload_critical_alert_mute_ui_setting,
+    load_require_preexisting_user, load_require_totp, load_retention_period_overrides,
+    load_tag_per_workspace_enabled, load_tag_per_workspace_workspaces,
+    load_workspace_fairness_duration_secs, load_workspace_fairness_enabled,
+    load_workspace_fairness_max_percent, load_workspace_fairness_min_total,
+    load_workspace_max_queued_jobs, monitor_db, reload_app_workspaced_route_setting,
+    reload_audit_log_retention_days_setting, reload_base_url_setting,
+    reload_bun_install_min_release_age_setting, reload_bun_production_mode_setting,
+    reload_bunfig_install_scopes_setting,
+    reload_cargo_registries_setting, reload_critical_alert_mute_ui_setting,
     reload_critical_alert_mute_zombie_job_restart_setting,
     reload_critical_alerts_on_token_expiry_setting, reload_critical_error_channels_setting,
     reload_extra_pip_index_url_setting, reload_http_route_default_allowed_origins_setting,
     reload_http_route_workspaced_route_setting, reload_hub_api_secret_setting,
+    reload_static_websites_on_instance_origin_setting,
     reload_hub_base_url_setting, reload_instance_events_webhook_setting,
     reload_job_default_timeout_setting, reload_job_isolation_setting, reload_jwt_secret_setting,
-    reload_license_key, reload_npm_config_registry_setting, reload_nsjail_tmp_backing_setting,
-    reload_nsjail_tmpfs_size_setting, reload_otel_traces_retention_secs_setting,
-    reload_otel_tracing_proxy_setting, reload_pip_index_url_setting,
-    reload_retention_period_setting, reload_sandbox_image_cache_max_setting,
-    reload_sandbox_image_default_registry_setting, reload_sandbox_image_max_size_setting,
-    reload_sandbox_image_pull_policy_setting, reload_sandbox_registry_auth_setting,
-    reload_scim_token_setting, reload_service_log_retention_secs_setting, reload_smtp_config,
+    reload_license_key, reload_npm_config_registry_setting, reload_npmrc_setting,
+    reload_nsjail_tmp_backing_setting, reload_nsjail_tmpfs_size_setting,
+    reload_otel_traces_retention_secs_setting, reload_otel_tracing_proxy_setting,
+    reload_pip_index_url_setting, reload_retention_period_setting,
+    reload_sandbox_image_cache_max_setting, reload_sandbox_image_default_registry_setting,
+    reload_sandbox_image_max_size_setting, reload_sandbox_image_pull_policy_setting,
+    reload_sandbox_registry_auth_setting, reload_scim_token_setting,
+    reload_service_log_retention_secs_setting, reload_smtp_config,
     reload_store_audit_logs_s3_setting, reload_uv_exclude_newer_setting,
     reload_uv_index_strategy_setting, reload_uv_python_install_mirror_setting,
     reload_worker_config, MonitorIteration,
@@ -180,7 +192,7 @@ mod windows_service_ee;
 
 pub fn setup_deno_runtime() -> anyhow::Result<()> {
     #[cfg(feature = "deno_core")]
-    windmill_runtime_nativets::setup_deno_runtime()?;
+    windmill_runtime_nativets::setup_deno_runtime(windmill_nativets_snapshot::SNAPSHOT)?;
     Ok(())
 }
 
@@ -258,7 +270,41 @@ lazy_static::lazy_static! {
         .unwrap_or(10);
 }
 
+/// Keeps the parse helper pool's map of workspace to paying account current, so that the
+/// workspaces of one account share one part of the pool. A workspace with a billing customer is
+/// charged to it, any other to the user who created it (a fork to its parent's), never to the
+/// `owner` its admins may edit. A workspace whose owner changes stays with its creator until it
+/// has a billing customer of its own.
+async fn refresh_parse_payers(db: windmill_common::DB) {
+    loop {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT w.id, COALESCE('customer:' || ws.customer_id, 'creator:' || w.created_by, 'workspace:' || w.id)
+             FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+             WHERE NOT w.deleted",
+        )
+        .fetch_all(&db)
+        .await;
+        match rows {
+            Ok(rows) => windmill_parse_helper::set_workspace_payers(rows.into_iter().collect()),
+            Err(e) => tracing::warn!("cannot read the accounts of workspaces: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
 pub fn main() -> anyhow::Result<()> {
+    GIT_VERSION.set(git_version::git_version!(
+        args = ["--tag", "--always"],
+        fallback = "unknown-version"
+    ));
+
+    // A parse helper serves parse requests on stdin and exits, before any of the set-up below.
+    windmill_jseval::register_helper_ops();
+    windmill_parse_helper::run_as_helper_if_requested();
+
+    #[cfg(feature = "static_frontend")]
+    windmill_api::set_frontend_assets(windmill_frontend_assets::get);
+
     // On Windows with enterprise feature, check if running as a service
     #[cfg(all(windows, feature = "enterprise", feature = "private"))]
     {
@@ -307,6 +353,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
     for git_sync_path in [
         windmill_common::workspaces::LATEST_GIT_SYNC_SCRIPT_PATH,
         windmill_common::workspaces::GIT_SYNC_PULL_SCRIPT_PATH,
+        windmill_common::workspaces::GIT_SYNC_REVIEW_SCRIPT_PATH,
     ] {
         let git_sync_path = git_sync_path.to_string();
         if !all_paths.contains(&git_sync_path) {
@@ -322,7 +369,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
             .as_ref()
             .is_some_and(|x| x == &ScriptLang::Deno)
         {
-            let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, Uuid::new_v4());
+            let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, cache_init_job_id(path));
             create_dir_all(&job_dir)?;
             let _ = windmill_worker::generate_deno_lock(
                 &Uuid::nil(),
@@ -339,7 +386,7 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
             .await?;
             tokio::fs::remove_dir_all(job_dir).await?;
         } else if res.language.as_ref().is_some_and(|x| x == &ScriptLang::Bun) {
-            let job_id = Uuid::new_v4();
+            let job_id = cache_init_job_id(path);
             let job_dir = format!("{}/cache_init/{}", *WINDMILL_DIR, job_id);
             create_dir_all(&job_dir)?;
             if let Some(lock) = res.lockfile {
@@ -404,6 +451,14 @@ async fn cache_hub_scripts(file_path: Option<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Named after the script, not at random: bundling writes the job directory into the bundle, and
+/// the image's pre-cache layer is only reused across releases while its bytes stay the same.
+fn cache_init_job_id(path: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(path.as_bytes());
+    Uuid::from_slice(&digest[..16]).expect("16 bytes make a uuid")
+}
+
 async fn cache_hub_resource_types() -> anyhow::Result<()> {
     println!("Caching resource types from hub...");
 
@@ -435,6 +490,7 @@ fn print_help() {
     println!("  version              Show Windmill version and exit");
     println!("  cache [hubPaths.json]  Pre-cache hub scripts (default: ./hubPaths.json)");
     println!("  cache-rt             Pre-cache hub resource types");
+    println!("  cache-embedding-model [dir]  Pre-download the hub search embedding model, which a server otherwise downloads on first start; with dir, also write its files there, for the instance object store");
     println!("  sync-config <file>   Sync instance config from a YAML file to the database");
     println!("  operator             Run the Kubernetes operator (watches a ConfigMap)");
     #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
@@ -527,7 +583,9 @@ async fn windmill_main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("RUST_LOG", "info") }
     }
 
-    if let Err(_e) = rustls::crypto::ring::default_provider().install_default() {
+    // aws-lc-rs, not ring: it is the provider that offers the hybrid post-quantum key exchange
+    // (X25519MLKEM768), and every rustls client that does not pick its own provider uses this one.
+    if let Err(_e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
         println!("Failed to install rustls crypto provider");
     }
 
@@ -578,19 +636,35 @@ async fn windmill_main() -> anyhow::Result<()> {
         }
         "cache" => {
             tracing_subscriber::fmt::init();
+            cache_hub_scripts(std::env::args().nth(2)).await?;
+            return Ok(());
+        }
+        "cache-embedding-model" => {
+            tracing_subscriber::fmt::init();
             #[cfg(feature = "embedding")]
             {
                 println!("Caching embedding model...");
-                windmill_api::embeddings::ModelInstance::load_model_files().await?;
-                println!("Cached embedding model");
+                match std::env::args().nth(2) {
+                    Some(dir) => {
+                        windmill_api::embeddings::ModelInstance::export_model_files(
+                            std::path::Path::new(&dir),
+                        )
+                        .await?;
+                        println!(
+                            "Wrote the embedding model to {dir}: copy its files to {}/ in the instance object store",
+                            windmill_api::embeddings::MODEL_STORAGE_PREFIX
+                        );
+                    }
+                    None => {
+                        windmill_api::embeddings::ModelInstance::load_model_files().await?;
+                        println!("Cached embedding model");
+                    }
+                }
             }
             #[cfg(not(feature = "embedding"))]
             {
                 println!("Embeddings are not enabled, ignoring...");
             }
-
-            cache_hub_scripts(std::env::args().nth(2)).await?;
-
             return Ok(());
         }
         "-v" | "--version" | "version" => {
@@ -683,6 +757,41 @@ async fn windmill_main() -> anyhow::Result<()> {
         _ => {}
     }
 
+    // A worker that kept the variable would otherwise silently serve every workspace, the
+    // overloaded one included.
+    if std::env::var("WORKSPACE_FAIRNESS_RESERVE_WORKER")
+        .is_ok_and(|x| x == "1" || x.eq_ignore_ascii_case("true"))
+    {
+        eprintln!(
+            "WORKSPACE_FAIRNESS_RESERVE_WORKER is no longer read: unset it and enable \"Fairness \
+             reserve\" (fairness_reserve) in the worker group config instead"
+        );
+        std::process::exit(1);
+    }
+
+    // Before `num_workers`: it reads `WORKER_GROUP`, which an agent authenticating with a
+    // workload identity token only learns from the server.
+    let agent_setup = if mode == Mode::Agent {
+        let agent_config = match AgentConfig::from_env() {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        let suffix = resolve_worker_suffix(&hostname, 1)?;
+        if let Err(e) = agent_config.resolve_workload_identity(&suffix).await {
+            eprintln!(
+                "Agent worker could not authenticate with its workload identity token, check \
+                 AGENT_IDENTITY_TOKEN_FILE and BASE_INTERNAL_URL (the reason is in the server log): {e:#}"
+            );
+            std::process::exit(1);
+        }
+        Some((agent_config, suffix))
+    } else {
+        None
+    };
+
     #[allow(unused_mut)]
     let mut num_workers = if mode == Mode::Server || mode == Mode::Indexer || mode == Mode::MCP {
         0
@@ -735,19 +844,11 @@ async fn windmill_main() -> anyhow::Result<()> {
         .and_then(|x| x.parse().ok())
         .unwrap_or(IpAddr::from(default_bind_addr));
 
-    let (conn, first_suffix, agent_config) = if mode == Mode::Agent {
-        let agent_config = match AgentConfig::from_env() {
-            Ok(config) => config,
-            Err(e) => {
-                tracing::error!("{e}");
-                std::process::exit(1);
-            }
-        };
+    let (conn, first_suffix, agent_config) = if let Some((agent_config, suffix)) = agent_setup {
         tracing::info!(
             "Creating http client for cluster using base internal url {}",
             agent_config.base_internal_url
         );
-        let suffix = resolve_worker_suffix(&hostname, 1)?;
         (
             Connection::Http(agent_config.build_http_client(&suffix)),
             Some(suffix),
@@ -798,6 +899,26 @@ async fn windmill_main() -> anyhow::Result<()> {
 
     let _guard = windmill_common::tracing_init::initialize_tracing(&hostname, &mode, &environment);
 
+    match windmill_parse_helper::enable_current_exe() {
+        Ok(()) => windmill_parse_helper::warm(1),
+        Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),
+    }
+    // Without helpers, parses and expressions run in this process, where one workspace's slow
+    // expression holds a thread no limit can take back: acceptable where the instance's
+    // workspaces belong to one organization, not where they belong to many.
+    if *windmill_common::worker::CLOUD_HOSTED && !windmill_parse_helper::is_isolated() {
+        anyhow::bail!(
+            "parser processes are required on a multi-tenant instance: set {} above 0, and \
+             check that this process can locate its own binary",
+            windmill_parse_helper::POOL_SIZE_ENV
+        );
+    }
+    if *windmill_common::worker::CLOUD_HOSTED {
+        if let Some(db) = conn.as_sql() {
+            tokio::spawn(refresh_parse_payers(db.clone()));
+        }
+    }
+
     let is_agent = mode == Mode::Agent;
 
     let mut migration_handle: Option<JoinHandle<()>> = None;
@@ -846,6 +967,8 @@ async fn windmill_main() -> anyhow::Result<()> {
     let worker_mode = num_workers > 0;
 
     if worker_mode {
+        windmill_common::worker::warn_secret_shaped_whitelist_envs();
+
         #[cfg(any(target_os = "linux"))]
         if let Err(e) = disable_oom_group() {
             tracing::warn!(
@@ -991,7 +1114,7 @@ Windmill Community Edition {GIT_VERSION}
             tracing::error!("Failed to reload license key: {err:#}");
             if is_agent {
                 tracing::error!(
-                    "Agent worker cannot connect to server. Please check AGENT_TOKEN and BASE_INTERNAL_URL"
+                    "Agent worker cannot connect to server. Please check AGENT_TOKEN (or AGENT_IDENTITY_TOKEN_FILE) and BASE_INTERNAL_URL"
                 );
                 std::process::exit(1);
             }
@@ -1052,12 +1175,8 @@ Windmill Community Edition {GIT_VERSION}
 
         // Before the first load: it can sign a token for instance object storage.
         #[cfg(all(feature = "enterprise", feature = "openidconnect", feature = "private"))]
-        windmill_common::oidc_ee::init_oidc_signing(
-            &conn,
-            server_mode,
-            killpill_rx.resubscribe(),
-        )
-        .await?;
+        windmill_common::oidc_ee::init_oidc_signing(&conn, server_mode, killpill_rx.resubscribe())
+            .await?;
 
         initial_load(
             &conn,
@@ -1228,6 +1347,9 @@ Windmill Community Edition {GIT_VERSION}
         #[cfg(all(feature = "private", feature = "enterprise"))]
         let otel_killpill_rx = killpill_rx.resubscribe();
 
+        if !(server_mode || mcp_mode || indexer_mode) {
+            windmill_common::client_ip::serve_local_jobs_only();
+        }
         let server_f = async {
             if !is_agent {
                 if let Some(db) = conn.as_sql() {
@@ -1582,6 +1704,23 @@ Windmill Community Edition {GIT_VERSION}
         // internal url so the workers get past that oneshot before it builds its router.
         // Ordering `server_f` first makes them wait out the whole build instead.
         if mcp_mode {
+            // No monitor loop delivers setting changes here, and the MCP server enforces token IP
+            // allowlists too: a proxy the main API stopped trusting must not stay trusted here.
+            if let Some(db) = conn.as_sql() {
+                let db = db.clone();
+                let mut killpill_rx = killpill_tx.subscribe();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = killpill_rx.recv() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(*LISTEN_NEW_EVENTS_INTERVAL_SEC)) => {
+                                windmill_common::client_ip::reload(&db).await;
+                                windmill_common::instance_ip_allowlist::reload(&db).await;
+                            }
+                        }
+                    }
+                });
+            }
             futures::try_join!(workers_f, server_f)?;
         } else {
             futures::try_join!(
@@ -1655,7 +1794,7 @@ async fn process_notify_event(
                 "Webhook change detected, invalidating webhook cache: {}",
                 payload
             );
-            windmill_api::webhook_util::WEBHOOK_CACHE.remove(payload);
+            windmill_api::webhook_util::invalidate_webhook_cache(payload);
         }
         "notify_workspace_envs_change" => {
             tracing::info!(
@@ -1664,12 +1803,15 @@ async fn process_notify_event(
             );
             windmill_common::variables::CUSTOM_ENVS_CACHE.remove(payload);
         }
-        "notify_operator_settings_change" => {
+        // Written by the legacy operator settings mirror, always alongside a role override.
+        c if c == "notify_operator_settings_change"
+            || c == windmill_common::roles::ROLE_OVERRIDES_CHANGE_CHANNEL =>
+        {
             tracing::info!(
-                "Operator settings change detected, invalidating operator rights cache: {}",
+                "Role overrides change detected, invalidating workspace roles cache: {}",
                 payload
             );
-            windmill_common::workspaces::invalidate_operator_rights_cache(payload);
+            windmill_common::roles::invalidate_workspace_roles_cache(payload);
         }
         "notify_asset_producer_change" => {
             tracing::debug!(
@@ -1738,11 +1880,13 @@ async fn process_notify_event(
                             windmill_api_scripts::scripts::RAW_SCRIPT_LATEST_HASH_CACHE
                                 .remove(&format!("{workspace_id}:{path}"));
                             if *kind == "preprocessor" {
+                                // A stored flow can spell the path with the leading `/` the worker
+                                // tolerates, and must not keep the old format when it runs.
                                 match sqlx::query_scalar::<_, i64>(
                                     "SELECT fv.id
                                     FROM flow f
                                     INNER JOIN flow_version fv ON fv.id = f.versions[array_upper(f.versions, 1)]
-                                    WHERE fv.value->'preprocessor_module'->'value'->>'path' = $1 AND f.workspace_id = $2",
+                                    WHERE fv.value->'preprocessor_module'->'value'->>'path' IN ($1, '/' || $1) AND f.workspace_id = $2",
                                 )
                                 .bind(*path)
                                 .bind(*workspace_id)
@@ -1752,6 +1896,7 @@ async fn process_notify_event(
                                         for version in flow_versions {
                                             for trigger_kind in TriggerKind::iter() {
                                                 let key = (windmill_common::triggers::HubOrWorkspaceId::WorkspaceId(workspace_id.to_string()), version, trigger_kind);
+                                                windmill_common::triggers::RUNNABLE_FORMAT_FAILURE_CACHE.remove(&key);
                                                 windmill_common::triggers::RUNNABLE_FORMAT_VERSION_CACHE.remove(&key);
                                             }
                                         }
@@ -1763,12 +1908,6 @@ async fn process_notify_event(
                             }
                         }
                         "flow" => {
-                            let dynamic_input_key =
-                                windmill_common::jobs::generate_dynamic_input_key(
-                                    workspace_id,
-                                    path,
-                                );
-                            windmill_common::DYNAMIC_INPUT_CACHE.remove(&dynamic_input_key);
                             windmill_common::FLOW_VERSION_CACHE.remove(&key);
                         }
                         _ => {
@@ -1801,6 +1940,18 @@ async fn process_notify_event(
                 payload.get(..8).unwrap_or(payload)
             );
             windmill_api::auth::invalidate_token_from_cache(payload);
+        }
+        "notify_workspace_auth_reset" => {
+            tracing::info!("Workspace id {payload} freed, dropping its cached state");
+            windmill_api::auth::invalidate_workspace_from_cache(payload);
+            // Kept for minutes or until changed: a workspace created under the id within that
+            // time would encrypt with the deleted one's key and send its events to its webhook.
+            windmill_common::variables::WORKSPACE_CRYPT_CACHE.remove(payload);
+            windmill_common::variables::CUSTOM_ENVS_CACHE.remove(payload);
+            windmill_api::webhook_util::invalidate_webhook_cache(payload);
+            windmill_common::roles::invalidate_workspace_roles_cache(payload);
+            windmill_common::assets::MACRO_REGISTRY_CACHE.remove(payload);
+            windmill_queue::asset_dispatch::ASSET_PRODUCER_WRITES_CACHE.remove(payload);
         }
         "notify_user_email_change" => {
             // `<workspace_id>:<username>`, or `*:<username>` from a `password` change, which
@@ -1881,6 +2032,21 @@ async fn process_notify_event(
                         tracing::error!("Error loading dependency job tag: {e:#}");
                     }
                 }
+                DEV_WORKSPACE_ISOLATION_SETTING => {
+                    if let Err(e) = load_dev_workspace_isolation(db).await {
+                        tracing::error!("Error loading dev workspace isolation: {e:#}");
+                    }
+                }
+                DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING => {
+                    if let Err(e) = load_dev_workspace_isolation_skip_non_dev_forks(db).await {
+                        tracing::error!("Error loading dev workspace isolation of forks: {e:#}");
+                    }
+                }
+                DEV_WORKSPACE_TAG_SUFFIX_SETTING => match load_dev_workspace_tag_suffix(db).await {
+                    Ok(true) if worker_mode => reload_worker_config(db, tx.clone(), true).await,
+                    Ok(_) => (),
+                    Err(e) => tracing::error!("Error loading dev workspace tag suffix: {e:#}"),
+                },
                 WORKSPACE_FAIRNESS_ENABLED_SETTING => {
                     if let Err(e) = load_workspace_fairness_enabled(db).await {
                         tracing::error!("Error loading workspace fairness enabled: {e:#}");
@@ -1899,6 +2065,11 @@ async fn process_notify_event(
                 WORKSPACE_FAIRNESS_MIN_TOTAL_SETTING => {
                     if let Err(e) = load_workspace_fairness_min_total(db).await {
                         tracing::error!("Error loading workspace fairness min total: {e:#}");
+                    }
+                }
+                CONCURRENCY_LIMIT_IN_ORDER_SETTING => {
+                    if let Err(e) = load_concurrency_limit_in_order(db).await {
+                        tracing::error!("Error loading concurrency limit in order: {e:#}");
                     }
                 }
                 CONCURRENCY_KEY_MAX_QUEUED_SETTING => {
@@ -1974,10 +2145,12 @@ async fn process_notify_event(
                 BUN_INSTALL_MIN_RELEASE_AGE_SETTING => {
                     reload_bun_install_min_release_age_setting(conn).await
                 }
+                BUN_PRODUCTION_MODE_SETTING => reload_bun_production_mode_setting(conn).await,
                 INSTANCE_PYTHON_VERSION_SETTING => {
                     reload_instance_python_version_setting(conn).await
                 }
                 NPM_CONFIG_REGISTRY_SETTING => reload_npm_config_registry_setting(conn).await,
+                NPMRC_SETTING => reload_npmrc_setting(conn).await,
                 BUNFIG_INSTALL_SCOPES_SETTING => reload_bunfig_install_scopes_setting(conn).await,
                 NUGET_CONFIG_SETTING => reload_nuget_config_setting(conn).await,
                 POWERSHELL_REPO_URL_SETTING => reload_powershell_repo_url_setting(conn).await,
@@ -1986,6 +2159,10 @@ async fn process_notify_event(
                 MAVEN_SETTINGS_XML_SETTING => reload_maven_settings_xml_setting(conn).await,
                 NO_DEFAULT_MAVEN_SETTING => reload_no_default_maven_setting(conn).await,
                 RUBY_REPOS_SETTING => reload_ruby_repos_setting(conn).await,
+                windmill_common::global_settings::CRAN_REPO_URL_SETTING => {
+                    reload_cran_repo_url_setting(conn).await
+                }
+                CARGO_REGISTRIES_SETTING => reload_cargo_registries_setting(conn).await,
                 WORKSPACE_REGISTRIES_SETTING => reload_workspace_registries_setting(conn).await,
                 HUB_API_SECRET_SETTING => reload_hub_api_secret_setting(conn).await,
                 KEEP_JOB_DIR_SETTING => {
@@ -2011,8 +2188,29 @@ async fn process_notify_event(
                 DISABLE_PASSWORD_LOGIN_SETTING => {
                     load_disable_password_login(db).await;
                 }
+                REQUIRE_TOTP_SETTING => {
+                    load_require_totp(db).await;
+                }
+                k if windmill_common::client_ip::SETTING_KEYS.contains(&k) => {
+                    windmill_common::client_ip::reload(db).await;
+                }
+                windmill_common::global_settings::WORKSPACE_ROLES_SETTING => {
+                    windmill_common::roles::invalidate_all_roles_cache();
+                }
                 MCP_DISABLE_TOKEN_QUERY_PARAM_SETTING => {
                     load_mcp_disable_token_query_param(db).await;
+                }
+                windmill_common::global_settings::MCP_EXTERNAL_IDP_SETTING => {
+                    crate::monitor::load_mcp_external_idp(db).await;
+                }
+                windmill_common::global_settings::INSTANCE_IP_ALLOWLIST_SETTING => {
+                    windmill_common::instance_ip_allowlist::reload(db).await;
+                }
+                API_BASE_URL_SETTING => {
+                    load_api_base_url(db).await;
+                }
+                API_BASE_URL_APPLIES_TO_SETTING => {
+                    load_api_base_url_applies_to(db).await;
                 }
                 EXPOSE_METRICS_SETTING => {
                     tracing::info!("Metrics setting changed, restarting");
@@ -2040,6 +2238,11 @@ async fn process_notify_event(
                 APP_WORKSPACED_ROUTE_SETTING => {
                     if let Err(e) = reload_app_workspaced_route_setting(db).await {
                         tracing::error!(error = %e, "Could not reload app workspaced route setting");
+                    }
+                }
+                STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING => {
+                    if let Err(e) = reload_static_websites_on_instance_origin_setting(db).await {
+                        tracing::error!(error = %e, "Could not reload static websites on instance origin setting");
                     }
                 }
                 HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING => {

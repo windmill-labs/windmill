@@ -210,7 +210,8 @@ under them stops).
   the fork as an admin member, since a plain fork carries only its creator. The fork's
   owner cannot be the identity: a non-admin's `wmill sync push` diffs against what it can
   see, so an item in a folder it cannot read reads as a create and the push fails on every
-  commit. CI tests do run as the owner (Phase 7), because they only execute.
+  commit. CI tests run as their own test script's identity (Phase 7), as they do on any
+  deploy: for a pulled test script, the identity the pull deployed it as.
 - Known and accepted: repo writers control the pull's includes through `wmill.yaml`, so a
   fork's owner can commit a user file that makes them admin of the fork and read the
   parent secrets it cloned, as with the `push-on-merge-to-forks` Action this replaces.
@@ -684,9 +685,11 @@ corresponds to; the check reflects that fork's current results on the PR head.
   the current head's check.
 - **Conclude** — the verdict is the head's own suite. Once the fork reflects the head (below)
   and its dependency jobs settled, every CI test the fork declares is dispatched once, one
-  run per `ci_test_reference` row the way a deploy of that item would (`trigger_all_ci_tests`,
-  as the fork's owner, the user who created it, with no more reach than they have; a
-  missing or disabled owner concludes the check as failure; and without the per-item
+  run per `ci_test_reference` row (one in all for a `test once:` test) the way a deploy of that
+  item would (`trigger_all_ci_tests`,
+  each run as its test script's own identity; a run that cannot be queued, because that
+  identity is missing, disabled or cannot write the tested item, queues none of the suite
+  and concludes the check as failure naming it; and without the per-item
   debounce so a deploy-triggered run of the same test cannot supersede a suite run), and the job ids are
   recorded on the synced-head row (`ci_test_job_ids`; `tests_dispatched_at` claims the
   dispatch so the per-job hook and the poller queue it once, and a claim that never recorded
@@ -730,9 +733,61 @@ installation; the timeout stops a hung test job from blocking a required check f
 rows cascade away with either workspace. A plain feature-branch or
 contributor-fork PR resolves to no fork workspace and gets an already-concluded `skipped`
 check (branch protection counts `skipped` as passing, so requiring the check does not block
-those PRs). A timeout on a repository pinned to a sync script older than the one that reports
-pushed commits names that as the reason. Known limit (accepted for v1): the fork's status is workspace-wide (all its
+those PRs). With `fail_ci_tests_check_without_workspace` on the parent's repository (parent-owned like
+`fork_open_prs`) that check is a `failure` telling the author to run `wmill workspace fork`; it
+also covers a `wm-fork/**` branch whose fork is gone and the `wm_deploy/**` promotion PRs. In
+both cases nothing is posted on a commit that already carries a fork's check row, so a plain
+branch never hides a fork's verdict; with the setting on, only a live fork's row counts. The settings
+page offers it on the primary sync repository only, since a fork copies no other and its branch
+could never pass there. It assumes one workspace tracks the branch: a second one tracking it
+knows nothing of the first's forks and would fail their PRs under the same check name. A timeout on
+a repository pinned to a sync script older than the one that reports pushed commits names that
+as the reason. Known limit (accepted for v1): the fork's status is workspace-wide (all its
 tested items), which for the one-fork-per-PR model equals the PR's scope.
+
+### Phase 8: AI review of pull requests (`wmill review`), implemented
+
+The deployment request panel's AI review, run on a pull request against a synced repository.
+One review, three runners: the panel, `wmill review` in a customer's CI, and an instance-side
+job on the pull request webhook, enabled per repository with `ai_review_prs`.
+
+- **Instance side.** On a pull request event against the tracked branch, the server enqueues
+  `GIT_SYNC_REVIEW_SCRIPT_PATH` as the read-only sync identity with an
+  `__git_sync_ai_review` marker (repository identity, number, head). The hub script clones the
+  base branch, fetches the host's head ref, returns `{skipped}` when the pull request moved
+  past that head, and otherwise runs `wmill review --json` from the `windmill-cli` it pins.
+  The completion hook (`post_git_pr_review_result`) posts the `post` payload that JSON
+  carries through the credential the server holds: a GitHub review per head, deduplicated by
+  the same marker `--post github` writes, or the one managed GitLab note; a failed job posts
+  a note saying so. The script is on the installation-token allowlist by slug.
+- **Who gets reviewed.** Only a head in the base repository: a contributor fork could
+  otherwise spend the workspace's AI at will. The setting is parent-owned like
+  `fork_open_prs`, so forks never hold it.
+- **Delivery.** A change to the review reaches the instance side as a `windmill-cli` release,
+  then a hub script version pinning it, then a bump of `GIT_SYNC_REVIEW_SCRIPT_PATH`, the same
+  chain as the sync scripts.
+
+- **One source for the review.** Prompt, size budget, withheld kinds and answer parsing live
+  in `frontend/src/lib/components/deploymentRequest/aiReviewCore.ts`, which imports nothing
+  but `folderInstructionScopes.ts`. `bun run gen:ai-review` vendors both into the CLI;
+  `cli/test/ai_review_bundle_unit.test.ts` fails on drift.
+- **One provider path.** The CLI calls `POST /api/w/{ws}/ai/complete`, which sends one
+  request through the `windmill-ai` query builders (`one_shot::complete_text`, shared with
+  agent-step compaction). A client of its own would have to copy the per-model handling the
+  frontend's `copilot/lib.ts` carries. A provider key held in CI is not supported for that
+  reason.
+- **Nothing from the head steers the review.** Review instructions (`ai_review_instruction`
+  resources) are read from the base branch's tip, never the pull request; a change to one is
+  reviewed as a change. The checkout's `wmill.yaml` and local profiles are never read, since
+  a `workspaces:` entry there could point the token at another server: base URL, workspace
+  and token come from flags only. Folder suffixes are matched in both formats rather than
+  read from config.
+- **Anchors.** The model reads each file as a numbered diff (`R<n>` head, `L<n>` base) with
+  20 lines of context. A comment is placed on a line only if GitHub's own 3-line-context diff
+  shows it, since one unplaceable comment fails the whole review; anything else goes in the
+  review body, as does everything after a 422.
+- **Reruns.** One review per head commit, found by a `<!-- windmill-ai-review:<sha> -->`
+  marker. A rerun still calls the model so `--fail-on` keeps gating, and skips the post.
 
 ## 16. Alternatives considered
 

@@ -1,6 +1,12 @@
 import { get } from 'svelte/store'
 import type { Schema, SupportedLanguage } from './common'
-import { FlowService, type Script, ScriptService, ScheduleService } from './gen'
+import {
+	FlowService,
+	type Script,
+	ScriptService,
+	ScheduleService,
+	type WorkspaceDefaultScripts
+} from './gen'
 import { hubBaseUrlStore, workspaceStore } from './stores'
 import { getHubFlowIdFromPath } from './utils'
 
@@ -232,6 +238,14 @@ export function processLangs(selected: string | undefined, langs: string[]): str
 
 export const defaultScriptLanguages = Object.fromEntries(scriptLanguagesArray)
 
+export function inlineScriptChoices(
+	settings?: WorkspaceDefaultScripts
+): [string, SupportedLanguage | 'docker'][] {
+	return processInlineLangs(undefined, settings?.order ?? Object.keys(defaultScriptLanguages))
+		.filter((lang) => defaultScriptLanguages[lang] && !settings?.hidden?.includes(lang))
+		.map((lang) => [defaultScriptLanguages[lang], lang as SupportedLanguage | 'docker'])
+}
+
 export async function getScriptByPath(
 	path: string,
 	// The acting workspace when called from a session live editor; defaults to
@@ -248,6 +262,8 @@ export async function getScriptByPath(
 	lock?: string
 	created_at?: string
 	hash?: string
+	on_behalf_of?: string
+	on_behalf_of_email?: string
 }> {
 	if (path.startsWith('hub/')) {
 		const { content, language, schema, lockfile } = await ScriptService.getHubScriptByPath({ path })
@@ -277,7 +293,9 @@ export async function getScriptByPath(
 			concurrency_time_window_s: script.concurrency_time_window_s,
 			lock: script.lock,
 			hash: script.hash,
-			created_at: script.created_at
+			created_at: script.created_at,
+			on_behalf_of: script.on_behalf_of,
+			on_behalf_of_email: script.on_behalf_of_email
 		}
 	}
 }

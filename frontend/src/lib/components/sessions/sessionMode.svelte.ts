@@ -85,6 +85,18 @@ export function isSessionPreviewFrame(): boolean {
 	}
 }
 
+// Open a page beside the current one: a new tab of the session when this window is one of its
+// preview frames (a browser tab would leave the session), a new browser tab otherwise.
+export function openBeside(href: string): void {
+	if (isSessionPreviewFrame()) {
+		try {
+			window.parent.postMessage({ type: 'wm.session.openPage', href }, window.location.origin)
+		} catch {}
+		return
+	}
+	window.open(href, '_blank')
+}
+
 // Append `?workspace=` to a canonical route so a full-page navigation (e.g.
 // "Open in workspace") lands on the session's effective workspace instead of
 // the navigation workspace. Unlike withMenuHidden, the menu is kept visible —

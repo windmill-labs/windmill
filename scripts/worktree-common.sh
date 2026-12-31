@@ -244,11 +244,23 @@ EOF
   fi
 }
 
+# Register the merge driver that backend/.gitattributes maps ee-repo-ref.txt to, so a plain
+# forward bump of that single-SHA file auto-resolves (scripts/ee-ref-merge.sh keeps the
+# newer windmill-ee-private commit) while a genuine divergence still stops for a human. The
+# driver command must be registered in git config; .gitattributes alone does not run it.
+# merge.* is shared config, so one call covers every worktree; it is idempotent.
+wm_register_ee_ref_merge_driver() {
+  local repo_root=$1
+  git -C "$repo_root" config merge.ee-ref.driver 'sh scripts/ee-ref-merge.sh %O %A %B' 2>/dev/null \
+    || echo "WARNING: could not register the ee-repo-ref merge driver" >&2
+}
+
 wm_shared_post_create() {
   local repo_root=$1
   local main_repo_root
 
   main_repo_root="$(wm_main_repo_root "$repo_root")"
+  wm_register_ee_ref_merge_driver "$repo_root"
   wm_allow_direnv "$repo_root"
   wm_setup_database "$repo_root" "${repo_root}/.env.local"
   wm_copy_dependencies "$repo_root" "$main_repo_root"

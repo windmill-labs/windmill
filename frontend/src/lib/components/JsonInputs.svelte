@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HostWindow from '$lib/components/common/HostWindow.svelte'
 	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import { createEventDispatcher, onDestroy, untrack } from 'svelte'
 	import { setEditorUnparseable } from './pendingEditorFlush'
@@ -13,13 +14,18 @@
 		 * payload nobody has typed into tracks the schema instead of going stale. The first edit
 		 * hands the buffer to the user and later changes stop overwriting it. */
 		initialCode?: string
+		/** Show the payload without taking edits. For a caller that must keep this editor
+		 * mounted while refusing writes: swapping it for the fields instead would mount the
+		 * widgets, and a `password` field mints a variable from whatever literal it opens on. */
+		readOnly?: boolean
 	}
 
 	let {
 		updateOnBlur = true,
 		placeholder = 'Write a JSON payload. The input schema will be inferred.<br/><br/>Example:<br/><br/>{<br/>&nbsp;&nbsp;"foo": "12"<br/>}',
 		selected = false,
-		initialCode = ''
+		initialCode = '',
+		readOnly = false
 	}: Props = $props()
 
 	let pendingJson = $state(untrack(() => initialCode))
@@ -101,7 +107,7 @@
 	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<HostWindow onkeydown={handleKeydown} />
 
 <!-- Add a hidden button that can receive focus -->
 <button bind:this={focusTrap} class="sr-only" tabindex="-1" aria-hidden="true">Focus trap</button>
@@ -130,6 +136,7 @@
 			bind:code={pendingJson}
 			lang="json"
 			class="h-full json-inputs-editor"
+			{readOnly}
 			{placeholder}
 		/>
 	</div>

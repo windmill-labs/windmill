@@ -4,7 +4,7 @@ mod tests {
     use windmill_parser::{Arg, MainArgSignature, ObjectProperty, ObjectType, Typ};
     use windmill_parser_ts::{
         parse_deno_signature, parse_expr_for_imports, parse_relative_imports,
-        remove_pinned_import_specifiers,
+        parse_runtime_relative_imports, remove_pinned_import_specifiers,
     };
 
     /// The server parses defaults natively, where a non-JSON literal cannot be evaluated
@@ -327,6 +327,14 @@ export const label = "pkg@1.2.3";
                 ..Default::default()
             }
         );
+    }
+
+    // `json_schema.rs` gives this name the AI provider picker's format.
+    #[test]
+    fn test_parse_ai_provider() {
+        let code = "import * as wmill from 'windmill-client'\nexport async function main(llm: wmill.AiProvider) {}";
+        let sig = parse_deno_signature(code, false, false, None).unwrap();
+        assert_eq!(sig.args[0].typ, Typ::Resource("ai_provider".to_string()));
     }
 
     #[test]
@@ -945,6 +953,19 @@ export const label = "pkg@1.2.3";
     }
 
     #[test]
+    fn test_runtime_relative_imports_skip_type_only() {
+        let code = r#"
+        import type { Shape } from "./types";
+        import { helper } from "./helper";
+        export async function main(s: Shape) { return helper(s); }
+        "#;
+        let result = parse_runtime_relative_imports(code, "f/folder/script").unwrap();
+        assert_eq!(result, vec!["f/folder/helper"]);
+        let all = parse_relative_imports(code, "f/folder/script").unwrap();
+        assert_eq!(all, vec!["f/folder/helper", "f/folder/types"]);
+    }
+
+    #[test]
     fn test_relative_imports_double_dot() {
         let code = r#"
         import { utils } from "../utils/helper";
@@ -1030,6 +1051,41 @@ export const label = "pkg@1.2.3";
                 "f/lib/errors/types",
                 "f/lib/errors/types-only",
             ]
+        );
+    }
+
+    #[test]
+    fn test_parse_deno_sig_jsdoc_param_descriptions() {
+        let code = r#"
+/**
+ * Greets someone.
+ * @param {string} name - Who to greet
+ * @param [times=1] How many
+ *   times to say it
+ * @param missing Not a parameter
+ * @param ids One [id] | many
+ * @returns nothing
+ */
+export async function main(name: string, times = 1, tags: string | string[], plain: string, ids: string) {}
+"#;
+        let sig = parse_deno_signature(code, false, false, None).unwrap();
+        let otyps: Vec<_> = sig.args.iter().map(|a| a.otyp.as_deref()).collect();
+        assert_eq!(
+            otyps,
+            vec![
+                Some("Who to greet"),
+                Some("How many times to say it"),
+                Some("string | string[]"),
+                None,
+                None
+            ]
+        );
+        // The job path (skip_dflt) does not read comments.
+        let sig = parse_deno_signature(code, true, false, None).unwrap();
+        let otyps: Vec<_> = sig.args.iter().map(|a| a.otyp.as_deref()).collect();
+        assert_eq!(
+            otyps,
+            vec![None, None, Some("string | string[]"), None, None]
         );
     }
 }

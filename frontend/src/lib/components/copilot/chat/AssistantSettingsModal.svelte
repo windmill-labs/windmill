@@ -10,41 +10,75 @@ The trigger sits in the composer next to the model pill; `open(section)` is for 
 callers that already know which section they mean, such as the "+" menu's Manage entries.
 -->
 <script lang="ts" module>
-	export type AssistantSettingsSection = 'tools' | 'skills' | 'instructions' | 'mcp' | 'files'
+	import { lazyModule } from '$lib/lazyModule.svelte'
+
+	// These reach Monaco, and the chat that holds this modal sits on Home.
+	const editorSections = lazyModule(async () => {
+		const [skills, instructions, mcp] = await Promise.all([
+			import('./AssistantSkillsSection.svelte'),
+			import('./AssistantInstructionsSection.svelte'),
+			import('./AssistantMcpSection.svelte')
+		])
+		return { Skills: skills.default, Instructions: instructions.default, Mcp: mcp.default }
+	})
+
+	export type AssistantSettingsSection =
+		| 'tools'
+		| 'skills'
+		| 'instructions'
+		| 'mcp'
+		| 'files'
+		| 'permissions'
+		| 'danger'
 </script>
 
 <script lang="ts">
 	import {
 		BookOpen,
-		Boxes,
 		ExternalLink,
+		Loader2,
 		Paperclip,
 		Plug,
 		ScrollText,
-		SlidersHorizontal
+		ShieldCheck,
+		TriangleAlert,
+		Wrench
 	} from 'lucide-svelte'
 	import Button from '$lib/components/common/button/Button.svelte'
 	import Modal2 from '$lib/components/common/modal/Modal2.svelte'
 	import SidebarNavigation from '$lib/components/common/sidebar/SidebarNavigation.svelte'
-	import Tooltip from '$lib/components/meltComponents/Tooltip.svelte'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
+	import { SettingsService } from '$lib/gen'
 	import { getAiChatManager } from './aiChatManagerContext'
 	import { summarizeTools } from './agentContext'
 	import AssistantToolsSection from './AssistantToolsSection.svelte'
-	import AssistantSkillsSection from './AssistantSkillsSection.svelte'
-	import AssistantInstructionsSection from './AssistantInstructionsSection.svelte'
-	import AssistantMcpSection from './AssistantMcpSection.svelte'
+	import type AssistantSkillsSection from './AssistantSkillsSection.svelte'
+	import type AssistantInstructionsSection from './AssistantInstructionsSection.svelte'
+	import { tick } from 'svelte'
+	import type AssistantMcpSection from './AssistantMcpSection.svelte'
 	import AssistantFilesSection from './AssistantFilesSection.svelte'
+	import AssistantPermissionsSection from './AssistantPermissionsSection.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import AssistantDangerZoneSection from './AssistantDangerZoneSection.svelte'
+	import { useActingUser } from '$lib/actingUser.svelte'
+	import { overlayHostActive } from '$lib/components/common/overlayHost.svelte'
 
 	// Prefilled title marks the issue as AI Sessions feedback for triage.
 	const FEEDBACK_ISSUE_URL =
 		'https://github.com/windmill-labs/windmill/issues/new?title=' +
 		encodeURIComponent('AI Sessions feedback: ')
+	// Fetched on first open; until it answers, the link opens without a body.
+	let version: string | undefined = $state()
+	let feedbackIssueUrl = $derived(
+		version
+			? FEEDBACK_ISSUE_URL + '&body=' + encodeURIComponent(`Windmill version: ${version}\n\n`)
+			: FEEDBACK_ISSUE_URL
+	)
 
 	const operatingWorkspace = useOperatingWorkspace()
 
 	const aiChatManager = getAiChatManager()
+	const hostActive = overlayHostActive()
 
 	let isOpen = $state(false)
 	let section = $state<AssistantSettingsSection>('tools')
@@ -71,7 +105,9 @@ callers that already know which section they mean, such as the "+" menu's Manage
 		skills: skillsBusy,
 		instructions: instructionsBusy,
 		mcp: mcpBusy,
-		files: filesBusy
+		files: filesBusy,
+		permissions: false,
+		danger: false
 	})
 	let blockingSection = $derived<AssistantSettingsSection | undefined>(
 		busyBySection[section]
@@ -88,7 +124,8 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	 * it would then answer the key it was revealed by — reverting the very draft the
 	 * user was brought here to see. */
 	function onKeydown(event: KeyboardEvent) {
-		if (!isOpen || event.key !== 'Escape') return
+		// Hidden hosts stay mounted and still receive window keys — see overlayHost.
+		if (!isOpen || event.key !== 'Escape' || !hostActive()) return
 		const blocker = blockingSection
 		if (!blocker || blocker === section) return
 		event.preventDefault()
@@ -109,28 +146,72 @@ callers that already know which section they mean, such as the "+" menu's Manage
 
 	// The session's capability surface, not this turn's: the heading answers what the
 	// assistant can call here, so it must not shift when the autonomy picker does.
+	// The danger zone writes the workspace's AI config, which only its admins may change.
+	const acting = useActingUser(() => ws)
+	let isWsAdmin = $derived(
+		!!acting.current && (acting.current.is_admin || acting.current.is_super_admin)
+	)
+
 	let tools = $derived(summarizeTools(aiChatManager.availableTools))
 	let providerTools = $derived(aiChatManager.providerTools)
+
+	/** The folder (`f/x` or `u/x`) the modal was opened on, from a folder's badge: in Skills
+	 * and Instructions it is the only top-level folder open, and MCP lists only its servers. */
+	let focusRoot = $state<string | undefined>(undefined)
 
 	// `SidebarNavigation`'s item shape, which is what the instance and workspace settings
 	// navs are built from too.
 	let sections = $derived([
-		{ id: 'tools', label: 'Tools', icon: Boxes, count: tools.length + providerTools.length },
+		{ id: 'tools', label: 'Tools', icon: Wrench, count: tools.length + providerTools.length },
 		{ id: 'skills', label: 'Skills', icon: BookOpen, count: skillCount },
-		{ id: 'instructions', label: 'Instructions', icon: ScrollText },
+		// Folder instructions only: the workspace's and yours are fixed rows, set or not.
+		{
+			id: 'instructions',
+			label: 'Instructions',
+			icon: ScrollText,
+			count: aiChatManager.scopeResources.instructions.length
+		},
 		{ id: 'mcp', label: 'MCP connections', icon: Plug, count: mcpCount },
 		// The count is what is readable rather than what is attached: a locked folder under
 		// a heading about what the assistant can use would say the opposite of the truth.
-		{ id: 'files', label: 'Files & folders', icon: Paperclip, count: fileCount }
+		{ id: 'files', label: 'Files & folders', icon: Paperclip, count: fileCount },
+		{ id: 'permissions', label: 'Permissions', icon: ShieldCheck },
+		...(isWsAdmin ? [{ id: 'danger', label: 'Danger zone', icon: TriangleAlert }] : [])
 	])
 
 	/** Opens on `target`, or back on whichever section was last read. */
 	export function open(target: AssistantSettingsSection = section) {
+		focusRoot = undefined
 		section = target
 		isOpen = true
+		if (!version) {
+			SettingsService.backendVersion()
+				.then((v) => (version = v))
+				.catch(() => {})
+		}
+		// Left uncaught, here and in `openFolder`: the root layout answers a failed chunk with a
+		// toast that offers a reload. Reopening is no retry, as Chromium remembers a failed import.
+		void editorSections.load()
 		refresh()
 		record('open')
 		record(target)
+	}
+
+	let skillsSection: AssistantSkillsSection | undefined = $state()
+	let instructionsSection: AssistantInstructionsSection | undefined = $state()
+	let mcpSection: AssistantMcpSection | undefined = $state()
+	/** Opens on `target` focused on `root`. The sections mount once the modal is open and they
+	 * are loaded. */
+	export async function openFolder(target: AssistantSettingsSection, root: string) {
+		open(target)
+		focusRoot = root
+		await editorSections.load()
+		await tick()
+		// Reopened elsewhere while loading.
+		if (focusRoot !== root) return
+		skillsSection?.showFolder()
+		instructionsSection?.showFolder()
+		mcpSection?.showFolder()
 	}
 
 	// `context_panel` is the kind registered in `feature_usage_ee.rs`; an unregistered
@@ -162,6 +243,7 @@ callers that already know which section they mean, such as the "+" menu's Manage
 		// values the turn was actually given, which is the honest answer anyway.
 		if (!aiChatManager.loading && !aiChatManager.sendInFlight) {
 			void aiChatManager.refreshGlobalSkills()
+			void aiChatManager.refreshGlobalFolderInstructions()
 			void aiChatManager.refreshMcpServers()
 			void aiChatManager.refreshSessionAccess()
 		}
@@ -169,23 +251,6 @@ callers that already know which section they mean, such as the "+" menu's Manage
 </script>
 
 <svelte:window onkeydown={onKeydown} />
-
-<Tooltip small placement="top">
-	<Button
-		unifiedSize="2xs"
-		variant="subtle"
-		iconOnly
-		startIcon={{ icon: SlidersHorizontal }}
-		aria-label="Assistant settings"
-		onClick={() => open()}
-	/>
-	{#snippet text()}
-		<div class="max-w-64 text-xs">
-			<p class="font-semibold">Assistant settings</p>
-			<p class="mt-1">The tools, skills, instructions and MCP servers this chat can use.</p>
-		</div>
-	{/snippet}
-</Tooltip>
 
 <Modal2
 	bind:isOpen
@@ -198,6 +263,11 @@ callers that already know which section they mean, such as the "+" menu's Manage
 	{#snippet headerLeft()}
 		<p class="pl-3 pt-1 text-xs text-secondary truncate">
 			What the assistant can see and use in this session.
+			{#if aiChatManager.workingScope?.roots?.length === 0}
+				No folder selected: every change asks.
+			{:else if aiChatManager.workingScope?.roots}
+				Working in <span class="font-mono">{aiChatManager.workingScope.label}</span>.
+			{/if}
 		</p>
 	{/snippet}
 
@@ -214,7 +284,7 @@ callers that already know which section they mean, such as the "+" menu's Manage
 					unifiedSize="sm"
 					endIcon={{ icon: ExternalLink }}
 					btnClasses="!justify-start !w-full"
-					href={FEEDBACK_ISSUE_URL}
+					href={feedbackIssueUrl}
 					target="_blank"
 				>
 					Give feedback
@@ -224,9 +294,9 @@ callers that already know which section they mean, such as the "+" menu's Manage
 
 		<div class="grow min-w-0 flex flex-col min-h-0">
 			<!-- Every section stays mounted while the modal is open: the sidebar badges
-			     count what each one loaded, so hiding is display-only. Tools, Skills and MCP
-			     own their own scrolling — each is a list and a detail page laid over each
-			     other — so only Instructions scrolls here. -->
+			     count what each one loaded, so hiding is display-only. Tools, Skills,
+			     Instructions and MCP own their own scrolling — each is a list and a detail page
+			     laid over each other — so only Files and Permissions scroll here. -->
 			<div class="{section === 'tools' ? 'flex' : 'hidden'} grow min-h-0 flex-col overflow-hidden">
 				<AssistantToolsSection
 					{tools}
@@ -238,35 +308,65 @@ callers that already know which section they mean, such as the "+" menu's Manage
 			<!-- Skills owns its own scrolling: its list and its editor are PagedContent pages
 			     laid over each other, and each keeps a scroll position of its own. -->
 			<div class="{section === 'skills' ? 'flex' : 'hidden'} grow min-h-0 flex-col overflow-hidden">
-				<AssistantSkillsSection
-					{ws}
-					active={section === 'skills'}
-					bind:count={skillCount}
-					bind:blocksClose={skillsBusy}
-				/>
+				{#if editorSections.current}
+					<editorSections.current.Skills
+						bind:this={skillsSection}
+						{ws}
+						{focusRoot}
+						active={section === 'skills'}
+						bind:count={skillCount}
+						bind:blocksClose={skillsBusy}
+					/>
+				{:else}
+					<Loader2 class="animate-spin" />
+				{/if}
 			</div>
 			<div
-				class="{section === 'instructions' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2"
+				class="{section === 'instructions'
+					? 'flex'
+					: 'hidden'} grow min-h-0 flex-col overflow-hidden"
 			>
-				<AssistantInstructionsSection
-					{ws}
-					active={section === 'instructions'}
-					bind:blocksClose={instructionsBusy}
-				/>
+				{#if editorSections.current}
+					<editorSections.current.Instructions
+						bind:this={instructionsSection}
+						{ws}
+						{focusRoot}
+						active={section === 'instructions'}
+						bind:blocksClose={instructionsBusy}
+					/>
+				{:else}
+					<Loader2 class="animate-spin" />
+				{/if}
 			</div>
 			<!-- Like Skills, MCP owns its own scrolling: its list and its connect form are
 			     PagedContent pages laid over each other. -->
 			<div class="{section === 'mcp' ? 'flex' : 'hidden'} grow min-h-0 flex-col overflow-hidden">
-				<AssistantMcpSection
-					{ws}
-					active={section === 'mcp'}
-					bind:count={mcpCount}
-					bind:blocksClose={mcpBusy}
-				/>
+				{#if editorSections.current}
+					<editorSections.current.Mcp
+						bind:this={mcpSection}
+						{ws}
+						{focusRoot}
+						active={section === 'mcp'}
+						bind:count={mcpCount}
+						bind:blocksClose={mcpBusy}
+					/>
+				{:else}
+					<Loader2 class="animate-spin" />
+				{/if}
 			</div>
 			<div class="{section === 'files' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2">
 				<AssistantFilesSection bind:count={fileCount} bind:blocksClose={filesBusy} />
 			</div>
+			<div
+				class="{section === 'permissions' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2"
+			>
+				<AssistantPermissionsSection {ws} active={isOpen && section === 'permissions'} />
+			</div>
+			{#if isWsAdmin}
+				<div class="{section === 'danger' ? 'block' : 'hidden'} grow min-h-0 overflow-y-auto pr-2">
+					<AssistantDangerZoneSection {ws} />
+				</div>
+			{/if}
 		</div>
 	</div>
 </Modal2>

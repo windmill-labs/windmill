@@ -16,19 +16,22 @@
 		Workflow,
 		Import,
 		Store,
-		PanelLeftClose
+		PanelLeftClose,
+		Play,
+		Folder
 	} from 'lucide-svelte'
+	import MenuItem from '$lib/components/meltComponents/MenuItem.svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import DbtIcon from '$lib/components/icons/DbtIcon.svelte'
+	import Modal from '$lib/components/common/modal/Modal.svelte'
 	import { PythonIcon, TypeScriptIcon } from '$lib/components/common/languageIcons'
 	import { HOME_SHOW_CREATE_FLOW, HOME_SHOW_CREATE_APP } from '$lib/consts'
-	import { importFlowStore } from '$lib/components/flows/flowStore.svelte'
 	import { importScriptStore } from '$lib/components/scripts/scriptStore.svelte'
 	import { importStore } from '$lib/components/apps/store'
 	import { conditionalMelt, getLocalSetting, storeLocalSetting } from '$lib/utils'
 	import { useEditRights } from '$lib/operatorWriteRights'
+	import type { EditKind } from '$lib/editRights'
 	import { createDropdownMenu, melt } from '@melt-ui/svelte'
-	import YAML from 'yaml'
 	import type { Snippet } from 'svelte'
 	import { logFeatureUsage } from '$lib/utils/featureUsage'
 
@@ -47,14 +50,22 @@
 		 * serve both this menu and the empty state's own link.
 		 */
 		onImportHubProject?: () => void
+		/** Opens the host's folder drawer. The entry is offered only when this is set. */
+		onCreateFolder?: () => void
 	}
 
-	let { trigger, triggerElement, source = 'toolbar', onImportHubProject }: Props = $props()
+	let {
+		trigger,
+		triggerElement,
+		source = 'toolbar',
+		onImportHubProject,
+		onCreateFolder
+	}: Props = $props()
 
 	type Variant = {
 		label: string
 		icon: typeof PythonIcon
-		onSelect: () => void
+		href: string
 		badge?: { label: string; class: string }
 		/** opened in a new tab from a link beside the variant */
 		docHref?: string
@@ -72,7 +83,11 @@
 		description: string
 		bullets: string[]
 		badge?: { label: string; class: string }
+		video?: Video
 	}
+
+	/** a short explainer on the Windmill YouTube channel, opened in a new tab */
+	type Video = { id: string; title: string }
 
 	/** an importable artifact kind handled by the shared YAML/JSON import drawer */
 	type ImportKind = 'flow' | 'wac' | 'app-lowcode' | 'app-fullcode'
@@ -91,17 +106,24 @@
 		tagline: string
 		description: string
 		bullets: string[]
-		onSelect: () => void
+		/** the editor this option opens; unused when `variants` is set */
+		href: string
 		/** optional sub-choices shown in place of the single create button */
 		variants?: Variant[]
 		/** optional pill shown next to the label; class is the full static tailwind tone */
 		badge?: { label: string; class: string }
 		/** secondary actions (import from YAML/JSON, pipeline, …) shown in the detail panel */
 		extras?: Extra[]
+		video?: Video
 	}
 
 	// kept static so tailwind doesn't purge the badge tones
 	const badgeAdvanced = 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300'
+	// While Home's composer is open (`data-composer-open`) the button looks like the default
+	// variant: that state lives in the DOM, not in a prop. The border is an inset ring so the
+	// button keeps its width.
+	const QUIET_AS_DEFAULT =
+		'group-has-[[data-composer-open]]/home:bg-transparent group-has-[[data-composer-open]]/home:hover:bg-surface-hover group-has-[[data-composer-open]]/home:text-primary group-has-[[data-composer-open]]/home:ring-1 group-has-[[data-composer-open]]/home:ring-inset group-has-[[data-composer-open]]/home:ring-border-light'
 	const badgeLegacy = 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
 	const badgeAlpha = 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
 	const badgeRecommended = 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300'
@@ -122,7 +144,8 @@
 				'Auto-generated UI from parameters',
 				'Instant deploy & versioning'
 			],
-			onSelect: () => goto('/scripts/add')
+			href: '/scripts/add',
+			video: { id: '4MMjF-bcqNs', title: 'What is a script?' }
 		},
 		...(HOME_SHOW_CREATE_FLOW
 			? ([
@@ -139,7 +162,8 @@
 							'Branches, loops & error handling',
 							'Suspend / approval steps'
 						],
-						onSelect: () => goto('/flows/add'),
+						href: '/flows/add',
+						video: { id: 'XzCI8M8tBeg', title: 'What is a flow?' },
 						extras: [{ label: 'Import flow', onSelect: () => openImport('flow') }]
 					}
 				] as Option[])
@@ -155,7 +179,8 @@
 						description:
 							'Full control over the UI with React or Svelte and a powerful AI agent. Best for complex apps that need full flexibility.',
 						bullets: ['React or Svelte', 'Full flexibility & control', 'AI-assisted authoring'],
-						onSelect: () => goto('/apps_raw/add'),
+						href: '/apps_raw/add',
+						video: { id: 'sHUPe-Compw', title: 'What is an app?' },
 						extras: [{ label: 'Import full-code app', onSelect: () => openImport('app-fullcode') }]
 					}
 				] as Option[])
@@ -173,7 +198,8 @@
 				'Reusable as a step in any flow',
 				'Tools from scripts, flows and MCP'
 			],
-			onSelect: () => goto('/agents/add')
+			href: '/agents/add',
+			video: { id: 'qiRuXq8Utio', title: 'What is an AI agent?' }
 		},
 		...(HOME_SHOW_CREATE_FLOW
 			? ([
@@ -190,18 +216,18 @@
 							'Full control via the SDK',
 							'Versioned as a regular script'
 						],
-						onSelect: () => goto('/scripts/add?wac=typescript'),
+						href: '/scripts/add?wac=typescript',
 						badge: { label: 'Advanced', class: badgeAdvanced },
 						variants: [
 							{
 								label: 'TypeScript',
 								icon: TypeScriptIcon,
-								onSelect: () => goto('/scripts/add?wac=typescript')
+								href: '/scripts/add?wac=typescript'
 							},
 							{
 								label: 'Python',
 								icon: PythonIcon,
-								onSelect: () => goto('/scripts/add?wac=python')
+								href: '/scripts/add?wac=python'
 							}
 						],
 						extras: [{ label: 'Import Workflow-as-Code', onSelect: () => openImport('wac') }]
@@ -219,20 +245,21 @@
 							'Partitioned & incremental',
 							'Asset-aware lineage'
 						],
-						onSelect: () => goto('/pipeline'),
+						href: '/pipeline',
 						badge: { label: 'Alpha', class: badgeAlpha },
+						video: { id: 'TYnnkSIUPIY', title: 'What is a data pipeline?' },
 						variants: [
 							{
 								label: 'Windmill pipelines',
 								icon: Workflow,
 								badge: { label: 'Recommended', class: badgeRecommended },
-								onSelect: () => goto('/pipeline')
+								href: '/pipeline'
 							},
 							{
 								label: 'dbt',
 								icon: DbtIcon,
 								docHref: DBT_DOCS,
-								onSelect: () => goto('/scripts/add?lang=dbt'),
+								href: '/scripts/add?lang=dbt',
 								doc: {
 									label: 'dbt',
 									icon: DbtIcon,
@@ -262,7 +289,7 @@
 						description:
 							'Assemble an internal UI from 60+ components wired to your scripts and flows. Best for simple apps or apps that need minimal customization.',
 						bullets: ['60+ ready-made components', 'No code required', 'Backed by scripts & flows'],
-						onSelect: () => goto('/apps/add'),
+						href: '/apps/add',
 						badge: { label: 'Legacy', class: badgeLegacy },
 						extras: [{ label: 'Import low-code app', onSelect: () => openImport('app-lowcode') }]
 					}
@@ -313,11 +340,15 @@
 		}
 	}
 
-	// Only the kinds this user's role authors: a builder operator gets the kinds its rights grant.
+	// The edit kind of an option whose key is not one: a low-code app needs `full` apps, a
+	// full-code one `compose`. Every other key is itself a kind (`wac` falls to `code`).
+	const EDIT_KIND: Record<string, EditKind> = { 'app-fullcode': 'raw_app', 'app-lowcode': 'app' }
+
+	// Only the kinds this user's role authors.
 	// Derived, not computed once: switching workspace only sets `workspaceStore`, it does not
 	// remount this component, so a snapshot would keep the previous workspace's kinds.
 	const options: Option[] = $derived(
-		allOptions.filter((o) => editRights.roleCanAuthor(o.key === 'app-fullcode' ? 'raw_app' : o.key))
+		allOptions.filter((o) => editRights.roleCanAuthor(EDIT_KIND[o.key] ?? o.key))
 	)
 
 	// the doc panel only shows while an option is hovered or focused, so the menu opens compact
@@ -438,6 +469,9 @@
 		wasOpen = isOpen
 	})
 
+	// The explainer playing in the dialog, which lives outside the menu so it outlasts it.
+	let playing: { id: string; label: string } | undefined = $state(undefined)
+
 	const SHOW_DOC_SETTING = 'home_create_show_doc'
 	let showDoc = $state(getLocalSetting(SHOW_DOC_SETTING) !== 'false')
 	function setShowDoc(value: boolean) {
@@ -479,7 +513,14 @@
 		'app-fullcode': 'Import full-code app'
 	}
 
+	// The parser and the flow store (which reaches the expression parser) are loaded when the
+	// import drawer opens, not with a menu every list page renders.
+	function loadImportDeps() {
+		return Promise.all([import('yaml'), import('$lib/components/flows/flowStore.svelte')])
+	}
+
 	function openImport(kind: ImportKind) {
+		void loadImportDeps()
 		importKind = kind
 		importType = 'yaml'
 		importRaw = ''
@@ -488,6 +529,7 @@
 	}
 
 	async function runImport() {
+		const [{ default: YAML }, { importFlowStore }] = await loadImportDeps()
 		const parsed = importType === 'yaml' ? YAML.parse(importRaw) : JSON.parse(importRaw)
 		if (importKind === 'flow') {
 			importFlowStore.set(parsed)
@@ -516,10 +558,9 @@
 		<Button
 			{...$menuTrigger}
 			id="create-new-button"
-			aiId="home-create-new"
-			aiDescription="Create a new script, flow or app"
 			unifiedSize="md"
 			variant="accent"
+			btnClasses={QUIET_AS_DEFAULT}
 			startIcon={{ icon: Plus }}
 			endIcon={{ icon: ChevronDown }}
 			bind:element={triggerEl}
@@ -585,6 +626,42 @@
 						{/each}
 					</ul>
 
+					{#if active.video}
+						{@const video = active.video}
+						{@const label = active.label}
+						<button
+							type="button"
+							tabindex={-1}
+							onclick={() => {
+								open.set(false)
+								playing = { id: video.id, label }
+							}}
+							class="group/video mt-2 flex flex-row items-center gap-3 rounded-md border border-border-light p-1.5 pr-3 text-left hover:bg-surface-hover transition-colors"
+						>
+							<span
+								class="relative w-24 shrink-0 aspect-video overflow-hidden rounded bg-surface-secondary"
+							>
+								<img
+									src="https://i.ytimg.com/vi/{video.id}/maxresdefault.jpg"
+									alt=""
+									loading="lazy"
+									class="w-full h-full object-cover"
+								/>
+								<span class="absolute inset-0 flex items-center justify-center">
+									<span
+										class="flex items-center justify-center w-6 h-6 rounded-full bg-black/60 text-white group-hover/video:bg-black/80"
+									>
+										<Play size={12} class="ml-px" fill="currentColor" />
+									</span>
+								</span>
+							</span>
+							<span class="min-w-0">
+								<span class="block text-xs font-medium text-primary truncate">{video.title}</span>
+								<span class="block text-[10px] text-tertiary">In 2 minutes</span>
+							</span>
+						</button>
+					{/if}
+
 					<button
 						class="mt-auto self-start inline-flex items-center gap-1 pt-2 text-[10px] text-tertiary hover:text-secondary transition-colors"
 						title="Hide descriptions"
@@ -644,10 +721,10 @@
 							{#each option.variants ?? [] as variant (variant.label)}
 								{@const VariantIcon = variant.icon}
 								<div class="flex flex-row items-center gap-1">
-									<button
+									<a
 										use:melt={$item}
+										href={variant.href}
 										class="flex flex-row flex-1 items-center gap-2.5 rounded-md px-2 py-1.5 text-left cursor-pointer transition-colors focus:outline-none data-[highlighted]:bg-surface-hover hover:bg-surface-hover"
-										onclick={() => variant.onSelect()}
 										onfocusin={() => (activeVariantDoc = variant.doc)}
 										onpointerenter={() => (activeVariantDoc = variant.doc)}
 									>
@@ -663,7 +740,7 @@
 												{variant.badge.label}
 											</span>
 										{/if}
-									</button>
+									</a>
 									{#if variant.docHref}
 										<a
 											href={variant.docHref}
@@ -696,20 +773,38 @@
 					{:else if option.variants}
 						{@render variantRow(option, ac, rowClass, $wacSubTrigger, $wacSubMenu, $wacSubOpen)}
 					{:else}
-						<button
+						<a
 							use:melt={$item}
-							class={rowClass}
+							href={option.href}
+							class="{rowClass} text-[color:inherit]"
 							onfocusin={() => highlightOption(option.key)}
 							onpointerenter={() => highlightOption(option.key)}
-							onclick={() => option.onSelect()}
 						>
 							{@render rowBody(option, ac)}
-						</button>
+						</a>
 					{/if}
 				{/each}
 
-				<!-- bottom import section: one entry whose submenu imports any artifact -->
+				<!-- bottom section: a folder, then one entry whose submenu imports any artifact -->
 				<div class="mx-1 my-1 border-t border-gray-200 dark:border-gray-700"></div>
+				{#if onCreateFolder}
+					<!-- Focus also arrives on hover: melt focuses the highlighted item. -->
+					<MenuItem
+						{item}
+						class="w-full flex flex-row items-center gap-2.5 rounded-md px-2 py-1.5 text-left cursor-pointer transition-colors focus:outline-none data-[highlighted]:bg-surface-hover hover:bg-surface-hover"
+						onFocusIn={() => highlightOption(undefined)}
+						onClick={() => onCreateFolder()}
+					>
+						<div
+							class="w-6 h-6 rounded-md flex items-center justify-center shrink-0 bg-gray-100 dark:bg-gray-700"
+						>
+							<Folder size={14} class="text-gray-600 dark:text-gray-300" />
+						</div>
+						<span class="text-xs font-medium text-primary flex-1 min-w-0 whitespace-nowrap">
+							Folder
+						</span>
+					</MenuItem>
+				{/if}
 				<button
 					use:melt={$importSubTrigger}
 					class="w-full flex flex-row items-center gap-2.5 rounded-md px-2 py-1.5 text-left cursor-pointer transition-colors focus:outline-none data-[highlighted]:bg-surface-hover hover:bg-surface-hover"
@@ -770,6 +865,26 @@
 {/if}
 
 <!-- shared import drawer (YAML / JSON) for the bottom "Import" submenu actions -->
+<Modal
+	title="{playing?.label ?? ''} · 2 min explainer"
+	kind="X"
+	enterConfirms={false}
+	class="sm:max-w-4xl"
+	bind:open={() => playing !== undefined, (v) => !v && (playing = undefined)}
+>
+	{#if playing}
+		<div class="mt-3 w-full aspect-video overflow-hidden rounded-md bg-black">
+			<iframe
+				src="https://www.youtube-nocookie.com/embed/{playing.id}?autoplay=1&rel=0"
+				title="{playing.label} explainer"
+				class="w-full h-full"
+				allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+				allowfullscreen
+			></iframe>
+		</div>
+	{/if}
+</Modal>
+
 <Drawer bind:this={importDrawer} size="800px">
 	<DrawerContent title={importTitles[importKind]} on:close={() => importDrawer?.closeDrawer?.()}>
 		<Tabs bind:selected={importType}>

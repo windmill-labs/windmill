@@ -39,6 +39,13 @@ async fn insert_job_with(
     .execute(db)
     .await?;
     sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now(), true)",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    sqlx::query(
         "INSERT INTO job_perms (job_id, email, username, is_admin, is_operator, folders, groups,
             workspace_id, job_token_scopes)
         VALUES ($1, 'test3@windmill.dev', 'test-user-3', false, false, '{}', '{}',
@@ -164,6 +171,13 @@ async fn test_restricted_job_token_is_confined(db: Pool<Postgres>) -> anyhow::Re
             kind, script_lang, runnable_path, tag)
         VALUES ($1, 'test-workspace', 'test-user', 'u/test-user', 'test@windmill.dev',
             'script', 'deno', 'u/test-user/agent', 'deno')",
+    )
+    .bind(admin_job)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now(), true)",
     )
     .bind(admin_job)
     .execute(&db)
@@ -363,7 +377,8 @@ async fn test_deploy_without_the_field_keeps_the_restriction(
     Ok(())
 }
 
-/// The OIDC `job_token_scopes` claim states the scopes of the token that asked for it.
+/// The OIDC `job_token_scopes` claim states the scopes of the token that asked for it, in a
+/// payload that strict JSON parsers accept (no duplicate `email` key).
 #[cfg(all(feature = "enterprise", feature = "private", feature = "openidconnect"))]
 #[sqlx::test(fixtures("base"))]
 async fn test_oidc_claim_carries_the_presented_scopes(db: Pool<Postgres>) -> anyhow::Result<()> {
@@ -379,8 +394,7 @@ async fn test_oidc_claim_carries_the_presented_scopes(db: Pool<Postgres>) -> any
         .execute(&db)
         .await?;
     sqlx::query(
-        "INSERT INTO v2_job_queue (id, workspace_id, running, scheduled_for, tag)
-        SELECT id, workspace_id, true, now(), tag FROM v2_job WHERE id = ANY($1)",
+        "UPDATE v2_job_queue q SET tag = j.tag FROM v2_job j WHERE q.id = j.id AND q.id = ANY($1)",
     )
     .bind([Uuid::parse_str(OIDC_JOB)?, Uuid::parse_str(OPEN_JOB)?])
     .execute(&db)
@@ -404,10 +418,12 @@ async fn test_oidc_claim_carries_the_presented_scopes(db: Pool<Postgres>) -> any
         let status = resp.status();
         let id_token = resp.text().await?;
         assert_eq!(status, StatusCode::OK, "{id_token}");
-        let payload = id_token.split('.').nth(1).expect("a JWT payload");
-        let claims: serde_json::Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload)?,
-        )?;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(id_token.split('.').nth(1).expect("a JWT payload"))?;
+        // serde_json keeps the last of duplicate keys, so count them on the raw payload.
+        let raw = String::from_utf8(payload.clone())?;
+        assert_eq!(raw.matches("\"email\":").count(), 1, "{raw}");
+        let claims: serde_json::Value = serde_json::from_slice(&payload)?;
         assert_eq!(claims["job_token_scopes"], expected, "{job}");
     }
 

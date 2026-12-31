@@ -15,6 +15,26 @@ pub fn check_route_access(
     route_path: &str,
     http_method: &str,
 ) -> Result<()> {
+    if is_version_route(route_path) {
+        return if is_app_surface_token(token_scopes) {
+            Err(Error::PermissionDenied(format!(
+                "Access denied. An app token cannot access {route_path}"
+            )))
+        } else {
+            Ok(())
+        };
+    }
+
+    if has_provision_scope(Some(token_scopes)) {
+        return if provision_route_allowed(route_path, http_method) {
+            Ok(())
+        } else {
+            Err(Error::PermissionDenied(format!(
+                "Access denied. A {PROVISION_SCOPE} token cannot access {route_path}"
+            )))
+        };
+    }
+
     // Map HTTP method to scope action (considering route context)
     let required_action = map_http_method_to_action(http_method, route_path);
 
@@ -73,7 +93,12 @@ pub fn check_route_access(
                         .to_string(),
                 ));
             }
-            if required_domain == ScopeDomain::Users && suffix != "users/whoami" {
+            if required_domain == ScopeDomain::Users {
+                // Whoami returns what the bundle already has in `window.ctx`, so it
+                // needs no declared scope.
+                if suffix == "users/whoami" {
+                    return Ok(());
+                }
                 return Err(Error::PermissionDenied(
                     "Access denied. A raw app frontend SDK token can only read the viewer's own identity."
                         .to_string(),
@@ -98,6 +123,26 @@ pub fn check_route_access(
         return Err(Error::PermissionDenied(
             "Access denied. Required scope: mcp:*".to_string(),
         ));
+    }
+
+    // A CI test batch names flows and resources as well as scripts, and its handler checks
+    // each item against its own `<kind>:write` scope: the route needs write on one of them.
+    if route_suffix.as_deref() == Some("scripts/trigger_ci_tests_batch")
+        && token_scopes.iter().any(|s| {
+            ScopeDefinition::from_scope_string(s).is_ok_and(|scope| {
+                [
+                    ScopeDomain::Scripts,
+                    ScopeDomain::Flows,
+                    ScopeDomain::Resources,
+                ]
+                .into_iter()
+                .any(|d| {
+                    scope_grants_access(&scope, d, ScopeAction::Write, None, None).unwrap_or(false)
+                })
+            })
+        })
+    {
+        return Ok(());
     }
 
     // tracing::error!("Checking route access {:?} {:?} {:?} {:?}", required_action, required_domain, required_kind, route_suffix);
@@ -140,9 +185,23 @@ pub fn check_route_access(
         format!("{}:{}", required_domain.as_str(), required_action.as_str())
     };
 
+    let path_scoped_job_read = required_domain == ScopeDomain::Jobs
+        && required_action == ScopeAction::Read
+        && token_scopes.iter().any(|s| {
+            ScopeDefinition::from_scope_string(s).is_ok_and(|scope| {
+                scope.domain == "jobs"
+                    && scope.action == "read"
+                    && job_read_scope_paths(&scope).is_some()
+            })
+        });
+    let hint = if path_scoped_job_read {
+        " This route is not limited to given job paths, so a path-scoped jobs:read:<path> does \
+         not grant it; add jobs:read."
+    } else {
+        ""
+    };
     Err(Error::PermissionDenied(format!(
-        "Access denied. Required scope: {}",
-        scope_display
+        "Access denied. Required scope: {scope_display}.{hint}"
     )))
 }
 
@@ -198,10 +257,9 @@ const CANCEL_PATH_ACTIONS: [&'static str; 4] = [
     "jobs/queue/cancel_selection",
 ];
 
-fn is_cancel_route(method: &str, route_path: &str) -> bool {
-    if !method.eq_ignore_ascii_case("POST") {
-        return false;
-    }
+/// The part of a workspaced route after `/api/w/<workspace>/`. Route classification matches on
+/// this prefix only: object paths are free text and may contain any route's segments.
+fn workspaced_route_suffix(route_path: &str) -> Option<&str> {
     let mut parts = route_path.splitn(5, '/');
     let (Some(""), Some("api"), Some("w"), Some(_), Some(suffix)) = (
         parts.next(),
@@ -210,20 +268,49 @@ fn is_cancel_route(method: &str, route_path: &str) -> bool {
         parts.next(),
         parts.next(),
     ) else {
-        return false;
+        return None;
     };
-    CANCEL_PATH_ACTIONS.iter().any(|p| suffix.starts_with(p))
+    Some(suffix)
 }
+
+fn is_cancel_route(method: &str, route_path: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && workspaced_route_suffix(route_path)
+            .is_some_and(|suffix| CANCEL_PATH_ACTIONS.iter().any(|p| suffix.starts_with(p)))
+}
+
+/// Routes that change state whatever their method: older clients still send a GET.
+const WRITE_ON_ANY_METHOD: [&'static str; 1] = ["job_helpers/move_s3_file"];
 
 fn map_http_method_to_action(method: &str, route_path: &str) -> ScopeAction {
     if is_cancel_route(method, route_path) {
         return ScopeAction::Cancel;
     }
+    let suffix = workspaced_route_suffix(route_path).unwrap_or_default();
     if RUN_PATH_ACTIONS
         .iter()
-        .any(|run_path| route_path.contains(run_path))
+        .any(|run_path| suffix.starts_with(run_path))
     {
         return ScopeAction::Run;
+    }
+    if WRITE_ON_ANY_METHOD.contains(&suffix) {
+        return ScopeAction::Write;
+    }
+    // A viewer's own approval of an app to run as them: whoever may run the app may give it.
+    if method.eq_ignore_ascii_case("POST") && suffix.starts_with("apps/run_approval/") {
+        return ScopeAction::Run;
+    }
+
+    // Read-only lookups sent as POST: a resource's tools (so that a navigation cannot reach it)
+    // and the drafts a test run would use (to carry the flow it reads).
+    if method.eq_ignore_ascii_case("POST")
+        && (suffix.starts_with("resources/mcp_tools/") || suffix == "drafts/linked")
+    {
+        return ScopeAction::Read;
+    }
+    // Reads a public page's title; a POST only to keep the page's URL out of request logs.
+    if method.eq_ignore_ascii_case("POST") && suffix == "link_preview" {
+        return ScopeAction::Read;
     }
 
     match method.to_uppercase().as_str() {
@@ -252,6 +339,7 @@ fn determine_kind_from_route(route_path: &str) -> Option<String> {
         // still classified by their kind.
         if route_path.starts_with("jobs/run/preview")
             || route_path.starts_with("jobs/run_wait_result/preview")
+            || route_path.starts_with("jobs/run/flow_test/")
         {
             return None;
         }
@@ -316,13 +404,11 @@ fn extract_domain_from_route(
 /// Every entry is keyed by a job id and confines an authenticated caller to its own
 /// runnable — through `require_job_read_access`, through its own `jobs:run:flows:<path>`
 /// check, or, where an approval token or resume secret bypasses that gate, through a
-/// direct `require_job_within_read_scope`. The one exception is
-/// `jobs_u/get_root_job_id/`, which has no check at all but discloses only flow lineage,
-/// to anyone, authenticated or not. Workspace-wide enumeration (`jobs/list`, counts,
+/// direct `require_job_within_read_scope`. Workspace-wide enumeration (`jobs/list`, counts,
 /// exports) and credential minting (`job_view_token`) are deliberately absent — those are
 /// `jobs:read`. Keep by-id read routes here in sync as they are added, or a run token
 /// loses the ability to follow its own run through them.
-const RUN_WHITELISTED_GET_PATHS: [&'static str; 32] = [
+const RUN_WHITELISTED_GET_PATHS: [&'static str; 35] = [
     "jobs_u/get_flow/",
     "jobs_u/get_root_job_id/",
     "jobs_u/get/",
@@ -336,6 +422,7 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 32] = [
     "jobs_u/completed/get/",
     "jobs_u/completed/get_result/",
     "jobs_u/completed/get_result_maybe/",
+    "jobs_u/completed/get_result_shape/",
     "jobs_u/completed/get_timing/",
     "jobs_u/dispatch_events/",
     "jobs_u/getupdate/",
@@ -350,12 +437,59 @@ const RUN_WHITELISTED_GET_PATHS: [&'static str; 32] = [
     "jobs/flow/user_states/",
     "jobs/job_signature/",
     "jobs/wac_approval_urls/",
+    "jobs/flow/approval_step_detail/",
+    "jobs/flow/nested_approvals/",
     "jobs/completed/get/",
     "jobs/completed/get_result/",
     "jobs/completed/get_result_maybe/",
     "jobs/completed/get_timing/",
     "jobs/get_otel_traces/",
 ];
+
+/// Scope of a token that manages ordinary instance accounts and nothing else: whatever else
+/// the token carries, it reaches only [`provision_route_allowed`]'s routes, where creating,
+/// deleting and minting login links refuse a superadmin or devops account
+/// ([`is_provision_token`]). A login link is a session as its account, so the token can act as
+/// any ordinary account. A superadmin mints it with superadmin rights, which those routes require.
+pub const PROVISION_SCOPE: &str = "users:provision";
+
+pub fn has_provision_scope(scopes: Option<&[String]>) -> bool {
+    scopes.is_some_and(|s| s.iter().any(|x| x == PROVISION_SCOPE))
+}
+
+pub fn is_provision_token(authed: &crate::ApiAuthed) -> bool {
+    has_provision_scope(authed.scopes.as_deref())
+}
+
+/// Exact routes, so that a sibling added under one of them later (`cloud_trial_offer/go`,
+/// `tokens/*`) stays closed until listed. No route that changes an existing account's rights,
+/// credentials or identity belongs here, nor one that mints a credential other than a
+/// login link, whose handler already refuses privileged accounts.
+fn provision_route_allowed(route_path: &str, method: &str) -> bool {
+    let Some(suffix) = route_path.strip_prefix("/api/users/") else {
+        return false;
+    };
+    let one_segment = |prefix: &str| {
+        suffix
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    };
+    match method {
+        "GET" => {
+            one_segment("exists/")
+                || matches!(
+                    suffix,
+                    "whoami" | "list_as_super_admin" | "onboarding_profile" | "cloud_trial_offer"
+                )
+        }
+        "POST" => matches!(
+            suffix,
+            "create" | "login_links" | "onboarding_profile" | "cloud_trial_offer"
+        ),
+        "DELETE" => one_segment("delete/"),
+        _ => false,
+    }
+}
 
 /// Sentinel scope in app embed tokens. Grants nothing itself; `check_route_access`
 /// uses it to deny the workspace-wide job enumeration routes `jobs:read` would
@@ -418,12 +552,31 @@ pub fn guest_session_scopes(app_path: &str) -> windmill_common::error::Result<Ve
     ])
 }
 
-/// Sentinel in raw-app SDK tokens. Grants nothing; `check_route_access` uses it
-/// to narrow the declared scopes to what the viewer's prompt promised.
+/// Sentinel in raw-app SDK tokens. `check_route_access` uses it to narrow the
+/// declared scopes to what the viewer's prompt promised; the only thing it grants
+/// is the bearer's own `users/whoami`.
 pub const RAW_APP_SDK_SENTINEL: &str = "raw_app_sdk";
 
 pub fn has_raw_app_sdk_sentinel(scopes: Option<&[String]>) -> bool {
     scopes.is_some_and(|s| s.iter().any(|x| x == RAW_APP_SDK_SENTINEL))
+}
+
+/// Routes that show the exact server version to an authenticated caller and only the edition
+/// to anyone else. They belong to no scope domain, so without this exemption every scoped
+/// token falls back to the logged-out answer. The extractor on these routes is optional, so
+/// a refusal here is silent: the caller just gets the edition.
+pub(crate) fn is_version_route(route_path: &str) -> bool {
+    matches!(
+        route_path,
+        "/api/version" | "/api/openapi.yaml" | "/api/openapi.json"
+    )
+}
+
+/// Tokens that stand for an app's viewer, who may be no member of the workspace at all.
+/// They see what a logged-out caller sees on routes outside the app surface.
+pub fn is_app_surface_token(token_scopes: &[String]) -> bool {
+    let scopes = Some(token_scopes);
+    has_app_embed_sentinel(scopes) || has_guest_sentinel(scopes) || has_raw_app_sdk_sentinel(scopes)
 }
 
 /// Endpoints that run code the caller supplies or names by job id (the latter
@@ -431,8 +584,9 @@ pub fn has_raw_app_sdk_sentinel(scopes: Option<&[String]>) -> bool {
 /// so reaching one would make a captured SDK token a full account takeover.
 fn is_request_supplied_code_route(suffix: &str) -> bool {
     // Prefixes, so the `_async` variants are covered too.
-    const CODE_ROUTES: [&str; 10] = [
+    const CODE_ROUTES: [&str; 11] = [
         "jobs/run/preview",
+        "jobs/run/flow_test",
         "jobs/run_inline/preview",
         "jobs/run_wait_result/preview",
         "jobs/run/preview_bundle",
@@ -462,8 +616,9 @@ fn app_embed_route_denied(domain: ScopeDomain, suffix: &str) -> bool {
     }
 }
 
-/// App routes a running app uses: its own definition (`apps/get/p/<path>`, further
-/// path-scoped by `apps:read:<path>`) and the public app-serving endpoints
+/// App routes a running app uses: its own definition (`apps/get/p/<path>`, or
+/// `apps/get/lite/<path>` that the viewer runs from, both further path-scoped by
+/// `apps:read:<path>`) and the public app-serving endpoints
 /// (`apps_u/*`: public_app, public_resource, get_data, and the path-taking
 /// `execute_component` / `download_s3_file`, which re-check `apps:run|read:<path>`
 /// in their handlers so they stay confined to this app). Everything else in the
@@ -477,7 +632,9 @@ fn app_embed_apps_route_allowed(suffix: &str) -> bool {
     if suffix.starts_with("apps_u/embed_token") {
         return false;
     }
-    suffix.starts_with("apps/get/p/") || suffix.starts_with("apps_u/")
+    suffix.starts_with("apps/get/p/")
+        || suffix.starts_with("apps/get/lite/")
+        || suffix.starts_with("apps_u/")
 }
 
 /// Routes a guest session is denied: the app-embed allowlist, plus the embed-token
@@ -499,10 +656,9 @@ fn guest_route_denied(domain: ScopeDomain, suffix: &str) -> bool {
 /// denied. By-id reads are further confined to the app's own runs by
 /// `require_job_read_access` (the `app_embed` cutoff).
 fn app_embed_job_route_allowed(suffix: &str) -> bool {
-    // `get_root_job_id` is intentionally absent: its handler has no access check at
-    // all (returns any job's root id by id) and the app never calls it, so denying
-    // it costs nothing and avoids leaking a foreign job's flow lineage.
-    const ALLOWED: [&str; 15] = [
+    // `get_root_job_id` is intentionally absent: the app never calls it, so denying it
+    // costs nothing.
+    const ALLOWED: [&str; 16] = [
         "jobs_u/get/",
         "jobs_u/getupdate/",
         "jobs_u/getupdate_sse/",
@@ -516,6 +672,7 @@ fn app_embed_job_route_allowed(suffix: &str) -> bool {
         "jobs_u/completed/get/",
         "jobs_u/completed/get_result/",
         "jobs_u/completed/get_result_maybe/",
+        "jobs_u/completed/get_result_shape/",
         "jobs_u/completed/get_timing/",
         "jobs_u/queue/cancel/",
     ];
@@ -543,7 +700,7 @@ fn resource_metadata_route_allowed(suffix: &str) -> bool {
 /// a direct `require_job_within_read_scope`. `jobs/result_by_id/` is absent because it
 /// resolves a node up through the enclosing flows, past the job the check admitted.
 /// A route added here without that check serves a path-scoped token every job.
-const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 25] = [
+const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 28] = [
     "jobs_u/get/",
     "jobs_u/get_logs/",
     "jobs_u/get_completed_logs_tail/",
@@ -555,6 +712,7 @@ const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 25] = [
     "jobs_u/completed/get/",
     "jobs_u/completed/get_result/",
     "jobs_u/completed/get_result_maybe/",
+    "jobs_u/completed/get_result_shape/",
     "jobs_u/completed/get_timing/",
     "jobs_u/dispatch_events/",
     "jobs_u/getupdate/",
@@ -562,6 +720,8 @@ const READ_PATH_SCOPED_BY_ID_PATHS: [&'static str; 25] = [
     "jobs_u/get_log_file/",
     "jobs_u/get_flow/",
     "jobs_u/flow/approval_info/",
+    "jobs/flow/approval_step_detail/",
+    "jobs/flow/nested_approvals/",
     "jobs/run_progress/",
     "jobs/flow/user_states/",
     "jobs/completed/get/",
@@ -774,11 +934,15 @@ pub fn has_job_cancel_grant(scopes: Option<&[String]>) -> bool {
 
 /// Whether a job of `runnable_path` is inside a [`job_cancel_path_confinement`] set.
 pub fn cancel_confinement_admits(confinement: &[ScopeDefinition], runnable_path: &str) -> bool {
+    // As in `JobReadConfinement::admits`: a path that is not a scope literal needs a grant
+    // covering every path.
+    let resource = windmill_common::auth::is_scope_literal_path(runnable_path)
+        .then(|| vec![runnable_path.to_string()]);
     let required = ScopeDefinition::new(
         ScopeDomain::Jobs.as_str(),
         ScopeAction::Cancel.as_str(),
         None,
-        Some(vec![runnable_path.to_string()]),
+        resource,
     );
     confinement.iter().any(|scope| scope.includes(&required))
 }
@@ -910,7 +1074,8 @@ fn is_global_read_open_to_job_token(route_path: &str) -> bool {
             | "/api/docs/search"
             | "/api/docs/page"
             | "/api/embeddings/query_hub_scripts"
-    ) || route_path.starts_with("/api/integrations/hub/")
+    ) || is_version_route(route_path)
+        || route_path.starts_with("/api/integrations/hub/")
         || route_path.starts_with("/api/scripts/hub/")
         || route_path.starts_with("/api/flows/hub/")
         || route_path.starts_with("/api/apps/hub/")
@@ -937,11 +1102,15 @@ fn is_global_read_open_to_job_token(route_path: &str) -> bool {
 ///   not send.
 /// - tutorial progress upserts a UI bitfield keyed on the caller's own email. Its path
 ///   serves a `GET` too, which the read list above carries.
-const GLOBAL_WRITES_OPEN_TO_JOB_TOKEN: [&str; 4] = [
+/// - a Teams message from a job (the Teams error, recovery and success handlers) posts as
+///   the instance-wide bot. The handler refuses a job token whose conversation is not a
+///   channel of the team connected to the job's workspace.
+const GLOBAL_WRITES_OPEN_TO_JOB_TOKEN: [&str; 5] = [
     "/api/settings/test_object_storage_config",
     "/api/workspaces/exists",
     "/api/schedules/preview",
     "/api/users/tutorial_progress",
+    "/api/teams/activities",
 ];
 
 /// Confines a job token (`$WM_TOKEN`) to routes that name a workspace. It is minted
@@ -966,6 +1135,46 @@ pub fn check_job_token_for_global_route(route_path: &str, http_method: &str) -> 
             "A job token ($WM_TOKEN) is confined to the workspace of its job and cannot be used \
              on {route_path}, which is not workspace-scoped. Use an API token created for the \
              user instead."
+        )))
+    }
+}
+
+/// The workspace-less reads a workspace-bound JWT that is not a job token keeps beyond a job
+/// token's: the caller's own memberships and the worker list, which the AI session tools and the
+/// MCP endpoint tools read for their caller. A job token borrows its identity, so neither is
+/// open to it.
+fn is_global_read_open_to_workspace_bound_token(route_path: &str) -> bool {
+    is_global_read_open_to_job_token(route_path)
+        || matches!(route_path, "/api/workspaces/users" | "/api/workers/list")
+}
+
+/// Confines a JWT bound to workspaces (a session-tools or MCP caller token, an app embed or SDK
+/// token, a dedicated worker's start-up token, an external JWT naming a workspace) on a route
+/// that names no workspace, as [`check_job_token_for_global_route`] does a job token. Such a
+/// token acts for its holder in the workspaces it names, not as their account: a workspace-bound
+/// token row does not resolve on these routes at all.
+pub fn check_workspace_bound_token_for_global_route(
+    route_path: &str,
+    http_method: &str,
+    bound_to: &[String],
+) -> Result<()> {
+    let is_read = map_http_method_to_action(http_method, route_path) == ScopeAction::Read;
+    // Deleting a workspace the token names is how the session tools' `delete_fork` removes the
+    // fork it runs in; the handler still decides from the account (fork owner or superadmin).
+    let deletes_a_bound_workspace = http_method.eq_ignore_ascii_case("DELETE")
+        && route_path
+            .strip_prefix("/api/workspaces/delete/")
+            .is_some_and(|w_id| bound_to.iter().any(|b| b == w_id));
+    if (is_read && is_global_read_open_to_workspace_bound_token(route_path))
+        || (http_method.eq_ignore_ascii_case("POST")
+            && GLOBAL_WRITES_OPEN_TO_JOB_TOKEN.contains(&route_path))
+        || deletes_a_bound_workspace
+    {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(format!(
+            "This token is bound to a workspace and cannot be used on {route_path}, which is not \
+             workspace-scoped. Use an API token created for the user instead."
         )))
     }
 }
@@ -1073,6 +1282,102 @@ pub fn check_scopes_for_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_action_is_read_from_the_route_not_the_object_path() {
+        use ScopeAction::*;
+        for (method, path, action) in [
+            ("POST", "/api/w/ws/jobs/run/p/u/a/s", Run),
+            ("GET", "/api/w/ws/jobs/run/p/u/a/s", Run),
+            ("POST", "/api/w/ws/apps_u/execute_component/u/a/app", Run),
+            ("POST", "/api/w/ws/apps/run_approval/p/u/a/app", Run),
+            ("GET", "/api/w/ws/apps/run_approval/p/u/a/app", Read),
+            (
+                "POST",
+                "/api/w/ws/jobs_u/queue/cancel/00000000-0000-0000-0000-000000000000",
+                Cancel,
+            ),
+            ("POST", "/api/w/ws/resources/mcp_tools/u/a/mcp", Read),
+            ("POST", "/api/w/ws/drafts/linked", Read),
+            ("GET", "/api/w/ws/job_helpers/move_s3_file", Write),
+            ("POST", "/api/w/ws/job_helpers/move_s3_file", Write),
+            (
+                "POST",
+                "/api/w/ws/resources/update_value/u/a/resources/mcp_tools/x",
+                Write,
+            ),
+            ("POST", "/api/w/ws/variables/update/u/a/jobs/run/p/v", Write),
+            (
+                "DELETE",
+                "/api/w/ws/variables/delete/u/a/jobs/run/f/v",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/apps/update/u/a/apps_u/execute_component/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/resources/update/u/a/jobs/resume/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/flows/update/u/a/jobs_u/queue/cancel/x",
+                Write,
+            ),
+            (
+                "POST",
+                "/api/w/ws/scripts/create/u/a/jobs/run/dependencies",
+                Write,
+            ),
+            ("GET", "/api/w/ws/variables/get/u/a/jobs/run/p/v", Read),
+        ] {
+            assert_eq!(
+                map_http_method_to_action(method, path),
+                action,
+                "{method} {path}"
+            );
+        }
+        assert!(check_read_only_for_route(
+            "/api/w/ws/resources/update_value/u/a/resources/mcp_tools/x",
+            "POST"
+        )
+        .is_err());
+        assert!(check_read_only_for_route("/api/w/ws/job_helpers/move_s3_file", "GET").is_err());
+    }
+
+    #[test]
+    fn provision_routes_match_exactly() {
+        let scopes = vec![PROVISION_SCOPE.to_string(), "users:write".to_string()];
+        for (method, path) in [
+            ("GET", "/api/users/exists/a@b.c"),
+            ("POST", "/api/users/create"),
+            ("DELETE", "/api/users/delete/a@b.c"),
+        ] {
+            assert!(
+                check_route_access(&scopes, path, method).is_ok(),
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("POST", "/api/users/create/"),
+            ("HEAD", "/api/users/exists/a@b.c"),
+            ("GET", "/api/users/exists/a/b"),
+            ("GET", "/api/users/exists/"),
+            ("DELETE", "/api/users//delete/a@b.c"),
+            ("POST", "/api/users/cloud_trial_offer/go"),
+            ("POST", "/api/users/tokens/create"),
+            ("POST", "/api/w/x/users/create"),
+            ("GET", "/api/settings/global/base_url"),
+        ] {
+            assert!(
+                check_route_access(&scopes, path, method).is_err(),
+                "{method} {path}"
+            );
+        }
+    }
 
     #[test]
     fn own_job_runtime_routes_admit_only_the_tokens_job() {
@@ -1211,6 +1516,9 @@ mod tests {
         assert!(check_read_only_for_route("/api/w/x/scripts/get/foo", "HEAD").is_ok());
         assert!(check_read_only_for_route("/api/w/x/anything", "OPTIONS").is_ok());
 
+        // A POST that only reads.
+        assert!(check_read_only_for_route("/api/w/x/link_preview", "POST").is_ok());
+
         // Mutating methods are rejected.
         assert!(check_read_only_for_route("/api/w/x/scripts/create", "POST").is_err());
         assert!(check_read_only_for_route("/api/w/x/scripts/update", "PUT").is_err());
@@ -1233,6 +1541,27 @@ mod tests {
     }
 
     #[test]
+    fn version_routes_open_to_scoped_tokens_but_not_app_tokens() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for route in ["/api/version", "/api/openapi.yaml", "/api/openapi.json"] {
+            for scopes in [s(&["scripts:write"]), s(&["users:provision"])] {
+                assert!(check_route_access(&scopes, route, "GET").is_ok(), "{route}");
+            }
+            assert!(
+                check_job_token_for_global_route(route, "GET").is_ok(),
+                "{route}"
+            );
+            for sentinel in [APP_EMBED_SENTINEL, GUEST_SENTINEL, RAW_APP_SDK_SENTINEL] {
+                let scopes = s(&[sentinel, "users:read"]);
+                assert!(
+                    check_route_access(&scopes, route, "GET").is_err(),
+                    "{route}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_specific_scope_access() {
         let scopes = vec!["jobs:read".to_string()];
 
@@ -1240,6 +1569,26 @@ mod tests {
 
         // DELETE now requires write permission, so it should still fail with read-only scope
         assert!(check_route_access(&scopes, "/api/w/test_workspace/jobs/123", "DELETE").is_err());
+    }
+
+    #[test]
+    fn ci_test_batch_route_takes_any_tested_kind_write_scope() {
+        let route = "/api/w/test/scripts/trigger_ci_tests_batch";
+        for scope in ["flows:write:f/a/b", "resources:write", "scripts:write"] {
+            assert!(
+                check_route_access(&[scope.to_string()], route, "POST").is_ok(),
+                "{scope}"
+            );
+        }
+        for scope in ["flows:read", "jobs:run", "apps:write"] {
+            assert!(
+                check_route_access(&[scope.to_string()], route, "POST").is_err(),
+                "{scope}"
+            );
+        }
+        // The exemption is this route's alone.
+        let flows = vec!["flows:write".to_string()];
+        assert!(check_route_access(&flows, "/api/w/test/scripts/create", "POST").is_err());
     }
 
     #[test]
@@ -1286,13 +1635,17 @@ mod tests {
     #[test]
     fn jobs_run_reads_are_limited_to_the_by_id_poll_routes() {
         let job = "/api/w/test/jobs_u/completed/get_result/019ff012-6b1e-0d6b-fc0d-0c85d34d9cec";
+        let shape =
+            "/api/w/test/jobs_u/completed/get_result_shape/019ff012-6b1e-0d6b-fc0d-0c85d34d9cec";
         let list = "/api/w/test/jobs/list";
         for scope in ["jobs:run", "jobs:run:scripts:u/admin/script"] {
             // Following the run it started stays available...
-            assert!(
-                check_route_access(&[scope.to_string()], job, "GET").is_ok(),
-                "{scope} must reach the by-id job poll routes"
-            );
+            for route in [job, shape] {
+                assert!(
+                    check_route_access(&[scope.to_string()], route, "GET").is_ok(),
+                    "{scope} must reach the by-id job poll route {route}"
+                );
+            }
             // ...but a run grant is not a licence to enumerate the workspace's jobs.
             assert!(
                 check_route_access(&[scope.to_string()], list, "GET").is_err(),
@@ -1390,6 +1743,7 @@ mod tests {
         for route in [
             format!("jobs_u/get/{id}"),
             format!("jobs_u/completed/get_result/{id}"),
+            format!("jobs_u/completed/get_result_shape/{id}"),
             format!("jobs_u/getupdate_sse/{id}"),
             format!("jobs_u/flow/approval_info/{id}"),
             "jobs/list".to_string(),
@@ -1458,6 +1812,19 @@ mod tests {
             ScopeDomain::FlowConversations.as_str(),
             "flow_conversations"
         );
+    }
+
+    #[test]
+    fn test_shared_ui_routes_use_apps_scopes() {
+        let scopes = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for route in ["shared_ui/get", "shared_ui/list", "shared_ui/version"] {
+            let route = format!("/api/w/ws/{route}");
+            assert!(check_route_access(&scopes(&["apps:read"]), &route, "GET").is_ok());
+            assert!(check_route_access(&scopes(&["scripts:read"]), &route, "GET").is_err());
+        }
+        let put = "/api/w/ws/shared_ui";
+        assert!(check_route_access(&scopes(&["apps:write"]), put, "PUT").is_ok());
+        assert!(check_route_access(&scopes(&["apps:read"]), put, "PUT").is_err());
     }
 
     #[test]
@@ -1754,6 +2121,9 @@ mod tests {
             assert!(check_route_access(&["jobs:run:dependencies".into()], path, "POST").is_err());
         }
 
+        // Replaces flow steps with code named by job id, as a preview does.
+        assert!(is_request_supplied_code_route("jobs/run/flow_test/f/x/y"));
+
         // Preview/bundle runs have no deployed path and their handlers require the
         // broad `jobs:run` scope, so the derived scope must not carry a kind.
         for path in [
@@ -1762,6 +2132,7 @@ mod tests {
             "/api/w/ws/jobs/run/preview_flow",
             "/api/w/ws/jobs/run_wait_result/preview",
             "/api/w/ws/jobs/run_wait_result/preview_flow",
+            "/api/w/ws/jobs/run/flow_test/f/x/y",
         ] {
             assert_eq!(
                 scope_for_route("POST", path).as_deref(),
@@ -1845,6 +2216,15 @@ mod tests {
         assert!(cancel_confinement_admits(&conf, "u/svc/kill_me"));
         assert!(!cancel_confinement_admits(&conf, "f/other/etl"));
         assert!(!cancel_confinement_admits(&conf, "f/served_not/etl"));
+        // A stored path with `*` is a literal, not a pattern over the grant.
+        assert!(!cancel_confinement_admits(&conf, "f/served/*"));
+        assert!(!cancel_confinement_admits(&conf, "*"));
+        let all = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:*"]))).unwrap();
+        assert!(cancel_confinement_admits(&all, "f/served/*"));
+
+        let conf = job_cancel_path_confinement(Some(&scopes(&["jobs:cancel:f/café/*"]))).unwrap();
+        assert!(cancel_confinement_admits(&conf, "f/café/etl"));
+        assert!(!cancel_confinement_admits(&conf, "f/caféx/etl"));
 
         // A cancel grant that is not path-scoped leaves cancels unconfined.
         for s in [

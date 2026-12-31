@@ -726,7 +726,10 @@ fn transform_types_with_spaces<'a>(cap: &Match<'a>, code: &str) -> std::borrow::
         let mut rest = typ;
         let mut found_mismatch = false;
         for token in long_type.split(' ') {
-            if rest.len() < token.len() || !rest[..token.len()].eq_ignore_ascii_case(token) {
+            if !rest
+                .get(..token.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(token))
+            {
                 found_mismatch = true;
                 break;
             }
@@ -961,11 +964,35 @@ pub fn parse_oracledb_typ(typ: &str) -> Typ {
     }
 }
 
+/// Most `[]` suffixes a declared argument type may carry; a deeper one parses as `Unknown`.
+/// The type comes from the script, and both building and dropping the nested `Typ` recurse
+/// once per dimension.
+const MAX_ARRAY_DIMENSIONS: usize = 32;
+
+/// `typ` with its `[]` suffixes as nested lists around `base` of what remains.
+fn parse_array_typ(typ: &str, base: impl Fn(&str) -> Typ) -> Typ {
+    let mut inner = typ;
+    let mut dimensions = 0;
+    while let Some(stripped) = inner.strip_suffix("[]") {
+        dimensions += 1;
+        if dimensions > MAX_ARRAY_DIMENSIONS {
+            return Typ::Unknown;
+        }
+        inner = stripped;
+    }
+    let mut parsed = base(inner);
+    for _ in 0..dimensions {
+        parsed = Typ::List(Box::new(parsed));
+    }
+    parsed
+}
+
 pub fn parse_pg_typ(typ: &str) -> Typ {
-    if typ.ends_with("[]") {
-        let base_typ = parse_pg_typ(typ.strip_suffix("[]").unwrap());
-        Typ::List(Box::new(base_typ))
-    } else {
+    parse_array_typ(typ, parse_pg_scalar_typ)
+}
+
+fn parse_pg_scalar_typ(typ: &str) -> Typ {
+    {
         match typ {
             "varchar" | "character varying" => Typ::Str(None),
             "text" => Typ::Str(None),
@@ -999,10 +1026,11 @@ pub fn parse_pg_typ(typ: &str) -> Typ {
 }
 
 pub fn parse_bigquery_typ(typ: &str) -> Typ {
-    if typ.ends_with("[]") {
-        let base_typ = parse_bigquery_typ(typ.strip_suffix("[]").unwrap());
-        Typ::List(Box::new(base_typ))
-    } else {
+    parse_array_typ(typ, parse_bigquery_scalar_typ)
+}
+
+fn parse_bigquery_scalar_typ(typ: &str) -> Typ {
+    {
         match typ {
             "string" => Typ::Str(None),
             "bytes" => Typ::Bytes,
@@ -1018,10 +1046,11 @@ pub fn parse_bigquery_typ(typ: &str) -> Typ {
 }
 
 pub fn parse_duckdb_typ(typ: &str) -> Typ {
-    if typ.ends_with("[]") {
-        let base_typ = parse_duckdb_typ(typ.strip_suffix("[]").unwrap());
-        Typ::List(Box::new(base_typ))
-    } else {
+    parse_array_typ(typ, parse_duckdb_scalar_typ)
+}
+
+fn parse_duckdb_scalar_typ(typ: &str) -> Typ {
+    {
         match typ {
             "varchar" | "char" | "bpchar" | "text" | "string" => Typ::Str(None),
             "blob" | "bytea" | "binary" | "varbinary" | "bitstring" => Typ::Bytes,
@@ -1045,9 +1074,10 @@ pub fn parse_duckdb_typ(typ: &str) -> Typ {
 }
 
 pub fn parse_snowflake_typ(typ: &str) -> Typ {
-    if let Some(base_typ) = typ.strip_suffix("[]") {
-        return Typ::List(Box::new(parse_snowflake_typ(base_typ)));
-    }
+    parse_array_typ(typ, parse_snowflake_scalar_typ)
+}
+
+fn parse_snowflake_scalar_typ(typ: &str) -> Typ {
     match typ {
         "array" => Typ::List(Box::new(Typ::Unknown)),
         "varchar" | "text" | "string" | "char" | "character" => Typ::Str(None),
@@ -1082,6 +1112,30 @@ pub fn parse_mssql_typ(typ: &str) -> Typ {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn array_types_with_many_dimensions() {
+        assert_eq!(
+            parse_pg_typ("int[][]"),
+            Typ::List(Box::new(Typ::List(Box::new(Typ::Int))))
+        );
+        let deep = format!("int{}", "[]".repeat(1_000_000));
+        for parse in [
+            parse_pg_typ,
+            parse_bigquery_typ,
+            parse_duckdb_typ,
+            parse_snowflake_typ,
+        ] {
+            assert_eq!(parse(&deep), Typ::Unknown);
+        }
+    }
+
+    #[test]
+    fn type_followed_by_multibyte_text() -> anyhow::Result<()> {
+        let sig = parse_pgsql_sig("-- $1 name (charact€)\nSELECT $1::text;")?;
+        assert_eq!(sig.args.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn test_parse_pgsql_sig() -> anyhow::Result<()> {

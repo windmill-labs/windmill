@@ -45,8 +45,28 @@ class TarAsZip {
   }
 }
 
-async function parseTarResponse(response: Response): Promise<TarAsZip> {
-  const buffer = Buffer.from(await response.arrayBuffer());
+/**
+ * The server builds the whole archive before it responds, so the wait for the
+ * response is the export and the rest is the transfer: logged apart, they tell
+ * a slow export from a slow network.
+ */
+async function readArchive(
+  response: Response,
+  format: "zip" | "tar",
+  requestedAt: number,
+  respondedAt: number,
+): Promise<ArrayBuffer> {
+  const body = await response.arrayBuffer();
+  log.debug(
+    `Downloaded ${format} archive: ${(body.byteLength / 1024).toFixed(1)} KiB, ` +
+      `response started after ${Math.round(respondedAt - requestedAt)}ms, ` +
+      `body took ${Math.round(performance.now() - respondedAt)}ms`,
+  );
+  return body;
+}
+
+async function parseTar(archive: ArrayBuffer): Promise<TarAsZip> {
+  const buffer = Buffer.from(archive);
   const entries = new Map<string, { content: string; isDir: boolean }>();
   const ex = extract();
 
@@ -86,7 +106,8 @@ export async function downloadZip(
   skipWorkspaceDependencies?: boolean,
   skipDatatableMigrations?: boolean,
   defaultTs?: "bun" | "deno",
-  syncBehavior?: string
+  syncBehavior?: string,
+  includeDatatablePermissions?: boolean,
 ): Promise<JSZip | TarAsZip | undefined> {
   const requestHeaders = new Headers();
   requestHeaders.set("Authorization", "Bearer " + workspace.token);
@@ -104,7 +125,7 @@ export async function downloadZip(
   // from v1 the on-behalf-of address is stripped below, so the tarball sends the
   // `has_on_behalf_of` marker instead and never resolves an address.
   // `preserve_extra_perms=true` opts the tarball into surfacing granular ACLs
-  // on script / flow / app / variable rows. Default-off on the server protects cross-
+  // on script / flow / app / variable / resource rows. Default-off on the server protects cross-
   // workspace tarball imports from carrying ACLs that reference identities
   // missing in the target workspace; the CLI sync flow explicitly wants them.
   const baseParams = `&plain_secret=${plainSecrets ?? false
@@ -112,20 +133,23 @@ export async function downloadZip(
     }&skip_secrets=${skipSecrets ?? false}&include_schedules=${includeSchedules ?? false
     }&include_triggers=${includeTriggers ?? false}&include_users=${includeUsers ?? false
     }&include_groups=${includeGroups ?? false}&include_settings=${includeSettings ?? false
+    }&include_datatable_permissions=${includeDatatablePermissions ?? false
     }&include_key=${includeKey ?? false}&include_workspace_dependencies=${includeWorkspaceDependenciesValue}&skip_datatable_migrations=${skipDatatableMigrations ?? false}&default_ts=${defaultTs ?? "bun"}&skip_resource_types=${skipResourceTypes ?? false}&settings_version=v2&preserve_extra_perms=true&sync_behavior_version=${syncBehavior ?? "v0"}`;
 
   const baseUrl = workspace.remote + "api/w/" + workspace.workspaceId + "/workspaces/tarball?";
 
   // Try zip first (standard format), fall back to tar if zip is not supported
   const zipUrl = baseUrl + "archive_type=zip" + baseParams;
+  const zipRequestedAt = performance.now();
   const zipResponse = await fetch(zipUrl, { headers: requestHeaders, method: "GET" });
+  const zipRespondedAt = performance.now();
 
   await detectAuthGatewayChallenge(zipResponse, zipUrl);
 
   if (zipResponse.ok) {
-    log.debug("Downloaded zip archive successfully");
-    const blob = await zipResponse.blob();
-    return await JSZip.loadAsync((await blob.arrayBuffer()) as any);
+    return await JSZip.loadAsync(
+      await readArchive(zipResponse, "zip", zipRequestedAt, zipRespondedAt),
+    );
   }
 
   const body = await zipResponse.text();
@@ -134,13 +158,16 @@ export async function downloadZip(
   if (zipResponse.status === 400 && body.includes("Invalid Archive Type")) {
     log.debug("Zip archive not supported by backend, falling back to tar");
     const tarUrl = baseUrl + "archive_type=tar" + baseParams;
+    const tarRequestedAt = performance.now();
     const tarResponse = await fetch(tarUrl, { headers: requestHeaders, method: "GET" });
+    const tarRespondedAt = performance.now();
 
     await detectAuthGatewayChallenge(tarResponse, tarUrl);
 
     if (tarResponse.ok) {
-      log.debug("Downloaded tar archive successfully");
-      return await parseTarResponse(tarResponse);
+      return await parseTar(
+        await readArchive(tarResponse, "tar", tarRequestedAt, tarRespondedAt),
+      );
     }
 
     const tarBody = await tarResponse.text();

@@ -34,7 +34,8 @@ export type WorkspaceDependenciesLanguage =
   | { language: "python3", filename: "requirements.in" }
   | { language: "php", filename: "composer.json" }
   | { language: "go", filename: "go.mod" }
-  | { language: "powershell", filename: "modules.json" };
+  | { language: "powershell", filename: "modules.json" }
+  | { language: "rlang", filename: "renv.lock" };
 
 export const workspaceDependenciesLanguages: WorkspaceDependenciesLanguage[] = [
   { language: "bun", filename: "package.json" },
@@ -42,6 +43,7 @@ export const workspaceDependenciesLanguages: WorkspaceDependenciesLanguage[] = [
   { language: "php", filename: "composer.json" },
   { language: "go", filename: "go.mod" },
   { language: "powershell", filename: "modules.json" },
+  { language: "rlang", filename: "renv.lock" },
 ] as const;
 
 export function workspaceDependenciesPathToLanguageAndFilename(path: string): { name: string | undefined, language: ScriptLanguage } | undefined {
@@ -81,6 +83,8 @@ const LANG_ANNOTATION_CONFIG: Partial<
   go: { comment: "//", keyword: "go_mod" },
   php: { comment: "//", keyword: "composer_json" },
   powershell: { comment: "#", keyword: "modules_json" },
+  // A workspace renv.lock is used whole: R takes no inline content.
+  rlang: { comment: "#", keyword: "renv_lock", validityRe: /[^\s\S]/ },
 };
 
 export function extractWorkspaceDepsAnnotation(
@@ -271,7 +275,8 @@ export function isSharedLockPath(p: string): boolean {
 export function languageNeedsLock(language: ScriptLanguage | string): boolean {
   return (
     (workspaceDependenciesLanguages.some((l) => l.language === language) &&
-      language !== "powershell") ||
+      language !== "powershell" &&
+      language !== "rlang") ||
     language === "deno" ||
     language === "rust" ||
     language === "ansible"
@@ -284,11 +289,11 @@ export function inferContentTypeFromFilePath(
 ): ScriptLanguage {
   if (contentPath.endsWith(".py")) {
     return "python3";
-  } else if (contentPath.endsWith("fetch.ts")) {
+  } else if (contentPath.endsWith(".fetch.ts")) {
     return "nativets";
-  } else if (contentPath.endsWith("bun.ts")) {
+  } else if (contentPath.endsWith(".bun.ts")) {
     return "bun";
-  } else if (contentPath.endsWith("deno.ts")) {
+  } else if (contentPath.endsWith(".deno.ts")) {
     return "deno";
   } else if (contentPath.endsWith(".ts")) {
     return defaultTs ?? "bun";

@@ -52,6 +52,11 @@ pub struct OfflineCapStatus {
     pub current_cu: f64,
     pub cu_cap: f64,
     pub cu_over_cap: bool,
+    pub cu_ceiling: f64,
+    pub cu_blocked: bool,
+    pub cu_grace_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub cu_grace_used_secs: i64,
+    pub cu_grace_budget_secs: i64,
 }
 
 #[cfg(all(feature = "enterprise", not(feature = "private")))]
@@ -72,9 +77,17 @@ pub async fn check_seat_cap_for_reactivation(
 }
 
 #[cfg(all(feature = "enterprise", not(feature = "private")))]
-pub async fn check_seat_cap_for_operator_builder(
-    _db: &DB,
-    _w_id: &str,
+pub struct SeatCapBaseline;
+
+#[cfg(all(feature = "enterprise", not(feature = "private")))]
+pub async fn seat_cap_baseline(_db: &DB) -> anyhow::Result<SeatCapBaseline> {
+    Ok(SeatCapBaseline)
+}
+
+#[cfg(all(feature = "enterprise", not(feature = "private")))]
+pub async fn check_seat_cap_for_role_change(
+    _baseline: &SeatCapBaseline,
+    _tx: &mut sqlx::PgConnection,
 ) -> anyhow::Result<Option<String>> {
     Ok(None)
 }

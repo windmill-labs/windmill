@@ -9,33 +9,81 @@
 
 <script lang="ts">
 	import { WorkspaceService } from '$lib/gen'
-	import { workspaceStore, userStore, enterpriseLicense } from '$lib/stores'
+	import { workspaceStore, userStore, userWorkspaces, enterpriseLicense } from '$lib/stores'
+	import { canForkData, capabilitiesIn } from '$lib/roleCapabilities'
 	import { isCloudHosted } from '$lib/cloud'
 	import { resource } from 'runed'
 	import Select from '../select/Select.svelte'
-	import Label from '../Label.svelte'
+	import { TriangleAlert } from 'lucide-svelte'
 	import Alert from '../common/alert/Alert.svelte'
 	import ConfirmationModal from '../common/confirmationModal/ConfirmationModal.svelte'
+	import { forkDatatableDbName } from '$lib/utils/forkCreation'
+	import { untrack } from 'svelte'
 
 	interface Props {
 		// Workspace whose datatables are cloned into the fork (the fork's base). Falls back to the
 		// current workspace so existing callers keep working.
 		sourceWorkspace?: string
+		// A protection rule on the base forbids `keep_original` for the base's own datatables.
+		requireIsolation?: boolean
+		itemCount?: number
+		// The copies a staged fork was saved with, read once.
+		initialBehaviors?: Record<string, 'schema_only' | 'schema_and_data'>
 		onAllDone?: () => void
 		onCanceled?: () => void
 	}
 
-	let { sourceWorkspace, onAllDone, onCanceled }: Props = $props()
+	let {
+		sourceWorkspace,
+		requireIsolation = false,
+		itemCount = $bindable(),
+		initialBehaviors,
+		onAllDone,
+		onCanceled
+	}: Props = $props()
 
 	let effectiveSource = $derived(sourceWorkspace ?? $workspaceStore ?? undefined)
+
+	// The server's rule (`authorize_copies`): rows take an admin of the source or a role holding
+	// `fork_data`, and the rows of a data table under roles stay an admin's.
+	const isAdmin = $derived(!!($userStore?.is_admin || $userStore?.is_super_admin))
+	const roleForksData = $derived.by(() => {
+		const entry = $userWorkspaces.find((w) => w.id === effectiveSource)
+		return entry ? canForkData(capabilitiesIn(undefined, entry)) : false
+	})
+	function canCopyRows(dt: { permissioned?: boolean }): boolean {
+		if (isCloudHosted()) return false
+		return isAdmin || (!dt.permissioned && roleForksData)
+	}
 
 	let allDatatables = resource(
 		() => effectiveSource,
 		async (ws) => (ws ? WorkspaceService.listDataTables({ workspace: ws }) : undefined)
 	)
 
-	let datatableBehaviors: Record<string, 'schema_only' | 'schema_and_data' | 'keep_original'> =
-		$state({})
+	$effect(() => {
+		itemCount = allDatatables.current?.length ?? 0
+	})
+
+	type Behavior = 'schema_only' | 'schema_and_data' | 'keep_original'
+	let datatableBehaviors: Record<string, Behavior> = $state(
+		untrack(() => ({ ...initialBehaviors }))
+	)
+
+	// An entry whose database another workspace owns is not the base's data: the rule leaves it
+	// alone, as the server does.
+	function mustClone(dt: { database_workspace_id?: string }): boolean {
+		return requireIsolation && !dt.database_workspace_id
+	}
+
+	function behaviorOf(dt: { name: string; database_workspace_id?: string }): Behavior {
+		const chosen = datatableBehaviors[dt.name] ?? 'keep_original'
+		return mustClone(dt) && chosen === 'keep_original' ? 'schema_only' : chosen
+	}
+
+	let anyShared = $derived(
+		(allDatatables.current ?? []).some((dt) => behaviorOf(dt) === 'keep_original')
+	)
 
 	let cloneModalOpen = $state(false)
 	let currentCloneJob: DatatableCloneJob | undefined = $state(undefined)
@@ -49,16 +97,12 @@
 		// A fork attempt starts here: what an earlier attempt confirmed is not this one's to send.
 		confirmedJobs = []
 		return (allDatatables.current ?? [])
-			.filter((dt) => {
-				const behavior = datatableBehaviors[dt.name] ?? 'keep_original'
-				return behavior !== 'keep_original'
-			})
+			.filter((dt) => behaviorOf(dt) !== 'keep_original')
 			.map((dt) => ({
 				name: dt.name,
 				resourceType: dt.resource_type,
-				behavior: datatableBehaviors[dt.name] as 'schema_only' | 'schema_and_data',
-				// A dev workspace's id has no `wm-fork-` prefix; its copies are named like a fork's
-				_newDbName: `wm_fork_${targetWorkspaceId.replace(/^wm-fork-/, '').replace(/-/g, '_')}__${dt.name}`
+				behavior: behaviorOf(dt) as 'schema_only' | 'schema_and_data',
+				_newDbName: forkDatatableDbName(targetWorkspaceId, dt.name)
 			}))
 	}
 
@@ -94,10 +138,10 @@
 </script>
 
 {#if allDatatables.current && allDatatables.current.length > 0}
-	<Label label="Data table behavior">
-		<span class="text-xs text-secondary"> Choose how to handle each datatable when forking </span>
+	<div class="flex flex-col gap-1">
+		<span class="text-xs font-medium text-secondary">Data tables</span>
 		<div class="border rounded-md divide-y">
-			{#each allDatatables.current as dt}
+			{#each allDatatables.current as dt (dt.name)}
 				<div class="flex items-center gap-2 justify-between px-4 py-1.5">
 					<div class="flex flex-col">
 						<span class="text-xs font-medium">{dt.name}</span>
@@ -107,22 +151,25 @@
 					</div>
 					<Select
 						dropdownClass="max-w-96"
-						bind:value={
-							() => datatableBehaviors[dt.name] ?? 'keep_original',
-							(v) => (datatableBehaviors[dt.name] = v)
-						}
+						bind:value={() => behaviorOf(dt), (v) => (datatableBehaviors[dt.name] = v)}
 						items={[
-							{
-								value: 'keep_original',
-								label: dt.permissioned ? 'Keep original (under roles)' : 'Keep original'
-							},
+							...(mustClone(dt)
+								? []
+								: [
+										{
+											value: 'keep_original' as const,
+											label: dt.permissioned
+												? 'Shared with parent (under roles)'
+												: 'Shared with parent'
+										}
+									]),
 							// A copy of a data table under roles carries the source's owners and grants,
 							// which only the Enterprise Edition replays: elsewhere the server refuses it.
 							...(dt.permissioned && !$enterpriseLicense
 								? []
 								: [
 										{ value: 'schema_only', label: 'Clone schema only' },
-										...(!isCloudHosted() && $userStore?.is_admin
+										...(canCopyRows(dt)
 											? [{ value: 'schema_and_data', label: 'Clone schema and data' }]
 											: [])
 									])
@@ -131,7 +178,13 @@
 				</div>
 			{/each}
 		</div>
-	</Label>
+		{#if anyShared}
+			<span class="flex items-center gap-1 text-2xs text-amber-700 dark:text-amber-300">
+				<TriangleAlert size={12} class="shrink-0" />
+				Scripts in the fork will read and write this workspace's rows.
+			</span>
+		{/if}
+	</div>
 {/if}
 
 {#if cloneModalOpen && currentCloneJob}

@@ -23,15 +23,13 @@ import {
 	type NativeTrigger,
 	type NativeServiceName
 } from '$lib/gen'
-import { enterpriseLicense, userWorkspaces } from '$lib/stores'
+import { enterpriseLicense } from '$lib/stores'
 
 import { getLightConfig, sortTriggers, updateTriggersCount, type Trigger } from './utils'
 import { get, type Writable } from 'svelte/store'
 import type { TriggerType } from './utils'
-import type { UserExt } from '$lib/stores'
 import type { ScheduleTrigger } from '../triggers'
 import { formatCron, generateRandomString } from '$lib/utils'
-import { canEditItem } from '$lib/editRights'
 
 export class Triggers {
 	#triggers = $state<Trigger[]>([])
@@ -128,17 +126,8 @@ export class Triggers {
 		updateTriggersCount(triggersCountStore, type, 'remove')
 	}
 
-	updateTriggers(
-		remoteTriggers: any[],
-		type: TriggerType,
-		workspaceId: string,
-		user: UserExt | undefined = undefined
-	): number {
+	updateTriggers(remoteTriggers: any[], type: TriggerType): number {
 		const currentTriggers = this.#triggers
-		const operatorSettings = get(userWorkspaces).find(
-			(w) => w.id === workspaceId
-		)?.operator_settings
-		const kind = type === 'schedule' ? 'schedule' : 'trigger'
 		// Identify triggers with draftConfig to preserve
 		const configuredTriggers = currentTriggers.filter(
 			(t) => t.type === type && !t.isDraft && t.draftConfig
@@ -157,7 +146,6 @@ export class Triggers {
 				path: trigger.path,
 				isPrimary: type === 'schedule' && trigger.path === trigger.script_path,
 				isDraft: false,
-				canWrite: canEditItem(kind, trigger.path, trigger.extra_perms, user, operatorSettings),
 				draftConfig: draftConfig,
 				lightConfig: getLightConfig(type, trigger)
 			}
@@ -175,8 +163,7 @@ export class Triggers {
 		workspaceId: string | undefined,
 		path: string,
 		isFlow: boolean,
-		primarySchedule?: ScheduleTrigger | undefined | false,
-		user: UserExt | undefined = undefined
+		primarySchedule?: ScheduleTrigger | undefined | false
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -205,7 +192,7 @@ export class Triggers {
 				isFlow
 			})
 
-			const scheduleCount = this.updateTriggers(allDeployedSchedules, 'schedule', workspaceId, user)
+			const scheduleCount = this.updateTriggers(allDeployedSchedules, 'schedule')
 			const updatedPrimarySchedule = this.#triggers.find((s) => s.isPrimary)
 			triggersCountStore.update((triggersCount) => {
 				return {
@@ -230,8 +217,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -240,7 +226,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const wsCount = this.updateTriggers(wsTriggers, 'websocket', workspaceId, user)
+			const wsCount = this.updateTriggers(wsTriggers, 'websocket')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -256,8 +242,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -266,7 +251,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const pgCount = this.updateTriggers(pgTriggers, 'postgres', workspaceId, user)
+			const pgCount = this.updateTriggers(pgTriggers, 'postgres')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -282,8 +267,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -292,7 +276,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const kafkaCount = this.updateTriggers(kafkaTriggers, 'kafka', workspaceId, user)
+			const kafkaCount = this.updateTriggers(kafkaTriggers, 'kafka')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -308,8 +292,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -318,7 +301,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const natsCount = this.updateTriggers(natsTriggers, 'nats', workspaceId, user)
+			const natsCount = this.updateTriggers(natsTriggers, 'nats')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -334,8 +317,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -344,7 +326,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const mqttCount = this.updateTriggers(mqttTriggers, 'mqtt', workspaceId, user)
+			const mqttCount = this.updateTriggers(mqttTriggers, 'mqtt')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -360,8 +342,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -370,7 +351,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const amqpCount = this.updateTriggers(amqpTriggers, 'amqp', workspaceId, user)
+			const amqpCount = this.updateTriggers(amqpTriggers, 'amqp')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -386,8 +367,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -396,7 +376,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const sqsCount = this.updateTriggers(sqsTriggers, 'sqs', workspaceId, user)
+			const sqsCount = this.updateTriggers(sqsTriggers, 'sqs')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -412,8 +392,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -422,7 +401,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const gcpCount = this.updateTriggers(gcpTriggers, 'gcp', workspaceId, user)
+			const gcpCount = this.updateTriggers(gcpTriggers, 'gcp')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -438,8 +417,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -448,7 +426,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const azureCount = this.updateTriggers(azureTriggers, 'azure', workspaceId, user)
+			const azureCount = this.updateTriggers(azureTriggers, 'azure')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -464,8 +442,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -474,7 +451,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const httpCount = this.updateTriggers(httpTriggers, 'http', workspaceId, user)
+			const httpCount = this.updateTriggers(httpTriggers, 'http')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -490,8 +467,7 @@ export class Triggers {
 		triggersCountStore: Writable<TriggersCount | undefined>,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -500,7 +476,7 @@ export class Triggers {
 				path,
 				isFlow
 			})
-			const emailCount = this.updateTriggers(emailTriggers, 'email', workspaceId, user)
+			const emailCount = this.updateTriggers(emailTriggers, 'email')
 			triggersCountStore.update((triggersCount) => {
 				return {
 					...(triggersCount ?? {}),
@@ -517,8 +493,7 @@ export class Triggers {
 		serviceName: NativeServiceName,
 		workspaceId: string | undefined,
 		path: string,
-		isFlow: boolean,
-		user: UserExt | undefined = undefined
+		isFlow: boolean
 	): Promise<void> {
 		if (!workspaceId) return
 		try {
@@ -533,10 +508,9 @@ export class Triggers {
 				path: t.external_id,
 				script_path: t.script_path,
 				is_flow: t.is_flow,
-				extra_perms: {},
 				service_config: t.service_config
 			}))
-			const count = this.updateTriggers(triggerData, serviceName, workspaceId, user)
+			const count = this.updateTriggers(triggerData, serviceName)
 			const countProperty = `${serviceName}_count`
 			triggersCountStore.update((triggersCount) => {
 				return {
@@ -554,30 +528,29 @@ export class Triggers {
 		workspaceId: string | undefined,
 		path: string,
 		isFlow: boolean,
-		primarySchedule: ScheduleTrigger | undefined | false = undefined,
-		user: UserExt | undefined = undefined
+		primarySchedule: ScheduleTrigger | undefined | false = undefined
 	): Promise<void> {
 		if (!workspaceId) return
 
 		// Fetch each type of trigger
 		await Promise.all([
-			this.fetchSchedules(triggersCountStore, workspaceId, path, isFlow, primarySchedule, user),
-			this.fetchHttpTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-			this.fetchWebsocketTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-			this.fetchPostgresTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-			this.fetchMqttTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-			this.fetchAmqpTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-			this.fetchNativeTriggers(triggersCountStore, 'nextcloud', workspaceId, path, isFlow, user),
-			this.fetchNativeTriggers(triggersCountStore, 'google', workspaceId, path, isFlow, user),
-			this.fetchNativeTriggers(triggersCountStore, 'github', workspaceId, path, isFlow, user),
+			this.fetchSchedules(triggersCountStore, workspaceId, path, isFlow, primarySchedule),
+			this.fetchHttpTriggers(triggersCountStore, workspaceId, path, isFlow),
+			this.fetchWebsocketTriggers(triggersCountStore, workspaceId, path, isFlow),
+			this.fetchPostgresTriggers(triggersCountStore, workspaceId, path, isFlow),
+			this.fetchMqttTriggers(triggersCountStore, workspaceId, path, isFlow),
+			this.fetchAmqpTriggers(triggersCountStore, workspaceId, path, isFlow),
+			this.fetchNativeTriggers(triggersCountStore, 'nextcloud', workspaceId, path, isFlow),
+			this.fetchNativeTriggers(triggersCountStore, 'google', workspaceId, path, isFlow),
+			this.fetchNativeTriggers(triggersCountStore, 'github', workspaceId, path, isFlow),
 			...(get(enterpriseLicense)
 				? [
-						this.fetchKafkaTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-						this.fetchSqsTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-						this.fetchGcpTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-						this.fetchAzureTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-						this.fetchEmailTriggers(triggersCountStore, workspaceId, path, isFlow, user),
-						this.fetchNatsTriggers(triggersCountStore, workspaceId, path, isFlow, user)
+						this.fetchKafkaTriggers(triggersCountStore, workspaceId, path, isFlow),
+						this.fetchSqsTriggers(triggersCountStore, workspaceId, path, isFlow),
+						this.fetchGcpTriggers(triggersCountStore, workspaceId, path, isFlow),
+						this.fetchAzureTriggers(triggersCountStore, workspaceId, path, isFlow),
+						this.fetchEmailTriggers(triggersCountStore, workspaceId, path, isFlow),
+						this.fetchNatsTriggers(triggersCountStore, workspaceId, path, isFlow)
 					]
 				: [])
 		])

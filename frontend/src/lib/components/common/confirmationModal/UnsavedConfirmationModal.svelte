@@ -10,7 +10,6 @@
 	} from '$lib/utils'
 	import { page } from '$app/state'
 	import type { GetInitialAndModifiedValues } from './unsavedTypes'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 
 	interface Props {
 		getInitialAndModifiedValues?: GetInitialAndModifiedValues
@@ -105,16 +104,6 @@
 </script>
 
 <svelte:window onbeforeunload={onBeforeUnload} />
-
-{#if open}
-	<div
-		style="display: none"
-		use:triggerableByAI={{
-			id: 'unsaved-changes-confirmation-modal',
-			description: 'Unsaved changes confirmation modal. Needs user confirmation to leave the page.'
-		}}
-	></div>
-{/if}
 
 <ConfirmationModal
 	{open}

@@ -7,6 +7,7 @@
 		Building,
 		CircleCheck,
 		CircleX,
+		CircleSlash,
 		DiffIcon,
 		FileJson,
 		FlaskConical,
@@ -17,12 +18,14 @@
 		UserPlus
 	} from 'lucide-svelte'
 	import { onDestroy, untrack } from 'svelte'
+	import { isExternalRef } from '$lib/externalSecretRef'
 	import type { CiTestResult } from '$lib/gen'
 	import { Alert, Badge } from './common'
 	import {
 		AppService,
 		FlowService,
 		FolderService,
+		GitSyncService,
 		ResourceService,
 		ScriptService,
 		UserService,
@@ -37,6 +40,7 @@
 	import WorkspaceDeployItemSummary from './WorkspaceDeployItemSummary.svelte'
 	import ParentWorkspaceProtectionAlert from './ParentWorkspaceProtectionAlert.svelte'
 	import { userWorkspaces, workspaceStore } from '$lib/stores'
+	import { capabilitiesIn } from '$lib/roleCapabilities'
 
 	import type { Kind } from '$lib/utils_deployable'
 	import {
@@ -49,11 +53,12 @@
 		diffRemovesInTarget,
 		getItemValue,
 		getOnBehalfOf,
+		triggerCiTestsForBatch,
 		type DeployPermission,
 		type DeployResult
 	} from '$lib/utils_workspace_deploy'
 	import { asSyncDeploy } from '$lib/deployOrigin'
-	import { isTriggerOrScheduleKind } from 'windmill-utils-internal'
+	import { isTriggerOrScheduleKind } from 'windmill-utils-internal/deploy'
 	import Tooltip from './Tooltip.svelte'
 	import OnBehalfOfSelector, {
 		needsOnBehalfOfSelection,
@@ -64,6 +69,8 @@
 	import { deepEqual } from 'fast-equals'
 	import WorkspaceDeployLayout from './WorkspaceDeployLayout.svelte'
 	import DeploymentRequestPanel from './deploymentRequest/DeploymentRequestPanel.svelte'
+	import AiReview from './deploymentRequest/AiReview.svelte'
+	import { copilotInfo } from '$lib/aiStore'
 	import { userStore } from '$lib/stores'
 	import CompareModeToggle, { type CompareMode } from './CompareModeToggle.svelte'
 	import CompareTargetPicker from './CompareTargetPicker.svelte'
@@ -282,14 +289,19 @@
 					}
 				})
 			} else {
-				const v = await VariableService.getVariable({ workspace: from, path, decryptSecret: true })
+				// An external secret reference is copied as the reference, never as its resolved value.
+				let v = await VariableService.getVariable({ workspace: from, path, decryptSecret: false })
+				if (v.is_secret && !isExternalRef(v.value)) {
+					v = await VariableService.getVariable({ workspace: from, path, decryptSecret: true })
+				}
 				await VariableService.createVariable({
 					workspace: to,
 					requestBody: {
 						path,
 						value: v.value ?? '',
 						is_secret: v.is_secret ?? false,
-						description: v.description ?? ''
+						description: v.description ?? '',
+						value_valid_until: v.value_valid_until ?? undefined
 					}
 				})
 			}
@@ -428,6 +440,7 @@
 	)
 
 	let selectedItems = $state<string[]>([])
+	let selectedDiffs = $derived(selectableDiffs.filter((d) => selectedItems.includes(getItemKey(d))))
 
 	// Selected items that carry a pending draft. They're opt-in (excluded from the
 	// default selection), so a non-empty list means the user explicitly picked an
@@ -486,8 +499,20 @@
 	let hasAheadChanges = $derived(mergeIntoParent && itemsWithAheadChanges.length > 0)
 
 	// Summary cache: stores summaries from both workspaces
-	type SummaryCache = Record<string, { current?: string; parent?: string; loading?: boolean }>
+	type SummaryCache = Record<
+		string,
+		{
+			current?: string
+			parent?: string
+			currentIcon?: unknown
+			parentIcon?: unknown
+			loading?: boolean
+		}
+	>
 	let summaryCache = $state<SummaryCache>({})
+	// Resource rows that are AI agents: titled by their summary and drawn as agents, as a script is.
+	// Per side, since a path can be an agent on one side and another resource type on the other.
+	let agentKeys = $state<Record<string, { current: boolean; parent: boolean }>>({})
 	// What has already been asked for. Deliberately not `$state`: the fetchers below run inside an
 	// effect, and a guard that reads reactive state makes that effect depend on what it writes —
 	// which is a loop. A plain Set is also what tells "asked, and the answer was nothing" from
@@ -507,6 +532,17 @@
 		return `${diff.kind}:${diff.path}`
 	}
 
+	// A row is drawn from the side being deployed, or from the target's when the source deletes it.
+	function drawnFromCurrent(diff: WorkspaceItemDiff): boolean {
+		return mergeIntoParent ? diff.exists_in_fork : !diff.exists_in_source
+	}
+
+	function isAgentRow(diff: WorkspaceItemDiff): boolean {
+		const sides = agentKeys[getItemKey(diff)]
+		if (!sides) return false
+		return drawnFromCurrent(diff) ? sides.current : sides.parent
+	}
+
 	/** The two things a row needs from an item — the name it shows and who it runs as — are fields
 	 *  of the same object, so it is read once per item per workspace and awaited by both loops.
 	 *
@@ -514,7 +550,7 @@
 	 *  schedule or a trigger has an identity read from its own endpoint, which `getOnBehalfOf`
 	 *  dispatches. */
 	const SHARED_READ_KINDS = ['script', 'flow', 'app', 'raw_app']
-	type ItemRead = { summary?: string; onBehalfOf?: string }
+	type ItemRead = { summary?: string; onBehalfOf?: string; icon?: unknown }
 	const itemReads = new Map<string, Promise<ItemRead>>()
 
 	function readItem(kind: string, path: string, workspace: string): Promise<ItemRead> {
@@ -543,7 +579,7 @@
 			return { summary: flow.summary, onBehalfOf: flow.on_behalf_of_email }
 		} else if (kind === 'app' || kind === 'raw_app') {
 			const app = await AppService.getAppByPath({ workspace, path })
-			return { summary: app.summary, onBehalfOf: app.policy?.on_behalf_of_email }
+			return { summary: app.summary, onBehalfOf: app.policy?.on_behalf_of_email, icon: app.icon }
 		} else if (kind === 'folder') {
 			const folder = await FolderService.getFolder({ workspace, name: path.replace(/^f\//, '') })
 			return { summary: folder.summary }
@@ -551,13 +587,13 @@
 		return {}
 	}
 
-	async function fetchSummary(
+	async function fetchRead(
 		kind: string,
 		path: string,
 		workspace: string
-	): Promise<string | undefined> {
+	): Promise<ItemRead | undefined> {
 		try {
-			return (await readItem(kind, path, workspace)).summary
+			return await readItem(kind, path, workspace)
 		} catch (error) {
 			console.error(`Failed to fetch summary for ${kind}:${path}`, error)
 			return undefined
@@ -574,9 +610,9 @@
 	})
 
 	async function fetchSummaries(diffs: WorkspaceItemDiff[]) {
-		// Only fetch summaries for scripts, flows, and apps
+		// Only fetch summaries for scripts, flows, apps, and resources (for the agents among them)
 		const itemsToFetch = diffs.filter((diff) =>
-			['script', 'flow', 'app', 'raw_app', 'folder'].includes(diff.kind)
+			['script', 'flow', 'app', 'raw_app', 'folder', 'resource'].includes(diff.kind)
 		)
 		// Read once, so every request in this pass names the pair the pass was started for. Named
 		// the way the diff names the two sides: `exists_in_fork` is this workspace, `exists_in_source`
@@ -594,30 +630,60 @@
 
 			summaryCache[key] = { loading: true }
 
+			if (diff.kind === 'resource') {
+				const read = (ws: string) =>
+					ResourceService.getResource({ workspace: ws, path: diff.path }).catch((error) => {
+						console.error(`Failed to fetch resource ${diff.path} in ${ws}`, error)
+						return undefined
+					})
+				const [current, parent] = await Promise.all([
+					diff.exists_in_fork ? read(forkWs) : undefined,
+					diff.exists_in_source ? read(sourceWs) : undefined
+				])
+				if (!alive) return
+				const sides = {
+					current: current?.resource_type === 'ai_agent',
+					parent: parent?.resource_type === 'ai_agent'
+				}
+				const agent = sides.current || sides.parent
+				if (agent) agentKeys[key] = sides
+				summaryCache[key] = agent
+					? {
+							current: sides.current ? current?.description : undefined,
+							parent: sides.parent ? parent?.description : undefined,
+							loading: false
+						}
+					: { loading: false }
+				continue
+			}
+
 			// Only the sides that have the item. An item that is only ahead does not exist in the
 			// other workspace, so asking it there is a 404 by construction — a guaranteed-failing
 			// request per one-sided row, and a console error for each.
-			const [currentSummary, parentSummary] = await Promise.all([
-				diff.exists_in_fork ? fetchSummary(diff.kind, diff.path, forkWs) : undefined,
-				diff.exists_in_source ? fetchSummary(diff.kind, diff.path, sourceWs) : undefined
+			const [currentRead, parentRead] = await Promise.all([
+				diff.exists_in_fork ? fetchRead(diff.kind, diff.path, forkWs) : undefined,
+				diff.exists_in_source ? fetchRead(diff.kind, diff.path, sourceWs) : undefined
 			])
 			if (!alive) return
 
 			summaryCache[key] = {
-				current: currentSummary,
-				parent: parentSummary,
+				current: currentRead?.summary,
+				parent: parentRead?.summary,
+				currentIcon: currentRead?.icon,
+				parentIcon: parentRead?.icon,
 				loading: false
 			}
 		}
 	}
 
 	async function fetchOnBehalfOfInfo(diffs: WorkspaceItemDiff[]) {
-		// Runnables carry an email; triggers/schedules carry `permissioned_as`.
-		// `getOnBehalfOf` handles the dispatch — we just need to skip kinds that
-		// have no on_behalf_of concept (resource, variable, folder, resource_type).
+		// Runnables carry an email; triggers/schedules and agents carry `permissioned_as`.
+		// `getOnBehalfOf` handles the dispatch (a resource that is not an agent has none) — we
+		// just need to skip kinds that have no on_behalf_of concept (variable, folder, resource_type).
 		const itemsWithOnBehalfOf = diffs.filter(
 			(d) =>
-				['flow', 'script', 'app', 'raw_app'].includes(d.kind) || isTriggerOrScheduleKind(d.kind)
+				['flow', 'script', 'app', 'raw_app', 'resource'].includes(d.kind) ||
+				isTriggerOrScheduleKind(d.kind)
 		)
 		const pair = [
 			{ workspace: currentWorkspaceId, side: 'fork' as const },
@@ -679,17 +745,22 @@
 		})
 	)
 
+	/** Triggers, schedules and agents record who they run as by principal, the rest by address. */
+	function usesPrincipal(kind: Kind): boolean {
+		return kind === 'trigger' || isTriggerOrScheduleKind(kind) || kind === 'resource'
+	}
+
 	/**
 	 * Get the on_behalf_of value for deployment based on user's choice.
-	 * Returns an email for flows/scripts/apps, or permissioned_as (u/username, g/group) for triggers/schedules.
+	 * Returns an email for flows/scripts/apps, or permissioned_as (u/username, g/group) for
+	 * triggers/schedules and agents.
 	 */
 	function getOnBehalfOfForDeploy(itemKey: string, kind: Kind): string | undefined {
 		const choice = onBehalfOfChoice[itemKey]
 		if (choice === 'target') return getTargetOnBehalfOf(itemKey)
 		if (choice === 'custom') {
 			const details = customOnBehalfOf[itemKey]
-			const wantsPermissionedAs = kind === 'trigger' || isTriggerOrScheduleKind(kind)
-			return wantsPermissionedAs ? details?.permissionedAs : details?.email
+			return usesPrincipal(kind) ? details?.permissionedAs : details?.email
 		}
 		// 'me' or undefined = don't pass, backend will use deploying user's identity
 		return undefined
@@ -701,7 +772,7 @@
 	 * returning undefined clears the source item's value rather than keeping it.
 	 */
 	function getOnBehalfOfPermissionedAsForDeploy(itemKey: string, kind: Kind): string | undefined {
-		if (kind === 'trigger' || isTriggerOrScheduleKind(kind)) return undefined
+		if (usesPrincipal(kind)) return undefined
 		if (onBehalfOfChoice[itemKey] !== 'custom') return undefined
 		return customOnBehalfOf[itemKey]?.permissionedAs
 	}
@@ -794,20 +865,63 @@
 				workspaceFrom,
 				workspaceTo: workspaceToDeployTo,
 				onBehalfOf: getOnBehalfOfForDeploy(statusKey, kind),
-				onBehalfOfPrincipal: getOnBehalfOfPermissionedAsForDeploy(statusKey, kind)
+				onBehalfOfPrincipal: getOnBehalfOfPermissionedAsForDeploy(statusKey, kind),
+				skipCiTests: true
 			})
 		}
 
 		if (result.success) {
 			deploymentStatus[statusKey] = { status: 'deployed' }
+			if (result.notice) sendUserToast(result.notice, 'warning')
+			if (kind === 'folder' && !removes) {
+				warnOnAddedFolderOwners(path, workspaceFrom, workspaceToDeployTo)
+			}
 		} else {
 			deploymentStatus[statusKey] = { status: 'failed', error: result.error }
 			sendUserToast(`Failed to deploy ${statusKey}: ${result.error}`, 'error')
 		}
 	}
 
+	// A non-admin can't drop their own ownership of a folder (the folder UPDATE policy
+	// rejects a row they don't own), so updateFolder keeps them as an owner. The folder then
+	// never matches its source, and the conflict comes back on every compare unless we say why.
+	async function warnOnAddedFolderOwners(path: string, workspaceFrom: string, workspaceTo: string) {
+		const name = path.replace(/^f\//, '')
+		try {
+			const [source, target, me] = await Promise.all([
+				FolderService.getFolder({ workspace: workspaceFrom, name }),
+				FolderService.getFolder({ workspace: workspaceTo, name }),
+				UserService.whoami({ workspace: workspaceTo })
+			])
+			const owner = `u/${me.username}`
+			if (!me.is_admin && target.owners.includes(owner) && !source.owners.includes(owner)) {
+				sendUserToast(
+					`${path} still differs in ${workspaceTo}: it kept ${owner} as owner, because a non-admin can't remove their own ownership of a folder. To clear it, make ${owner} owner of ${path} in ${workspaceFrom} too, or deploy as an admin of ${workspaceTo}.`,
+					'warning',
+					[],
+					undefined,
+					15000
+				)
+			}
+		} catch {
+			// The deploy itself succeeded; the next compare still shows the difference.
+		}
+	}
+
 	let deploymentErrorMessage = $state('')
-	let allowBehindChangesOverride = $state(false)
+	// The override acknowledges the outdated items listed next to it, not the
+	// selection, so it holds while every outdated item is one the user ticked it
+	// for: a refresh bringing in a new one asks again, one leaving the list does not.
+	let acknowledgedBehindKeys = $state<Set<string> | undefined>()
+	let allowBehindChangesOverride = $derived(
+		acknowledgedBehindKeys != undefined &&
+			itemsWithBehindChanges.every((d) => acknowledgedBehindKeys!.has(getItemKey(d)))
+	)
+	function setBehindChangesOverride(allow: boolean) {
+		acknowledgedBehindKeys = allow
+			? new Set(itemsWithBehindChanges.map((d) => getItemKey(d)))
+			: undefined
+	}
 
 	async function isComparisonUpToDate(): Promise<boolean> {
 		if (!comparison) {
@@ -856,6 +970,7 @@
 		let anyFailed = false
 		// Datatables whose migrations deployed cleanly — candidates for a run prompt.
 		const deployedMigrationDatatables = new Set<string>()
+		const ciTested: { kind: 'script' | 'flow' | 'resource'; path: string }[] = []
 		const applyAll = async () => {
 			for (const itemKey of sortedItems) {
 				const deployable = deployableItems.find((d) => d.key === itemKey)
@@ -871,6 +986,13 @@
 					anyFailed = true
 				} else if (deployable.kind === 'datatable_migration') {
 					deployedMigrationDatatables.add(deployable.path.split('/')[0])
+				} else if (
+					(deployable.kind === 'script' ||
+						deployable.kind === 'flow' ||
+						deployable.kind === 'resource') &&
+					!comparison?.diffs.some((d) => getItemKey(d) === itemKey && removesInTarget(d))
+				) {
+					ciTested.push({ kind: deployable.kind, path: deployable.path })
 				}
 			}
 		}
@@ -881,6 +1003,10 @@
 		await (mergeIntoParent ? applyAll() : asSyncDeploy(applyAll))
 		deploying = false
 		deselectAll()
+		// The tests are held back while the batch deploys, so each one runs against all of it.
+		triggerCiTestsForBatch(to, ciTested).catch((e) =>
+			sendUserToast(`Failed to queue CI tests: ${e?.body ?? e?.message ?? e}`, true)
+		)
 
 		await maybePromptRunMigrations(deployedMigrationDatatables, to)
 
@@ -914,11 +1040,33 @@
 			} catch (e) {
 				console.error('Failed to resolve open deployment request after merge', e)
 			}
+			// The parent's own git sync now carries these changes, so the pull request from the
+			// fork's branch has nothing left to merge. The server closes it only once nothing is
+			// left to deploy, so a partial deploy leaves it open.
+			closeForkPullRequests(currentWorkspaceId)
 		}
 
 		// Deployed items are now in sync and should drop off the comparison; ask
 		// the page to re-fetch so the list and toggle badges reflect the new state.
 		onChanged?.()
+	}
+
+	async function closeForkPullRequests(fork: string) {
+		try {
+			const closed = await GitSyncService.closeForkPullRequests({ workspace: fork })
+			const done = closed.filter((c) => !c.error)
+			if (done.length > 0) {
+				sendUserToast(
+					`Closed ${done.map((c) => `#${c.number}`).join(', ')} on the git host: deployed from Windmill`
+				)
+			}
+			if (closed.some((c) => c.error)) {
+				sendUserToast('Could not close the fork pull request on the git host', true)
+			}
+		} catch (e) {
+			// Absent outside EE, and a fork without git sync has nothing to close.
+			console.debug('Closing the fork pull requests failed', e)
+		}
 	}
 
 	/**
@@ -1065,14 +1213,18 @@
 		}
 	})
 	let workspaceDeployPerm = $derived(deployPerms[deployTargetWorkspace] ?? { ok: true })
-	// A direct-deployment lock never reaches schedules or triggers server-side, so it must not
-	// disable a selection made only of those. One refused kind still blocks the whole action.
+	// One refused kind blocks the whole action.
 	let deployPerm = $derived(
 		deployPermissionForKinds(
 			workspaceDeployPerm,
 			(comparison?.diffs ?? [])
 				.filter((d) => selectedItems.includes(getItemKey(d)))
-				.map((d) => d.kind)
+				.map((d) => d.kind),
+			capabilitiesIn(
+				// Superadmin is global; a workspace's admin flag is not.
+				{ is_super_admin: $userStore?.is_super_admin },
+				$userWorkspaces.find((w) => w.id == deployTargetWorkspace)
+			)
 		)
 	)
 
@@ -1116,16 +1268,15 @@
 			const current = new Set(diffs.filter(removesInTarget).map((d) => getItemKey(d)))
 			const flipped = [...current].filter((k) => !removalKeys.has(k))
 			removalKeys = current
-			if (flipped.some((k) => selectedItems.includes(k))) {
-				selectedItems = selectedItems.filter((k) => !flipped.includes(k))
+			// A row that left the list (made workspace specific, synced elsewhere) takes its
+			// tick with it: the deploy button counts the selection, and a key with no row
+			// would be reported as undeployable.
+			const listed = new Set(selectableDiffs.map((d) => getItemKey(d)))
+			const kept = selectedItems.filter((k) => listed.has(k) && !flipped.includes(k))
+			if (kept.length !== selectedItems.length) {
+				selectedItems = kept
 			}
 		})
-	})
-
-	// Reset override when selection or direction changes
-	$effect(() => {
-		;[selectedItems, mergeIntoParent]
-		allowBehindChangesOverride = false
 	})
 
 	// Trigger and schedule rows now flow through `comparison.diffs` like every
@@ -1136,12 +1287,12 @@
 	// unexplained disabled line. The other direction stays visible through the
 	// toggle badge counts and the behind/hidden alerts.
 	let deployableItems = $derived(
-		selectableDiffs.map((diff) => ({
-			key: getItemKey(diff),
-			path: diff.path,
-			kind: diff.kind as Kind,
-			diff
-		}))
+		selectableDiffs.map((diff) => {
+			const key = getItemKey(diff)
+			const read = summaryCache[key]
+			const icon = drawnFromCurrent(diff) ? read?.currentIcon : read?.parentIcon
+			return { key, path: diff.path, kind: diff.kind as Kind, icon, diff }
+		})
 	)
 
 	let ciTestResults = $state<Record<string, CiTestResult[]>>({})
@@ -1168,12 +1319,15 @@
 		}
 	})
 
-	function getCiTestStatus(diff: WorkspaceItemDiff): 'pass' | 'fail' | 'running' | null {
+	function getCiTestStatus(
+		diff: WorkspaceItemDiff
+	): 'pass' | 'fail' | 'running' | 'skipped' | null {
 		const key = `${diff.kind}:${diff.path}`
 		const results = ciTestResults[key]
 		if (!results || results.length === 0) return null
 		if (results.some((r) => r.status === 'failure' || r.status === 'canceled')) return 'fail'
 		if (results.some((r) => r.status === 'running' || (r.job_id && !r.status))) return 'running'
+		if (results.some((r) => r.skipped_reason)) return 'skipped'
 		if (results.every((r) => r.status === 'success')) return 'pass'
 		return null
 	}
@@ -1184,9 +1338,13 @@
 		for (const results of Object.values(ciTestResults)) {
 			for (const r of results) {
 				const existing = seen.get(r.test_script_path)
+				// A test skipped for one of the items is shown with its reason.
 				if (
 					!existing ||
-					(r.started_at && (!existing.started_at || r.started_at > existing.started_at))
+					(r.skipped_reason && !existing.skipped_reason) ||
+					(!existing.skipped_reason &&
+						r.started_at &&
+						(!existing.started_at || r.started_at > existing.started_at))
 				) {
 					seen.set(r.test_script_path, r)
 				}
@@ -1298,6 +1456,7 @@
 		<div class="bg-surface-tertiary p-4 rounded-md border">
 			<WorkspaceDeployLayout
 				items={deployableItems}
+				isAgent={(item) => isAgentRow(item.diff as WorkspaceItemDiff)}
 				{selectedItems}
 				{deploymentStatus}
 				{allSelected}
@@ -1448,7 +1607,9 @@
 						<div class="flex flex-col gap-1">
 							{#each allCiTests as test (test.test_script_path)}
 								<div class="flex items-center gap-2">
-									{#if test.status === 'success'}
+									{#if test.skipped_reason}
+										<CircleSlash size={14} class="text-tertiary shrink-0" />
+									{:else if test.status === 'success'}
 										<CircleCheck size={14} class="text-green-600" />
 									{:else if test.status === 'failure' || test.status === 'canceled'}
 										<CircleX size={14} class="text-red-600" />
@@ -1467,6 +1628,9 @@
 										</a>
 									{/if}
 								</div>
+								{#if test.skipped_reason}
+									<div class="text-2xs text-tertiary pl-5">Not run: {test.skipped_reason}.</div>
+								{/if}
 							{/each}
 						</div>
 					</div>
@@ -1551,6 +1715,7 @@
 					{#if mergeIntoParent}
 						<ParentWorkspaceProtectionAlert
 							{parentWorkspaceId}
+							kinds={selectedDiffs.map((d) => d.kind)}
 							onUpdateCanDeploy={(canDeploy) => {
 								canDeployToParent = canDeploy
 							}}
@@ -1576,7 +1741,8 @@
 							<span class="font-medium flex flex-row gap-1 text-red-500">
 								<input
 									type="checkbox"
-									bind:checked={allowBehindChangesOverride}
+									checked={allowBehindChangesOverride}
+									onchange={(e) => setBehindChangesOverride(e.currentTarget.checked)}
 									class="rounded max-w-4"
 								/>
 								Override: Deploy despite {itemsWithBehindChanges.length} outdated item{itemsWithBehindChanges.length !==
@@ -1621,10 +1787,10 @@
 					<!-- Point the edit link at the workspace the item actually lives in:
 					     a parent-only row (deleted/absent in the fork) would 404 if linked
 					     into the fork, so link it into the parent instead. -->
-					{@const editUrl = editUrlFor(
-						diff,
-						diff.exists_in_fork ? currentWorkspaceId : parentWorkspaceId
-					)}
+					{@const linkWs = diff.exists_in_fork ? currentWorkspaceId : parentWorkspaceId}
+					{@const editUrl = agentKeys[key]?.[diff.exists_in_fork ? 'current' : 'parent']
+						? `/agents/edit/${diff.path}?workspace=${encodeURIComponent(linkWs)}`
+						: editUrlFor(diff, linkWs)}
 					{#if isTriggerOrScheduleKind(diff.kind)}
 						<span class="text-emphasis">
 							{KIND_DISPLAY_NAMES[diff.kind as string] ?? diff.kind}
@@ -1722,6 +1888,8 @@
 						<Badge color="yellow" size="xs"
 							><Loader2 size={10} class="mr-0.5 animate-spin" />CI</Badge
 						>
+					{:else if ciStatus === 'skipped'}
+						<Badge color="gray" size="xs"><CircleSlash size={10} class="mr-0.5" />CI not run</Badge>
 					{/if}
 					{#if !deploymentStatus[key] || deploymentStatus[key].status != 'deployed'}
 						<div class="flex items-center gap-2">
@@ -1782,8 +1950,21 @@
 
 				{#snippet footer()}
 					{#if !nothingToAct}
-						<div class="flex items-center justify-between">
-							<div></div>
+						<div class="flex items-start justify-between gap-4">
+							<div class="flex-1 min-w-0">
+								<!-- The request form and an open request carry their own review. -->
+								{#if mergeIntoParent && $copilotInfo.enabled && !hasOpenDeploymentRequest && !deploymentRequestPanel?.isDialogOpen()}
+									<AiReview
+										scope={{
+											kind: 'deployment',
+											diffs: selectedDiffs,
+											forkWorkspaceId: currentWorkspaceId,
+											parentWorkspaceId
+										}}
+										source="selection"
+									/>
+								{/if}
+							</div>
 
 							<div class="flex flex-col items-end gap-2">
 								<!-- Always show the deploy footer: only the items visible to the user are
@@ -1860,6 +2041,7 @@
 					{parentWorkspaceId}
 					currentUsername={$userStore?.username ?? ''}
 					isAdmin={$userStore?.is_admin ?? false}
+					diffs={comparison?.diffs.filter((d) => diffActionableInDirection(d, true)) ?? []}
 					onStateChange={(open) => {
 						hasOpenDeploymentRequest = open
 					}}

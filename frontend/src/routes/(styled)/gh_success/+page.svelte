@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte'
 	import { CheckCircle, XCircle } from 'lucide-svelte'
 	import { sendUserToast } from '$lib/toast'
+	import { encodePathParam } from '$lib/apiPathParams'
 
 	let isLoading = $state(true)
 	let isSuccess = $state(false)
@@ -33,9 +34,12 @@
 		const installation_id = parseInt(installation_id_str, 10)
 
 		let workspace_id: string
+		let install_state: string
 		try {
 			const state = JSON.parse(stateParam)
 			workspace_id = state.workspace_id
+			// Signed state minted by ghes_install_state; the callback verifies it.
+			install_state = state.token
 		} catch {
 			isLoading = false
 			errorMessage = 'Invalid state parameter'
@@ -51,13 +55,15 @@
 		}
 
 		try {
-			const response = await fetch(`/api/w/${workspace_id}/github_app/ghes_installation_callback`, {
+			const url = `/api/w/${encodePathParam('workspace', workspace_id)}/github_app/ghes_installation_callback`
+			const response = await fetch(url, {
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json'
 				},
 				body: JSON.stringify({
-					installation_id
+					installation_id,
+					state: install_state
 				})
 			})
 
@@ -93,7 +99,8 @@
 		}
 
 		try {
-			const response = await fetch(`/api/w/${workspace_id}/github_app/installation_callback`, {
+			const url = `/api/w/${encodePathParam('workspace', workspace_id)}/github_app/installation_callback`
+			const response = await fetch(url, {
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json'

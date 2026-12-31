@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT DISTINCT u.username, u.email, u.is_admin\n            FROM usr u\n            WHERE u.workspace_id = $1\n              AND u.disabled = false\n              AND (\n                  u.is_admin = true\n                  OR $2 IN (SELECT g FROM user_groups($1, u.username, u.email) g)\n              )\n            ORDER BY u.username\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "username",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 1,
+        "name": "email",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_admin",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "0ee3b613cd4a0918eaebf1f1d5c2b8cf0c054b8e6bb3280b33064542b5cd0cdd"
+}

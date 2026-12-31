@@ -8,10 +8,12 @@
 	import TriggerAdvancedBadges from '../TriggerAdvancedBadges.svelte'
 	import ScheduleAdvancedOptions, {
 		emptyScheduleAdvanced,
-		getHandlerType,
 		loadDefaultScheduleAdvanced,
-		scheduleAdvancedCfg
+		scheduleAdvancedCfg,
+		scheduleHandlerDraft,
+		scheduleHandlerStored
 	} from './ScheduleAdvancedOptions.svelte'
+	import type { HandlerDraft } from '$lib/components/handlerDraft.svelte'
 	import Drawer from '$lib/components/common/drawer/Drawer.svelte'
 	import DrawerContent from '$lib/components/common/drawer/DrawerContent.svelte'
 	import CronInput from '$lib/components/CronInput.svelte'
@@ -30,11 +32,11 @@
 		ScriptService,
 		type Flow,
 		type Retry,
-		type Schedule,
-		type ErrorHandler
+		type Schedule
 	} from '$lib/gen'
 	import { emptyString, formatCron, sendUserToast, cronV1toV2 } from '$lib/utils'
 	import { useEditRights } from '$lib/operatorWriteRights'
+	import { useHubPicks } from '$lib/hubPicks'
 	import Section from '$lib/components/Section.svelte'
 	import { List, Loader2, AlertTriangle } from 'lucide-svelte'
 	import autosize from '$lib/autosize'
@@ -48,6 +50,7 @@
 	import LocalDraftBanner from '$lib/components/LocalDraftBanner.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { twMerge } from 'tailwind-merge'
+	import { keepsRunAs } from './scheduleRunAs'
 	import PermissionedAsLine from '../PermissionedAsLine.svelte'
 	import { useActingUser } from '$lib/actingUser.svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
@@ -81,19 +84,11 @@
 	let paused_until: string | undefined = $state(undefined)
 	let itemKind: 'flow' | 'script' = $state('script')
 	let is_flow: boolean = $derived.by(() => itemKind === 'flow')
-	let errorHandleritemKind: 'flow' | 'script' = $state('script')
 	let wsErrorHandlerMuted: boolean = $state(false)
-	let errorHandlerPath: string | undefined = $state(undefined)
-	let errorHandlerSelected: ErrorHandler = $state('slack')
-	let errorHandlerExtraArgs: Record<string, any> = $state({})
-	let recoveryHandlerPath: string | undefined = $state(undefined)
-	let recoveryHandlerSelected: ErrorHandler = $state('slack')
-	let recoveryHandlerItemKind: 'flow' | 'script' = $state('script')
-	let recoveryHandlerExtraArgs: Record<string, any> = $state({})
-	let successHandlerPath: string | undefined = $state(undefined)
-	let successHandlerSelected: ErrorHandler = $state('slack')
-	let successHandlerItemKind: 'flow' | 'script' = $state('script')
-	let successHandlerExtraArgs: Record<string, any> = $state({})
+	let errorHandler: HandlerDraft = $state(scheduleHandlerDraft('error'))
+	let recoveryHandler: HandlerDraft = $state(scheduleHandlerDraft('recovery'))
+	let successHandler: HandlerDraft = $state(scheduleHandlerDraft('success'))
+	const errorHandlerPath = $derived(scheduleHandlerStored(errorHandler).path)
 	let failedTimes = $state(1)
 	let failedExact = $state(false)
 	let recoveredTimes = $state(1)
@@ -110,7 +105,9 @@
 	let loading = $state(false)
 	let drawerLoading = $state(true)
 	let showLoading = $state(false)
-	let initialConfig: Record<string, any> | undefined = undefined
+	let initialConfig = $state<Record<string, any> | undefined>(undefined)
+	// As the server returned it: `initialConfig` is the form's own spelling of it.
+	let storedSchedule = $state.raw<Record<string, any> | undefined>(undefined)
 	let extraPerms: Record<string, boolean> = $state({})
 	// Path the permissions above were loaded for — the verdict is about the schedule as
 	// stored, not about a rename being typed into the form. `undefined` until a config has
@@ -139,6 +136,7 @@
 
 	const operatingWorkspace = useOperatingWorkspace()
 	const wsId = $derived($operatingWorkspace)
+	const hubPicks = useHubPicks()
 	// `undefined` while the lookup is in flight or after it failed; the checks below then
 	// refuse rather than fall back to rights that belong to another workspace.
 	const acting = useActingUser(() => wsId)
@@ -148,16 +146,16 @@
 			? editRights.roleCanAuthor('schedule')
 			: editRights.canEditItem('schedule', permsPath, extraPerms)
 	)
-	// Editing the runnable is closed to operators, and an unresolved acting user is no
-	// evidence that this one isn't.
-	const canEditRunnable = $derived(actingUser !== undefined && !actingUser.operator)
+	// Editing the runnable needs a role that authors its kind; an unresolved acting user is no
+	// evidence of that role.
+	const canEditRunnable = $derived(actingUser !== undefined && editRights.roleCanAuthor(itemKind))
 	const saveDisabled = $derived(
 		!allowSchedule ||
 			pathError != '' ||
 			emptyString(script_path) ||
-			(errorHandlerSelected == 'slack' &&
-				!emptyString(errorHandlerPath) &&
-				emptyString(errorHandlerExtraArgs['channel'])) ||
+			(errorHandler.selected == 'slack' &&
+				!!errorHandler.slack.path &&
+				emptyString(errorHandler.slack.args['channel'])) ||
 			!can_write
 	)
 	const scheduleCfg = $derived.by(getScheduleCfg)
@@ -209,68 +207,27 @@
 		}
 	}
 
+	function setScheduleHandlers(s: Partial<Schedule>) {
+		errorHandler = scheduleHandlerDraft('error', s.on_failure, s.on_failure_extra_args)
+		failedTimes = s.on_failure ? (s.on_failure_times ?? 1) : 1
+		failedExact = s.on_failure ? (s.on_failure_exact ?? false) : false
+		recoveryHandler = scheduleHandlerDraft('recovery', s.on_recovery, s.on_recovery_extra_args)
+		recoveredTimes = s.on_recovery ? (s.on_recovery_times ?? 1) : 1
+		successHandler = scheduleHandlerDraft('success', s.on_success, s.on_success_extra_args)
+	}
+
 	async function setScheduleHandler(s?: Schedule) {
 		if (s) {
-			if (s.on_failure) {
-				let splitted = s.on_failure.split('/')
-				errorHandleritemKind = splitted[0] as 'flow' | 'script'
-				errorHandlerPath = splitted.slice(1)?.join('/')
-				failedTimes = s.on_failure_times ?? 1
-				failedExact = s.on_failure_exact ?? false
-				errorHandlerExtraArgs = s.on_failure_extra_args ?? {}
-				errorHandlerSelected = getHandlerType('error', errorHandlerPath)
-			} else {
-				errorHandlerPath = undefined
-				errorHandleritemKind = 'script'
-				errorHandlerExtraArgs = {}
-				failedExact = false
-				failedTimes = 1
-				errorHandlerSelected = 'slack'
-			}
-			if (s.on_recovery) {
-				let splitted = s.on_recovery.split('/')
-				recoveryHandlerItemKind = splitted[0] as 'flow' | 'script'
-				recoveryHandlerPath = splitted.slice(1)?.join('/')
-				recoveredTimes = s.on_recovery_times ?? 1
-				recoveryHandlerExtraArgs = s.on_recovery_extra_args ?? {}
-				recoveryHandlerSelected = getHandlerType('recovery', recoveryHandlerPath)
-			} else {
-				recoveryHandlerPath = undefined
-				recoveryHandlerItemKind = 'script'
-				recoveredTimes = 1
-				recoveryHandlerSelected = 'slack'
-				recoveryHandlerExtraArgs = {}
-			}
-			if (s.on_success) {
-				let splitted = s.on_success.split('/')
-				successHandlerItemKind = splitted[0] as 'flow' | 'script'
-				successHandlerPath = splitted.slice(1)?.join('/')
-				successHandlerExtraArgs = s.on_success_extra_args ?? {}
-				successHandlerSelected = getHandlerType('success', successHandlerPath)
-			} else {
-				successHandlerPath = undefined
-				successHandlerItemKind = 'script'
-				successHandlerSelected = 'slack'
-				successHandlerExtraArgs = {}
-			}
+			setScheduleHandlers(s)
 		} else {
 			const d = wsId ? await loadDefaultScheduleAdvanced(wsId) : emptyScheduleAdvanced()
 			wsErrorHandlerMuted = d.wsErrorHandlerMuted
-			errorHandlerPath = d.errorHandlerPath
-			errorHandleritemKind = d.errorHandleritemKind
-			errorHandlerExtraArgs = d.errorHandlerExtraArgs
-			errorHandlerSelected = d.errorHandlerSelected
+			errorHandler = d.errorHandler
 			failedTimes = d.failedTimes
 			failedExact = d.failedExact
-			recoveryHandlerPath = d.recoveryHandlerPath
-			recoveryHandlerItemKind = d.recoveryHandlerItemKind
-			recoveryHandlerExtraArgs = d.recoveryHandlerExtraArgs
-			recoveryHandlerSelected = d.recoveryHandlerSelected
+			recoveryHandler = d.recoveryHandler
 			recoveredTimes = d.recoveredTimes
-			successHandlerPath = d.successHandlerPath
-			successHandlerItemKind = d.successHandlerItemKind
-			successHandlerExtraArgs = d.successHandlerExtraArgs
-			successHandlerSelected = d.successHandlerSelected
+			successHandler = d.successHandler
 		}
 	}
 
@@ -329,7 +286,7 @@
 			schedule = s?.schedule ?? '0 0 12 * *'
 			initialSchedule = schedule
 			timezone = s?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
-			paused_until = s?.paused_until ?? undefined
+			paused_until = asPicked(s?.paused_until)
 			showPauseUntil = paused_until !== undefined
 			summary = s?.summary ?? ''
 			labels = s?.labels ?? undefined
@@ -395,6 +352,7 @@
 	async function loadSchedule(
 		defaultCfg?: Record<string, any>
 	): Promise<{ overlay: Record<string, any> | undefined; noDeployed: boolean }> {
+		storedSchedule = undefined
 		if (defaultCfg) {
 			await loadScheduleCfg(defaultCfg)
 			return { overlay: undefined, noDeployed: false }
@@ -406,6 +364,7 @@
 				getDraft: true
 			})
 			const { draft: draftFromBackend, ...deployedSchedule } = s as any
+			storedSchedule = deployedSchedule
 			await loadScheduleCfg(deployedSchedule)
 			return {
 				overlay: draftFromBackend
@@ -420,6 +379,12 @@
 		}
 	}
 
+	// The draft check compares as text and the picker writes `.000Z`: spell the stored time
+	// the same, or a time changed and changed back reads as unsaved (`…:00Z` vs `…:00.000Z`).
+	function asPicked(time: string | null | undefined): string | undefined {
+		return time ? new Date(time).toISOString() : undefined
+	}
+
 	async function loadScheduleCfg(cfg: Record<string, any>): Promise<void> {
 		loading = true
 
@@ -430,7 +395,7 @@
 		schedule = cfg.schedule
 		initialSchedule = schedule
 		timezone = cfg.timezone
-		paused_until = cfg.paused_until
+		paused_until = asPicked(cfg.paused_until)
 		showPauseUntil = paused_until !== undefined
 		summary = cfg.summary ?? ''
 		labels = cfg.labels ?? undefined
@@ -442,48 +407,7 @@
 		no_flow_overlap = cfg.no_flow_overlap ?? false
 		wsErrorHandlerMuted = cfg.ws_error_handler_muted ?? false
 		retry = cfg.retry
-		if (cfg.on_failure) {
-			let splitted = cfg.on_failure.split('/')
-			errorHandleritemKind = splitted[0] as 'flow' | 'script'
-			errorHandlerPath = splitted.slice(1)?.join('/')
-			failedTimes = cfg.on_failure_times ?? 1
-			failedExact = cfg.on_failure_exact ?? false
-			errorHandlerExtraArgs = cfg.on_failure_extra_args ?? {}
-			errorHandlerSelected = getHandlerType('error', errorHandlerPath ?? '')
-		} else {
-			errorHandlerPath = undefined
-			errorHandleritemKind = 'script'
-			errorHandlerExtraArgs = {}
-			failedExact = false
-			failedTimes = 1
-			errorHandlerSelected = 'slack'
-		}
-		if (cfg.on_recovery) {
-			let splitted = cfg.on_recovery.split('/')
-			recoveryHandlerItemKind = splitted[0] as 'flow' | 'script'
-			recoveryHandlerPath = splitted.slice(1)?.join('/')
-			recoveredTimes = cfg.on_recovery_times ?? 1
-			recoveryHandlerExtraArgs = cfg.on_recovery_extra_args ?? {}
-			recoveryHandlerSelected = getHandlerType('recovery', recoveryHandlerPath ?? '')
-		} else {
-			recoveryHandlerPath = undefined
-			recoveryHandlerItemKind = 'script'
-			recoveredTimes = 1
-			recoveryHandlerSelected = 'slack'
-			recoveryHandlerExtraArgs = {}
-		}
-		if (cfg.on_success) {
-			let splitted = cfg.on_success.split('/')
-			successHandlerItemKind = splitted[0] as 'flow' | 'script'
-			successHandlerPath = splitted.slice(1)?.join('/')
-			successHandlerExtraArgs = cfg.on_success_extra_args ?? {}
-			successHandlerSelected = getHandlerType('success', successHandlerPath ?? '')
-		} else {
-			successHandlerPath = undefined
-			successHandlerItemKind = 'script'
-			successHandlerSelected = 'slack'
-			successHandlerExtraArgs = {}
-		}
+		setScheduleHandlers(cfg)
 		dynamicSkipPath = cfg.dynamic_skip
 		args = cfg.args ?? {}
 		extraPerms = cfg.extra_perms ?? {}
@@ -527,8 +451,17 @@
 	function onVersionChange() {
 		cronVersion = isLatestCron ? 'v2' : 'v1'
 		if (cronVersion === 'v2' && initialCronVersion === 'v1') {
-			// switches day-of-week from v1 -> v2
-			schedule = cronV1toV2(schedule)
+			const converted = cronV1toV2(schedule)
+			if (converted === undefined) {
+				isLatestCron = false
+				cronVersion = 'v1'
+				sendUserToast(
+					'This schedule cannot be converted to the latest syntax without changing when it runs. Rewrite it by hand to switch.',
+					true
+				)
+			} else {
+				schedule = converted
+			}
 		} else if (
 			cronVersion === 'v1' &&
 			initialCronVersion === 'v1' &&
@@ -549,22 +482,13 @@
 			args: args,
 			enabled: enabled,
 			...scheduleAdvancedCfg({
-				errorHandlerSelected,
-				errorHandlerPath,
-				errorHandleritemKind,
-				errorHandlerExtraArgs,
+				errorHandler,
 				wsErrorHandlerMuted,
 				failedTimes,
 				failedExact,
-				recoveryHandlerSelected,
-				recoveryHandlerPath,
-				recoveryHandlerItemKind,
-				recoveryHandlerExtraArgs,
+				recoveryHandler,
 				recoveredTimes,
-				successHandlerSelected,
-				successHandlerPath,
-				successHandlerItemKind,
-				successHandlerExtraArgs,
+				successHandler,
 				retry,
 				dynamicSkipPath,
 				tag
@@ -684,6 +608,7 @@
 		<PermissionedAsLine
 			{permissionedAs}
 			disabled={!can_write}
+			keepsOnSave={keepsRunAs(scheduleCfg, storedSchedule)}
 			{path}
 			onPermissionedAsChange={(pa, preserve) => {
 				selectedPermissionedAs = pa
@@ -847,7 +772,7 @@
 							initialPath={initialScriptPath}
 							kinds={['script']}
 							allowFlow={true}
-							allowHub={true}
+							allowHub={$hubPicks.hub}
 							allowRefresh={can_write}
 							bind:itemKind
 							bind:scriptPath={script_path}
@@ -902,6 +827,13 @@
 										showReset
 										onlyMaskPassword
 										disabled={!can_write}
+										helperScript={runnable && script_path && !script_path.startsWith('hub/')
+											? {
+													source: 'deployed',
+													path: script_path,
+													runnable_kind: is_flow ? 'flow' : 'script'
+												}
+											: undefined}
 										schema={$state.snapshot(schema)}
 										bind:isValid
 										bind:args
@@ -934,8 +866,8 @@
 						error_handler_path={errorHandlerPath}
 						{retry}
 						extraBadges={[
-							{ name: 'Recovery Handler', active: !!recoveryHandlerPath },
-							{ name: 'Success Handler', active: !!successHandlerPath },
+							{ name: 'Recovery Handler', active: !!scheduleHandlerStored(recoveryHandler).path },
+							{ name: 'Success Handler', active: !!scheduleHandlerStored(successHandler).path },
 							{ name: 'Dynamic Skip', active: !!dynamicSkipPath },
 							{ name: 'Custom Tag', active: !!tag }
 						]}
@@ -946,22 +878,13 @@
 					{itemKind}
 					canWrite={can_write}
 					{loading}
-					bind:errorHandlerSelected
-					bind:errorHandlerPath
-					bind:errorHandleritemKind
-					bind:errorHandlerExtraArgs
+					bind:errorHandler
 					bind:wsErrorHandlerMuted
 					bind:failedTimes
 					bind:failedExact
-					bind:recoveryHandlerSelected
-					bind:recoveryHandlerPath
-					bind:recoveryHandlerItemKind
-					bind:recoveryHandlerExtraArgs
+					bind:recoveryHandler
 					bind:recoveredTimes
-					bind:successHandlerSelected
-					bind:successHandlerPath
-					bind:successHandlerItemKind
-					bind:successHandlerExtraArgs
+					bind:successHandler
 					bind:retry
 					bind:dynamicSkipPath
 					bind:tag

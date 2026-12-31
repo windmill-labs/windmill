@@ -18,6 +18,10 @@ _Avoid_: advanced setting, step config, flow option
 Said of a step setting whose config object is present on the step. Deliberately not the same as "would change the runtime's behaviour" — a setting can be configured and still be a no-op (`sleep` of `0`). Every surface that answers "is this setting on?" answers it this way.
 _Avoid_: enabled, active, effective
 
+**Try/catch step**:
+A step that runs the steps in its `try` and, when one of them fails, the steps in its `catch`. An error is **caught** when `catch` starts for it: the flow carries on and its error handler does not run. Worker crashes, out of memory kills, cancels and flow timeouts are never caught.
+_Avoid_: error branch, except, group error handler
+
 **Trigger step**:
 The first step of a polling flow. It runs on a schedule and returns the items found since its last run; an empty return means there is nothing to process and the flow stops early, marked skipped rather than failed.
 _Avoid_: poll script, trigger node, schedule step
@@ -39,9 +43,15 @@ _Avoid_: JS field, code input
 
 ### Flow chat
 
+**Agent**:
+A saved AI agent: an `ai_agent` resource holding a model, prompt and tools. Flow steps link to
+it, and it also runs on its own (its page, the API, Slack, apps) as a one-step flow, so it has
+conversations of its own. See `docs/reusable-ai-agents.md`.
+_Avoid_: bot, assistant
+
 **Conversation**:
-One thread of messages against one chat-enabled flow, with its own agent memory. A flow has
-many; the chat shows one at a time.
+One thread of messages against one chat-enabled flow or one agent, with its own agent memory.
+Each has many; the chat shows one at a time.
 _Avoid_: thread, session (that names an AI session, a different thing), chat (that names the surface)
 
 **Turn**:
@@ -92,3 +102,17 @@ _Avoid_: permission level, access level, rank
 Reserved for the path prefix that says where an item lives — `u/alice` or `f/team`. A folder's
 `owners` column in the database is its admin members; call those admins, never owners, in the UI.
 _Avoid_: using "owner" for a folder admin
+
+### AI session artifacts
+
+**Version**:
+One state of an artifact's name and text, numbered from 1. A change of the text or of the name
+is a new version; a write that changes neither is not.
+_Avoid_: revision; a snapshot is the stored copy of one version, not the version
+
+**Made on**:
+The version a change was made on: the one the chat last read or wrote. A change is stored only
+when made on the latest version; otherwise it is refused as **stale**, and its editor redoes it
+on the latest.
+_Avoid_: base version, parent
+

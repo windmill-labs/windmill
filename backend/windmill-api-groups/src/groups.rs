@@ -6,7 +6,9 @@
  * LICENSE-AGPL for a copy of the license.
  */
 
-use windmill_api_auth::{require_super_admin, ApiAuthed};
+use std::collections::HashSet;
+
+use windmill_api_auth::{check_scopes, require_devops_role, require_super_admin, ApiAuthed};
 use windmill_common::DB;
 
 use axum::{
@@ -169,6 +171,19 @@ async fn check_name_conflict<'c>(
             name
         )));
     }
+    let igroup_exists = sqlx::query_scalar!(
+        "SELECT EXISTS(SELECT 1 FROM instance_group WHERE name = $1)",
+        name
+    )
+    .fetch_one(&mut **tx)
+    .await?
+    .unwrap_or(false);
+    if igroup_exists {
+        return Err(windmill_common::error::Error::BadRequest(format!(
+            "An instance group named {} already exists, and it would take over this group",
+            name
+        )));
+    }
     return Ok(());
 }
 
@@ -218,12 +233,13 @@ pub async fn require_is_owner(
 }
 
 async fn _check_nb_of_groups(db: &DB) -> Result<()> {
-    let nb_groups = sqlx::query_scalar!("SELECT COUNT(*) FROM group_ WHERE name != 'all' AND name != 'error_handler' AND name != 'slack' AND name != 'wm_deployers'",)
+    // Groups that back workspace settings do not count toward the limit.
+    let nb_groups = sqlx::query_scalar!("SELECT COUNT(*) FROM group_ WHERE name != 'all' AND name != 'error_handler' AND name != 'slack' AND name != 'wm_deployers' AND name != 'wm_macros' AND name != 'variable_expiration_handler'",)
         .fetch_one(db)
         .await?;
     if nb_groups.unwrap_or(0) >= 3 {
         return Err(Error::BadRequest(
-            "You have reached the maximum number of groups (3 outside of native groups 'all', 'slack', 'error_handler' and 'wm_deployers') without an enterprise license"
+            "You have reached the maximum number of groups (3 outside of native groups 'all', 'slack', 'error_handler', 'wm_deployers', 'wm_macros' and 'variable_expiration_handler') without an enterprise license"
                 .to_string(),
         ));
     }
@@ -237,7 +253,16 @@ async fn create_group(
     Path(w_id): Path<String>,
     Json(ng): Json<NewGroup>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{}", ng.name))?;
     crate::check_demo_workspace_restriction(&authed, &w_id, "Group creation")?;
+    // Admins stay allowed: `wmill sync push` recreates exported groups through this endpoint.
+    if !authed.is_admin && windmill_common::RESERVED_GROUP_NAMES.contains(&ng.name.as_str()) {
+        return Err(Error::BadRequest(format!(
+            "Group name {} is reserved by Windmill; only an admin can create it",
+            ng.name
+        )));
+    }
+    crate::refuse_name_with_leftovers(&authed, &_db, &w_id, &format!("g/{}", ng.name)).await?;
     let mut tx = user_db.begin(&authed).await?;
 
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
@@ -295,10 +320,26 @@ async fn create_group(
     Ok(format!("Created group {}", ng.name))
 }
 
+#[derive(Deserialize)]
+struct NewIGroup {
+    name: String,
+    summary: Option<String>,
+    external_id: Option<String>,
+}
+
+/// The IdP group a manual edit links an instance group to: an id or a full path, trimmed,
+/// blank meaning no link.
+fn normalize_external_id(external_id: Option<&str>) -> Option<String> {
+    external_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 async fn create_igroup(
     authed: ApiAuthed,
     Extension(db): Extension<DB>,
-    Json(ng): Json<NewGroup>,
+    Json(ng): Json<NewIGroup>,
 ) -> Result<String> {
     use uuid::Uuid;
 
@@ -309,10 +350,11 @@ async fn create_igroup(
 
     let id = Uuid::new_v4().to_string();
     sqlx::query!(
-        "INSERT INTO instance_group (name, summary, id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        "INSERT INTO instance_group (name, summary, id, external_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
         normalized_name,
         ng.summary,
         id,
+        normalize_external_id(ng.external_id.as_deref()),
     )
     .execute(&mut *tx)
     .await?;
@@ -423,9 +465,10 @@ pub async fn apply_instance_role(
     .execute(&mut **tx)
     .await?;
 
-    // Update super_admin flag on non-session tokens
+    // A demotion strips superadmin from every other token; a promotion grants it to none,
+    // since a token carries superadmin rights only when it was minted asking for them.
     sqlx::query!(
-        "UPDATE token SET super_admin = $1 WHERE email = $2 AND label != 'session'",
+        "UPDATE token SET super_admin = false WHERE email = $2 AND label != 'session' AND NOT $1",
         new_super_admin,
         email
     )
@@ -459,6 +502,8 @@ pub async fn propagate_instance_group_roles(
 struct IGroupUpdate {
     new_summary: String,
     instance_role: Option<String>,
+    /// Omitted keeps the stored link; blank clears it.
+    external_id: Option<String>,
 }
 
 async fn update_igroup(
@@ -470,22 +515,38 @@ async fn update_igroup(
     require_super_admin(&db, &authed).await?;
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
 
-    let old_role_opt = sqlx::query_scalar!(
-        "SELECT instance_role FROM instance_group WHERE name = $1 FOR UPDATE",
+    let old = sqlx::query!(
+        "SELECT instance_role, external_id, scim_display_name IS NOT NULL AS \"scim_managed!\"
+         FROM instance_group WHERE name = $1 FOR UPDATE",
         &name
     )
     .fetch_optional(&mut *tx)
     .await?;
-    let old_role = not_found_if_none(old_role_opt, "instance_group", name.clone())?;
+    let old = not_found_if_none(old, "instance_group", name.clone())?;
+    let old_role = old.instance_role;
 
     let validated_role = validate_instance_role(&igroup_update.instance_role)?;
 
-    sqlx::query("UPDATE instance_group SET summary = $1, instance_role = $2 WHERE name = $3")
-        .bind(igroup_update.new_summary)
-        .bind(&validated_role)
-        .bind(&name)
-        .execute(&mut *tx)
-        .await?;
+    let external_id = match igroup_update.external_id.as_deref() {
+        None => old.external_id.clone(),
+        Some(v) => normalize_external_id(Some(v)),
+    };
+    // SCIM records the IdP's id on the groups it provisions and rewrites it on every push.
+    if old.scim_managed && external_id != old.external_id {
+        return Err(Error::BadRequest(format!(
+            "instance group {name} is provisioned by SCIM, which sets its IdP group"
+        )));
+    }
+
+    sqlx::query(
+        "UPDATE instance_group SET summary = $1, instance_role = $2, external_id = $3 WHERE name = $4",
+    )
+    .bind(igroup_update.new_summary)
+    .bind(&validated_role)
+    .bind(&external_id)
+    .bind(&name)
+    .execute(&mut *tx)
+    .await?;
 
     // An omitted or null instance_role is stored as NULL above, so it revokes like any other
     // change: members must be recomputed whenever the stored role differs.
@@ -601,7 +662,7 @@ pub async fn remove_instance_groups_from_workspace_settings(
     Ok(())
 }
 
-/// Follow an instance-group rename through every workspace's auto-assignment config.
+/// Follow an instance-group rename through every workspace's auto-assignment config and grants.
 ///
 /// Workspaces reference instance groups by name, so a rename that leaves the old name behind
 /// strands those references: the reconciler resolves membership from the groups a workspace
@@ -636,6 +697,35 @@ pub async fn rename_instance_group_in_workspace_settings(
                  END
              )
            WHERE auto_invite->'instance_groups' ? $1"#,
+        old_name,
+        new_name
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    // Grants follow the rename too: left on `g/<old>`, they would fall back to a workspace
+    // group of the old name, which the instance group no longer takes over. `g/all` is
+    // everyone in the workspace and never taken over, so grants never move into or out of it.
+    if old_name == "all" || new_name == "all" {
+        return Ok(());
+    }
+    // An existing `g/<new>` grant belongs to a workspace group the rename now takes over, so the
+    // instance group's own grant replaces it rather than merging: a merge would hand the
+    // instance group's members that workspace group's write access.
+    // SAFETY: `table` comes from a hardcoded allowlist, not user input.
+    for table in crate::NAME_LEFTOVER_EXTRA_PERMS_TABLES {
+        sqlx::query(&format!(
+            "UPDATE {table} SET extra_perms = extra_perms - ('g/' || $1) \
+             || jsonb_build_object('g/' || $2, extra_perms->('g/' || $1)) \
+             WHERE extra_perms ? ('g/' || $1)"
+        ))
+        .bind(old_name)
+        .bind(new_name)
+        .execute(&mut **tx)
+        .await?;
+    }
+    sqlx::query!(
+        "UPDATE folder SET owners = ARRAY_REPLACE(owners, 'g/' || $1, 'g/' || $2) WHERE ('g/' || $1) = ANY(owners)",
         old_name,
         new_name
     )
@@ -732,6 +822,7 @@ async fn get_group(
     Extension(user_db): Extension<UserDB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> JsonResult<GroupInfo> {
+    check_scopes(&authed, || format!("groups:read:g/{name}"))?;
     if *CLOUD_HOSTED && w_id == "demo" && name == "all" && !authed.is_admin {
         return Ok(Json(GroupInfo {
             workspace_id: w_id,
@@ -772,12 +863,21 @@ async fn delete_group(
     Extension(user_db): Extension<UserDB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
 
     if name == "all" {
         return Err(Error::BadRequest(
             "The group 'all' is a special group that contains all users and cannot be deleted"
                 .to_string(),
+        ));
+    }
+    // Answered as a success that deletes nothing: a `wmill sync push` from a CLI that predates
+    // a reserved group deletes it when the repo has no file for it, and a refusal would fail
+    // the whole push.
+    if name == windmill_common::WM_DEPLOYERS_GROUP || name == windmill_common::WM_MACROS_GROUP {
+        return Ok(format!(
+            "The group '{name}' is defined by Windmill and was kept; remove its members instead"
         ));
     }
 
@@ -844,6 +944,7 @@ async fn update_group(
     Path((w_id, name)): Path<(String, String)>,
     Json(eg): Json<EditGroup>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;
@@ -904,6 +1005,7 @@ async fn add_user(
     Path((w_id, name)): Path<(String, String)>,
     Json(Username { username: user_username }): Json<Username>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;
@@ -1038,8 +1140,11 @@ async fn add_user_igroup(
 struct IGroup {
     name: String,
     summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     emails: Option<Vec<String>>,
     instance_role: Option<String>,
+    external_id: Option<String>,
+    scim_managed: bool,
 }
 
 #[derive(Serialize)]
@@ -1048,6 +1153,8 @@ struct IGroupWithWorkspaces {
     summary: Option<String>,
     emails: Option<Vec<String>>,
     instance_role: Option<String>,
+    external_id: Option<String>,
+    scim_managed: bool,
     workspaces: Vec<WorkspaceInfo>,
 }
 
@@ -1057,29 +1164,120 @@ struct WorkspaceInfo {
     workspace_name: String,
     role: String,
 }
-async fn list_igroups(Extension(db): Extension<DB>) -> JsonResult<Vec<IGroup>> {
+
+/// Which instance groups a caller without an instance-level role can read.
+///
+/// `affecting` holds the groups that decide access in one of the caller's workspaces, plus the
+/// caller's own. Instance roles, IdP ids and other workspaces' mappings are never theirs to read.
+struct IGroupVisibility {
+    affecting: HashSet<String>,
+    workspaces: HashSet<String>,
+    /// A workspace admin picks from every group when attaching one, so gets their names.
+    lists_all_names: bool,
+}
+
+impl IGroupVisibility {
+    /// `None` when the caller reads every instance group in full.
+    async fn of(db: &DB, authed: &ApiAuthed) -> Result<Option<Self>> {
+        match require_devops_role(db, authed).await {
+            Ok(()) => return Ok(None),
+            Err(Error::NotAuthorized(_)) => {}
+            Err(e) => return Err(e),
+        }
+
+        let memberships = sqlx::query!(
+            "SELECT usr.workspace_id, usr.is_admin FROM usr
+             INNER JOIN workspace w ON w.id = usr.workspace_id AND w.deleted = false
+             WHERE usr.email = $1 AND usr.disabled = false",
+            &authed.email
+        )
+        .fetch_all(db)
+        .await?;
+        let lists_all_names =
+            !*CLOUD_HOSTED && !authed.admin_withheld && memberships.iter().any(|m| m.is_admin);
+        let workspaces: Vec<String> = memberships.into_iter().map(|m| m.workspace_id).collect();
+
+        // A workspace group of the same name is taken over by the instance group, whose members
+        // then hold its grants. `all` is the exception: it always means the whole workspace.
+        let affecting = sqlx::query_scalar!(
+            r#"
+            SELECT ig.name FROM instance_group ig
+            WHERE EXISTS (SELECT 1 FROM email_to_igroup e WHERE e.igroup = ig.name AND e.email = $1)
+                OR EXISTS (SELECT 1 FROM workspace_settings ws
+                    WHERE ws.workspace_id = ANY($2) AND ws.auto_invite->'instance_groups' ? ig.name)
+                OR EXISTS (SELECT 1 FROM group_ g
+                    WHERE g.workspace_id = ANY($2) AND g.name = ig.name AND g.name <> 'all')
+            "#,
+            &authed.email,
+            &workspaces
+        )
+        .fetch_all(db)
+        .await?;
+
+        Ok(Some(Self {
+            affecting: affecting.into_iter().collect(),
+            workspaces: workspaces.into_iter().collect(),
+            lists_all_names,
+        }))
+    }
+
+    fn restrict(&self, group: IGroup) -> Option<IGroup> {
+        let affecting = self.affecting.contains(&group.name);
+        (affecting || self.lists_all_names).then(|| IGroup {
+            emails: group.emails.filter(|_| affecting),
+            instance_role: None,
+            external_id: None,
+            scim_managed: group.scim_managed && affecting,
+            ..group
+        })
+    }
+
+    fn restrict_with_workspaces(
+        &self,
+        mut group: IGroupWithWorkspaces,
+    ) -> Option<IGroupWithWorkspaces> {
+        if !self.affecting.contains(&group.name) {
+            return None;
+        }
+        group.instance_role = None;
+        group.external_id = None;
+        group
+            .workspaces
+            .retain(|w| self.workspaces.contains(&w.workspace_id));
+        Some(group)
+    }
+}
+
+async fn list_igroups(authed: ApiAuthed, Extension(db): Extension<DB>) -> JsonResult<Vec<IGroup>> {
+    let visibility = IGroupVisibility::of(&db, &authed).await?;
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
 
     let groups = sqlx::query_as!(
         IGroup,
-        "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup GROUP BY name, instance_role"
+        "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role, external_id, scim_display_name IS NOT NULL AS \"scim_managed!\" FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup GROUP BY name"
     )
     .fetch_all(&mut *tx)
     .await?;
 
     tx.commit().await?;
+    let groups = match visibility {
+        Some(v) => groups.into_iter().filter_map(|g| v.restrict(g)).collect(),
+        None => groups,
+    };
     return Ok(Json(groups));
 }
 
 async fn list_igroups_with_workspaces(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
 ) -> JsonResult<Vec<IGroupWithWorkspaces>> {
+    let visibility = IGroupVisibility::of(&db, &authed).await?;
     let mut tx: Transaction<'_, Postgres> = db.begin().await?;
 
     // Get all instance groups with their emails first
     let groups = sqlx::query_as!(
         IGroup,
-        "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup GROUP BY name, summary, instance_role"
+        "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role, external_id, scim_display_name IS NOT NULL AS \"scim_managed!\" FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup GROUP BY name"
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -1135,21 +1333,32 @@ async fn list_igroups_with_workspaces(
             summary: group.summary,
             emails: group.emails,
             instance_role: group.instance_role,
+            external_id: group.external_id,
+            scim_managed: group.scim_managed,
             workspaces,
         });
     }
 
     tx.commit().await?;
+    let result = match visibility {
+        Some(v) => result
+            .into_iter()
+            .filter_map(|g| v.restrict_with_workspaces(g))
+            .collect(),
+        None => result,
+    };
     return Ok(Json(result));
 }
 
 async fn get_igroup(
+    authed: ApiAuthed,
     Path(name): Path<String>,
     Extension(db): Extension<DB>,
 ) -> JsonResult<IGroupWithWorkspaces> {
+    let visibility = IGroupVisibility::of(&db, &authed).await?;
     let group = sqlx::query_as!(
         IGroup,
-        "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup WHERE name = $1 GROUP BY name, instance_role",
+        "SELECT name, summary, array_remove(array_agg(email_to_igroup.email), null) as emails, instance_role, external_id, scim_display_name IS NOT NULL AS \"scim_managed!\" FROM email_to_igroup RIGHT JOIN instance_group ON instance_group.name = email_to_igroup.igroup WHERE name = $1 GROUP BY name",
         name
     )
     .fetch_optional(&db)
@@ -1184,13 +1393,20 @@ async fn get_igroup(
         })
         .collect();
 
-    return Ok(Json(IGroupWithWorkspaces {
+    let group = IGroupWithWorkspaces {
         name: group.name,
         summary: group.summary,
         emails: group.emails,
         instance_role: group.instance_role,
+        external_id: group.external_id,
+        scim_managed: group.scim_managed,
         workspaces,
-    }));
+    };
+    let group = match visibility {
+        Some(v) => v.restrict_with_workspaces(group),
+        None => Some(group),
+    };
+    Ok(Json(not_found_if_none(group, "IGroup", &name)?))
 }
 
 async fn remove_user_igroup(
@@ -1261,6 +1477,7 @@ async fn remove_user(
     Path((w_id, name)): Path<(String, String)>,
     Json(Username { username: user_username }): Json<Username>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("groups:write:g/{name}"))?;
     let mut tx = user_db.begin(&authed).await?;
     if !authed.is_admin {
         require_is_owner(&name, &authed.username, &authed.groups, &w_id, &db).await?;

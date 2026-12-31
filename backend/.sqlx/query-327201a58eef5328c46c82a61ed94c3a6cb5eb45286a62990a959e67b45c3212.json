@@ -1,0 +1,87 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT\n            (CASE $3::text\n                WHEN 'day' THEN day::text\n                WHEN 'user' THEN email\n                WHEN 'agent' THEN step\n                ELSE ''\n            END) AS \"key!\",\n            source AS \"source!\",\n            (CASE WHEN $3::text = 'agent' THEN agent ELSE '' END) AS \"agent!\",\n            provider AS \"provider!\",\n            model AS \"model!\",\n            SUM(input_tokens)::bigint AS \"input_tokens!\",\n            SUM(cache_read_tokens)::bigint AS \"cache_read_tokens!\",\n            SUM(cache_write_tokens)::bigint AS \"cache_write_tokens!\",\n            SUM(output_tokens)::bigint AS \"output_tokens!\",\n            SUM(reported_cost_nano_usd)::bigint AS \"reported_cost_nano_usd\",\n            SUM(requests)::bigint AS \"requests!\"\n         FROM ai_token_usage\n         WHERE workspace_id = $1 AND day > CURRENT_DATE - $2::int\n            AND ($5::text IS NULL OR email = $5)\n            AND ($6::text IS NULL OR source = $6)\n         GROUP BY 1, 2, 3, provider, model, reported_cost_nano_usd IS NULL\n         ORDER BY SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens) DESC\n         LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "source!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "agent!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "provider!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 4,
+        "name": "model!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 5,
+        "name": "input_tokens!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "cache_read_tokens!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "cache_write_tokens!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 8,
+        "name": "output_tokens!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 9,
+        "name": "reported_cost_nano_usd",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 10,
+        "name": "requests!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Text",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "327201a58eef5328c46c82a61ed94c3a6cb5eb45286a62990a959e67b45c3212"
+}

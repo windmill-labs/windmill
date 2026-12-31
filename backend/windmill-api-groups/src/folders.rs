@@ -17,7 +17,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use windmill_api_auth::{
     build_scope_path_filter, build_scope_path_predicate, check_scopes, ApiAuthed, AuthCache,
-    ScopePathFilter, Tokened,
+    ScopePathFilter,
 };
 use windmill_audit::audit_oss::{audit_log, AuditAuthorable};
 use windmill_audit::ActionKind;
@@ -235,6 +235,19 @@ fn validate_default_permissioned_as(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+// The rules are applied on the authority of whoever later deploys into the folder, so they
+// follow the deployer's own rule for naming a run identity, not folder ownership.
+fn require_can_set_default_permissioned_as(authed: &ApiAuthed) -> Result<()> {
+    if windmill_common::can_preserve_on_behalf_of(authed) {
+        Ok(())
+    } else {
+        Err(Error::PermissionDenied(
+            "Only workspace admins and members of wm_deployers can set default_permissioned_as"
+                .to_string(),
+        ))
+    }
+}
+
 async fn check_name_conflict<'c>(
     tx: &mut Transaction<'c, Postgres>,
     w_id: &str,
@@ -263,7 +276,6 @@ lazy_static! {
 
 async fn create_folder(
     authed: ApiAuthed,
-    Tokened { token }: Tokened,
     Extension(db): Extension<DB>,
     Extension(user_db): Extension<UserDB>,
     Extension(webhook): Extension<WebhookShared>,
@@ -272,6 +284,13 @@ async fn create_folder(
     Json(mut ng): Json<NewFolder>,
 ) -> Result<String> {
     crate::check_demo_workspace_restriction(&authed, &w_id, "Folder creation")?;
+    // Admins stay allowed: `wmill sync push` recreates exported folders through this endpoint.
+    if !authed.is_admin && windmill_common::RESERVED_FOLDER_NAMES.contains(&ng.name.as_str()) {
+        return Err(Error::BadRequest(format!(
+            "Folder name {} is reserved by Windmill; only an admin can create it",
+            ng.name
+        )));
+    }
     if let Some(labels) = ng.labels.as_mut() {
         dedup_labels(labels);
     }
@@ -287,6 +306,7 @@ async fn create_folder(
         return Err(Error::PermissionDenied(msg));
     }
 
+    crate::refuse_name_with_leftovers(&authed, &db, &w_id, &format!("f/{}", ng.name)).await?;
     let mut tx = user_db.clone().begin(&authed).await?;
 
     if !VALID_FOLDER_NAME.is_match(&ng.name) {
@@ -294,8 +314,8 @@ async fn create_folder(
             "Folder name can only contain alphanumeric characters, underscores, and hyphens"
         )));
     }
+    check_scopes(&authed, || format!("folders:write:f/{}", ng.name))?;
     check_name_conflict(&mut tx, &w_id, &ng.name).await?;
-    cache.invalidate(&w_id, token).await;
     let owner = username_to_permissioned_as(&authed.username);
     let owners = ng.owners.unwrap_or_else(|| vec![owner.clone()]);
     let owners = if owners.contains(&owner) {
@@ -327,6 +347,12 @@ async fn create_folder(
         .default_permissioned_as
         .unwrap_or_else(|| serde_json::Value::Array(vec![]));
     validate_default_permissioned_as(&default_permissioned_as)?;
+    if default_permissioned_as
+        .as_array()
+        .is_some_and(|r| !r.is_empty())
+    {
+        require_can_set_default_permissioned_as(&authed)?;
+    }
 
     if let Err(e) =
     sqlx::query_as!(
@@ -394,6 +420,8 @@ async fn create_folder(
         .await?;
 
     tx.commit().await?;
+    // After the commit: a request resolving the identity in between would cache the old folders.
+    cache.invalidate_user(&authed.email);
 
     handle_deployment_metadata(
         &authed.email,
@@ -434,6 +462,7 @@ async fn update_folder(
     Json(mut ng): Json<UpdateFolder>,
 ) -> Result<String> {
     use sql_builder::prelude::*;
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
 
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
@@ -451,6 +480,20 @@ async fn update_folder(
     // so it is a sharing path and must honor the demo-workspace sharing restriction.
     if ng.owners.is_some() || ng.extra_perms.is_some() || ng.default_permissioned_as.is_some() {
         crate::check_demo_workspace_restriction(&authed, &w_id, "Sharing")?;
+    }
+
+    // `wmill sync push` resends the whole folder.meta.yaml, so an unchanged value from any
+    // folder owner is accepted and left as stored.
+    if let Some(rules) = ng.default_permissioned_as.as_ref() {
+        if let Err(e) = require_can_set_default_permissioned_as(&authed) {
+            let mut tx = user_db.clone().begin(&authed).await?;
+            let current = get_folderopt(&mut tx, &w_id, &name).await?;
+            tx.commit().await?;
+            if current.is_some_and(|f| &f.default_permissioned_as != rules) {
+                return Err(e);
+            }
+            ng.default_permissioned_as = None;
+        }
     }
 
     let mut sqlb = SqlBuilder::update_table("folder");
@@ -672,9 +715,11 @@ async fn get_folder(
 }
 
 async fn exists_folder(
+    authed: ApiAuthed,
     Extension(db): Extension<DB>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> JsonResult<bool> {
+    check_scopes(&authed, || format!("folders:read:f/{}", name))?;
     let exists = sqlx::query_scalar!(
         "SELECT EXISTS(SELECT 1 FROM folder WHERE name = $1 AND workspace_id = $2)",
         name,
@@ -694,6 +739,7 @@ struct FolderUsage {
     pub flows: i64,
     pub apps: i64,
     pub resources: i64,
+    pub agents: i64,
     pub variables: i64,
 }
 async fn get_folder_usage(
@@ -749,8 +795,19 @@ async fn get_folder_usage(
     .await?
     .unwrap_or(0);
 
+    // A saved AI agent is an `ai_agent` resource, but it is listed and used as an item of
+    // its own, so it is counted apart rather than among the credentials.
+    let agents = sqlx::query_scalar!(
+        "SELECT count(path) FROM resource WHERE path LIKE 'f/' || $1 || '%' AND resource_type = 'ai_agent' AND workspace_id = $2",
+        name,
+        w_id
+    )
+    .fetch_one(&mut *tx)
+    .await?
+    .unwrap_or(0);
+
     let resources = sqlx::query_scalar!(
-        "SELECT count(path) FROM resource WHERE path LIKE 'f/' || $1 || '%'  AND workspace_id = $2",
+        "SELECT count(path) FROM resource WHERE path LIKE 'f/' || $1 || '%' AND resource_type IS DISTINCT FROM 'ai_agent' AND workspace_id = $2",
         name,
         w_id
     )
@@ -774,6 +831,7 @@ async fn get_folder_usage(
         schedules,
         apps: apps + raw_apps,
         resources,
+        agents,
         variables,
     }))
 }
@@ -785,6 +843,7 @@ async fn delete_folder(
     Extension(webhook): Extension<WebhookShared>,
     Path((w_id, name)): Path<(String, String)>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
     if let RuleCheckResult::Blocked(msg) = check_deploy_rules(
         &w_id,
         AuditAuthorable::username(&authed),
@@ -864,6 +923,7 @@ async fn add_owner(
     Path((w_id, name)): Path<(String, String)>,
     Json(Owner { owner, .. }): Json<Owner>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
     crate::check_demo_workspace_restriction(&authed, &w_id, "Sharing")?;
     let mut tx = user_db.begin(&authed).await?;
 
@@ -942,6 +1002,7 @@ async fn remove_owner(
     Path((w_id, name)): Path<(String, String)>,
     Json(Owner { owner, write }): Json<Owner>,
 ) -> Result<String> {
+    check_scopes(&authed, || format!("folders:write:f/{}", name))?;
     // remove_owner with a `write` value is a grant path: it jsonb_set's the owner's
     // permission level into extra_perms (only write=None is a pure revoke), so the
     // demo-workspace sharing restriction must apply when a level is being set.

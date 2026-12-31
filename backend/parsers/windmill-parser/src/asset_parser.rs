@@ -1,6 +1,6 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // Token recognized inside declared asset URIs that the runtime substitutes
 // with the current partition value (e.g. `s3://lake/{partition}.parquet`
@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 // has to guess which `{...}` placeholders are partition variables.
 pub const PARTITION_TOKEN: &str = "{partition}";
 
-#[derive(Serialize, PartialEq, Clone, Copy, Debug)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, PartialEq, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
 pub enum AssetUsageAccessType {
     R,
     W,
@@ -21,8 +21,8 @@ pub enum AssetUsageAccessType {
 
 use AssetUsageAccessType::*;
 
-#[derive(Serialize, PartialEq, Clone, Copy, Debug)]
-#[serde(rename_all(serialize = "lowercase"))]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Hash, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
 pub enum AssetKind {
     S3Object,
     Resource,
@@ -36,7 +36,7 @@ pub enum AssetKind {
     Dbt,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ParseAssetsResult {
     pub kind: AssetKind,
     pub path: String,
@@ -46,7 +46,7 @@ pub struct ParseAssetsResult {
     pub columns: Option<BTreeMap<String, AssetUsageAccessType>>, // Map column name to access type, "*" represents wildcard
 }
 
-#[derive(Serialize, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct SqlQueryDetails {
     pub query_string: String, // SQL query with $1 placeholders for interpolations
     pub span: (u32, u32),     // (start, end) byte positions in source code
@@ -54,11 +54,11 @@ pub struct SqlQueryDetails {
     pub source_name: String,  // e.g., "main", "dt"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_schema: Option<String>, // e.g., Some("public"), None
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub has_raw_interpolation: bool, // true if any ${sql.raw(...)} was used
 }
 
-#[derive(Serialize, Debug, Default)]
+#[derive(Serialize, Deserialize, Debug, Default)]
 pub struct ParseAssetsOutput {
     pub assets: Vec<ParseAssetsResult>,
     pub sql_queries: Vec<SqlQueryDetails>,
@@ -152,7 +152,7 @@ pub struct ParseAssetsOutput {
     pub use_libs: Vec<String>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Hash, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum TriggerSpec {
     // Refresh when `<asset>` changes. Kind comes from parse_asset_syntax so
@@ -210,7 +210,7 @@ impl TriggerSpec {
 // freshness window, manual run arg). `dynamic` extracts the value from the
 // triggering payload via JSONPath — used for per-tenant / per-shard /
 // per-event-id pipelines where the partition key isn't a wall-clock value.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum PartitionKind {
     Daily,
@@ -220,7 +220,7 @@ pub enum PartitionKind {
     Dynamic { key: String },
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct PartitionSpec {
     #[serde(flatten)]
     pub kind: PartitionKind,
@@ -252,6 +252,20 @@ impl PartitionKind {
 }
 
 impl PartitionSpec {
+    /// Rejects a `format=` chrono cannot render: rendering an unsupported specifier fails.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(fmt) = self.format.as_deref() {
+            if chrono::format::StrftimeItems::new(fmt)
+                .any(|item| matches!(item, chrono::format::Item::Error))
+            {
+                return Err(format!(
+                    "invalid `format` in the `partitioned` annotation: {fmt}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Effective identity format for a TIME partition: the explicit `format=`
     /// override, else the per-grain default. `None` for `dynamic` — its
     /// identity is a caller-supplied key, not a formatted instant, so there is
@@ -271,7 +285,7 @@ impl PartitionSpec {
 // Freshness SLA. The duration is kept as a raw string ("1h", "30m", "2d")
 // and validated downstream — the parser deliberately doesn't bind to a
 // specific duration crate so the annotation grammar stays parser-light.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct FreshnessSpec {
     pub duration: String,
 }
@@ -280,7 +294,7 @@ pub struct FreshnessSpec {
 // as a raw duration string (mirrors freshness/debounce_default) and resolved
 // to seconds at deploy via `parse_duration_secs`; absent = back-to-back
 // re-runs with no inter-attempt wait.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct RetrySpec {
     pub count: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,7 +320,7 @@ pub struct RetrySpec {
 // that disappears from the snapshot; default leaves absent keys current.
 // `on_schema_change=ignore` suppresses downstream schema-contract warnings for
 // the produced asset (save-time metadata only; default `warn`).
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct MaterializeSpec {
     pub target_kind: AssetKind,
     pub target_path: String,
@@ -367,6 +381,60 @@ impl MaterializeSpec {
         targets.extend(self.scd2_current_target());
         targets
     }
+
+    /// A DuckLake target naming no table (`// materialize`, `// materialize ducklake`,
+    /// `// materialize ducklake://<lake>`) writes `<lake>/<script name>`, as a dbt model is
+    /// named after its file. Every surface that reads the target resolves it through here,
+    /// with the script's path, so deploy, the runtime and the graphs agree on the table.
+    /// A DuckLake target that is a lake alone: `<lake>/<table>` and `<lake>.<table>` name one.
+    pub fn names_no_table(&self) -> bool {
+        self.target_kind == AssetKind::Ducklake
+            && !self.target_path.contains('/')
+            && !self.target_path.contains('.')
+    }
+
+    pub fn resolve_table(&mut self, script_path: &str) {
+        if self.names_no_table() {
+            if let Some(table) = default_table_name(script_path) {
+                self.target_path = format!("{}/{}", self.target_path, table);
+            }
+        }
+    }
+}
+
+/// The table a script materializes when its annotation names none: its path's last segment,
+/// with every character DuckDB would need quoted replaced by `_`, and a leading `_` before a
+/// leading digit, since the generated SQL names the table unquoted.
+pub fn default_table_name(script_path: &str) -> Option<String> {
+    let name = script_path.rsplit('/').next().unwrap_or("").trim();
+    (!name.is_empty()).then(|| {
+        let table: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if table.starts_with(|c: char| c.is_ascii_digit()) {
+            format!("_{table}")
+        } else {
+            table
+        }
+    })
+}
+
+impl PipelineAnnotations {
+    /// The annotations of the script at `script_path`, with a materialize target that names
+    /// no table resolved (`MaterializeSpec::resolve_table`).
+    pub fn for_script(mut self, script_path: &str) -> Self {
+        if let Some(m) = self.materialize.as_mut() {
+            m.resolve_table(script_path);
+        }
+        self
+    }
 }
 
 // dbt's `on_schema_change`, covering both the save-time contract check and the
@@ -393,7 +461,7 @@ impl MaterializeSpec {
 // replace already rebuilds each run, and scd2 has no positional write — for an
 // scd2 target `sync` degrades to `warn` (no write-time effect; deploy-time
 // rejection is out of scope here).
-#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum OnSchemaChange {
     #[default]
@@ -460,7 +528,7 @@ impl MaterializeSpec {
 // of the unrelated `// test:` CI-test annotation (see
 // `windmill_common::schema::parse_ci_test_annotation`), matching dbt 1.8's
 // own `tests:` → `data_tests:` rename.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DataTest {
     // `// data_test unique <col>` — no two non-NULL rows share `column`.
@@ -492,7 +560,7 @@ pub enum DataTest {
 // "annotations are real comments parsed strictly" stance as the rest of the
 // pipeline grammar. Body-inferred per-asset column *sets* (`columns` on
 // `ParseAssetsResult`) complement it but cannot express column→column edges.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ColumnLineage {
     // The produced asset's output column this line describes.
     pub column: String,
@@ -504,7 +572,7 @@ pub struct ColumnLineage {
 // asset URI accepts the default-syntax shorthands (like `// materialize` /
 // `// data_test relationships`); the column is the segment after the final
 // `.` (so a schema-qualified `warehouse/main.orders.amount` keeps `amount`).
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ColumnRef {
     pub from_kind: AssetKind,
     pub from_path: String,
@@ -518,7 +586,7 @@ pub struct ColumnRef {
 // dimension. Metadata only: these are catalogued at deploy and read back by
 // editors and agents, which write their own SQL. Names are validated at deploy
 // against the producer's captured schema, the same machinery as `// column`.
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Measure {
     pub name: String,
     // Aggregate SQL over the table's columns (`sum(amount)`). Trusted author text.
@@ -531,7 +599,7 @@ pub struct Measure {
     pub filter: Option<String>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Dimension {
     pub name: String,
     // Slicing expression over the table's columns (`region`,
@@ -543,7 +611,7 @@ pub struct Dimension {
 // firing runs the script (current behaviour). `All` = AND: the script
 // runs only once every partition-bearing input has materialized at the
 // same partition (plus every reference input exists) — the join barrier.
-#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum JoinMode {
     #[default]
@@ -642,7 +710,7 @@ pub fn merge_column_lineage(
     out
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegateToGitRepoDetails {
     pub resource: String,
     pub playbook: Option<String>,
@@ -651,12 +719,11 @@ pub struct DelegateToGitRepoDetails {
 
 pub fn merge_assets(assets: Vec<ParseAssetsResult>) -> Vec<ParseAssetsResult> {
     let mut arr: Vec<ParseAssetsResult> = vec![];
+    let mut index: HashMap<(AssetKind, String), usize> = HashMap::new();
     for asset in assets {
         // Remove duplicates
-        if let Some(existing) = arr
-            .iter_mut()
-            .find(|x| x.path == asset.path && x.kind == asset.kind)
-        {
+        if let Some(&i) = index.get(&(asset.kind, asset.path.clone())) {
+            let existing = &mut arr[i];
             // merge access types — a None on either side means ambiguous
             // usage (unknown access), which poisons the merge to None;
             // otherwise delegate to the shared truth table.
@@ -667,6 +734,7 @@ pub fn merge_assets(assets: Vec<ParseAssetsResult>) -> Vec<ParseAssetsResult> {
             // merge columns: union the column sets and merge access types per column
             existing.columns = merge_column_maps(existing.columns.take(), asset.columns);
         } else {
+            index.insert((asset.kind, asset.path.clone()), arr.len());
             arr.push(asset);
         }
     }
@@ -1032,6 +1100,13 @@ fn consume_keyword<'a>(rest: &'a str, kw: &str) -> Option<&'a str> {
 
 pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
     let mut out = PipelineAnnotations::default();
+    // Accumulating annotations dedup through these sets so a long header stays
+    // linear; the output vectors keep first-seen order.
+    let mut seen_libs: HashSet<String> = HashSet::new();
+    let mut seen_mute: HashSet<TriggerSpec> = HashSet::new();
+    let mut seen_measures: HashSet<String> = HashSet::new();
+    let mut seen_dimensions: HashSet<String> = HashSet::new();
+    let mut seen_triggers: HashSet<TriggerSpec> = HashSet::new();
 
     for raw_line in code.lines() {
         let line = raw_line.trim_start();
@@ -1079,7 +1154,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
             if !path.is_empty()
                 && !path.contains(char::is_whitespace)
                 && path.contains('/')
-                && !out.use_libs.iter().any(|p| p == path)
+                && seen_libs.insert(path.to_string())
             {
                 out.use_libs.push(path.to_string());
             }
@@ -1164,7 +1239,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
             if arg == "all" {
                 out.mute_all = true;
             } else if let Some(spec @ TriggerSpec::Asset { .. }) = parse_trigger_spec(arg) {
-                if !out.mute.contains(&spec) {
+                if seen_mute.insert(spec.clone()) {
                     out.mute.push(spec);
                 }
             }
@@ -1200,7 +1275,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
         // Malformed lines drop fail-safe like the rest of the annotation family.
         if let Some(after_kw) = consume_keyword(rest, "measure") {
             if let Some(spec) = parse_measure_spec(after_kw.trim()) {
-                if !out.measures.iter().any(|m| m.name == spec.name) {
+                if seen_measures.insert(spec.name.clone()) {
                     out.measures.push(spec);
                 }
             }
@@ -1209,7 +1284,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
 
         if let Some(after_kw) = consume_keyword(rest, "dimension") {
             if let Some(spec) = parse_dimension_spec(after_kw.trim()) {
-                if !out.dimensions.iter().any(|d| d.name == spec.name) {
+                if seen_dimensions.insert(spec.name.clone()) {
                     out.dimensions.push(spec);
                 }
             }
@@ -1233,7 +1308,7 @@ pub fn parse_pipeline_annotations(code: &str) -> PipelineAnnotations {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
                 }
-                if !out.triggers.contains(&trig) {
+                if seen_triggers.insert(trig.clone()) {
                     out.triggers.push(trig);
                 }
             }
@@ -1359,8 +1434,20 @@ fn parse_materialize_spec(s: &str) -> Option<MaterializeSpec> {
         (false, false, s)
     };
     let mut it = rest.trim().splitn(2, char::is_whitespace);
-    let asset_tok = it.next()?;
-    let opts_str = it.next().unwrap_or("");
+    let first = it.next().unwrap_or("");
+    // No target, or options alone, is the default lake: `resolve_table` names the table
+    // after the script once its path is known.
+    let names_target = first.contains("://")
+        || (!first.is_empty() && first != "append" && first != "history" && !first.contains('='));
+    // `manual` writes its own DDL, so it has to say what it writes.
+    if manual && !names_target {
+        return None;
+    }
+    let (asset_tok, opts_str) = if names_target {
+        (first, it.next().unwrap_or(""))
+    } else {
+        ("ducklake", rest.trim())
+    };
     let (target_kind, path) = parse_asset_syntax(asset_tok.trim(), true)?;
     if path.is_empty() {
         return None;
@@ -1814,8 +1901,17 @@ mod pipeline_annotation_tests {
     fn a_whole_relation_is_three_non_empty_segments() {
         assert!(is_full_relation_path("main/analytics/orders"));
         assert!(is_full_relation_path("main/archive.sales/orders"));
-        for partial in ["main", "main/analytics", "main/analytics/orders/x", "", "main//orders"] {
-            assert!(!is_full_relation_path(partial), "{partial} is not a relation");
+        for partial in [
+            "main",
+            "main/analytics",
+            "main/analytics/orders/x",
+            "",
+            "main//orders",
+        ] {
+            assert!(
+                !is_full_relation_path(partial),
+                "{partial} is not a relation"
+            );
         }
     }
 
@@ -2298,6 +2394,18 @@ mod pipeline_annotation_tests {
     }
 
     #[test]
+    fn partitioned_format_must_render() {
+        let spec = |fmt: &str| {
+            parse_pipeline_annotations(&format!("// partitioned daily format=\"{fmt}\""))
+                .partition
+                .expect("partition")
+        };
+        assert!(spec("%Y-%m-%d").validate().is_ok());
+        assert!(spec("%Q").validate().is_err());
+        assert!(spec("%Y-%").validate().is_err());
+    }
+
+    #[test]
     fn partitioned_hourly_minimal() {
         let out = parse_pipeline_annotations("// partitioned hourly");
         let p = out.partition.expect("partition");
@@ -2679,6 +2787,45 @@ mod pipeline_annotation_tests {
         assert_eq!(m.target_kind, AssetKind::Ducklake);
         assert_eq!(m.target_path, "main");
         assert!(!m.manual);
+    }
+
+    #[test]
+    fn materialize_without_table_is_named_after_the_script() {
+        for code in [
+            "-- materialize",
+            "-- materialize ducklake",
+            "-- materialize ducklake://main",
+            "-- materialize append",
+        ] {
+            let m = parse_pipeline_annotations(code)
+                .for_script("f/shop/orders-daily")
+                .materialize
+                .expect(code);
+            assert_eq!(m.target_path, "main/orders_daily", "{code}");
+        }
+        let m = parse_pipeline_annotations("-- materialize ducklake://lake/orders")
+            .for_script("f/shop/orders_daily")
+            .materialize
+            .unwrap();
+        assert_eq!(m.target_path, "lake/orders");
+        // A URI is a target even when it holds `=`.
+        let m = parse_pipeline_annotations("-- materialize ducklake://main/orders=2026")
+            .for_script("f/shop/ingest")
+            .materialize
+            .unwrap();
+        assert_eq!(m.target_path, "main/orders=2026");
+        // The generated SQL names the table unquoted, so it cannot start with a digit.
+        let m = parse_pipeline_annotations("-- materialize")
+            .for_script("f/shop/2026_orders")
+            .materialize
+            .unwrap();
+        assert_eq!(m.target_path, "main/_2026_orders");
+        // One `_` per character, as the TS and CLI mirrors count them, whatever its width.
+        let m = parse_pipeline_annotations("-- materialize")
+            .for_script("f/shop/orders_𐐀")
+            .materialize
+            .unwrap();
+        assert_eq!(m.target_path, "main/orders__");
     }
 
     #[test]

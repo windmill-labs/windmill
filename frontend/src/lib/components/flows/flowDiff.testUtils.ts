@@ -10,8 +10,6 @@ import type {
 	BranchOne,
 	BranchAll
 } from '$lib/gen'
-import type { ExtendedOpenFlow } from './types'
-import type { StateStore } from '$lib/utils'
 
 // ============================================================================
 // Module Creation Helpers
@@ -105,20 +103,6 @@ export function createBranchAllModule(id: string, branches: { modules: FlowModul
 }
 
 /**
- * Wraps a FlowModule as an AI agent flowmodule tool.
- */
-export function createFlowModuleTool(module: FlowModule): FlowModule {
-	return {
-		id: module.id,
-		summary: module.summary,
-		value: {
-			tool_type: 'flowmodule',
-			...module.value
-		} as any
-	} as FlowModule
-}
-
-/**
  * Creates an AI agent module with the provided tools.
  */
 export function createAiAgentModule(id: string, tools: FlowModule[]): FlowModule {
@@ -158,33 +142,9 @@ export function createFlowWithSpecialModules(options: {
 	}
 }
 
-/**
- * Wraps a FlowValue in an ExtendedOpenFlow for manager tests
- */
-export function createExtendedOpenFlow(
-	flowValue: FlowValue,
-	schema?: Record<string, unknown>
-): ExtendedOpenFlow {
-	return { value: flowValue, summary: '', schema }
-}
-
-/**
- * Creates a minimal StateStore for manager tests
- */
-export function createFlowStore(flow: ExtendedOpenFlow): StateStore<ExtendedOpenFlow> {
-	return { val: flow }
-}
-
 // ============================================================================
 // Utility Helpers
 // ============================================================================
-
-/**
- * Deep clones an object via JSON serialization
- */
-export function deepClone<T>(obj: T): T {
-	return JSON.parse(JSON.stringify(obj))
-}
 
 /**
  * Asserts that modules appear in the exact order specified.

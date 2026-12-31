@@ -5,6 +5,8 @@
 	import Password from './Password.svelte'
 	import Toggle from './Toggle.svelte'
 	import SettingCard from './instanceSettings/SettingCard.svelte'
+	import PkceToggle from './PkceToggle.svelte'
+	import SsoLogoutUrl from './SsoLogoutUrl.svelte'
 
 	let { value = $bindable() }: { value: any } = $props()
 
@@ -38,7 +40,7 @@
 
 	function handleToggle(e: CustomEvent<boolean>) {
 		if (e.detail) {
-			value = { id: '', secret: '' }
+			value = { id: '', secret: '', pkce: true }
 			org = ''
 		} else {
 			value = undefined
@@ -64,7 +66,10 @@
 				/>
 			</label>
 			<label class="flex flex-col gap-1">
-				<span class="text-emphasis font-semibold text-xs">Custom Name</span>
+				<span class="text-emphasis font-semibold text-xs">Display name</span>
+				<span class="block text-secondary font-normal text-xs"
+					>Shown on the login page as "Continue with &lt;name&gt;". Leave empty to use the provider name.</span
+				>
 				<TextInput
 					inputProps={{ type: 'text', placeholder: 'Pocket ID' }}
 					bind:value={value['display_name']}
@@ -85,6 +90,8 @@
 					bind:password={value['secret']}
 				/>
 			</label>
+			<PkceToggle bind:pkce={value['pkce']} />
+			<SsoLogoutUrl bind:logoutUrl={value['logout_url']} />
 		</SettingCard>
 	{/if}
 </div>

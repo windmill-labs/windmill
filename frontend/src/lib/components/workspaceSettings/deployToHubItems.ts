@@ -7,16 +7,34 @@ import type { Kind } from '$lib/utils_deployable'
 
 export type RecStatus = 'none' | 'recorded'
 
+/** A saved AI agent is an `ai_agent` resource, but it is published and recorded as an item
+ * of its own, so it has a kind of its own here. */
+export type DeployKind = Kind | 'agent'
+
 export interface DeployItem {
 	key: string
 	path: string
-	kind: Kind
+	kind: DeployKind
 	summary?: string
 	rec: RecStatus
 	[k: string]: unknown
 }
 
-export const canRecord = (k: Kind) => k === 'script' || k === 'flow'
+export const canRecord = (k: DeployKind) => k === 'script' || k === 'flow'
+
+// An agent has no single run to capture: its demo is a conversation, recorded turn by turn
+// in its own drawer and replayed on the Hub page.
+export const canRecordConversation = (it: DeployItem): boolean =>
+	it.kind === 'agent' || it.agent === true
+
+/**
+ * The publish list is the workspace-deploy layout, which knows agents as resource rows it is
+ * told about (`isAgent`). An agent item is handed to it that way, keeping its key, so
+ * selection and status still address the item itself.
+ */
+export function asLayoutItem(it: DeployItem): DeployItem & { kind: Kind } {
+	return it.kind === 'agent' ? { ...it, kind: 'resource', agent: true } : { ...it, kind: it.kind }
+}
 
 // `s3_object` is a built-in file-picker format, never a resource type (it is not
 // on the Hub's type list), so it is excluded even when there is no catalog to
@@ -81,4 +99,38 @@ export function mergeAppTableOrigin(
 		return { ...d, appTable: w.appTable }
 	})
 	return changed ? merged : draftItems
+}
+
+/**
+ * Every sub-path of `folder` that holds at least one item, at every depth, sorted:
+ * `hub` with `f/hub/billing/utils/x` gives `['hub/billing', 'hub/billing/utils']`.
+ */
+export function folderSubPaths(paths: string[], folder: string): string[] {
+	const prefix = `f/${folder}/`
+	const out = new Set<string>()
+	for (const p of paths) {
+		if (!p.startsWith(prefix)) continue
+		const dirs = p.slice(prefix.length).split('/').slice(0, -1)
+		for (let i = 1; i <= dirs.length; i++) out.add(`${folder}/${dirs.slice(0, i).join('/')}`)
+	}
+	return [...out].sort()
+}
+
+/**
+ * The deepest folder sub-path holding every selected `f/...` path: `f/hub/billing/a`
+ * and `f/hub/billing/utils/b` give `hub/billing`. `undefined` for an empty selection.
+ */
+export function commonFolderPath(paths: string[]): string | undefined {
+	let common: string[] | undefined
+	for (const p of paths) {
+		const dirs = p.split('/').slice(1, -1)
+		if (!common) {
+			common = dirs
+			continue
+		}
+		let n = 0
+		while (n < common.length && n < dirs.length && common[n] === dirs[n]) n++
+		common = common.slice(0, n)
+	}
+	return common?.length ? common.join('/') : undefined
 }

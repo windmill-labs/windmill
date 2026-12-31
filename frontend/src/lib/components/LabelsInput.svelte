@@ -3,6 +3,7 @@
 	import Button from './common/button/Button.svelte'
 	import { Plus, Tag, X } from 'lucide-svelte'
 	import { useOperatingWorkspace } from '$lib/components/operatingWorkspace.svelte'
+	import { apiPath } from '$lib/apiPathParams'
 
 	const operatingWorkspace = useOperatingWorkspace()
 
@@ -57,7 +58,7 @@
 
 	async function loadExistingLabels() {
 		try {
-			const resp = await fetch(`/api/w/${workspace ?? $operatingWorkspace}/labels/list`)
+			const resp = await fetch(apiPath`/api/w/${workspace ?? $operatingWorkspace}/labels/list`)
 			if (resp.ok) existingLabels = await resp.json()
 		} catch {}
 	}

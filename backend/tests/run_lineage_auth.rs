@@ -32,6 +32,13 @@ async fn insert_job(
     .bind(root)
     .execute(db)
     .await?;
+    sqlx::query(
+        "INSERT INTO v2_job_queue (id, workspace_id, scheduled_for, running)
+        VALUES ($1, 'test-workspace', now(), true)",
+    )
+    .bind(Uuid::parse_str(id)?)
+    .execute(db)
+    .await?;
     Ok(())
 }
 

@@ -17,6 +17,10 @@ export type TriggerableV2 = {
 	delete_after_secs?: number
 	sensitive_inputs?: string[]
 	tag?: string
+	/** Data table connections naming no role are made as the app's viewer. Inline runnables only. */
+	viewer_data_access?: boolean
+	/** The script version a `script/<path>` runnable runs. */
+	hash?: string
 }
 
 export async function hash(message) {

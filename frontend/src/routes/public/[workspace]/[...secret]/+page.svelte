@@ -1,18 +1,26 @@
 <script lang="ts">
 	import { BROWSER } from 'esm-env'
+	import { encodePathParam } from '$lib/apiPathParams'
 
 	import { OpenAPI } from '$lib/gen/core/OpenAPI'
 	import type { GuestEntry } from '$lib/gen/types.gen'
 	import type { UserExt } from '$lib/stores'
 	import { page } from '$app/state'
+	import { onDestroy } from 'svelte'
 	import PublicApp from '$lib/components/apps/editor/PublicApp.svelte'
 	import PublicAppFrame from '$lib/components/apps/editor/PublicAppFrame.svelte'
 	import {
 		getLicenseOrUndefined,
 		getUserExtOrUndefined,
 		publicGet,
+		embedTokenQuery,
+		type EmbedTokenOpts,
+		publicAppTabIcon,
 		type PublicAppValue
 	} from '$lib/components/apps/editor/publicAppApi'
+
+	const tabIcon = publicAppTabIcon()
+	onDestroy(tabIcon.dispose)
 
 	let app: PublicAppValue | undefined = $state(undefined)
 	let user: UserExt | undefined = $state(undefined)
@@ -68,14 +76,18 @@
 
 	// Embedder side: validate access (using the main session cookie or the shared
 	// JWT) and mint a scoped embed token for the opaque iframe (WIN-2006).
-	async function fetchEmbedToken(opts?: { sdkConsent?: boolean }): Promise<{ token?: string }> {
+	async function fetchEmbedToken(opts?: EmbedTokenOpts): Promise<{ token?: string }> {
 		if (parsedSecret.guestJwt) {
 			OpenAPI.TOKEN = 'jwt_guest_' + parsedSecret.guestJwt
 		} else if (parsedSecret.jwt) {
 			OpenAPI.TOKEN = 'jwt_ext_' + parsedSecret.jwt
 		}
-		const consent = opts?.sdkConsent ? '?sdk_consent=true' : ''
-		return await publicGet(`/w/${workspace}/apps_u/embed_token/${parsedSecret.secret}${consent}`)
+		const consent = embedTokenQuery(opts)
+		const resp = await publicGet<{ token?: string; workspace_id?: string; icon?: unknown }>(
+			`/w/${encodePathParam('workspace', workspace)}/apps_u/embed_token/${encodePathParam('path', parsedSecret.secret)}${consent}`
+		)
+		tabIcon.show(resp)
+		return resp
 	}
 
 	// Viewer side: load the app + user using the embed token handed to the iframe.
@@ -83,7 +95,7 @@
 		// Neither waits on the other: `app.html` already requested both.
 		const userLoad = getUserExtOrUndefined(workspace)
 		const appLoad = publicGet<PublicAppValue>(
-			`/w/${workspace}/apps_u/public_app/${encodeURI(parsedSecret.secret)}`
+			`/w/${encodePathParam('workspace', workspace)}/apps_u/public_app/${encodePathParam('path', parsedSecret.secret)}`
 		)
 		appLoad.catch(() => {})
 		user = await userLoad
@@ -117,7 +129,7 @@
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
 				const entry = await publicGet<GuestEntry>(
-					`/w/${workspace}/apps_u/guest_entry/${encodeURI(parsedSecret.secret)}`
+					`/w/${encodePathParam('workspace', workspace)}/apps_u/guest_entry/${encodePathParam('path', parsedSecret.secret)}`
 				)
 				guestAppPath = `${workspace}/${entry.app_path}`
 				guestEntry = 'guest'
@@ -154,8 +166,10 @@
 
 <!-- The route is what gives the app a height: nothing above it has one (`app.html` wraps the
      body in `display: contents`), and the viewer's own boxes are full-height. Styled
-     inline: a raw app renders here without app.css. -->
-<div style="height: 100vh; width: 100%">
+     inline: a raw app renders here without app.css. `flow-root` keeps a first child's top
+     margin (the sign-in and error screens' `mt-20`) inside this box: collapsed through it, the
+     margin shifts the body down and leaves a blank band above the page. -->
+<div style="height: 100vh; width: 100%; display: flow-root">
 	<PublicAppFrame
 		{fetchEmbedToken}
 		{viewerUrl}

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Alert, Button, Drawer, DrawerContent, Skeleton } from '$lib/components/common'
+	import { Alert, Button, Drawer, Skeleton } from '$lib/components/common'
 	import Dropdown from '$lib/components/DropdownV2.svelte'
 	import DataTable from '$lib/components/table/DataTable.svelte'
 	import Head from '$lib/components/table/Head.svelte'
@@ -11,7 +11,12 @@
 	import { Plus, Pen, Trash } from 'lucide-svelte'
 	import { untrack } from 'svelte'
 	import { WorkspaceService, type ProtectionRuleset } from '$lib/gen'
-	import { DEV_WORKSPACE_LOCK_RULE_NAME } from '$lib/workspaceProtectionRules.svelte'
+	import {
+		DEV_WORKSPACE_LOCK_RULE_NAME,
+		kindBypassers,
+		type BypassKind
+	} from '$lib/workspaceProtectionRules.svelte'
+	import { triggerDisplayNamesMap } from '$lib/components/triggers/utils'
 	import { page } from '$app/stores'
 	import { goto } from '$app/navigation'
 
@@ -80,13 +85,20 @@
 		}
 	}
 
-	function getScopeSummary(bypassGroups: string[], bypassUsers: string[]): string {
-		const groupCount = bypassGroups.length
-		const userCount = bypassUsers.length
+	function getScopeSummary(rule: ProtectionRuleset): string {
+		const groupCount = rule.bypass_groups.length
+		const userCount = rule.bypass_users.length
+		const kinds = [...new Set(kindBypassers(rule).flatMap((b) => b.kinds ?? []))].map(
+			(k) => triggerDisplayNamesMap[k as BypassKind]
+		)
 		const parts: string[] = []
 		if (groupCount > 0) parts.push(`${groupCount} group${groupCount !== 1 ? 's' : ''}`)
 		if (userCount > 0) parts.push(`${userCount} user${userCount !== 1 ? 's' : ''}`)
-		return parts.length > 0 ? `${parts.join(', ')} can bypass` : 'No bypassers'
+		const summary = [
+			...(parts.length > 0 ? [`${parts.join(', ')} can bypass`] : []),
+			...(kinds.length > 0 ? [`Own bypassers for ${kinds.join(', ')}`] : [])
+		]
+		return summary.length > 0 ? summary.join('. ') : 'No bypassers'
 	}
 
 	function getEnabledRulesCount(ruleConfig: ProtectionRuleset['rules']): number {
@@ -99,19 +111,15 @@
 </script>
 
 <Drawer bind:this={ruleDrawer}>
-	<DrawerContent
-		title={selectedRule ? `Protection Rule: ${selectedRule.name}` : 'New Protection Rule'}
-		on:close={ruleDrawer?.closeDrawer}
-	>
-		<RulesetEditor
-			rule={selectedRule}
-			existingNames={existingRuleNames}
-			onUpdate={() => {
-				loadRules()
-				ruleDrawer?.closeDrawer()
-			}}
-		/>
-	</DrawerContent>
+	<RulesetEditor
+		rule={selectedRule}
+		existingNames={existingRuleNames}
+		onClose={() => ruleDrawer?.closeDrawer()}
+		onUpdate={() => {
+			loadRules()
+			ruleDrawer?.closeDrawer()
+		}}
+	/>
 </Drawer>
 
 {#if !$enterpriseLicense}
@@ -184,9 +192,7 @@
 							</div>
 						</Cell>
 						<Cell>
-							<span class="text-xs text-secondary"
-								>{getScopeSummary(rule.bypass_groups, rule.bypass_users)}</span
-							>
+							<span class="text-xs text-secondary">{getScopeSummary(rule)}</span>
 						</Cell>
 						<Cell>
 							<span class="text-xs text-secondary">

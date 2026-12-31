@@ -23,10 +23,11 @@ use windmill_common::get_latest_flow_version_id_for_path;
 use windmill_common::jobs::JobPayload;
 use windmill_common::jobs::JobTriggerKind;
 use windmill_common::jobs::OnBehalfOf;
+use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::runnable_settings::ConcurrencySettings;
 use windmill_common::runnable_settings::DebouncingSettings;
 use windmill_common::schedule::schedule_to_user;
-use windmill_common::scripts::get_full_hub_script_by_path;
+use windmill_common::scripts::get_full_hub_script_by_id;
 use windmill_common::scripts::ScriptHash;
 use windmill_common::triggers::TriggerMetadata;
 use windmill_common::utils::WarnAfterExt;
@@ -36,14 +37,188 @@ use windmill_common::DB;
 use windmill_common::{
     error::{self, Result},
     schedule::Schedule,
+    tz::Tz,
     utils::{now_from_db, report_critical_error, ScheduleType, StripPath},
+    variables::{
+        arg_references, omit_untrusted_interpolation, untrusted_arg_interpolates, ArgReference,
+        UNRESOLVED_RESOURCE,
+    },
 };
+
+/// `args` the author of a schedule, `permissioned_as`, wrote for a job that runs as another
+/// identity. An arg keeps its references only when the author can read every variable and
+/// resource they reach, so that identity reads nothing on the author's behalf the author could
+/// not read. Any other arg the worker would interpolate is rewritten so it no longer is. An
+/// author who is no longer a member reads nothing, so an arg with references is an error then.
+pub async fn args_readable_by(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    permissioned_as: &str,
+    args: HashMap<String, Box<serde_json::value::RawValue>>,
+) -> Result<HashMap<String, Box<serde_json::value::RawValue>>> {
+    use sqlx::Acquire;
+    if !args.values().any(|v| untrusted_arg_interpolates(v.get())) {
+        return Ok(args);
+    }
+    // A savepoint when `conn` is in a transaction: the author's session context set below ends
+    // with it.
+    let mut sp = conn.begin().await?;
+    let authed = windmill_common::auth::fetch_authed_from_permissioned_as(
+        permissioned_as,
+        "",
+        w_id,
+        &mut *sp,
+    )
+    .await;
+    let authed = match &authed {
+        Ok(authed) => authed,
+        Err(e) if !matches!(e, error::Error::NotFound(_)) => {
+            return Err(error::Error::internal_err(format!(
+                "resolving the schedule's author {permissioned_as}: {e}"
+            )))
+        }
+        Err(_) => {
+            sp.rollback().await?;
+            let mut names = args
+                .iter()
+                .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+                .map(|(k, _)| format!("`{k}`"))
+                .collect::<Vec<_>>();
+            names.sort();
+            // NotFound, like a runnable that no longer exists: the schedule cannot run until it is
+            // saved again, so its push disables it and records this error on it.
+            return Err(error::Error::NotFound(format!(
+            "The schedule's author {permissioned_as} is not an active member of workspace {w_id}, \
+             so the variables and resources referenced by argument(s) {} cannot be resolved on \
+             their behalf. Save the schedule again to run it as yourself.",
+            names.join(", ")
+        )));
+        }
+    };
+    sqlx::query!("SET LOCAL ROLE NONE")
+        .execute(&mut *sp)
+        .await?;
+    windmill_common::db::set_session_context(&mut sp, authed).await?;
+    let (mut kept, mut omitted) = (HashMap::new(), HashMap::new());
+    for (k, v) in args {
+        let keep = !untrusted_arg_interpolates(v.get())
+            || match arg_references(v.get()) {
+                Some(refs) => all_readable(&mut sp, w_id, refs).await?,
+                None => false,
+            };
+        if keep { &mut kept } else { &mut omitted }.insert(k, v);
+    }
+    sp.rollback().await?;
+    kept.extend(omit_untrusted_interpolation(omitted, UNRESOLVED_RESOURCE));
+    Ok(kept)
+}
+
+/// What a job running as `runs_as` takes from `args` that `chooser` chose: no reserved control
+/// args, and only the references `chooser` can read ([`args_readable_by`]). Also returns a line
+/// naming what was left out, for the log of the job that chose them.
+pub async fn args_chosen_by(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    chooser: &str,
+    runs_as: &str,
+    target: &str,
+    mut args: HashMap<String, Box<serde_json::value::RawValue>>,
+) -> Result<(
+    HashMap<String, Box<serde_json::value::RawValue>>,
+    Option<String>,
+)> {
+    let mut reserved = windmill_common::jobs::RESERVED_CONTROL_ARGS
+        .iter()
+        .filter(|k| args.contains_key(**k))
+        .map(|k| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    windmill_common::jobs::sanitize_untrusted_args(&mut args);
+    let referencing = args
+        .iter()
+        .filter(|(_, v)| untrusted_arg_interpolates(v.get()))
+        .map(|(k, v)| (k.clone(), v.get().to_string()))
+        .collect::<Vec<_>>();
+    let args = args_readable_by(conn, w_id, chooser, args).await?;
+    let mut unresolved = referencing
+        .into_iter()
+        .filter(|(k, v)| args.get(k).is_some_and(|now| now.get() != v))
+        .map(|(k, _)| format!("`{k}`"))
+        .collect::<Vec<_>>();
+    if reserved.is_empty() && unresolved.is_empty() {
+        return Ok((args, None));
+    }
+    reserved.sort();
+    unresolved.sort();
+    let mut log =
+        format!("{target} runs as {runs_as}, so it takes only the arguments {chooser} may set:");
+    if !reserved.is_empty() {
+        log += &format!(" {} not passed;", reserved.join(", "));
+    }
+    if !unresolved.is_empty() {
+        log += &format!(
+            " {} passed unresolved, as they reference variables or resources {chooser} cannot \
+             read (give {chooser} read access to them to pass them);",
+            unresolved.join(", ")
+        );
+    }
+    log.pop();
+    log.push_str(".\n");
+    Ok((args, Some(log)))
+}
+
+/// Whether the session can read every reference in `refs`, and every one the resources among them
+/// hold in turn, which the worker resolves too.
+async fn all_readable(
+    conn: &mut sqlx::PgConnection,
+    w_id: &str,
+    mut refs: Vec<ArgReference>,
+) -> Result<bool> {
+    // Resources can reference each other in a cycle: past this many paths the arg is not kept.
+    let mut budget = 100;
+    while let Some(r) = refs.pop() {
+        budget -= 1;
+        if budget == 0 {
+            return Ok(false);
+        }
+        match r {
+            ArgReference::Variable(path) => {
+                let readable = sqlx::query_scalar!(
+                    "SELECT EXISTS(SELECT 1 FROM variable WHERE path = $1 AND workspace_id = $2) AS \"readable!\"",
+                    path,
+                    w_id
+                )
+                .fetch_one(&mut *conn)
+                .await?;
+                if !readable {
+                    return Ok(false);
+                }
+            }
+            ArgReference::Resource(path) => {
+                let value = sqlx::query_scalar!(
+                    "SELECT value FROM resource WHERE path = $1 AND workspace_id = $2",
+                    path,
+                    w_id
+                )
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some(value) = value else {
+                    return Ok(false);
+                };
+                match value.map_or(Some(vec![]), |v| arg_references(&v.to_string())) {
+                    Some(nested) => refs.extend(nested),
+                    None => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(true)
+}
 
 /// Helper to fetch metadata for a schedule's script or flow
 async fn get_schedule_metadata<'c>(
     tx: &mut sqlx::Transaction<'c, sqlx::Postgres>,
-    db: &DB,
     schedule: &Schedule,
+    target: &RunnableRef,
 ) -> Result<(
     Option<String>,     // tag
     Option<i32>,        // timeout
@@ -62,7 +237,7 @@ async fn get_schedule_metadata<'c>(
             None,
             &mut **tx,
             &schedule.workspace_id,
-            &schedule.script_path,
+            target.path(),
             false,
         )
         .await?;
@@ -71,19 +246,24 @@ async fn get_schedule_metadata<'c>(
             &mut **tx,
             version,
             &schedule.workspace_id,
-            &schedule.script_path,
+            target.path(),
         )
         .await?;
 
         Ok((
             flow_info.tag.clone(),
             None,
-            flow_info.on_behalf_of(&schedule.workspace_id, db).await?,
+            windmill_common::on_behalf_of_from_permissioned_as(
+                flow_info.on_behalf_of.as_deref(),
+                &schedule.workspace_id,
+                &mut **tx,
+            )
+            .await?,
             None,
             Some(version),
             parsed_retry,
         ))
-    } else if schedule.script_path.starts_with("hub/") {
+    } else if target.path().starts_with("hub/") {
         Ok((None, None, None, None, None, parsed_retry))
     } else {
         let (
@@ -106,9 +286,8 @@ async fn get_schedule_metadata<'c>(
             _job_token_scopes,
         ) = windmill_common::get_latest_hash_for_path(
             &mut **tx,
-            db,
             &schedule.workspace_id,
-            &schedule.script_path,
+            target.path(),
             false,
         )
         .await?;
@@ -117,6 +296,10 @@ async fn get_schedule_metadata<'c>(
     }
 }
 
+/// Read identity and runnable settings through `tx` rather than `db`: every caller holds `tx`
+/// open on the same pool, so a second checkout per tick starves it when a burst of schedules
+/// fires at once. `tx` may run as `windmill_user` (schedule and flow API); those tables carry
+/// no RLS, so they resolve the same as on the pool.
 pub async fn push_scheduled_job<'c>(
     db: &DB,
     mut tx: Transaction<'c, Postgres>,
@@ -131,11 +314,11 @@ pub async fn push_scheduled_job<'c>(
         ));
     }
 
+    let target = RunnableRef::from_path(&schedule.script_path, schedule.is_flow)?;
     let sched =
         ScheduleType::from_str(&schedule.schedule, schedule.cron_version.as_deref(), false)?;
 
-    let tz = chrono_tz::Tz::from_str(&schedule.timezone)
-        .map_err(|e| error::Error::BadRequest(e.to_string()))?;
+    let tz = Tz::from_str(&schedule.timezone).map_err(error::Error::BadRequest)?;
 
     let now = now_from_db(&mut *tx).await?;
 
@@ -175,20 +358,25 @@ pub async fn push_scheduled_job<'c>(
     // Scheduled events must be stored in the database in UTC
     let next = next.with_timezone(&chrono::Utc);
     let already_exists: bool = sqlx::query_scalar!(
-        // Query plan:
-        // - use of the `ix_v2_job_root_by_path` index; hence the `parent_job IS NULL` clause.
-        // - select from `v2_job` first, then join with `v2_job_queue` to avoid a full table scan
-        //   on `scheduled_for = $3`.
+        // Must be driven by `v2_job_queue` (via `v2_job_queue_workspace_scheduled_for`), never
+        // by a `v2_job` path index, which walks the schedule's whole retained history (stats
+        // underestimate a single path's rows). The lateral reference forces the join order and
+        // `OFFSET 0` keeps the filters out of the subquery, so `v2_job` is only ever probed by
+        // primary key.
         "SELECT EXISTS (
-            SELECT 1 FROM v2_job j JOIN v2_job_queue USING (id)
-            WHERE j.workspace_id = $1 AND trigger_kind = 'schedule' AND trigger = $2 AND runnable_path = $4
-                AND parent_job IS NULL
-                AND scheduled_for = $3
+            SELECT 1 FROM v2_job_queue q
+            CROSS JOIN LATERAL (
+                SELECT trigger_kind, trigger, runnable_path, parent_job
+                FROM v2_job WHERE id = q.id OFFSET 0
+            ) j
+            WHERE q.workspace_id = $1 AND q.scheduled_for = $3
+                AND j.trigger_kind = 'schedule' AND j.trigger = $2 AND j.runnable_path = $4
+                AND j.parent_job IS NULL
         )",
         &schedule.workspace_id,
         &schedule.path,
         next,
-        &schedule.script_path
+        target.path()
     )
     .fetch_one(&mut *tx)
     .warn_after_seconds_with_sql(1, "already_exists_job".to_string())
@@ -290,11 +478,11 @@ pub async fn push_scheduled_job<'c>(
         } else {
             None
         };
+    let is_maintenance = maintenance_payload.is_some();
 
     // If schedule handler is defined, wrap the scheduled job in a synthetic flow
     // with the handler as the first step (with stop_after_if to skip if handler returns false)
-    let (payload, tag, timeout, on_behalf_of) = if let Some(maintenance_payload) =
-        maintenance_payload
+    let (mut payload, tag, timeout, run_as) = if let Some(maintenance_payload) = maintenance_payload
     {
         maintenance_payload
     } else if let Some(handler_path) = &schedule.dynamic_skip {
@@ -314,11 +502,11 @@ pub async fn push_scheduled_job<'c>(
 
         // Get metadata from the scheduled script/flow for tag, timeout, etc.
         let (tag, timeout, on_behalf_of, hash, flow_version, retry) =
-            get_schedule_metadata(&mut tx, db, schedule).await?;
+            get_schedule_metadata(&mut tx, schedule, &target).await?;
 
         (
             JobPayload::SingleStepFlow {
-                path: schedule.script_path.clone(),
+                path: target.path().to_string(),
                 hash,
                 flow_version,
                 language: None,
@@ -354,7 +542,7 @@ pub async fn push_scheduled_job<'c>(
             None,
             &mut *tx,
             &schedule.workspace_id,
-            &schedule.script_path,
+            target.path(),
             false,
         )
         .warn_after_seconds_with_sql(1, "get_latest_flow_version_id_for_path".to_string())
@@ -364,17 +552,22 @@ pub async fn push_scheduled_job<'c>(
             &mut *tx,
             version,
             &schedule.workspace_id,
-            &schedule.script_path,
+            target.path(),
         )
         .warn_after_seconds_with_sql(1, "get_flow_version_info_from_version".to_string())
         .await?;
-        let on_behalf_of = flow_info.on_behalf_of(&schedule.workspace_id, db).await?;
+        let on_behalf_of = windmill_common::on_behalf_of_from_permissioned_as(
+            flow_info.on_behalf_of.as_deref(),
+            &schedule.workspace_id,
+            &mut *tx,
+        )
+        .await?;
         let FlowVersionInfo { version, tag, dedicated_worker, labels, job_token_scopes, .. } =
             flow_info;
 
         (
             JobPayload::Flow {
-                path: schedule.script_path.clone(),
+                path: target.path().to_string(),
                 dedicated_worker,
                 apply_preprocessor: false,
                 version,
@@ -385,23 +578,19 @@ pub async fn push_scheduled_job<'c>(
             None,
             on_behalf_of,
         )
-    } else if schedule.script_path.starts_with("hub/") {
+    } else if let Some(hub_id) = target.hub_id() {
         let tag = schedule.tag.clone().filter(|t| !t.is_empty());
         let payload = match &schedule.retry {
             // The language is what lets `push` materialize this as a native retry
             // instead of a flow wrapper, which would queue the next tick at start.
             Some(retry) => JobPayload::SingleStepFlow {
-                path: schedule.script_path.clone(),
+                path: target.path().to_string(),
                 hash: None,
                 flow_version: None,
                 language: Some(
-                    get_full_hub_script_by_path(
-                        StripPath(schedule.script_path.clone()),
-                        &HTTP_CLIENT,
-                        Some(db),
-                    )
-                    .await?
-                    .language,
+                    get_full_hub_script_by_id(hub_id, &HTTP_CLIENT, Some(db))
+                        .await?
+                        .language,
                 ),
                 retry: Some(serde_json::from_value::<Retry>(retry.clone()).map_err(|e| {
                     error::Error::internal_err(format!(
@@ -421,10 +610,9 @@ pub async fn push_scheduled_job<'c>(
                 concurrency_settings: ConcurrencySettings::default(),
                 debouncing_settings: DebouncingSettings::default(),
             },
-            None => JobPayload::ScriptHub {
-                path: schedule.script_path.clone(),
-                apply_preprocessor: false,
-            },
+            None => {
+                JobPayload::ScriptHub { path: target.path().to_string(), apply_preprocessor: false }
+            }
         };
         (payload, tag, None, None)
     } else {
@@ -448,25 +636,18 @@ pub async fn push_scheduled_job<'c>(
             job_token_scopes,
         ) = windmill_common::get_latest_hash_for_path(
             &mut *tx,
-            db,
             &schedule.workspace_id,
-            &schedule.script_path,
+            target.path(),
             false,
         )
         .warn_after_seconds_with_sql(1, "get_latest_hash_for_path".to_string())
         .await?;
 
-        // NB: read on the non-RLS pool (`db`), not `tx`. push_scheduled_job is
-        // also invoked with an RLS user_db transaction (api-schedule/api-flows),
-        // under which these lookups would resolve against the caller's row
-        // visibility rather than the full table. The dual-connection here is
-        // intentional and required for correctness.
+        let rs =
+            windmill_common::runnable_settings::from_handle(runnable_settings_handle, &mut *tx)
+                .await?;
         let (debouncing_settings, concurrency_settings) =
-            windmill_common::runnable_settings::prefetch_cached_from_handle(
-                runnable_settings_handle,
-                db,
-            )
-            .await?;
+            windmill_common::runnable_settings::prefetch_cached_tx(&rs, &mut tx).await?;
 
         if schedule.retry.is_some() {
             let parsed_retry = serde_json::from_value::<Retry>(schedule.retry.clone().unwrap())
@@ -490,7 +671,7 @@ pub async fn push_scheduled_job<'c>(
             // cannot be evaluated and fails closed (no retry).
             (
                 JobPayload::SingleStepFlow {
-                    path: schedule.script_path.clone(),
+                    path: target.path().to_string(),
                     hash: Some(hash),
                     flow_version: None,
                     language: Some(language),
@@ -524,7 +705,7 @@ pub async fn push_scheduled_job<'c>(
             (
                 JobPayload::ScriptHash {
                     hash,
-                    path: schedule.script_path.clone(),
+                    path: target.path().to_string(),
                     cache_ttl,
                     cache_ignore_s3_path,
                     dedicated_worker,
@@ -550,6 +731,35 @@ pub async fn push_scheduled_job<'c>(
                 on_behalf_of,
             )
         }
+    };
+
+    let mut args_log = None;
+    if let Some(runs_as) = run_as
+        .as_ref()
+        .filter(|o| o.permissioned_as != schedule.permissioned_as)
+    {
+        (args, args_log) = args_chosen_by(
+            &mut tx,
+            &schedule.workspace_id,
+            &schedule.permissioned_as,
+            &runs_as.permissioned_as,
+            &format!("The runnable of schedule {}", schedule.path),
+            args,
+        )
+        .await?;
+        if let JobPayload::SingleStepFlow { args: step_args, .. } = &mut payload {
+            *step_args = args.clone();
+        }
+    }
+    // A skip handler is the schedule author's script, run as a step of the wrapper flow: the
+    // wrapper runs as the schedule, and the target step still takes its own identity.
+    let on_behalf_of = if matches!(
+        payload,
+        JobPayload::SingleStepFlow { skip_handler: Some(_), .. }
+    ) {
+        None
+    } else {
+        run_as
     };
 
     if let Err(e) = sqlx::query!(
@@ -593,7 +803,7 @@ pub async fn push_scheduled_job<'c>(
         let resolved_email = windmill_common::users::get_email_from_permissioned_as(
             &permissioned_as,
             &schedule.workspace_id,
-            db,
+            &mut *tx,
         )
         .await?;
         (resolved_email, permissioned_as, authed, false)
@@ -615,8 +825,14 @@ pub async fn push_scheduled_job<'c>(
         }
     };
 
-    if let Some(tag) = tag.as_deref().filter(|t| !t.is_empty()) {
-        let is_super_admin = windmill_common::auth::is_super_admin_email(db, &email).await?;
+    // A managed maintenance occurrence pins `duckdb` itself (the schedule API refuses its reserved
+    // path), so no caller chose that tag: checking it against the custom tags would refuse every
+    // occurrence on an instance that does not list `duckdb` there.
+    if let Some(tag) = tag
+        .as_deref()
+        .filter(|t| !t.is_empty() && !(is_maintenance && *t == "duckdb"))
+    {
+        let is_super_admin = windmill_common::auth::run_identity_lifts_tag_restrictions(&email);
         crate::check_tag_available_for_push(
             db,
             &schedule.workspace_id,
@@ -636,7 +852,7 @@ pub async fn push_scheduled_job<'c>(
         &schedule.schedule
     );
     let tx = PushIsolationLevel::Transaction(tx);
-    let (_, mut tx) = push(
+    let (job_id, mut tx) = push(
         &db,
         tx,
         &schedule.workspace_id,
@@ -674,6 +890,18 @@ pub async fn push_scheduled_job<'c>(
     .warn_after_seconds_with_sql(1, "push in push_scheduled_job".to_string())
     .await?;
 
+    if let Some(log) = args_log {
+        sqlx::query(
+            "INSERT INTO job_logs (logs, job_id, workspace_id) VALUES ($1, $2, $3)
+             ON CONFLICT (job_id) DO UPDATE SET logs = concat(job_logs.logs, EXCLUDED.logs)",
+        )
+        .bind(log)
+        .bind(job_id)
+        .bind(&schedule.workspace_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     if revert_to_windmill_user {
         sqlx::query!("SET LOCAL ROLE windmill_user")
             .execute(&mut *tx)
@@ -690,7 +918,7 @@ const MAX_COUNTED_MISSES: u32 = 1000;
 /// the last of them. A chain on time costs one `find_next`: its first slot is `next` itself.
 fn count_missed_occurrences(
     sched: &ScheduleType,
-    tz: &chrono_tz::Tz,
+    tz: &Tz,
     prev: DateTime<Utc>,
     next: DateTime<Utc>,
 ) -> Result<(u32, Option<DateTime<Utc>>)> {
@@ -849,12 +1077,30 @@ pub async fn rearm_schedule(db: &DB, w_id: &str, path: &str) -> Result<RearmOutc
             tx.commit().await?;
             Ok(RearmOutcome::Rearmed)
         }
-        // An occurrence that can never be pushed (runnable gone, quota blown) is
-        // reported, not acted on — see the note above on why this never disables.
+        // An occurrence that can never be pushed (runnable gone, quota blown, arguments that
+        // cannot be resolved) is reported on the schedule, not acted on — see the note above
+        // on why this never disables.
         Err(err @ (error::Error::NotFound(_) | error::Error::QuotaExceeded(_))) => {
-            tracing::error!(
-                "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
-            );
+            // The reconciler retries this every pass: only a changed error is written and
+            // logged, so a schedule that stays broken costs no row update per pass.
+            match sqlx::query!(
+                "UPDATE schedule SET error = $1 WHERE workspace_id = $2 AND path = $3 AND enabled IS TRUE \
+                 AND error IS DISTINCT FROM $1",
+                err.to_string(),
+                w_id,
+                path
+            )
+            .execute(db)
+            .await
+            {
+                Ok(r) if r.rows_affected() > 0 => tracing::error!(
+                    "Could not re-arm schedule {path} in {w_id}: {err}. Leaving it enabled; it will not run until the cause is fixed."
+                ),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!("Could not record the error of schedule {path} in {w_id}: {e}")
+                }
+            }
             Ok(RearmOutcome::NoOp)
         }
         Err(err) => Err(err),
@@ -935,7 +1181,7 @@ mod tests {
     fn counts_the_slots_missed_between_two_occurrences() {
         let every_30s = ScheduleType::from_str("*/30 * * * * *", None, false).unwrap();
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-        let tz = chrono_tz::UTC;
+        let tz = Tz::UTC;
         let prev = at("2026-09-02T08:20:00Z");
         let count = |next| count_missed_occurrences(&every_30s, &tz, prev, at(next)).unwrap();
         assert_eq!(count("2026-09-02T08:20:30Z"), (0, None));

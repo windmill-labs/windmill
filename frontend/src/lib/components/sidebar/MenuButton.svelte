@@ -16,12 +16,9 @@
 	import SideBarNotification from './SideBarNotification.svelte'
 	import { conditionalMelt } from '$lib/utils'
 	import type { MenubarMenuElements } from '@melt-ui/svelte'
-	import { triggerableByAI } from '$lib/actions/triggerableByAI.svelte'
 	import { ChevronDown } from 'lucide-svelte'
 
 	interface Props {
-		aiId?: string | undefined
-		aiDescription?: string | undefined
 		label?: string | undefined
 		sublabel?: string | undefined
 		icon?: any | undefined
@@ -35,6 +32,8 @@
 		notificationsCount?: number
 		color?: string | null
 		trigger?: MenubarMenuElements['trigger'] | undefined
+		/** Makes the button an item of an enclosing melt menu, in place of a trigger. */
+		item?: MenubarMenuElements['item'] | undefined
 		href?: string | undefined
 		/** Applied to the button AND to the label, so text sizing reaches the label text. */
 		class?: string | undefined
@@ -59,8 +58,6 @@
 	}
 
 	let {
-		aiId = undefined,
-		aiDescription = undefined,
 		label = undefined,
 		sublabel = undefined,
 		icon = undefined,
@@ -74,6 +71,7 @@
 		notificationsCount = 0,
 		color = null,
 		trigger = undefined,
+		item = undefined,
 		href = undefined,
 		class: classNames = undefined,
 		buttonClass = undefined,
@@ -85,7 +83,7 @@
 		compact = false
 	}: Props = $props()
 
-	let buttonRef: HTMLButtonElement | HTMLAnchorElement | undefined = $state(undefined)
+	const meltElement = $derived(trigger ?? item)
 
 	let dispatch = createEventDispatcher()
 
@@ -103,16 +101,6 @@
 	>
 		<svelte:element
 			this={Element}
-			bind:this={buttonRef}
-			use:triggerableByAI={{
-				id: aiId,
-				description: aiDescription,
-				callback: () => {
-					if (buttonRef) {
-						buttonRef.click()
-					}
-				}
-			}}
 			onclick={href
 				? undefined
 				: (e) => {
@@ -122,18 +110,19 @@
 			{href}
 			data-light-mode={lightMode}
 			class={twMerge(
-				'group flex items-center px-2 py-2 font-light rounded-md gap-2',
+				'group flex items-center px-2 py-1 font-light rounded-md gap-2',
 				compact ? 'w-auto' : 'w-full',
 				sidebarClasses.hoverBg,
 				'transition-all relative',
-				sublabel ? 'h-10' : 'h-8',
+				// One height in the rail and the open sidebar, so a row keeps its place in every mode.
+				sublabel ? 'h-10' : 'h-[30px]',
 				classNames,
 				buttonClass
 			)}
-			use:conditionalMelt={trigger}
+			use:conditionalMelt={meltElement}
 			aria-label={ariaLabel ?? label}
 			title={isCollapsed || disableTitle ? undefined : label}
-			{...$trigger}
+			{...$meltElement}
 		>
 			{#if icon}
 				{@const SvelteComponent = icon}

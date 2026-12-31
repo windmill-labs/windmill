@@ -14,8 +14,10 @@
 		Save,
 		User
 	} from 'lucide-svelte'
-	import RowIcon from '$lib/components/common/table/RowIcon.svelte'
-	import WorkspaceItemRow from '$lib/components/WorkspaceItemRow.svelte'
+	import ItemIcon from '$lib/components/common/table/ItemIcon.svelte'
+	import WorkspaceItemRow, {
+		type WorkspaceItemRowKind
+	} from '$lib/components/WorkspaceItemRow.svelte'
 	import WorkspaceItemDiffViewer from '$lib/components/WorkspaceItemDiffViewer.svelte'
 	import {
 		rawAppDiffToItems,
@@ -40,6 +42,10 @@
 	import { maskKey } from './modifiedItemsMask'
 	import type { SessionDeployModel, DiffValues } from './sessionDeployModel.svelte'
 	import { SIDE_BY_SIDE_MIN_WIDTH } from '$lib/components/diffEditorTypes'
+	import { getWorkspaceCopilotInfo } from '$lib/aiStore'
+	import { getAiChatManager } from '$lib/components/copilot/chat/aiChatManagerContext'
+	import AiReview from '$lib/components/deploymentRequest/AiReview.svelte'
+	import type { ReviewItem } from '$lib/components/deploymentRequest/aiReview'
 
 	// The session "Edits" surface. Reads a unified item model (the session's
 	// drafts, scoped to what this session edited) and renders a folder tree
@@ -50,15 +56,19 @@
 		model,
 		title,
 		editUrlFor = undefined,
+		iconKindFor = undefined,
 		titleExtra,
 		compareSessionHref,
 		workspaceLabel,
+		reviewWorkspaceId,
 		successHoldMs = 1200
 	}: {
 		model: SessionDeployModel
 		title: string
 		/** Editor URL for a row (opens in the workspace the item lives in). */
 		editUrlFor?: (item: DeployItem) => string | undefined
+		/** Icon kind for a row whose deploy kind doesn't name it, e.g. an agent's resource. */
+		iconKindFor?: (item: DeployItem) => WorkspaceItemRowKind | undefined
 		titleExtra?: Snippet
 		/** Display name of the workspace deploys land in — the deployed tick's
 		 *  hover reads "Deployed in <label>". */
@@ -68,7 +78,26 @@
 		/** Compare page for this session's edits (footer) — preselected via
 		 *  `from_session`. Where "deploy all / request review" happens. */
 		compareSessionHref?: string
+		/** The workspace the items live in; when set, the pending drafts can be reviewed with AI. */
+		reviewWorkspaceId?: string
 	} = $props()
+
+	// Your own pending drafts, read through the same loader as the diff column.
+	const reviewItems: ReviewItem[] = $derived(
+		model.items
+			.filter((i) => i.hasDraft && !i.done && i.mine)
+			.map((i) => ({
+				kind: i.draftKind,
+				path: i.path,
+				change: i.draftOnly ? 'added' : 'modified',
+				load: () => model.loadDiffValues(i)
+			}))
+	)
+	// The review sends with the reviewed workspace's AI config, not the tab's.
+	const reviewAiInfo = $derived(
+		reviewWorkspaceId ? getWorkspaceCopilotInfo(reviewWorkspaceId) : undefined
+	)
+	const aiChat = getAiChatManager()
 
 	let drawer: Drawer | undefined = $state(undefined)
 	let searchQuery = $state('')
@@ -509,6 +538,13 @@
 		after?: unknown
 	}
 	let loadedDiffs: Record<string, LoadedDiff> = $state({})
+
+	/** An app's icon as its loaded diff leaves it, or the deployed one's for a removal. */
+	function diffIcon(key: string | undefined): unknown {
+		const d = key ? loadedDiffs[key] : undefined
+		const side = d?.after ?? d?.before
+		return side && typeof side === 'object' ? (side as { icon?: unknown }).icon : undefined
+	}
 	let mainScrollEl: HTMLElement | undefined = $state()
 	// Visible height of the scroll area, used to size the trailing spacer so the
 	// last item can always be scrolled until its header reaches the top.
@@ -691,7 +727,13 @@
 						: ''}"
 					style="padding-left: {depth * 12 + 8}px"
 				>
-					<RowIcon kind="raw_app" size={12} />
+					<ItemIcon
+						kind="raw_app"
+						path={appItem?.path}
+						icon={diffIcon(appItem?.key)}
+						workspace={reviewWorkspaceId}
+						size={12}
+					/>
 					<span
 						class="flex-1 min-w-0 truncate text-xs font-normal text-primary {node.app.summary
 							? ''
@@ -783,8 +825,10 @@
 				</WorkspaceItemRow>
 			{:else}
 				<WorkspaceItemRow
-					kind={d.deployKind as any}
+					kind={(iconKindFor?.(d) ?? d.deployKind) as any}
 					iconPath={d.path}
+					icon={diffIcon(d.key)}
+					iconWorkspace={reviewWorkspaceId}
 					baseClass="py-2 min-w-0 pr-1 pl-1 rounded-md"
 					singleLine
 					summary={d.summary}
@@ -1027,7 +1071,13 @@
 											bind:clientHeight={cardHeaderH}
 											class="sticky top-0 z-30 bg-surface-tertiary rounded-t-md flex items-center gap-2 px-3 py-2 border-b border-transparent"
 										>
-											<RowIcon kind={d.deployKind as any} path={d.path} size={14} />
+											<ItemIcon
+												kind={(iconKindFor?.(d) ?? d.deployKind) as any}
+												path={d.path}
+												icon={diffIcon(d.key)}
+												workspace={reviewWorkspaceId}
+												size={14}
+											/>
 											<!-- flex+items-center so the path (a block div, or ExternalEditLink's
 											     inline-flex <a>) is centered by its box against the icon — an inline
 											     <a> would otherwise sit ~2px low on the line-box baseline. -->
@@ -1059,7 +1109,10 @@
 															variant="subtle"
 															unifiedSize="sm"
 															destructive
-															disabled={model.deploying || !!staged[d.key]}
+															disabled={model.deploying || !!staged[d.key] || model.readOnly}
+															title={model.readOnly
+																? 'A session in Use mode discards nothing. Switch it to Use & build to discard.'
+																: undefined}
 															onclick={() => confirmDiscard(d)}
 														>
 															{action.secondary[0].label}
@@ -1126,6 +1179,18 @@
 					</div>
 				</main>
 			</div>
+			{#if reviewWorkspaceId && reviewAiInfo?.enabled && model.items.length > 0}
+				<div
+					class="shrink-0 border-t border-light bg-surface px-3 py-2 max-h-[40vh] overflow-y-auto"
+				>
+					<AiReview
+						scope={{ kind: 'drafts', workspaceId: reviewWorkspaceId, items: reviewItems }}
+						source="session_edits"
+						info={reviewAiInfo}
+						defaultModel={aiChat.isSessionChat ? aiChat.currentModel : undefined}
+					/>
+				</div>
+			{/if}
 			<!-- Batch / PR (deploy all, request review, reconcile) is the compare page's
 			     job — the dock deploys per item; this footer is just the doorway there.
 			     A plain anchor (not Button href): it's a text-level navigation link, and

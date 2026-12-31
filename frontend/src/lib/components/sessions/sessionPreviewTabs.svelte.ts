@@ -16,10 +16,15 @@ import {
 	promptSafe,
 	parsePreviewItemRoute,
 	parseRunFormRoute,
+	parseImageRoute,
+	imageUrl,
 	previewLocationLabel,
 	resolvePreviewTab,
 	runFormUrl,
+	s3FileUrl,
+	parseS3FileRoute,
 	barePath,
+	isOwnTabUrl,
 	type ArtifactVersionTarget,
 	type PreviewItemMode,
 	type PreviewTarget
@@ -109,14 +114,22 @@ function targetUrl(target: PreviewTarget, onto?: SessionPreviewTab): string {
 		return artifactUrl(target.id, target.name, keptVersion(target, onto))
 	}
 	if (target.type === 'runform') return runFormUrl(target.toolCallId, target.label)
+	if (target.type === 's3file') return s3FileUrl(target.file)
+	if (target.type === 'image') return imageUrl(target.source, target.label)
 	// A re-point with no mode keeps the side the tab is already on, so an AI write to
 	// an item the user left on View does not yank them back to the editor.
 	const mode = target.mode ?? (onto ? (parsePreviewItemRoute(onto.url)?.mode ?? 'edit') : 'edit')
 	if (mode !== 'view') return editPathFor(target.item)
-	// Not carried over from `onto`: a version pin is something the reader asked for
-	// once, so every other re-point of this tab lands on the current deployed version.
-	const pin = target.version ? `?version=${encodeURIComponent(target.version)}` : ''
-	return `${viewPathFor(target.item)}${pin}`
+	// Neither is carried over from `onto`. A version pin is something the reader asked for
+	// once, so every other re-point of this tab lands on the current deployed version — and a
+	// chat tool call is carried by the tab that was opened for it, so re-pointing that tab
+	// anywhere else, a version included, hands the call back rather than running it against
+	// something it was not confirmed for.
+	const params = new URLSearchParams()
+	if (target.version) params.set('version', target.version)
+	if (target.pendingRunId) params.set('pending_run', target.pendingRunId)
+	const query = params.size > 0 ? `?${params}` : ''
+	return `${viewPathFor(target.item)}${query}`
 }
 
 // Point a tab at a new destination. Clears `friendlyLabel`/`friendlyPath`
@@ -130,6 +143,7 @@ function retargetTab(tab: SessionPreviewTab, url: string): void {
 		tab.friendlyLabel = undefined
 		tab.friendlyPath = undefined
 		tab.editorNamed = undefined
+		tab.agentEditor = undefined
 	}
 	tab.url = url
 	tab.loc = url
@@ -238,7 +252,8 @@ export function hydratePreviewTabs(session: {
 	const seen = new Set<string>()
 	const tabs: SessionPreviewTab[] = []
 	for (const t of session.previewTabs ?? []) {
-		if (!t?.id || !t?.url || seen.has(t.id)) continue
+		if (!t?.id || typeof t.id !== 'string' || seen.has(t.id)) continue
+		if (!isOwnTabUrl(t.url) || (t.loc && !isOwnTabUrl(t.loc))) continue
 		seen.add(t.id)
 		// Rebuilt field-by-field so stray properties on old saved records (e.g. the
 		// retired `pinned` flag) don't survive hydration and get persisted back.
@@ -642,6 +657,27 @@ export class SessionPreviewTabs {
 		this.#flush()
 	}
 
+	/** Name a tab after what the page in it shows, for a page that is not one of the live editors
+	 * (an agent's deployed page); undefined falls back to the location's label. */
+	setTabFriendlyLabel(tabId: string, label: string | undefined): void {
+		const tab = this.#tabs.find((t) => t.id === tabId)
+		if (!tab || (tab.editorNamed && tab.friendlyLabel === label)) return
+		tab.friendlyLabel = label
+		tab.editorNamed = true
+		this.#flush()
+	}
+
+	/** Mark a resource tab as an agent's editor, named after its summary as `setEditorFriendlyLabel`
+	 * names the live editors' tabs; an undefined summary falls back to the path. */
+	stampAgentTab(ref: PageItemRef, summary: string | undefined): void {
+		const tab = this.#tabs.find((t) => t.url === pageItemUrl(ref))
+		if (!tab || (tab.agentEditor && tab.editorNamed && tab.friendlyLabel === summary)) return
+		tab.agentEditor = true
+		tab.friendlyLabel = summary
+		tab.editorNamed = true
+		this.#flush()
+	}
+
 	/** Follow an item its editor deployed under a new path, in place: the editor is keyed
 	 * on the path, and nothing is left to edit at the old one. */
 	retargetEditor(from: SessionTarget, to: SessionTarget): void {
@@ -681,6 +717,15 @@ export class SessionPreviewTabs {
 	 * send the tab to the end of the strip, which is not what following a call looks like. */
 	retargetRunForm(toolCallId: string, url: string): void {
 		const tab = this.#tabs.find((t) => parseRunFormRoute(t.url)?.toolCallId === toolCallId)
+		if (!tab) return
+		retargetTab(tab, url)
+		this.#flush()
+	}
+
+	/** Point one known tab at `url`. For a caller that found the tab itself — the deployed
+	 * page that confirmed a run becomes that run, and only the caller knows which page. */
+	retargetById(id: string, url: string): void {
+		const tab = this.#tabs.find((t) => t.id === id)
 		if (!tab) return
 		retargetTab(tab, url)
 		this.#flush()
@@ -811,25 +856,37 @@ export function describePreview(
 	const lines = tabs.map((t) => {
 		const where = whereIs(t)
 		const artifact = parseArtifactRoute(where)
+		const image = parseImageRoute(where)
 		const pageItem = parsePageItemRoute(where)
 		const page = matchPreviewPage(where)
 		const pipelineFolder = parsePipelineRoute(where)
 		const route = parsePreviewItemRoute(where)
+		const s3File = parseS3FileRoute(where)
 		const label = artifact
 			? // A pinned tab is not showing what the assistant last wrote, and nothing else in this
 				// summary would tell it so.
 				`artifact "${artifact.name || 'Artifact'}"${artifact.version ? ` (pinned to v${artifact.version})` : ''}`
-			: pageItem
-				? `${pageItemKindLabel(pageItem).toLowerCase()} "${pageItem.path}"`
-				: page
-					? `page "${page.label}"${previewLocationDetail(where)}`
-					: pipelineFolder
-						? `pipeline "${pipelineFolder}"`
-						: route
-							? `${route.raw_app ? 'raw_app' : route.kind} "${route.itemPath}"`
-							: // Trigger list pages land here (they're outside PREVIEW_PAGES), and
-								// their `#<path>` is the trigger the drawer has open.
-								`${barePath(where)}${previewLocationDetail(where)}`
+			: image
+				? image.source.kind === 'file'
+					? `image file "${image.source.name}"`
+					: image.source.kind === 'message'
+						? `image "${image.label || 'Image'}" from a chat message`
+						: image.source.kind === 'result'
+							? `image result of job ${image.source.jobId}${image.source.nodeId ? ` (step ${image.source.nodeId})` : ''}`
+							: `image "${image.label || 'Image'}"`
+				: pageItem
+					? `${pageItemKindLabel(pageItem).toLowerCase()} "${pageItem.path}"`
+					: page
+						? `page "${page.label}"${previewLocationDetail(where)}`
+						: pipelineFolder
+							? `pipeline "${pipelineFolder}"`
+							: route
+								? `${route.raw_app ? 'raw_app' : route.kind} "${route.itemPath}"`
+								: s3File
+									? `object storage file "${s3File.s3}"${s3File.storage ? ` in storage "${s3File.storage}"` : ''}`
+									: // Trigger list pages land here (they're outside PREVIEW_PAGES), and
+										// their `#<path>` is the trigger the drawer has open.
+										`${barePath(where)}${previewLocationDetail(where)}`
 		const slotKind = resolvePreviewTab(t.url).kind
 		const live =
 			slotKind === 'editor' || slotKind === 'pageitem'

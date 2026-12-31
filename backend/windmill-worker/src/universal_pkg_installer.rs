@@ -32,6 +32,18 @@ pub struct RequiredDependency<T: Clone + Send + Sync> {
     pub custom_payload: T,
 }
 
+/// `{dir}/{name}` for a cache entry whose name is built from lockfile text. `name` must be a
+/// single path component, so the entry is always a direct child of `dir`.
+#[allow(dead_code)]
+pub fn cache_entry_path(dir: &str, name: &str) -> error::Result<String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        return Err(error::Error::ExecutionErr(format!(
+            "`{name}` is not a valid dependency cache entry name"
+        )));
+    }
+    Ok(format!("{dir}/{name}"))
+}
+
 /// Generic dependency graph that produces topologically sorted layers via Kahn's algorithm.
 /// Each layer's packages only depend on packages from earlier layers, enabling parallel install
 /// per layer.

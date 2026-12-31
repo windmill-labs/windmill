@@ -1,14 +1,15 @@
 <script lang="ts">
 	import { Alert, Button } from '$lib/components/common'
 	import { fade } from 'svelte/transition'
-	import { classNames } from '$lib/utils'
+	import { apiErrorMessage, classNames } from '$lib/utils'
 	import { AlertTriangle, CornerDownLeft, Loader2 } from 'lucide-svelte'
 	import { UserService, FolderService } from '$lib/gen'
-	import type { WorkspaceOffboardPreview } from '$lib/gen'
+	import type { OffboardPathConflict, WorkspaceOffboardPreview } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import OffboardWorkspaceSection from './OffboardWorkspaceSection.svelte'
-	import { countPaths } from './offboarding-utils'
+	import OffboardConflictList from './OffboardConflictList.svelte'
+	import { countPaths, withoutConflict } from './offboarding-utils'
 
 	type Props = {
 		open: boolean
@@ -25,7 +26,7 @@
 	let submitting = $state(false)
 	let doReassign = $state(true)
 	let deleteUser = $state(true)
-	let conflicts: string[] = $state([])
+	let conflicts: OffboardPathConflict[] = $state([])
 
 	$effect(() => {
 		deleteUser = !reassignOnly
@@ -99,7 +100,7 @@
 				wsConfigs[workspace_id] = config
 			}
 		} catch (e) {
-			sendUserToast('Failed to load offboard preview', true)
+			sendUserToast(`Failed to load offboard preview: ${apiErrorMessage(e)}`, true)
 			onClose()
 		} finally {
 			loading = false
@@ -169,8 +170,8 @@
 					delete_user: deleteUser
 				}
 			})
-			if (result.conflicts && result.conflicts.length > 0) {
-				conflicts = result.conflicts
+			if (result.conflict_items && result.conflict_items.length > 0) {
+				conflicts = result.conflict_items
 			} else {
 				sendUserToast(
 					deleteUser
@@ -180,7 +181,7 @@
 				onComplete()
 			}
 		} catch (e) {
-			sendUserToast(`Offboarding failed: ${e}`, true)
+			sendUserToast(`Offboarding failed: ${apiErrorMessage(e)}`, true)
 		} finally {
 			submitting = false
 		}
@@ -315,17 +316,11 @@
 							{/if}
 
 							{#if conflicts.length > 0}
-								<Alert type="error" title="Path conflicts detected">
-									<p class="text-xs mb-1"
-										>These items already exist at the target. Rename or delete them, or choose a
-										different user/folder.</p
-									>
-									<ul class="text-xs list-disc list-inside max-h-32 overflow-y-auto">
-										{#each conflicts as conflict, i (i)}
-											<li>{conflict}</li>
-										{/each}
-									</ul>
-								</Alert>
+								<OffboardConflictList
+									{conflicts}
+									showWorkspace
+									onResolved={(c) => (conflicts = withoutConflict(conflicts, c))}
+								/>
 							{/if}
 						</div>
 					{/if}

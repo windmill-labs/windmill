@@ -4,8 +4,12 @@ import { z } from 'zod'
 import { instanceBannerFormError } from './instanceBanner'
 import { ACCENT_COLOR_SETTING, parseAccentColor } from '$lib/accentColor'
 import { parseMaxTokenExpirationDays } from '$lib/tokenExpiration'
+import { parseCount } from '$lib/parseCount'
 import { writable } from 'svelte/store'
 import { OidcService } from '$lib/gen'
+import { workspaceRolesErrors } from '$lib/workspaceRoles'
+import { clientIpHeaderError, trustedProxiesErrors } from '$lib/clientIpTrust'
+import { deepEqual } from 'fast-equals'
 
 /**
  * Bumped after instance settings are successfully saved. Settings whose display
@@ -69,20 +73,32 @@ export interface Setting {
 		| 'otel'
 		| 'otel_tracing_proxy'
 		| 'secret_backend'
+		| 'external_secrets'
 		| 'external_instance_pg'
 		| 'instance_pg'
 		| 'github_enterprise_app'
 		| 'webhook_base_url'
+		| 'email_domain'
+		| 'api_base_url'
 		| 'ws_connectivity'
 		| 'retention_overrides'
 		| 'instance_banner'
 		| 'accent_color'
+		| 'agent_workload_identity_issuers'
+		| 'mcp_external_idp'
+		| 'instance_ip_allowlist'
+		| 'workspace_roles'
+		/** Drawn by the Client IP page itself, beside what the server reports it trusts. */
+		| 'client_ip'
 	storage: SettingStorage
 	advancedToggle?: {
 		label: string
 		onChange: (values: Record<string, any>) => Record<string, any>
 		checked: (values: Record<string, any>) => boolean
 	}
+	/** Other global settings the field reads and writes besides `key`, so the form tracks
+	 * their changes too. */
+	companionKeys?: string[]
 	hiddenIfNull?: boolean
 	hiddenIfEmpty?: boolean
 	hiddenInEe?: boolean
@@ -96,12 +112,17 @@ export interface Setting {
 	codeAreaLang?: string
 	actionButton?: {
 		label: string
-		onclick: (values: Record<string, any>) => Promise<void>
+		onclick?: (values: Record<string, any>) => Promise<void>
+		/** Opens in a new tab, so unsaved settings survive. */
+		href?: string
 		variant?: ButtonType.Variant
 	}
 }
 
 export type SettingStorage = 'setting'
+
+// Mirrors `RAW_APP_VERSIONS_TO_KEEP_BOUND` in windmill-common.
+const RAW_APP_VERSIONS_TO_KEEP_BOUND = 1_000_000
 
 const positiveNumber = z.number().positive('Must be a positive number')
 const nonNegativeNumber = z.number().nonnegative('Must be zero or a positive number')
@@ -130,6 +151,11 @@ function validateIndexerSettings(v: any): Record<string, string> {
 	return errors
 }
 
+const manageInstanceGroupsButton: Setting['actionButton'] = {
+	label: 'Manage instance groups',
+	href: '/instance_groups'
+}
+
 export const scimSamlSetting: Setting[] = [
 	{
 		label: 'SCIM token',
@@ -138,7 +164,8 @@ export const scimSamlSetting: Setting[] = [
 		fieldType: 'password',
 		placeholder: 'mytoken',
 		storage: 'setting',
-		ee_only: ''
+		ee_only: '',
+		actionButton: manageInstanceGroupsButton
 	},
 	{
 		label: 'SAML metadata',
@@ -214,6 +241,7 @@ export const settings: Record<string, Setting[]> = {
 				label: 'The API is served on a different url than the UI',
 				onChange(values) {
 					values['api_base_url'] = values['api_base_url'] == null ? '' : null
+					if (values['api_base_url'] == null) values['api_base_url_applies_to'] = null
 					return values
 				},
 				checked: (values) => values['api_base_url'] != null
@@ -222,9 +250,10 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'API base url',
 			description:
-				'Base url shown to users for the endpoints external clients call (webhooks, HTTP routes, push trigger endpoints, the CLI remote), without trailing slash. Leave empty to show the url the UI is browsed on. Set it when the API is served on a separate domain or behind an API gateway. If that url does not also serve the UI, the CLI must authenticate with a token rather than the browser login.',
+				"Base url shown to users for the endpoints external clients call (webhooks, HTTP routes, push trigger endpoints, the CLI remote, the MCP server), without trailing slash. Leave empty to show the url the UI is browsed on. Set it when the API is served on a separate domain or behind an API gateway, and untick what that url does not serve: those keep the url the UI is browsed on. If it does not also serve the UI, the CLI must authenticate with a token rather than the browser login. MCP clients get their OAuth endpoints on it, except sign-in, which opens on the base url in the user's browser; a host serving only MCP must forward /api/mcp/* and /.well-known/oauth-*/api/mcp/*. A new push trigger deployed from the CLI registers this url with GCP or Azure, or the base url when this one is empty or does not cover push triggers.",
 			key: 'api_base_url',
-			fieldType: 'text',
+			fieldType: 'api_base_url',
+			companionKeys: ['api_base_url_applies_to'],
 			placeholder: 'https://api.windmill.company.com',
 			storage: 'setting',
 			ee_only: '',
@@ -235,9 +264,10 @@ export const settings: Record<string, Setting[]> = {
 		},
 		{
 			label: 'Email domain',
-			description: 'Domain to display in webhooks for email triggers (should match the MX record)',
+			description:
+				'Domain that receives the emails of <a href="https://www.windmill.dev/docs/triggers/email_triggers">email triggers</a>. It needs an MX record pointing to a host that forwards port 25 to port 2525 of the Windmill server. <a href="https://www.windmill.dev/docs/triggers/email_triggers#self-hosted">Setup guide</a>',
 			key: 'email_domain',
-			fieldType: 'text',
+			fieldType: 'email_domain',
 			placeholder: 'mail.windmill.com',
 			storage: 'setting',
 			triggersRestart: true,
@@ -299,6 +329,16 @@ export const settings: Record<string, Setting[]> = {
 			hideInQuickSetup: true
 		},
 		{
+			label: 'Static websites on the instance address',
+			description:
+				'When enabled, HTTP routes that serve a static website run as pages of this instance, so their scripts act with the Windmill session of whoever opens them: anyone who can edit such a route or write to the folder it serves can then act as its signed-in visitors. When disabled, they are served in a sandbox: they still load, but cannot use cookies, local storage or the visitor’s session. Static websites in forks are always sandboxed.',
+			key: 'static_websites_on_instance_origin',
+			fieldType: 'boolean',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		},
+		{
 			label: 'HTTP route default allowed origins',
 			description:
 				'Origins that HTTP routes allow to call them from a browser when the route sets none of its own. A route overrides this with its own list, and opts out entirely by setting its allowed origins to *. Leave unset for no instance-wide default, so every route is callable from any origin unless it restricts itself.',
@@ -323,6 +363,22 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting',
 			ee_only: '',
 			hideInQuickSetup: true
+		},
+		{
+			label: 'Full-code app versions to keep',
+			key: 'raw_app_versions_to_keep',
+			description:
+				'Number of versions to keep for each full-code app, counting the deployed one. Older versions and their bundles are permanently deleted within about 20 minutes, except versions replaced less than an hour ago and versions a draft is based on. Leave empty to keep every version.',
+			fieldType: 'number',
+			placeholder: 'all versions',
+			storage: 'setting',
+			hideInQuickSetup: true,
+			error: 'Must be a whole number of versions, from 1 to 1,000,000',
+			isValid: (value: unknown) =>
+				value === undefined ||
+				value === null ||
+				value === '' ||
+				parseCount(value, RAW_APP_VERSIONS_TO_KEEP_BOUND) !== undefined
 		},
 		{
 			label: 'Maximum token expiration (days)',
@@ -440,7 +496,7 @@ export const settings: Record<string, Setting[]> = {
 			key: 'nsjail_tmp_backing',
 			fieldType: 'select',
 			description:
-				'How <code>/tmp</code> is backed inside the nsjail sandbox. <strong>RAM (tmpfs)</strong> is the default — fast, with a hard size cap from <em>Nsjail tmpfs size</em>, but consumes worker memory. <strong>Disk (bind mount)</strong> uses a per-job directory on the worker disk — no RAM cost, but the only remaining per-file ceiling is <code>rlimit_fsize</code> (~1GB for python/ansible, unbounded for most other languages because they set <code>disable_rl: true</code>); pair with host disk monitoring or quotas.',
+				'How <code>/tmp</code> is backed inside the nsjail sandbox. <strong>RAM (tmpfs)</strong> is the default — fast, with a hard size cap from <em>Nsjail tmpfs size</em>, but consumes worker memory. <strong>Disk (bind mount)</strong> uses a per-job directory on the worker disk — no RAM cost, but the only remaining per-file ceiling is <code>rlimit_fsize</code> (1000 MiB for python/ansible/dbt, raise it per worker group with the <code>NSJAIL_RLIMIT_FSIZE_MB</code> env var; unbounded for most other languages because they set <code>disable_rl: true</code>); pair with host disk monitoring or quotas.',
 			storage: 'setting',
 			placeholder: 'tmpfs',
 			defaultValue: () => 'tmpfs',
@@ -541,6 +597,15 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting'
 		},
 		{
+			label: 'Bun scripts in production mode',
+			description:
+				'Bundle and run bun scripts with <code>NODE_ENV=production</code> instead of development. A script can choose for itself with a <code>//prod</code> or <code>//dev</code> line at its top.',
+			key: 'bun_production_mode',
+			fieldType: 'boolean',
+			storage: 'setting',
+			cloudonly: true
+		},
+		{
 			label: 'Keep job directories for debug',
 			key: 'keep_job_dir',
 			fieldType: 'boolean',
@@ -596,6 +661,17 @@ export const settings: Record<string, Setting[]> = {
 			hideInQuickSetup: true
 		},
 		{
+			label: 'Run concurrency-limited jobs in order',
+			description:
+				"Jobs waiting on a concurrency limit keep the order workers pull jobs in: for each tag, by priority, then by when they became due. On by default. Turned off, a job deferred by its concurrency limit loses its place and can be overtaken by one queued after it, which drains a busy key of short jobs faster. In order, a slot is only given to the job first in its tag's line, so a job that cannot start yet (for example one its own concurrency time window still holds back) holds back the jobs behind it on the same key and tag; jobs of other tags are not held back. Jobs that become due at the same moment, before any of them has waited, start in the order workers pick them up. Admitting jobs of a key one at a time in order lowers its throughput at high limits.",
+			key: 'concurrency_limit_in_order',
+			fieldType: 'boolean',
+			defaultValue: () => true,
+			storage: 'setting',
+			ee_only: 'Concurrency limits are an Enterprise feature.',
+			hideInQuickSetup: true
+		},
+		{
 			label: 'Max jobs queued per concurrency key',
 			description:
 				'Rejects new jobs once this many are already queued behind one concurrency key. Jobs sharing a key run at most <em>concurrent limit</em> at a time regardless of spare worker capacity, so a caller pushing faster than the key drains grows a backlog no capacity can absorb. Scoped per key, so a runaway producer cannot block the rest of the workspace. Set 0 to disable. Default 10000.',
@@ -632,6 +708,16 @@ export const settings: Record<string, Setting[]> = {
 				v == undefined ||
 				v === '' ||
 				(Number.isInteger(Number(v)) && Number(v) >= 0 && Number(v) <= 3650)
+		}
+	],
+	'Workspace roles': [
+		{
+			label: 'Workspace roles',
+			key: 'workspace_roles',
+			fieldType: 'workspace_roles',
+			storage: 'setting',
+			ee_only: 'Custom workspace roles are only available in the EE version',
+			validate: workspaceRolesErrors
 		}
 	],
 	'Managed Postgres': [
@@ -710,7 +796,7 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Auto-build worker tag',
 			description:
-				'Worker tag the auto-build jobs run on. Leave empty to use the script language tag, where its dependency job already runs. Set it to pin builds to a pool that has the toolchain and matches the platform of your runtime workers — the cache key includes the OS and architecture, so a binary built elsewhere is never reused. Note that compiling runs script-author-controlled build steps (Cargo build scripts, MSBuild targets, cgo) with exactly the isolation the cold build of a first run has — nsjail for Rust when job isolation is on, none for the Go and C# compilers — so this pool now executes them at deploy time rather than at first run.',
+				'Worker tag the auto-build jobs run on. Leave empty to use the script language tag, where its dependency job already runs. Set it to pin builds to a pool that has the toolchain and matches the platform of your runtime workers — the cache key includes the OS and architecture, so a binary built elsewhere is never reused. Note that compiling runs script-author-controlled build steps (Cargo build scripts, MSBuild targets, cgo) with exactly the isolation the cold build of a first run has — nsjail when job isolation is on, none otherwise — so this pool now executes them at deploy time rather than at first run.',
 			key: 'auto_build_binary_tag',
 			fieldType: 'text',
 			placeholder: 'e.g. build',
@@ -811,9 +897,21 @@ export const settings: Record<string, Setting[]> = {
 			storage: 'setting'
 		},
 		{
-			label: 'Auto-login SSO provider',
+			label: 'Require two-factor authentication',
 			description:
-				'If set, the login page redirects automatically to this provider. Use the OAuth provider key (e.g. "okta", "google") or "saml". The provider must be configured; otherwise the setting is ignored. Visit /user/login?no_sso=1 to bypass the redirect and fall back to the normal login form.',
+				'Password logins ask for a code from an authenticator app. Users without two-factor authentication set it up at their next login.',
+			tooltip:
+				'Users cannot turn it off while this is on. OAuth and SAML logins are not affected: enforce two-factor authentication at the identity provider. Sessions that already exist are no longer renewed for users without it, so they end within 3 days by default.',
+			key: 'require_totp',
+			fieldType: 'boolean',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
+			label: 'Auto-login SSO provider',
+			description: 'Send the login page straight to this provider.',
+			tooltip:
+				'Use the OAuth provider key (okta, google) or saml. Ignored when that provider is not configured. /user/login?no_sso=1 shows the normal login form.',
 			key: 'auto_login_provider',
 			fieldType: 'text',
 			placeholder: 'okta',
@@ -822,16 +920,98 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'SSO groups claim',
 			description:
-				'Name of the SAML attribute or OIDC userinfo claim carrying the user\'s IdP groups ("http://schemas.microsoft.com/ws/2008/06/identity/claims/groups" on Entra SAML, "groups" for most OIDC providers). Its values must be the same group ids that SCIM stored as the instance groups\' external id (Entra emits object ids in both), since matching is by external id only. When set, every SSO login reconciles the user\'s membership in those SCIM-provisioned instance groups against the claim, so IdP group changes take effect at the next login instead of waiting for the SCIM push. Instance groups without an external id are never touched, and a login whose claim is absent or empty changes nothing. Leave empty to disable.',
+				"The claim or SAML attribute listing a user's IdP groups. Each SSO login then updates their membership in the instance groups linked to an IdP group.",
+			tooltip:
+				'Usually groups on OIDC (read from the userinfo response), or http://schemas.microsoft.com/ws/2008/06/identity/claims/groups on Entra SAML. Values must match the IdP group of each instance group: the id SCIM stored, or the id or full path set on the group (Entra uses object ids). Groups without an IdP group are never changed. Without SCIM, a login with an empty or missing claim removes the user from every linked group; with SCIM, it changes nothing. An Entra groups overage changes nothing either. MCP requests signed in through the external identity provider use the groups in their token the same way.',
 			key: 'sso_groups_claim',
 			fieldType: 'text',
 			placeholder: 'groups',
+			storage: 'setting',
+			ee_only: '',
+			actionButton: manageInstanceGroupsButton
+		},
+		{
+			label: 'SSO email claim',
+			description:
+				"The claim or SAML attribute holding a user's email. Windmill accounts are keyed by email.",
+			tooltip:
+				'Leave empty to use the email claim on OIDC and the NameID on SAML. A login whose claim is missing falls back to that default, so one setting can serve providers that name it differently. The claim decides which account a login opens, so map it only to an attribute users cannot edit at the identity provider. GitHub and Nextcloud logins always use their own email source. A changed email signs in as a different user.',
+			key: 'sso_email_claim',
+			fieldType: 'text',
+			placeholder: 'email',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
+			label: 'SSO username claim',
+			description:
+				'The claim or SAML attribute holding the username given to an account created at its first SSO login. NameID means the SAML NameID.',
+			tooltip:
+				'Leave empty to use preferred_username on OIDC and the usual username attributes on SAML (uid, username, preferred_username, UPN). A login whose claim is missing falls back to that default. Existing accounts keep their username. Has no effect when automatic username creation is off.',
+			key: 'sso_username_claim',
+			fieldType: 'text',
+			placeholder: 'preferred_username',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
+			label: 'MCP external identity provider',
+			description:
+				'Let MCP clients sign in with your OpenID Connect provider. Each client acts as the signed-in Windmill user, within the access you set for it below.',
+			tooltip:
+				'Tokens Windmill issued keep working. The user must already exist in Windmill: they sign in once first. When the SSO groups claim is set, each request uses the groups listed in its token, so a change in the IdP applies at the next token. Runs record the client, and their steps read it as WM_MCP_CLIENT.',
+			key: 'mcp_external_idp',
+			fieldType: 'mcp_external_idp',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		}
+	],
+	'Agent workers': [
+		{
+			label: 'Workload identity issuers',
+			key: 'agent_workload_identity_issuers',
+			description:
+				'An issuer lets an agent worker authenticate with a short-lived token its platform issues it (a Kubernetes projected service account token, a SPIFFE JWT-SVID, ...) in place of an agent token: point AGENT_IDENTITY_TOKEN_FILE at it. The token must be signed by a trusted issuer, carry its audience, and match a rule, which decides the worker group and tags the agent may serve. <a href="https://www.windmill.dev/docs/core_concepts/agent_workers">Learn more</a>',
+			fieldType: 'agent_workload_identity_issuers',
 			storage: 'setting',
 			ee_only: ''
 		}
 	],
 	'DB Health': [],
 	'OIDC signing': [],
+	'Client IP': [
+		{
+			label: 'Trusted proxies',
+			key: 'trusted_proxies',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => trustedProxiesErrors(v).length === 0
+		},
+		{
+			label: 'Trust Cloudflare',
+			key: 'trust_cloudflare',
+			fieldType: 'client_ip',
+			storage: 'setting'
+		},
+		{
+			label: 'Client IP header',
+			key: 'client_ip_header',
+			fieldType: 'client_ip',
+			storage: 'setting',
+			isValid: (v: unknown) => clientIpHeaderError(v) === undefined
+		},
+		{
+			label: 'IP allowlist',
+			description:
+				'Refuse every API request whose client address is not listed, before it is authenticated.',
+			key: 'instance_ip_allowlist',
+			fieldType: 'instance_ip_allowlist',
+			storage: 'setting',
+			ee_only: '',
+			hideInQuickSetup: true
+		}
+	],
 	Registries: [
 		{
 			label: 'Instance Python Version',
@@ -1012,6 +1192,16 @@ export const settings: Record<string, Setting[]> = {
 			ee_only: ''
 		},
 		{
+			label: 'CRAN repository URL',
+			description:
+				'CRAN mirror R scripts resolve and install packages from, instead of https://cloud.r-project.org (e.g. a Nexus or Posit Package Manager proxy). Also settable with the <code>CRAN_REPO_URL</code> environment variable',
+			key: 'cran_repo_url',
+			fieldType: 'password',
+			placeholder: 'https://user:password@nexus.foo.com/repository/cran/',
+			storage: 'setting',
+			ee_only: ''
+		},
+		{
 			label: 'Cargo registries',
 			description: 'Write a .cargo/config.toml to set custom Cargo registries and credentials',
 			key: 'cargo_registries',
@@ -1184,7 +1374,7 @@ export const settings: Record<string, Setting[]> = {
 			label: 'Retention in secs',
 			key: 'service_log_retention_secs',
 			description:
-				'How long a service log is kept, across every copy of it: the entry in the database, the file on the disk of the process that wrote it, and — once instance object storage is configured and the indexer has ingested it — its line in the columnar store that search and the log viewer read. Search reaches back at most this far, and less when the indexer time window under Indexer is shorter. Defaults to 14 days. There is no keep-forever setting here — leave it empty for the default.',
+				'How long a service log is kept, across every copy of it: the entry in the database, the file on the disk of the process that wrote it (only the latest 20, one per minute, however long the retention), and — once instance object storage is configured and the indexer has ingested it — its line in the columnar store that search and the log viewer read. Search reaches back at most this far, and less when the indexer time window under Indexer is shorter. Defaults to 14 days. There is no keep-forever setting here — leave it empty for the default.',
 			fieldType: 'seconds',
 			storage: 'setting',
 			cloudonly: false,
@@ -1218,12 +1408,20 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Backend type',
 			description:
-				'By default, secrets are encrypted and stored in the database. Enterprise Edition supports HashiCorp Vault, Azure Key Vault, and AWS Secrets Manager as external secret backends.',
+				'By default, secrets are encrypted and stored in the database. Enterprise Edition supports HashiCorp Vault, Azure Key Vault, AWS Secrets Manager, and any secret store with an HTTP API (read-only) as external secret backends.',
 			key: 'secret_backend',
 			fieldType: 'secret_backend',
 			storage: 'setting',
-			ee_only:
-				'HashiCorp Vault, Azure Key Vault, and AWS Secrets Manager integrations are Enterprise Edition features'
+			ee_only: 'External secret store integrations are Enterprise Edition features'
+		},
+		{
+			label: 'External secret references',
+			description:
+				'Let secret variables reference existing secrets in HashiCorp Vault, read when the variable is read, under the path prefixes allowed here.',
+			key: 'external_secrets',
+			fieldType: 'external_secrets',
+			storage: 'setting',
+			ee_only: 'External secret references are an Enterprise Edition feature'
 		}
 	],
 	'GitHub App': [
@@ -1247,7 +1445,7 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Webhook base url',
 			description:
-				'Base url GitHub delivers git sync webhooks to, without trailing slash. Leave empty to use the instance base url. Set it when GitHub cannot reach the base url and a separate ingress fronts this instance for inbound webhooks.',
+				'Base url GitHub delivers git sync and GitHub trigger webhooks to, without trailing slash. Leave empty to use the instance base url. Set it when GitHub cannot reach the base url and a separate ingress fronts this instance for inbound webhooks. Existing GitHub triggers move to it when saved again.',
 			key: 'github_app_webhook_base_url',
 			fieldType: 'webhook_base_url',
 			placeholder: 'https://windmill-webhooks.company.com',
@@ -1298,21 +1496,20 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'users',
-				label: 'Users',
-				aiId: 'instance-settings-users',
-				aiDescription: 'Instance users settings'
+				label: 'Users'
 			},
 			{
 				id: 'general',
-				label: 'General',
-				aiId: 'instance-settings-general',
-				aiDescription: 'Instance general settings'
+				label: 'General'
 			},
 			{
 				id: 'jobs',
-				label: 'Jobs',
-				aiId: 'instance-settings-jobs',
-				aiDescription: 'Instance jobs settings'
+				label: 'Jobs'
+			},
+			{
+				id: 'workspace_roles',
+				label: 'Workspace roles',
+				isEE: true
 			}
 		]
 	},
@@ -1321,28 +1518,29 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'sso',
-				label: 'SSO',
-				aiId: 'instance-settings-sso',
-				aiDescription: 'Instance SSO settings'
+				label: 'SSO'
 			},
 			{
 				id: 'oauth',
-				label: 'OAuth',
-				aiId: 'instance-settings-oauth',
-				aiDescription: 'Instance OAuth settings'
+				label: 'OAuth'
 			},
 			{
 				id: 'scim_saml',
 				label: 'SCIM/SAML',
-				aiId: 'instance-settings-scim-saml',
-				aiDescription: 'Instance SCIM/SAML settings',
+				isEE: true
+			},
+			{
+				id: 'client_ip',
+				label: 'Client IP'
+			},
+			{
+				id: 'agent_workers',
+				label: 'Agent workers',
 				isEE: true
 			},
 			{
 				id: 'oidc_signing',
 				label: 'OIDC signing',
-				aiId: 'instance-settings-oidc-signing',
-				aiDescription: 'Keys that sign and verify the OIDC tokens Windmill issues',
 				isEE: true
 			}
 		]
@@ -1352,29 +1550,20 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'smtp',
-				label: 'SMTP',
-				aiId: 'instance-settings-smtp',
-				aiDescription: 'Instance SMTP settings'
+				label: 'SMTP'
 			},
 			{
 				id: 'registries',
-				label: 'Registries',
-				aiId: 'instance-settings-registries',
-				aiDescription: 'Instance registries settings'
+				label: 'Registries'
 			},
 			{
 				id: 'object_storage',
 				label: 'Object Storage',
-				aiId: 'instance-settings-object-storage',
-				aiDescription: 'Instance object storage settings',
 				isEE: true
 			},
 			{
 				id: 'managed_postgres',
 				label: 'Managed Postgres',
-				aiId: 'instance-settings-managed-postgres',
-				aiDescription:
-					'Postgres substrates Windmill administers for data tables and Ducklake catalogs: its own database and an external cluster',
 				isEE: true
 			}
 		]
@@ -1385,41 +1574,29 @@ export const instanceSettingsNavigationGroups = [
 			{
 				id: 'alerts',
 				label: 'Alerts',
-				aiId: 'instance-settings-alerts',
-				aiDescription: 'Instance alerts settings',
 				isEE: true
 			},
 			{
 				id: 'webhooks',
-				label: 'Webhooks',
-				aiId: 'instance-settings-webhooks',
-				aiDescription: 'Instance events webhook settings'
+				label: 'Webhooks'
 			},
 			{
 				id: 'otel_prom',
 				label: 'OTEL/Prometheus',
-				aiId: 'instance-settings-otel-prom',
-				aiDescription: 'Instance OTEL/Prometheus settings',
 				isEE: true
 			},
 			{
 				id: 'service_logs',
-				label: 'Service logs',
-				aiId: 'instance-settings-service-logs',
-				aiDescription: 'Service log retention settings'
+				label: 'Service logs'
 			},
 			{
 				id: 'indexer',
 				label: 'Indexer',
-				aiId: 'instance-settings-indexer',
-				aiDescription: 'Instance indexer settings',
 				isEE: true
 			},
 			{
 				id: 'db_health',
-				label: 'DB Health',
-				aiId: 'instance-settings-db-health',
-				aiDescription: 'Database health diagnostics and performance insights'
+				label: 'DB Health'
 			}
 		]
 	},
@@ -1428,9 +1605,7 @@ export const instanceSettingsNavigationGroups = [
 		items: [
 			{
 				id: 'ai',
-				label: 'AI',
-				aiId: 'instance-settings-ai',
-				aiDescription: 'Instance AI settings (providers, models, prompts)'
+				label: 'AI'
 			}
 		]
 	},
@@ -1440,40 +1615,28 @@ export const instanceSettingsNavigationGroups = [
 			{
 				id: 'github_enterprise_app',
 				label: 'GitHub App',
-				aiId: 'instance-settings-github-enterprise-app',
-				aiDescription: 'Self-managed GitHub App for git sync',
 				isEE: true
 			},
 			{
 				id: 'private_hub',
 				label: 'Private Hub',
-				aiId: 'instance-settings-private-hub',
-				aiDescription: 'Instance private hub settings',
 				isEE: true
 			},
 			{
 				id: 'telemetry',
-				label: 'Telemetry',
-				aiId: 'instance-settings-telemetry',
-				aiDescription: 'Instance telemetry settings'
+				label: 'Telemetry'
 			},
 			{
 				id: 'secret_storage',
-				label: 'Secret Storage',
-				aiId: 'instance-settings-secret-storage',
-				aiDescription: 'Instance secret storage settings'
+				label: 'Secret Storage'
 			},
 			{
 				id: 'websocket',
-				label: 'WebSocket',
-				aiId: 'instance-settings-websocket',
-				aiDescription: 'WebSocket connectivity test and URL override'
+				label: 'WebSocket'
 			},
 			{
 				id: 'lsp',
-				label: 'LSP',
-				aiId: 'instance-settings-lsp',
-				aiDescription: 'Language server protocol settings (ruff config, editor linting)'
+				label: 'LSP'
 			}
 		]
 	}
@@ -1497,11 +1660,14 @@ export const tabToCategoryMap: Record<string, string> = {
 	object_storage: 'Object Storage',
 	managed_postgres: 'Managed Postgres',
 	jobs: 'Jobs',
+	workspace_roles: 'Workspace roles',
 	private_hub: 'Private Hub',
 	github_enterprise_app: 'GitHub App',
 	websocket: 'WebSocket',
 	db_health: 'DB Health',
 	oidc_signing: 'OIDC signing',
+	client_ip: 'Client IP',
+	agent_workers: 'Agent workers',
 	lsp: 'LSP'
 }
 
@@ -1559,11 +1725,14 @@ export const categoryToTabMap: Record<string, string> = {
 	'Object Storage': 'object_storage',
 	'Managed Postgres': 'managed_postgres',
 	Jobs: 'jobs',
+	'Workspace roles': 'workspace_roles',
 	'Private Hub': 'private_hub',
 	'GitHub App': 'github_enterprise_app',
 	WebSocket: 'websocket',
 	'DB Health': 'db_health',
 	'OIDC signing': 'oidc_signing',
+	'Client IP': 'client_ip',
+	'Agent workers': 'agent_workers',
 	LSP: 'lsp'
 }
 
@@ -1662,3 +1831,103 @@ export const WORKSPACE_REGISTRY_SETTINGS: Setting[] = settings['Registries'].fil
 		s.key !== 'uv_index_strategy' &&
 		s.key !== 'uv_python_install_mirror'
 )
+
+export const SENSITIVE_UNCHANGED = '__SENSITIVE_AND_UNCHANGED__'
+/** Display-only marker for the Review changes diff; never parsed back into a value. */
+export const SENSITIVE_CHANGED = '__SENSITIVE_AND_CHANGED__'
+
+export const sensitiveKeys: Set<string> = new Set([
+	...[...Object.values(settings), scimSamlSetting]
+		.flatMap((s) => Object.values(s))
+		.filter((s) => s.fieldType === 'password' || s.fieldType === 'license_key')
+		.map((s) => s.key),
+	'ducklake_user_pg_pwd',
+	'jwt_secret',
+	'workspace_registries'
+])
+
+// Nested fields inside object-valued settings that contain secrets.
+// Each entry maps a top-level key to its sensitive sub-field names.
+export const nestedSensitiveFields: Record<string, string[]> = {
+	smtp_settings: ['smtp_password'],
+	secret_backend: ['token', 'approle_secret_id', 'client_secret', 'secret_access_key'],
+	object_store_cache_config: ['secret_key', 'serviceAccountKey', 'accessKey'],
+	custom_instance_pg_databases: ['user_pwd'],
+	external_instance_pg: ['password'],
+	rsa_keys: ['private_key'],
+	github_enterprise_app: ['private_key'],
+	external_secrets: ['vault.token', 'vault.approle_secret_id']
+}
+
+/** The secrets of each entry of the `oauths` setting. */
+export const oauthSensitiveFields = ['secret', 'signing_secret', 'app_token']
+
+// A field may name one nested level, `parent.child`.
+export function getField(obj: any, field: string): any {
+	const [a, b] = field.split('.')
+	return b === undefined ? obj?.[a] : obj?.[a]?.[b]
+}
+
+export function setField(obj: any, field: string, value: any) {
+	const [a, b] = field.split('.')
+	if (b === undefined) obj[a] = value
+	else if (obj[a] && typeof obj[a] === 'object') obj[a] = { ...obj[a], [b]: value }
+}
+
+/**
+ * Replaces sensitive values with placeholders. An unchanged non-empty value becomes
+ * SENSITIVE_UNCHANGED, which the YAML editor restores on parse. A changed value is kept
+ * in clear so the YAML editor can edit it, unless `markChanged` is set: then it becomes
+ * SENSITIVE_CHANGED, for read-only views such as the Review changes diff.
+ */
+export function maskSensitive(
+	obj: Record<string, any>,
+	initialValues: Record<string, any> | undefined,
+	initialOauths: Record<string, any> | undefined,
+	opts: { markChanged?: boolean } = {}
+): Record<string, any> {
+	// Values are deep clones of the initial ones, so a read-only view compares
+	// structurally; the editor keeps `===`, which its restore step relies on.
+	const same = opts.markChanged ? deepEqual : (a: any, b: any) => a === b
+	const mask = (current: any, initial: any): string | undefined => {
+		if (current == null || current === '') return undefined
+		if (same(current, initial)) return SENSITIVE_UNCHANGED
+		return opts.markChanged ? SENSITIVE_CHANGED : undefined
+	}
+
+	const masked: Record<string, any> = {}
+	for (const [key, value] of Object.entries(obj)) {
+		if (key === 'oauths' && typeof value === 'object' && value !== null) {
+			const maskedOauths: Record<string, any> = {}
+			for (const [provider, config] of Object.entries(value as Record<string, any>)) {
+				if (typeof config !== 'object' || config === null) {
+					maskedOauths[provider] = config
+					continue
+				}
+				const cp = { ...config }
+				for (const field of oauthSensitiveFields) {
+					const m = mask(cp[field], initialOauths?.[provider]?.[field])
+					if (m) cp[field] = m
+				}
+				maskedOauths[provider] = cp
+			}
+			masked[key] = maskedOauths
+		} else if (key in nestedSensitiveFields && typeof value === 'object' && value !== null) {
+			const cp = { ...value }
+			const init = initialValues?.[key]
+			for (const field of nestedSensitiveFields[key]) {
+				const m = mask(
+					field === 'serviceAccountKey' ? JSON.stringify(cp[field]) : getField(cp, field),
+					field === 'serviceAccountKey' ? JSON.stringify(init?.[field]) : getField(init, field)
+				)
+				if (m) setField(cp, field, m)
+			}
+			masked[key] = cp
+		} else if (sensitiveKeys.has(key)) {
+			masked[key] = mask(value, initialValues?.[key]) ?? value
+		} else {
+			masked[key] = value
+		}
+	}
+	return masked
+}

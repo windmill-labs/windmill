@@ -1,6 +1,6 @@
 //! Regression test for the MCP token-exfiltration vulnerability.
 //!
-//! `GET /api/w/{w}/resources/mcp_tools/{path}` builds an MCP client from a
+//! `POST /api/w/{w}/resources/mcp_tools/{path}` builds an MCP client from a
 //! resource whose `token` field is a `$var:` reference. Before the fix the token
 //! was resolved with `get_secret_value_as_admin` on the bare DB pool — no RLS,
 //! no audit — so any workspace member who could read an MCP *resource* could
@@ -15,9 +15,12 @@
 //!   - a plain developer (test-user-3) who can read the MCP resource but has no
 //!     access to the locked secret is DENIED (401) at token resolution, before
 //!     any connection is attempted, and the secret never leaks;
-//!   - an admin (test-user) clears the variable-RLS gate, the token resolves,
-//!     and the request only fails later at the connect/SSRF step — proving the
-//!     legitimate path still resolves the token (no over-blocking).
+//!   - an admin (test-user) who can read the secret is still refused while the
+//!     resource's last editor (the developer) cannot read it, since that editor
+//!     picks the URL the admin's secret would be sent to;
+//!   - once the admin is the last editor, the token resolves and the request
+//!     only fails later at the connect/SSRF step — proving the legitimate path
+//!     still resolves the token (no over-blocking).
 //!
 //! `POST .../resources/mcp_call_tool/{path}` reaches the same MCP server through
 //! the same resource, so it is pinned to the same property here — both handlers
@@ -38,9 +41,9 @@ fn client() -> reqwest::Client {
     reqwest::Client::new()
 }
 
-async fn get(base: &str, path: &str, token: &str) -> (reqwest::StatusCode, String) {
+async fn list_tools(base: &str, path: &str, token: &str) -> (reqwest::StatusCode, String) {
     let resp = client()
-        .get(format!("{base}/{path}"))
+        .post(format!("{base}/{path}"))
         .header("Authorization", format!("Bearer {token}"))
         .send()
         .await
@@ -85,6 +88,34 @@ async fn insert_locked_secret(db: &Pool<Postgres>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn assert_editor_refusal(status: reqwest::StatusCode, body: &str) {
+    assert_eq!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "admin must be refused while the last editor cannot read the secret (got {status}): {body}"
+    );
+    assert!(
+        body.contains("its last editor cannot read"),
+        "refusal should come from the last-editor check: {body}"
+    );
+    assert!(
+        !body.contains(SECRET_VALUE),
+        "the secret must never leak: {body}"
+    );
+}
+
+async fn make_admin_last_editor(db: &Pool<Postgres>) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE resource
+         SET created_by = 'test-user', value = value || '{\"name\": \"resaved\"}'::jsonb
+         WHERE workspace_id = 'test-workspace' AND path = $1",
+    )
+    .bind(RESOURCE_PATH)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base", "mcp_token_exfil"))]
 async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -100,7 +131,7 @@ async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()
     //      able to resolve the locked secret. They are denied (401) at the
     //      variable-RLS gate, before any MCP connection is attempted, and the
     //      secret never appears in the response.
-    let (status, body) = get(&base, path, "SECRET_TOKEN_3").await;
+    let (status, body) = list_tools(&base, path, "SECRET_TOKEN_3").await;
     assert_eq!(
         status,
         reqwest::StatusCode::UNAUTHORIZED,
@@ -111,7 +142,7 @@ async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()
         "the locked secret must never leak to the developer: {body}"
     );
     assert!(
-        body.contains("don't have access"),
+        body.contains("nothing grants you access"),
         "denial should come from the variable-RLS gate, not a connection error: {body}"
     );
     // Pre-fix, the token was decrypted as admin and the handler proceeded to the
@@ -121,11 +152,13 @@ async fn test_mcp_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow::Result<()
         "developer must be blocked before the connection step (would mean the token was resolved): {body}"
     );
 
-    // ---- NO OVER-BLOCKING: an admin clears the variable-RLS gate, so the token
-    //      resolves and the request only fails later at the connect/SSRF step.
-    //      A different failure mode (not 401, reaches the connection) proves the
-    //      legitimate read still works.
-    let (status, body) = get(&base, path, "SECRET_TOKEN").await;
+    let (status, body) = list_tools(&base, path, "SECRET_TOKEN").await;
+    assert_editor_refusal(status, &body);
+
+    // ---- NO OVER-BLOCKING: with the admin as last editor the token resolves and
+    //      the request only fails later at the connect/SSRF step.
+    make_admin_last_editor(&db).await?;
+    let (status, body) = list_tools(&base, path, "SECRET_TOKEN").await;
     assert_ne!(
         status,
         reqwest::StatusCode::UNAUTHORIZED,
@@ -161,7 +194,7 @@ async fn test_mcp_call_tool_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow:
         "the locked secret must never leak to the developer: {resp}"
     );
     assert!(
-        resp.contains("don't have access"),
+        resp.contains("nothing grants you access"),
         "denial should come from the variable-RLS gate, not a connection error: {resp}"
     );
     assert!(
@@ -169,6 +202,10 @@ async fn test_mcp_call_tool_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow:
         "developer must be blocked before the connection step (would mean the token was resolved): {resp}"
     );
 
+    let (status, resp) = post(&base, RESOURCE_PATH, "SECRET_TOKEN", body.clone()).await;
+    assert_editor_refusal(status, &resp);
+
+    make_admin_last_editor(&db).await?;
     let (status, resp) = post(&base, RESOURCE_PATH, "SECRET_TOKEN", body).await;
     assert_ne!(
         status,
@@ -180,5 +217,45 @@ async fn test_mcp_call_tool_token_not_exfiltrated(db: Pool<Postgres>) -> anyhow:
         "admin should resolve the token and only fail at the connect/SSRF step: {resp}"
     );
 
+    Ok(())
+}
+
+/// A member whose role cannot load secrets, but can read one, must not point a server they edit
+/// at it: the token would go to the address they chose.
+#[sqlx::test(fixtures("base", "mcp_token_exfil"))]
+async fn test_mcp_token_not_sent_for_role_without_code(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+
+    insert_locked_secret(&db).await?;
+    sqlx::query(
+        "UPDATE variable SET extra_perms = '{\"u/test-user-3\": false}'
+         WHERE workspace_id = 'test-workspace' AND path = 'f/locked/secret_token'",
+    )
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "UPDATE usr SET operator = true WHERE workspace_id = 'test-workspace' AND username = 'test-user-3'",
+    )
+    .execute(&db)
+    .await?;
+    // A token of its own: the auth cache is process-wide and keyed by token, and the other tests
+    // of this binary resolve SECRET_TOKEN_3 as a developer concurrently.
+    sqlx::query(
+        "INSERT INTO token(token_hash, token_prefix, token, email, label, super_admin)
+         VALUES (encode(sha256('OPERATOR_TOKEN_3'::bytea), 'hex'), 'OPERATOR_T', 'OPERATOR_TOKEN_3',
+                 'test3@windmill.dev', 'operator token 3', false)",
+    )
+    .execute(&db)
+    .await?;
+
+    let server = ApiServer::start(db.clone()).await?;
+    let base = format!(
+        "http://localhost:{}/api/w/test-workspace/resources/mcp_tools",
+        server.addr.port()
+    );
+    let (status, body) = list_tools(&base, RESOURCE_PATH, "OPERATOR_TOKEN_3").await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("cannot load secret values"), "{body}");
+    assert!(!body.contains(SECRET_VALUE), "{body}");
     Ok(())
 }

@@ -589,7 +589,7 @@
 					<p class="text-xs text-secondary">Common operations</p>
 				</div>
 				<div class="flex justify-end">
-					<DropdownV2 items={basicItems} aiId="basic-dropdown" />
+					<DropdownV2 items={basicItems} />
 				</div>
 			</div>
 
@@ -601,7 +601,7 @@
 					<p class="text-xs text-secondary">Navigation items</p>
 				</div>
 				<div class="flex justify-end">
-					<DropdownV2 items={linkItems} aiId="link-dropdown" />
+					<DropdownV2 items={linkItems} />
 				</div>
 			</div>
 
@@ -613,7 +613,7 @@
 					<p class="text-xs text-secondary">Enabled and disabled</p>
 				</div>
 				<div class="flex justify-end">
-					<DropdownV2 items={disabledItems} aiId="disabled-dropdown" />
+					<DropdownV2 items={disabledItems} />
 				</div>
 			</div>
 		</div>

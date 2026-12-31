@@ -22,13 +22,16 @@ on:
       - "cli/src/commands/**"
       - "frontend/src/lib/components/copilot/chat/workspaceToolsZod.gen.ts"
 
+permissions:
+  contents: read
+
 jobs:
   check-freshness:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.4.0
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
 

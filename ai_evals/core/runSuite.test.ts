@@ -47,7 +47,6 @@ describe("runSuite", () => {
   it("only requires run success when execution-only is enabled", async () => {
     let loadExpectedCalls = 0;
     let validateCalls = 0;
-    let backendValidateCalls = 0;
 
     const executionOnlyRunner: ModeRunner<
       undefined,
@@ -62,12 +61,6 @@ describe("runSuite", () => {
       validate: () => {
         validateCalls++;
         return [{ name: "validator failed", passed: false }];
-      },
-      backendValidate: async () => {
-        backendValidateCalls++;
-        return {
-          checks: [{ name: "backend validation failed", passed: false }],
-        };
       },
     };
 
@@ -97,6 +90,5 @@ describe("runSuite", () => {
     ]);
     expect(loadExpectedCalls).toBe(0);
     expect(validateCalls).toBe(0);
-    expect(backendValidateCalls).toBe(0);
   });
 });

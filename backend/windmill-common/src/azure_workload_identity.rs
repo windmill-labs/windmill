@@ -1,7 +1,8 @@
 //! Azure Workload Identity Federation.
 //!
 //! The Kubernetes-projected service account token of the pod is exchanged with Entra
-//! ID for an access token, which Azure-hosted databases accept in place of a password.
+//! ID for an access token, which Azure-hosted databases accept in place of a password and
+//! Azure AI endpoints in place of an API key.
 //! Nothing long-lived is stored on the Windmill instance.
 
 use std::collections::HashMap;
@@ -19,7 +20,8 @@ pub const AZURE_SQL_SCOPE: &str = "https://database.windows.net/.default";
 /// Entra ID scope of Azure Database for PostgreSQL / MySQL.
 pub const AZURE_OSSRDBMS_SCOPE: &str = "https://ossrdbms-aad.database.windows.net/.default";
 
-/// A database resource whose password is this authenticates as the worker's workload
+/// A database resource whose password is this, or an Azure AI resource whose API key is,
+/// authenticates as the worker's workload
 /// identity, the way a `DATABASE_URL` whose password is `entraid` does for the instance
 /// database. Carrying the mode in the password is what lets an existing deployment turn
 /// it on: the resource type schemas live on the hub, and every database form already has
@@ -32,6 +34,91 @@ pub const AZURE_OSSRDBMS_SCOPE: &str = "https://ossrdbms-aad.database.windows.ne
 /// password, and the resulting rejection is indistinguishable from an ordinary bad
 /// login, so the mode having been intended at all leaves no trace.
 pub const WORKLOAD_IDENTITY_PASSWORD: &str = "ms_entraid";
+
+/// Host suffixes of Azure Database for PostgreSQL in the public, China and US Government
+/// clouds. Private endpoints resolve under the same names (`<server>.privatelink.…`).
+pub const AZURE_POSTGRES_HOST_SUFFIXES: &[&str] = &[
+    ".postgres.database.azure.com",
+    ".postgres.database.chinacloudapi.cn",
+    ".postgres.database.usgovcloudapi.net",
+];
+
+/// Whether `host` names an Azure Database for PostgreSQL server. Such a server never hands
+/// the token it is presented to its owner, so sending it one cannot leak the token.
+pub fn is_azure_postgres_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    AZURE_POSTGRES_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
+}
+
+/// Entra ID scope of each host suffix Azure serves its AI models under: Azure OpenAI, AI
+/// Foundry and multi-service Cognitive Services resources, private endpoints included. Only
+/// names Azure itself answers on belong here: `*.azure-api.net` (API Management) and
+/// `*.cloudapp.azure.com` (virtual machines) are operated by whoever rents them, who would
+/// receive the bearer token.
+const AZURE_AI_HOST_SCOPES: &[(&str, &str)] = &[
+    (".openai.azure.com", "https://ai.azure.com/.default"),
+    (".services.ai.azure.com", "https://ai.azure.com/.default"),
+    (
+        ".cognitiveservices.azure.com",
+        "https://ai.azure.com/.default",
+    ),
+    (
+        ".openai.azure.us",
+        "https://cognitiveservices.azure.us/.default",
+    ),
+    (".services.ai.azure.us", "https://ai.azure.us/.default"),
+    (
+        ".cognitiveservices.azure.us",
+        "https://cognitiveservices.azure.us/.default",
+    ),
+];
+
+/// The scope to request for an Azure AI endpoint, or `None` when `base_url` is not an https
+/// URL of one, and so must not be sent a token.
+fn azure_ai_scope(base_url: &str) -> Option<&'static str> {
+    // Parsed the way the HTTP client parses it, so the host checked is the host connected to.
+    let url = reqwest::Url::parse(base_url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.');
+    AZURE_AI_HOST_SCOPES
+        .iter()
+        .find(|(suffix, _)| host.len() > suffix.len() && host.ends_with(suffix))
+        .map(|(_, scope)| *scope)
+}
+
+/// An access token for the Azure AI endpoint at `base_url`, as this process's identity.
+pub async fn azure_ai_access_token(base_url: &str) -> Result<String> {
+    if !cfg!(feature = "enterprise") {
+        return Err(Error::BadRequest(
+            "Azure workload identity authentication requires Windmill Enterprise Edition"
+                .to_string(),
+        ));
+    }
+    // The identity is the operator's there, not the workspace's.
+    if *crate::worker::CLOUD_HOSTED {
+        return Err(Error::BadRequest(
+            "Azure workload identity authentication is not available on Windmill Cloud: set an \
+             API key on the AI resource"
+                .to_string(),
+        ));
+    }
+    let scope = azure_ai_scope(base_url).ok_or_else(|| {
+        Error::BadRequest(format!(
+            "Azure workload identity authentication only sends its token to an https Azure AI \
+             endpoint ({}), not to '{base_url}'",
+            AZURE_AI_HOST_SCOPES
+                .iter()
+                .map(|(suffix, _)| format!("*{suffix}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    WorkloadIdentityConfig::resolve()?.access_token(scope).await
+}
 
 /// Renew an access token this long before it expires.
 const TOKEN_REFRESH_BUFFER: Duration = Duration::from_secs(5 * 60);
@@ -67,7 +154,7 @@ struct CachedToken {
 
 impl TokenSlot {
     fn token_valid_for(&self, remaining: Duration) -> Option<String> {
-        let cached = self.token.read().unwrap();
+        let cached = self.token.read().unwrap_or_else(|e| e.into_inner());
         cached
             .as_ref()
             .filter(|cached| Instant::now() + remaining < cached.expires_at)
@@ -102,7 +189,7 @@ impl WorkloadIdentityConfig {
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| {
                     Error::BadConfig(format!(
-                        "Workload identity authentication requires the {} env var on the worker, \
+                        "Workload identity authentication requires the {} env var on the Windmill process connecting, \
                          injected by the Azure workload identity webhook",
                         env_var
                     ))
@@ -165,7 +252,7 @@ impl WorkloadIdentityConfig {
         match self.request_token(scope).await {
             Ok(fresh) => {
                 let token = fresh.token.clone();
-                *slot.token.write().unwrap() = Some(fresh);
+                *slot.token.write().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
                 *last_failure = None;
                 Ok(token)
             }
@@ -185,7 +272,7 @@ impl WorkloadIdentityConfig {
     }
 
     fn slot(&self, scope: &str) -> Arc<TokenSlot> {
-        let mut cache = TOKEN_CACHE.lock().unwrap();
+        let mut cache = TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Drop what has expired and that no in-flight request is holding.
         cache.retain(|_, slot| {
             Arc::strong_count(slot) > 1 || slot.token_valid_for(TOKEN_MIN_LIFETIME).is_some()
@@ -256,6 +343,67 @@ impl WorkloadIdentityConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The API server sends its Entra ID token only to hosts this accepts, so a lookalike
+    /// must not pass.
+    #[test]
+    fn test_is_azure_postgres_host() {
+        assert!(is_azure_postgres_host(
+            "myserver.postgres.database.azure.com"
+        ));
+        assert!(is_azure_postgres_host(
+            "MyServer.privatelink.postgres.database.azure.com."
+        ));
+        assert!(is_azure_postgres_host(
+            "s.postgres.database.usgovcloudapi.net"
+        ));
+        assert!(!is_azure_postgres_host("postgres.database.azure.com"));
+        assert!(!is_azure_postgres_host(".postgres.database.azure.com"));
+        assert!(!is_azure_postgres_host(
+            "s.postgres.database.azure.com.attacker.io"
+        ));
+        assert!(!is_azure_postgres_host("s-postgres.database.azure.com"));
+        assert!(!is_azure_postgres_host("127.0.0.1"));
+    }
+
+    /// A bearer token sent to a host someone else runs is theirs to use, so a rentable Azure
+    /// name, a lookalike or a plaintext URL must not pass.
+    #[test]
+    fn test_azure_ai_scope() {
+        for (url, scope) in [
+            (
+                "https://r.openai.azure.com/openai/v1",
+                "https://ai.azure.com/.default",
+            ),
+            (
+                "https://R.Services.AI.Azure.com./",
+                "https://ai.azure.com/.default",
+            ),
+            (
+                "https://r.openai.azure.us",
+                "https://cognitiveservices.azure.us/.default",
+            ),
+            (
+                "https://r.services.ai.azure.us/api/projects/p/openai/v1",
+                "https://ai.azure.us/.default",
+            ),
+        ] {
+            assert_eq!(azure_ai_scope(url), Some(scope), "{url}");
+        }
+        for url in [
+            "http://r.openai.azure.com",
+            "https://openai.azure.com",
+            "https://r.azure-api.net/openai",
+            "https://vm.eastus.cloudapp.azure.com/openai/deployments/x",
+            "https://r.openai.azure.com.attacker.io",
+            "https://r.openai.azure.com@attacker.io",
+            "https://attacker.io\\.openai.azure.com",
+            "https://attacker.io/?x=.openai.azure.com",
+            "r.openai.azure.com",
+        ] {
+            assert_eq!(azure_ai_scope(url), None, "{url}");
+        }
+    }
 
     fn config(authority_host: &str) -> WorkloadIdentityConfig {
         WorkloadIdentityConfig {

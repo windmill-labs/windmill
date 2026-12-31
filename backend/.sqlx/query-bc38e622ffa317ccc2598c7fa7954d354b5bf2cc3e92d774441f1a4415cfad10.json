@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(SELECT 1 FROM macro_definition WHERE workspace_id = $1\n                AND (provider_path = $2 OR provider_path = $3) AND publisher_allowed) AS \"e!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "e!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bc38e622ffa317ccc2598c7fa7954d354b5bf2cc3e92d774441f1a4415cfad10"
+}

@@ -93,6 +93,24 @@ impl ScopeDefinition {
         }
     }
 
+    /// Parses the scope an operation on one item needs. Its path is taken whole: a `,` or
+    /// `*` in a request path is part of the name, not a list or a pattern, so it must not be
+    /// read with the grant grammar of [`Self::from_scope_string`].
+    pub fn from_required_scope_string(scope: &str) -> Result<Self> {
+        let mut def = Self::from_scope_string(scope)?;
+        if def.resource.is_some() {
+            let path = scope.rsplit(':').next().unwrap_or_default();
+            def.resource = Some(vec![path.to_string()]);
+        }
+        Ok(def)
+    }
+
+    /// Whether this grant covers `required`, a scope parsed with
+    /// [`Self::from_required_scope_string`]. Only the grant side is read as a pattern.
+    pub fn grants(&self, required: &ScopeDefinition) -> bool {
+        scope_contains(self, required)
+    }
+
     pub fn as_string(&self) -> String {
         match (&self.kind, &self.resource) {
             (Some(kind), Some(resource)) => {
@@ -232,7 +250,7 @@ fn resource_matches_pattern(scope_resource: &str, accepted_resource: &str) -> bo
 
         // If the resource is longer, the next character must be '/' for a valid match
         // This prevents "u/user" from matching "u/use/*"
-        resource.chars().nth(prefix.len()) == Some('/')
+        resource.as_bytes().get(prefix.len()) == Some(&b'/')
     };
 
     // Check if either resource is a wildcard pattern and matches the other
@@ -267,6 +285,7 @@ pub enum ScopeDomain {
 
     // Trigger domains
     HttpTriggers,
+    McpToolsets,
     WebsocketTriggers,
     KafkaTriggers,
     NatsTriggers,
@@ -291,6 +310,7 @@ pub enum ScopeDomain {
     OAuth,
     AI,
     AiEvals, // AI agent eval datasets
+    SlackAgents, // AI agents answering in Slack channels
 
     Indexer,
     Teams,   // Microsoft Teams integration
@@ -331,6 +351,7 @@ impl ScopeDomain {
             Self::Groups => "groups",
             Self::Workspaces => "workspaces",
             Self::HttpTriggers => "http_triggers",
+            Self::McpToolsets => "mcp_toolsets",
             Self::WebsocketTriggers => "websocket_triggers",
             Self::KafkaTriggers => "kafka_triggers",
             Self::NatsTriggers => "nats_triggers",
@@ -351,6 +372,7 @@ impl ScopeDomain {
             Self::OAuth => "oauth",
             Self::AI => "ai",
             Self::AiEvals => "ai_evals",
+            Self::SlackAgents => "slack_agents",
             Self::Capture => "capture",
             Self::Drafts => "drafts",
             Self::Favorites => "favorites",
@@ -379,7 +401,9 @@ impl ScopeDomain {
             "data_metrics" => Some(Self::DataMetrics),
             "flows" => Some(Self::Flows),
             "flow_conversations" => Some(Self::FlowConversations),
-            "apps" | "apps_u" => Some(Self::Apps),
+            // `shared_ui` is the workspace `ui/` folder raw apps import from, so a token
+            // that syncs apps reaches it without a scope of its own.
+            "apps" | "apps_u" | "shared_ui" => Some(Self::Apps),
             "variables" => Some(Self::Variables),
             "resources" => Some(Self::Resources),
             "schedules" => Some(Self::Schedules),
@@ -388,6 +412,7 @@ impl ScopeDomain {
             "groups" => Some(Self::Groups),
             "workspaces" => Some(Self::Workspaces),
             "http_triggers" => Some(Self::HttpTriggers),
+            "mcp_toolsets" => Some(Self::McpToolsets),
             "websocket_triggers" => Some(Self::WebsocketTriggers),
             "kafka_triggers" => Some(Self::KafkaTriggers),
             "nats_triggers" => Some(Self::NatsTriggers),
@@ -406,6 +431,7 @@ impl ScopeDomain {
             "oauth" => Some(Self::OAuth),
             "ai" => Some(Self::AI),
             "ai_evals" => Some(Self::AiEvals),
+            "slack_agents" => Some(Self::SlackAgents),
             "indexer" | "srch" => Some(Self::Indexer),
             "teams" => Some(Self::Teams),
             "native_triggers" => Some(Self::NativeTriggers),
@@ -419,7 +445,8 @@ impl ScopeDomain {
             "concurrency_groups" => Some(Self::ConcurrencyGroups),
             "oidc" => Some(Self::Oidc),
             "openapi" => Some(Self::Openapi),
-            "acls" => Some(Self::Acls),
+            // `/access` reports which grants reach a principal, so `acls` scopes cover it.
+            "acls" | "access" => Some(Self::Acls),
             "raw_apps" => Some(Self::RawApps),
             "agent_workers" => Some(Self::AgentWorkers),
             "mcp" => Some(Self::Mcp),
@@ -508,6 +535,15 @@ pub fn scope_contains(caller: &ScopeDefinition, requested: &ScopeDefinition) -> 
     }
 
     match (&caller.resource, &requested.resource) {
+        // A `resources:` pattern also resolves the variables it matches
+        // (`check_resource_var_ref_scope`), which a pathless `resources:` scope does not,
+        // so the pattern is not narrower than it.
+        (None, Some(requested_resources))
+            if caller.domain == "resources"
+                && requested_resources.iter().any(|r| r.contains('*')) =>
+        {
+            false
+        }
         // Caller is unrestricted on resources: covers everything.
         (None, _) => true,
         // Caller is resource-restricted but the request is not: broader, unless the
@@ -688,6 +724,79 @@ mod job_token_scopes_tests {
     }
 
     #[test]
+    fn subtree_grant_with_non_ascii_segment_covers_only_its_children() {
+        assert!(resource_matches_pattern("f/café/*", "f/café/x"));
+        assert!(resource_matches_pattern("f/café/*", "f/café"));
+        assert!(!resource_matches_pattern("f/café/*", "f/caféx/y"));
+        assert!(!resource_matches_pattern("f/café/*", "f/cafés"));
+    }
+
+    #[test]
+    fn subtree_grants_on_ascii_paths_match_as_with_a_char_index() {
+        // The boundary check as it was written with a char index, which reads the same byte
+        // as `as_bytes` on ASCII input.
+        fn char_indexed(scope_resource: &str, accepted_resource: &str) -> bool {
+            let m = |pattern: &str, resource: &str| {
+                pattern.ends_with("/*") && {
+                    let prefix = &pattern[..pattern.len() - 2];
+                    resource.starts_with(prefix)
+                        && (resource.len() == prefix.len()
+                            || resource.chars().nth(prefix.len()) == Some('/'))
+                }
+            };
+            scope_resource == accepted_resource
+                || m(scope_resource, accepted_resource)
+                || m(accepted_resource, scope_resource)
+        }
+        let paths = [
+            "*",
+            "/*",
+            "",
+            "a",
+            "f/a/*",
+            "f/a/b",
+            "f/a",
+            "f/ab",
+            "f/ab/c",
+            "f/folder/*",
+            "f/folder",
+            "f/folder/x",
+            "f/folder/x/y",
+            "f/folders/x",
+            "f/team/*",
+            "f/served/*",
+            "f/served/etl",
+            "f/served_not/etl",
+            "f/other/etl",
+            "u/admin/script",
+            "u/admin/script1",
+            "u/admin/*",
+            "u/svc/kill_me",
+            "u/svc/report",
+            "u/user",
+            "u/use/*",
+            "u/user/*",
+            "u/user/x",
+            "u/*",
+            "path1",
+            "path2",
+            "f/a/b/*",
+            "f/a/b/c",
+            "f//x",
+            "f/*/*",
+        ];
+        for s in paths {
+            for a in paths {
+                assert_eq!(
+                    resource_matches_pattern(s, a),
+                    char_indexed(s, a),
+                    "{s:?} vs {a:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn intersect_never_widens() {
         assert_eq!(intersect_job_token_scopes(None, None), None);
         let oidc = v(&["oidc:write"]);
@@ -717,6 +826,26 @@ mod job_token_scopes_tests {
         assert_eq!(
             intersect_job_token_scopes(Some(&v(&[NO_API_ACCESS_SCOPE])), Some(&oidc)),
             Some(vec![])
+        );
+    }
+
+    #[test]
+    fn pathless_resources_scope_does_not_contain_patterns() {
+        let s = |x: &str| ScopeDefinition::from_scope_string(x).unwrap();
+        let contains = |caller: &str, requested: &str| scope_contains(&s(caller), &s(requested));
+        for requested in ["resources:read:*", "resources:read:f/a/*"] {
+            assert!(!contains("resources:read", requested));
+            assert!(!contains("resources:write", requested));
+        }
+        assert!(contains("resources:read", "resources:read:f/a/b"));
+        assert!(contains("resources:write:*", "resources:read:f/a/*"));
+        assert!(contains("variables:read", "variables:read:f/a/*"));
+        assert_eq!(
+            intersect_job_token_scopes(
+                Some(&v(&["resources:read"])),
+                Some(&v(&["resources:read:*"]))
+            ),
+            Some(v(&["resources:read"]))
         );
     }
 

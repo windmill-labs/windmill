@@ -181,7 +181,6 @@
 			language: ScriptLang,
 			scriptPath: string,
 			outputKind: PipelineOutputKind,
-			aiPrompt?: string,
 			options?: import('./PipelineInsertMenu.svelte').PipelineInsertOptions
 		) => void
 		onAddPipelineScript?: (
@@ -189,7 +188,6 @@
 			path: string,
 			source: { kind: NativeTriggerKind; path: string | undefined },
 			outputKind: PipelineOutputKind,
-			aiPrompt?: string,
 			options?: import('./PipelineInsertMenu.svelte').PipelineInsertOptions
 		) => void
 		onRunnableMenuRemove?: (...args: any[]) => void
@@ -430,7 +428,7 @@
 					label: kind === 'schedule' ? 'Edit schedule' : `Edit ${label} trigger`,
 					detail:
 						kind === 'schedule' && t.schedule
-							? (t.summary ?? describeSchedule(t.schedule, t.timezone) ?? path)
+							? (t.summary ?? describeSchedule(t.schedule, t.cron_version, t.timezone) ?? path)
 							: path,
 					onOpen: () => onEditTrigger(kind, path, script)
 				}

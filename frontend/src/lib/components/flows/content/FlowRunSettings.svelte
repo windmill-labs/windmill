@@ -13,6 +13,7 @@
 	import Button from '$lib/components/common/button/Button.svelte'
 	import HighlightCode from '$lib/components/HighlightCode.svelte'
 	import ToggleButtonGroup from '$lib/components/common/toggleButton-v2/ToggleButtonGroup.svelte'
+	import ConcurrencyOnLimitSelect from '$lib/components/itemSettings/ConcurrencyOnLimitSelect.svelte'
 	import ToggleButton from '$lib/components/common/toggleButton-v2/ToggleButton.svelte'
 	import s3Scripts from './s3Scripts/lib'
 
@@ -29,6 +30,7 @@
 	import FlowModuleDebounce from './FlowModuleDebounce.svelte'
 	import FlowModuleMock from './FlowModuleMock.svelte'
 	import JobTokenScopesSetting from '$lib/components/JobTokenScopesSetting.svelte'
+	import SettingGroup from '$lib/components/itemSettings/SettingGroup.svelte'
 	import WorkspaceScriptSettingInfo from './WorkspaceScriptSettingInfo.svelte'
 	import { slideDynamic } from '$lib/transitions'
 
@@ -90,7 +92,14 @@
 	/** Scroll one setting into view. `key` is a StepSettingKey, so the AI tool's openTab
 	 *  intent must name settings with those keys. */
 	export function openSetting(key: string) {
-		rootEl?.querySelector(`[data-setting="${key}"]`)?.scrollIntoView({ block: 'nearest' })
+		const el = rootEl?.querySelector(`[data-setting="${key}"]`)
+		if (!rootEl || !el) return
+		el.scrollIntoView({ block: 'nearest' })
+		// On a panel that just mounted, the rows above are still sliding open and push the
+		// setting back out of view: follow them until they settle.
+		const follow = new ResizeObserver(() => el.scrollIntoView({ block: 'nearest' }))
+		for (const row of Array.from(rootEl.children)) follow.observe(row)
+		setTimeout(() => follow.disconnect(), 600)
 	}
 
 	// Exact id: only the flow's error handler is 'failure'; a step the user named
@@ -98,6 +107,7 @@
 	const isFailure = $derived(selectedId === 'failure')
 	const isRawScript = $derived(flowModule.value.type === 'rawscript')
 	const isWorkspaceScript = $derived(flowModule.value.type === 'script')
+	const isTryCatch = $derived(flowModule.value.type === 'trycatch')
 	const s3Language = $derived(
 		flowModule.value.type === 'rawscript' &&
 			(flowModule.value.language === 'python3' || flowModule.value.language === 'deno')
@@ -117,21 +127,13 @@
 	)
 </script>
 
-{#snippet sectionHeader(title: string)}
-	<div class="text-[11px] font-medium uppercase tracking-[0.04em] text-hint">
-		{title}
-	</div>
-{/snippet}
-
 <div
 	bind:this={rootEl}
 	class="flex flex-col gap-8 {embedded ? '' : 'flex-1 min-h-0 overflow-auto p-4 pb-8'}"
 	style={embedded ? undefined : 'scrollbar-gutter: stable'}
 >
 	{#if !isFailure}
-		<section class="flex flex-col gap-3">
-			{@render sectionHeader('Flow control')}
-
+		<SettingGroup label="Flow control">
 			<div class="flex flex-col gap-6">
 				<div data-setting="skip">
 					<FlowModuleSkip bind:flowModule {parentModule} {previousModule} />
@@ -141,26 +143,30 @@
 					<FlowModuleEarlyStop bind:flowModule blocks={earlyStopBlocks} />
 				</div>
 
-				<div data-setting="suspend">
-					<FlowModuleSuspend previousModuleId={previousModule?.id} bind:flowModule />
-				</div>
+				<!-- A denial of an approval on the try/catch step itself comes too late for its
+				     catch: the approval belongs on a step in try. -->
+				{#if !isTryCatch}
+					<div data-setting="suspend">
+						<FlowModuleSuspend previousModuleId={previousModule?.id} bind:flowModule />
+					</div>
+				{/if}
 
 				<div data-setting="sleep">
 					<FlowModuleSleep previousModuleId={previousModule?.id} bind:flowModule {isAgentTool} />
 				</div>
-			</div></section
+			</div></SettingGroup
 		>
 	{/if}
 
-	<section class="flex flex-col gap-3">
-		{@render sectionHeader('Execution policy')}
-
+	<SettingGroup label="Execution policy">
 		<div class="flex flex-col gap-6">
 			{#if !loopSubset}
 				<div data-setting="retries">
 					<FlowRetries bind:flowModuleRetry={flowModule.retry} bind:flowModule {isAgentTool} />
 				</div>
+			{/if}
 
+			{#if !loopSubset || isTryCatch}
 				<div data-setting="error-handling" class="flex flex-col gap-2">
 					<Toggle
 						size="xs"
@@ -168,8 +174,9 @@
 						bind:checked={flowModule.continue_on_error}
 						options={{
 							right: 'Continue on error',
-							rightTooltip:
-								"The flow continues to the next step even if this step fails (after exhausting retries, if any). The step's error becomes its return, so a following branch can handle it."
+							rightTooltip: isTryCatch
+								? "The flow continues to the next step even if the error is not caught, or if a step in Catch fails. The error becomes this step's result."
+								: "The flow continues to the next step even if this step fails (after exhausting retries, if any). The step's error becomes its return, so a following branch can handle it."
 						}}
 					/>
 					{#if suspendNeedsItsOwnContinueToggle}
@@ -180,7 +187,9 @@
 						</Alert>
 					{/if}
 				</div>
+			{/if}
 
+			{#if !loopSubset}
 				<!-- The error handler runs outside the flow's control graph; only its own
 			     failure handling applies. -->
 				{#if !isFailure}
@@ -246,6 +255,10 @@
 													clearable
 												/>
 											</Label>
+											<ConcurrencyOnLimitSelect
+												bind:onLimit={flowModule.value.on_concurrency_limit}
+												disabled={concurrencyOff}
+											/>
 											<Label label="Custom concurrency key (optional)">
 												{#snippet header()}
 													<Tooltip>
@@ -348,48 +361,45 @@
 				</div>
 			{/if}
 
-			<div data-setting="job-token">
-				<JobTokenScopesSetting
-					bind:value={flowModule.job_token_scopes}
-					kind="step"
-					size="xs"
-					textClass="text-xs font-normal text-primary"
-				/>
-			</div>
-		</div></section
+			<!-- No badge shows this restriction, so one set outside the editor has to appear here. -->
+			{#if !isTryCatch || flowModule.job_token_scopes != null}
+				<JobTokenScopesSetting bind:value={flowModule.job_token_scopes} kind="step" />
+			{/if}
+		</div></SettingGroup
 	>
 
 	{#if s3Language && onApplyS3Snippet && !isFailure}
-		<section class="flex flex-col gap-3" data-setting="s3">
-			{@render sectionHeader('S3 snippets')}
-			<p class="text-xs text-tertiary">
-				Read and write S3 objects, and use Polars or DuckDB to run efficient ETL processes.
-			</p>
-			<div class="flex flex-row items-center justify-between gap-2">
-				<ToggleButtonGroup bind:selected={s3Kind} class="w-auto">
-					{#snippet children({ item })}
-						{#if s3Language === 'deno'}
-							<ToggleButton value="s3_client" small label="S3 lite client" {item} />
-						{:else}
-							<ToggleButton value="s3_client" small label="Boto3" {item} />
-							<ToggleButton value="polars" small label="Polars" {item} />
-							<ToggleButton value="duckdb" small label="DuckDB" {item} />
-						{/if}
-					{/snippet}
-				</ToggleButtonGroup>
-				<Button
-					size="xs"
-					variant="default"
-					on:click={() => s3Snippet && onApplyS3Snippet?.(s3Snippet)}
-				>
-					Apply snippet
-				</Button>
-			</div>
-			{#if s3Snippet}
-				<div class="overflow-auto max-h-64 border rounded-md">
-					<HighlightCode language={s3Language} code={s3Snippet} />
+		<div data-setting="s3">
+			<SettingGroup label="S3 snippets" class="flex flex-col gap-3">
+				<p class="text-xs text-tertiary">
+					Read and write S3 objects, and use Polars or DuckDB to run efficient ETL processes.
+				</p>
+				<div class="flex flex-row items-center justify-between gap-2">
+					<ToggleButtonGroup bind:selected={s3Kind} class="w-auto">
+						{#snippet children({ item })}
+							{#if s3Language === 'deno'}
+								<ToggleButton value="s3_client" small label="S3 lite client" {item} />
+							{:else}
+								<ToggleButton value="s3_client" small label="Boto3" {item} />
+								<ToggleButton value="polars" small label="Polars" {item} />
+								<ToggleButton value="duckdb" small label="DuckDB" {item} />
+							{/if}
+						{/snippet}
+					</ToggleButtonGroup>
+					<Button
+						unifiedSize="xs"
+						variant="default"
+						on:click={() => s3Snippet && onApplyS3Snippet?.(s3Snippet)}
+					>
+						Apply snippet
+					</Button>
 				</div>
-			{/if}
-		</section>
+				{#if s3Snippet}
+					<div class="overflow-auto max-h-64 border rounded-md">
+						<HighlightCode language={s3Language} code={s3Snippet} />
+					</div>
+				{/if}
+			</SettingGroup>
+		</div>
 	{/if}
 </div>

@@ -263,6 +263,7 @@
 			)
 			return
 		}
+		if (result.notice) sendUserToast(result.notice, 'warning')
 		close()
 		await leaveTo(devWorkspaceEditUrl(req.itemType, req.itemPath, req.devWorkspaceId), itemInDev)
 	}

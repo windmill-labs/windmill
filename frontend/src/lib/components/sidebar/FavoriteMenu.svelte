@@ -10,6 +10,7 @@
 			flow: `/flows/get/${path}`,
 			app: `/apps/get/${path}`,
 			raw_app: `/apps_raw/get/${path}`,
+			agent: `/agents/get/${path}`,
 			asset: '#'
 		}[kind]
 	}
@@ -28,7 +29,14 @@
 			path: string
 			href: string
 			kind: FavoriteKind
+			/** An app's icon, without image data. */
+			icon?: AppIconRef
 		}[] = $state([])
+		/** The workspace `current` was last loaded for, so a reader can tell "none yet" from
+		 * "none". */
+		loadedFor: string | undefined = $state(undefined)
+		/** Reads them again from the server, set by the layout that loads them. */
+		reload: (() => Promise<void>) | undefined = undefined
 
 		async unstar(path: string, favorite_kind: FavoriteKind, workspaceId?: string) {
 			this.current = this.current.filter(
@@ -41,10 +49,19 @@
 			})
 		}
 
-		async star(path: string, favorite_kind: FavoriteKind, workspaceId?: string, summary?: string) {
+		async star(
+			path: string,
+			favorite_kind: FavoriteKind,
+			workspaceId?: string,
+			summary?: string,
+			icon?: unknown
+		) {
 			const href = getFavoriteHref(path, favorite_kind)
 			const label = summary || getFavoriteLabel(path, favorite_kind)
-			this.current = [...this.current, { href, kind: favorite_kind, label, path }]
+			this.current = [
+				...this.current,
+				{ href, kind: favorite_kind, label, path, icon: asAppIconRef(icon) }
+			]
 			await FavoriteService.star({
 				workspace: workspaceId ?? get(workspaceStore)!,
 				requestBody: { path, favorite_kind }
@@ -71,12 +88,13 @@
 </script>
 
 <script lang="ts">
-	import { CodeXml, LayoutDashboard, Table2, Star, Trash2 } from 'lucide-svelte'
+	import { Bot, CodeXml, LayoutDashboard, Table2, Star, Trash2 } from 'lucide-svelte'
 	import BarsStaggered from '$lib/components/icons/BarsStaggered.svelte'
 	import { Menu, MenuItem } from '$lib/components/meltComponents'
 	import MenuButton from '$lib/components/sidebar/MenuButton.svelte'
 	import type { MenubarBuilders } from '@melt-ui/svelte'
 	import { FavoriteService, type StarData } from '$lib/gen'
+	import { asAppIconRef, type AppIconRef } from '$lib/components/apps/appIcon'
 	import { get } from 'svelte/store'
 	import { globalDbManagerDrawer, workspaceStore } from '$lib/stores'
 	import { parseDbInputFromAssetSyntax } from '$lib/utils'
@@ -141,6 +159,8 @@
 										<BarsStaggered size={16} class="text-teal-500" />
 									{:else if favorite.kind == 'app' || favorite.kind == 'raw_app'}
 										<LayoutDashboard size={16} class="text-orange-500" />
+									{:else if favorite.kind == 'agent'}
+										<Bot size={16} class="text-violet-500" />
 									{:else if favorite.kind == 'asset'}
 										<Table2 size={16} class="text-primary" />
 									{/if}

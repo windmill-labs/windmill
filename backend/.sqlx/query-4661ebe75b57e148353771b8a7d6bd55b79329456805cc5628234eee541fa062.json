@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO macro_definition (workspace_id, name, provider_path, params, body, is_table_macro,\n             provider_hash, publisher_allowed)\n         SELECT $2, name, provider_path, params, body, is_table_macro, provider_hash, publisher_allowed\n         FROM macro_definition WHERE workspace_id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4661ebe75b57e148353771b8a7d6bd55b79329456805cc5628234eee541fa062"
+}

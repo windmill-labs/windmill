@@ -13,12 +13,15 @@ on:
       - "flake.nix"
       - ".github/workflows/rust-client-check.yml"
 
+permissions:
+  contents: read
+
 jobs:
   check_rust_client:
     runs-on: ubicloud-standard-8
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
+      - uses: actions/checkout@v4.4.0
+      - uses: cachix/install-nix-action@v31.11.5
       - name: Check rust client builds
         run: cd rust-client && nix develop ../ --command ./dev.nu --check
         timeout-minutes: 16

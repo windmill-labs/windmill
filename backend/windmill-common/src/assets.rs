@@ -24,6 +24,37 @@ pub struct MacroRegistryEntry {
     pub body: String,
     pub is_table_macro: bool,
     pub provider_path: String,
+    /// The library version whose deploy wrote the row: its setup statements are loaded from it.
+    pub provider_hash: Option<i64>,
+    /// Whether that deploy was made by a workspace admin or a member of `wm_macros`. Jobs load
+    /// only such rows.
+    pub publisher_allowed: bool,
+}
+
+/// A name a macro may not take: `<name>(` with it in a script is ordinary SQL, not a call.
+pub fn is_refused_macro_name(name: &str) -> bool {
+    windmill_parser::duckdb_macros::refused_macro_name(name).is_some()
+}
+
+/// Why jobs do not load a registry macro, if they do not: its library version was deployed by
+/// someone who could not publish macros, or its name is one a macro may not take.
+pub fn macro_not_loaded_reason(
+    name: &str,
+    provider_path: &str,
+    publisher_allowed: bool,
+) -> Option<String> {
+    let path = provider_path;
+    if !publisher_allowed {
+        Some(format!(
+            "the deployed version of {path} was not deployed by a workspace admin or a member of \
+             {group}. A workspace admin or a member of {group} can redeploy {path} to load it",
+            group = crate::WM_MACROS_GROUP
+        ))
+    } else {
+        windmill_parser::duckdb_macros::refused_macro_name(name).map(|reason| {
+            format!("its name {reason}. Rename it in {path} and redeploy {path} to load it")
+        })
+    }
 }
 
 #[derive(Clone)]

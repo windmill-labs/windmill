@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{create_dir_all, remove_dir_all};
 
 #[cfg(feature = "python")]
@@ -29,12 +29,15 @@ use windmill_common::workspace_dependencies::{
     RawWorkspaceDependencies, WorkspaceDependenciesPrefetched,
 };
 use windmill_dep_map::scoped_dependency_map::{DependencyDependent, ScopedDependencyMap};
-use windmill_dep_map::trigger_dependents::trigger_dependents_to_recompute_dependencies;
+use windmill_dep_map::trigger_dependents::{
+    relock_deployer, trigger_dependents_to_recompute_dependencies, RELOCK_ALL_APP_COMPONENTS,
+    RELOCK_REFUSED_ARG,
+};
 #[cfg(feature = "python")]
 use windmill_parser_yaml::AnsibleRequirements;
 
 use windmill_common::{
-    apps::AppScriptId,
+    apps::{raw_app_runnables_map, AppScriptId, RAW_APP_RUNNABLES},
     cache::{self, RawData},
     error,
     flows::{add_virtual_items_if_necessary, FlowValue},
@@ -42,6 +45,7 @@ use windmill_common::{
     DB,
 };
 use windmill_dep_map::lock_hash::record_lock_hashes;
+use windmill_dep_map::raw_app_runnables::RawAppRunnables;
 pub use windmill_dep_map::{
     extract_referenced_paths, extract_relative_imports, process_relative_imports,
     refresh_dependency_map,
@@ -183,7 +187,7 @@ async fn handle_build_binary_job(
     // hold what a run's would. Same call, same `base_dir` (only Python takes one), so the
     // compiler sees the layout it sees at run time.
     if let Some(modules) = script_data.modules.as_ref() {
-        crate::worker::write_module_files(job_dir, modules, None).await?;
+        crate::worker::write_module_files(job_dir, modules, None, Some(lang)).await?;
     }
 
     let conn = Connection::from(db.clone());
@@ -324,8 +328,26 @@ pub async fn handle_dependency_job(
     // when the job was pushed: a deploy can land during the debounce delay, after which that
     // hash names an archived version. What it generates is committed against the live version
     // re-read under a row lock, so a deploy landing mid-generation is caught there too.
+    let mut live_locks = None;
     let target_hash = if triggered_by_relative_import {
-        Some(ScriptHash(live_head_hash(db, w_id, script_path).await?))
+        let head = live_head(db, w_id, script_path).await?;
+        if head.is_codebase {
+            // The fan-out skips codebase importers (see `trigger_dependents`), but a codebase
+            // deploy can land after this relock was queued.
+            let log_msg = "\nCodebase script: its bundle carries its imports, no relock needed";
+            append_logs(&job.id, w_id, log_msg, &db.into()).await;
+            return Ok(to_raw_value_owned(
+                json!({ "status": "Skipped: codebase script, no relock needed" }),
+            ));
+        }
+        if job.runnable_id != Some(ScriptHash(head.hash)) {
+            requeue_for_newer_version(db, &job, script_dependent(script_path)).await?;
+            return Ok(to_raw_value_owned(
+                json!({ "status": NEWER_VERSION_REQUEUED }),
+            ));
+        }
+        live_locks = Some((head.lock, head.modules.map(|m| m.0)));
+        Some(ScriptHash(head.hash))
     } else {
         job.runnable_id
     };
@@ -341,10 +363,13 @@ pub async fn handle_dependency_job(
         Some(hash) if triggered_by_relative_import => {
             let raw = cache::script::fetch_script_from_db(db, hash, std::panic::Location::caller())
                 .await?;
+            // Forks share the hash, so `raw` may be another workspace's row: same code, but
+            // locked on its own.
+            let (lock, modules) = live_locks.unwrap_or_default();
             Cow::Owned(std::sync::Arc::new(cache::ScriptData {
-                lock: raw.lock,
+                lock,
                 code: raw.content,
-                modules: raw.modules,
+                modules,
             }))
         }
         Some(hash) => match cache::script::fetch(&Connection::from(db.clone()), hash).await {
@@ -405,35 +430,39 @@ pub async fn handle_dependency_job(
         .and_then(|x| x.get("temp_script_refs"))
         .and_then(|v| serde_json::from_str(v.get()).ok());
 
-    let content = capture_dependency_job(
-        &job.id,
-        job.script_lang.as_ref().map(|v| Ok(v)).unwrap_or_else(|| {
-            Err(Error::internal_err(
-                "Job Language required for dependency jobs".to_owned(),
-            ))
-        })?,
-        &script_data.code,
-        mem_peak,
-        canceled_by,
-        job_dir,
-        db,
-        worker_name,
-        &job.workspace_id,
-        worker_dir,
-        base_internal_url,
-        token,
-        script_path,
-        script_data.modules.as_ref(),
-        occupancy_metrics,
-        &raw_workspace_dependencies_o,
-        None,
-        triggered_by_relative_import,
-        script_path,
-        None,
-        "script",
-        &temp_script_refs,
-    )
-    .await;
+    let content = match refused_relock(&job) {
+        Some(reason) => Err(Error::ExecutionErr(reason)),
+        None => {
+            capture_dependency_job(
+                &job.id,
+                job.script_lang.as_ref().map(|v| Ok(v)).unwrap_or_else(|| {
+                    Err(Error::internal_err(
+                        "Job Language required for dependency jobs".to_owned(),
+                    ))
+                })?,
+                &script_data.code,
+                mem_peak,
+                canceled_by,
+                job_dir,
+                db,
+                worker_name,
+                &job.workspace_id,
+                worker_dir,
+                base_internal_url,
+                token,
+                script_path,
+                script_data.modules.as_ref(),
+                occupancy_metrics,
+                &raw_workspace_dependencies_o,
+                script_data.lock.as_deref(),
+                triggered_by_relative_import,
+                script_path,
+                None,
+                &temp_script_refs,
+            )
+            .await
+        }
+    };
 
     let (deployment_message, parent_path) =
         get_deployment_msg_and_parent_path_from_args(job.args.clone());
@@ -482,12 +511,9 @@ pub async fn handle_dependency_job(
                             occupancy_metrics,
                             &raw_workspace_dependencies_o,
                             module.lock.as_deref(),
-                            // A module that was never locked has nothing a skip could hand
-                            // back; the path's lock is the parent script's, not its own.
-                            triggered_by_relative_import && module.lock.is_some(),
+                            triggered_by_relative_import,
                             script_path,
                             None,
-                            "script",
                             &None,
                         )
                         .await
@@ -513,6 +539,7 @@ pub async fn handle_dependency_job(
                     w_id,
                     script_path,
                     current_hash,
+                    script_data.lock.is_some(),
                     Some(&content),
                     updated_modules.as_ref(),
                     None,
@@ -546,8 +573,14 @@ pub async fn handle_dependency_job(
                         );
                         tracing::info!(workspace_id = %w_id, job_id = %job.id, "{log_msg}");
                         append_logs(&job.id, w_id, log_msg, &db.into()).await;
-                        requeue_relock(db, job, script_path, deployment_message, parent_path)
-                            .await?;
+                        requeue_relock(
+                            db,
+                            job,
+                            script_dependent(script_path),
+                            deployment_message,
+                            parent_path,
+                        )
+                        .await?;
                         return Ok(to_raw_value_owned(
                             json!({ "status": "Lock generation superseded by a newer version", "lock": content }),
                         ));
@@ -645,20 +678,16 @@ pub async fn handle_dependency_job(
                 "CI test trigger: checking for tests referencing script {}",
                 script_path
             );
-            {
+            if !arg_is_true(job.args.as_ref(), "skip_ci_tests") {
                 let db2 = db.clone();
                 let w_id2 = w_id.to_string();
                 let script_path2 = script_path.to_string();
-                let email2 = job.permissioned_as_email.clone();
-                let username2 = job.created_by.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_for_item(
+                    if let Err(e) = windmill_dep_map::ci_tests::trigger_ci_tests_after_lock(
                         &db2,
                         &w_id2,
                         &script_path2,
-                        "script",
-                        &email2,
-                        &username2,
+                        triggered_by_relative_import,
                     )
                     .await
                     {
@@ -697,6 +726,7 @@ pub async fn handle_dependency_job(
                     w_id,
                     script_path,
                     hash,
+                    script_data.lock.is_some(),
                     None,
                     None,
                     Some(&error_logs),
@@ -706,9 +736,14 @@ pub async fn handle_dependency_job(
                 {
                     Ok(RelockOutcome::Deployed(_)) => *deployment_tallied = false,
                     Ok(RelockOutcome::Superseded(_)) => {
-                        if let Err(e) =
-                            requeue_relock(db, job, script_path, deployment_message, parent_path)
-                                .await
+                        if let Err(e) = requeue_relock(
+                            db,
+                            job,
+                            script_dependent(script_path),
+                            deployment_message,
+                            parent_path,
+                        )
+                        .await
                         {
                             tracing::error!(%e, "error queueing a relock of {script_path}")
                         }
@@ -736,12 +771,20 @@ pub async fn handle_dependency_job(
     }
 }
 
+struct LiveHead {
+    hash: i64,
+    lock: Option<String>,
+    modules: Option<Json<HashMap<String, ScriptModule>>>,
+    is_codebase: bool,
+}
+
 /// The version of `script_path` that runs resolve to, which is what a relative-import relock
 /// locks. `NotFound` when the path holds none, which a job pushed for a path since archived or
 /// deleted reports as its own failure.
-async fn live_head_hash(db: &DB, w_id: &str, script_path: &str) -> error::Result<i64> {
-    sqlx::query_scalar!(
-        "SELECT hash FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
+async fn live_head(db: &DB, w_id: &str, script_path: &str) -> error::Result<LiveHead> {
+    sqlx::query_as!(
+        LiveHead,
+        "SELECT hash, lock, modules AS \"modules: _\", codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
         script_path,
         w_id
     )
@@ -768,13 +811,16 @@ enum RelockOutcome {
 ///
 /// A result equal to the live version's lock and module locks writes nothing: the importer's
 /// dependencies did not move, and a new version would deploy byte-identical content and then
-/// walk its own importers for nothing. A `lock` of `None` is a failed generation and always
-/// deploys, as the version that carries the error.
+/// walk its own importers for nothing. A `lock` of `None` is a failed generation: it deploys a
+/// version that carries the error, but only over a version that `had_lock` when the generation
+/// started. One without was already failed, and takes the new error, or was waiting for its own
+/// dependency job, whose outcome stands whether or not it has landed since.
 async fn commit_relock(
     db: &DB,
     w_id: &str,
     script_path: &str,
     generated_for: ScriptHash,
+    had_lock: bool,
     lock: Option<&str>,
     modules: Option<&HashMap<String, ScriptModule>>,
     lock_error_logs: Option<&str>,
@@ -816,6 +862,19 @@ async fn commit_relock(
             return Ok(RelockOutcome::Unchanged);
         }
     }
+    if lock.is_none() && !had_lock {
+        sqlx::query!(
+            "UPDATE script SET lock_error_logs = $1 WHERE hash = $2 AND workspace_id = $3
+             AND lock IS NULL AND lock_error_logs IS NOT NULL",
+            lock_error_logs,
+            head.hash.0,
+            w_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(RelockOutcome::Unchanged);
+    }
     let new_hash = deploy_relocked_version(
         &mut tx,
         head,
@@ -830,14 +889,15 @@ async fn commit_relock(
     Ok(RelockOutcome::Deployed(ScriptHash(new_hash)))
 }
 
-/// Queues another relative-import relock of `script_path`, through the same push the fan-out
+/// Queues another relative-import relock of `dependent`, through the same push the fan-out
 /// uses. The version live now was deployed while a lock was generated for its predecessor;
-/// when that deploy was a sibling relock it queued nothing for this path, and the result just
-/// discarded may have been the one generated against the current imports.
+/// when that deploy was a sibling relock it queued nothing for this path, and a deploy of an
+/// edited app carries the locks of the version it was edited from, so the result just
+/// discarded may have been the only one generated against the current imports.
 async fn requeue_relock(
     db: &DB,
     job: &MiniPulledJob,
-    script_path: &str,
+    dependent: DependencyDependent,
     deployment_message: Option<String>,
     parent_path: Option<String>,
 ) -> error::Result<()> {
@@ -847,22 +907,90 @@ async fn requeue_relock(
         .and_then(|x| x.get("already_visited"))
         .and_then(|v| serde_json::from_str::<Vec<String>>(v.get()).ok())
         .unwrap_or_default();
+    let (created_by, email, permissioned_as) = relock_deployer(job.args.as_ref().map(|x| &x.0))
+        .unwrap_or_else(|| {
+            (
+                job.created_by.clone(),
+                job.permissioned_as_email.clone(),
+                job.permissioned_as.clone(),
+            )
+        });
     trigger_dependents_to_recompute_dependencies(
         &job.workspace_id,
-        vec![DependencyDependent {
-            importer_path: script_path.to_string(),
-            importer_kind: "script".to_string(),
-            importer_node_ids: None,
-        }],
+        vec![dependent],
         deployment_message,
         parent_path,
-        &job.permissioned_as_email,
-        &job.created_by,
-        &job.permissioned_as,
+        &email,
+        &created_by,
+        &permissioned_as,
         db,
         already_visited,
+        arg_is_true(job.args.as_ref(), "skip_ci_tests"),
     )
     .await
+}
+
+const NEWER_VERSION_REQUEUED: &str = "Skipped: a newer version was deployed, relock requeued";
+
+/// A relative-import relock runs as the identity its queued version calls for, which a version
+/// deployed since may not, so it is queued again for that version rather than run on it.
+async fn requeue_for_newer_version(
+    db: &DB,
+    job: &MiniPulledJob,
+    dependent: DependencyDependent,
+) -> error::Result<()> {
+    let (deployment_message, parent_path) =
+        get_deployment_msg_and_parent_path_from_args(job.args.clone());
+    requeue_relock(db, job, dependent, deployment_message, parent_path).await
+}
+
+fn script_dependent(script_path: &str) -> DependencyDependent {
+    DependencyDependent {
+        importer_path: script_path.to_string(),
+        importer_kind: "script".to_string(),
+        importer_node_ids: None,
+    }
+}
+
+/// The version an app is served from, which is the one a relative-import relock rewrites.
+async fn published_app_version(db: &DB, w_id: &str, app_path: &str) -> error::Result<Option<i64>> {
+    Ok(sqlx::query_scalar!(
+        "SELECT versions[array_upper(versions, 1)] FROM app WHERE path = $1 AND workspace_id = $2",
+        app_path,
+        w_id
+    )
+    .fetch_optional(db)
+    .await?
+    .flatten())
+}
+
+/// The dependency-map node id of every inline script of an app version's `value`.
+fn app_component_ids(value: &Value) -> error::Result<Vec<String>> {
+    let mut ids = vec![];
+    windmill_common::apps::traverse_app_inline_scripts(value, None, &mut |_, id| {
+        ids.push(id.unwrap_or_default());
+        Ok(())
+    })?;
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// A raw app's runnables are recorded in the dependency map under their name in `runnables`.
+/// Versions deployed before that recorded every runnable under the empty node id, so a relock
+/// asking for that id relocks each of them.
+fn expand_legacy_raw_app_components(
+    components_to_relock: Option<Vec<String>>,
+    value: &Value,
+) -> Option<Vec<String>> {
+    let mut components = components_to_relock?;
+    if let Some(i) = components.iter().position(String::is_empty) {
+        components.swap_remove(i);
+        if let Some(Value::Object(runnables)) = value.get(RAW_APP_RUNNABLES) {
+            components.extend(runnables.keys().cloned());
+        }
+    }
+    Some(components)
 }
 
 fn remove_ansi_codes(s: &str) -> String {
@@ -870,6 +998,12 @@ fn remove_ansi_codes(s: &str) -> String {
         static ref ANSI_REGEX: regex::Regex = regex::Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").unwrap();
     }
     ANSI_REGEX.replace_all(s, "").to_string()
+}
+
+/// Why a relock was queued without an identity to run as, see [`RELOCK_REFUSED_ARG`].
+fn refused_relock(job: &MiniPulledJob) -> Option<String> {
+    let reason = job.args.as_ref()?.get(RELOCK_REFUSED_ARG)?;
+    serde_json::from_str(reason.get()).ok()
 }
 
 pub async fn handle_flow_dependency_job(
@@ -965,7 +1099,7 @@ pub async fn handle_flow_dependency_job(
     // - Preview raw flow in the `queue` or `job` table.
     let (mut flow, mut extras) = match job.runnable_id {
         Some(ScriptHash(id)) => {
-            let flow = cache::flow::fetch_version(db, id).await?;
+            let flow = cache::flow::fetch_version(db, &job.workspace_id, id).await?;
             (flow.value().clone(), flow.extras())
         }
         _ => match preview_data {
@@ -975,38 +1109,39 @@ pub async fn handle_flow_dependency_job(
     };
 
     // When triggered by a relative import (e.g. a dependent script was updated),
-    // the version captured at job creation time may be stale if the flow was
-    // updated between job creation and execution. Re-query the latest version
-    // and read the current flow value from the flow table to avoid overwriting
-    // a newer flow definition with a stale one.
+    // the flow may have been updated between job creation and execution: a newer
+    // version is relocked by a job of its own. Otherwise read the current flow value
+    // from the flow table to avoid overwriting it with a stale one.
     let version = if triggered_by_relative_import && !skip_flow_update {
-        let latest_version = sqlx::query_scalar!(
-            "SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2 ORDER BY created_at DESC LIMIT 1",
+        // One statement, so the value read is the latest version's: a deploy writes both in one
+        // transaction, and the relock runs as the identity its queued version calls for.
+        let current = sqlx::query!(
+            "SELECT value AS \"value!: Json<Box<RawValue>>\",
+                (SELECT id FROM flow_version WHERE path = $1 AND workspace_id = $2
+                 ORDER BY created_at DESC LIMIT 1) AS latest_version
+             FROM flow WHERE path = $1 AND workspace_id = $2",
             job_path,
             job.workspace_id
         )
         .fetch_optional(db)
         .await?;
 
-        if let Some(latest_version) = latest_version {
+        if let Some((raw_flow_value, Some(latest_version))) =
+            current.map(|r| (r.value, r.latest_version))
+        {
             if version != Some(latest_version) {
-                tracing::info!(
-                    "Flow version changed since dependency job was queued ({:?} -> {}), using latest",
-                    version,
-                    latest_version
-                );
+                let dependent = DependencyDependent {
+                    importer_path: job_path.clone(),
+                    importer_kind: "flow".to_string(),
+                    importer_node_ids: nodes_to_relock.clone(),
+                };
+                requeue_for_newer_version(db, &job, dependent).await?;
+                return Ok(to_raw_value_owned(
+                    json!({ "status": NEWER_VERSION_REQUEUED }),
+                ));
             }
-            // Read the current flow value from the flow table (not version cache).
-            // This ensures we have the latest committed state, including any locks
-            // computed by a concurrent FlowDependencies job from a direct flow update.
-            let raw_flow_value = sqlx::query_scalar!(
-                "SELECT value AS \"value!: Json<Box<RawValue>>\" FROM flow WHERE path = $1 AND workspace_id = $2",
-                job_path,
-                job.workspace_id
-            )
-            .fetch_one(db)
-            .await?;
-
+            // The flow table rather than the version cache: it holds the locks a concurrent
+            // FlowDependencies job from a direct flow update may have computed.
             let flow_data = cache::FlowData::from_raw(raw_flow_value.0)?;
             flow = flow_data.value().clone();
             extras = flow_data.extras();
@@ -1018,6 +1153,17 @@ pub async fn handle_flow_dependency_job(
     } else {
         version
     };
+    if let Some(reason) = refused_relock(&job) {
+        sqlx::query!(
+            "UPDATE flow SET lock_error_logs = $1 WHERE path = $2 AND workspace_id = $3",
+            &reason,
+            &job_path,
+            &job.workspace_id
+        )
+        .execute(db)
+        .await?;
+        return Err(Error::ExecutionErr(reason));
+    }
 
     // Phase 1: short tx that clears stale rows + snapshots dep_map. Committed
     // before phase 2 so subprocesses don't hold row locks. Outer timeout fails
@@ -1334,7 +1480,11 @@ pub async fn handle_flow_dependency_job(
 /// Set by a deploy someone made of a perpetual script, and by nothing else: a relock this path
 /// gets because an imported script changed leaves the runs of the version it replaces alone.
 fn restart_perpetual_runs_from_args(args: Option<&Json<HashMap<String, Box<RawValue>>>>) -> bool {
-    args.and_then(|args| args.0.get("restart_perpetual_runs"))
+    arg_is_true(args, "restart_perpetual_runs")
+}
+
+fn arg_is_true(args: Option<&Json<HashMap<String, Box<RawValue>>>>, name: &str) -> bool {
+    args.and_then(|args| args.0.get(name))
         .and_then(|value| serde_json::from_str::<bool>(value.get()).ok())
         .unwrap_or(false)
 }
@@ -1615,6 +1765,8 @@ async fn lock_modules(
                     parallel,
                     parallelism,
                     squash,
+                    iteration_label,
+                    failure_threshold,
                 } => {
                     let nmodules;
                     (nmodules, nmodified_ids, nerrors) = Box::pin(lock_modules(
@@ -1647,10 +1799,12 @@ async fn lock_modules(
                         parallel,
                         parallelism,
                         squash,
+                        iteration_label,
+                        failure_threshold,
                     }
                     .into()
                 }
-                FlowModuleValue::BranchAll { branches, parallel } => {
+                FlowModuleValue::BranchAll { branches, parallel, parallelism } => {
                     let mut nbranches = vec![];
                     for mut b in branches {
                         let nmodules;
@@ -1683,9 +1837,19 @@ async fn lock_modules(
                         b.modules = nmodules;
                         nbranches.push(b)
                     }
-                    e.value = FlowModuleValue::BranchAll { branches: nbranches, parallel }.into()
+                    e.value =
+                        FlowModuleValue::BranchAll { branches: nbranches, parallel, parallelism }
+                            .into()
                 }
-                FlowModuleValue::WhileloopFlow { modules, modules_node, skip_failures, squash } => {
+                FlowModuleValue::WhileloopFlow {
+                    modules,
+                    modules_node,
+                    skip_failures,
+                    squash,
+                    max_iterations,
+                    max_duration_secs,
+                    failure_threshold,
+                } => {
                     let nmodules;
                     (nmodules, nmodified_ids, nerrors) = Box::pin(lock_modules(
                         modules,
@@ -1714,8 +1878,57 @@ async fn lock_modules(
                         modules_node,
                         skip_failures,
                         squash,
+                        max_iterations,
+                        max_duration_secs,
+                        failure_threshold,
                     }
                     .into()
+                }
+                FlowModuleValue::TryCatch {
+                    try_modules,
+                    try_node,
+                    catch,
+                    catch_node,
+                    catch_if,
+                } => {
+                    let mut locked = vec![];
+                    for modules in [try_modules, catch] {
+                        let (nmodules, inner_modified_ids, inner_errors) = Box::pin(lock_modules(
+                            modules,
+                            job,
+                            mem_peak,
+                            canceled_by,
+                            job_dir,
+                            db,
+                            worker_name,
+                            worker_dir,
+                            job_path,
+                            base_internal_url,
+                            token,
+                            locks_to_reload,
+                            occupancy_metrics,
+                            skip_flow_update,
+                            &raw_deps,
+                            dependency_map,
+                            raw_workspace_dependencies_o,
+                            triggered_by_relative_import,
+                            temp_script_refs,
+                        ))
+                        .await?;
+                        nmodified_ids.extend(inner_modified_ids);
+                        errors.extend(inner_errors);
+                        locked.push(nmodules);
+                    }
+                    let catch = locked.pop().unwrap_or_default();
+                    let try_modules = locked.pop().unwrap_or_default();
+                    e.value = FlowModuleValue::TryCatch {
+                        try_modules,
+                        try_node,
+                        catch,
+                        catch_node,
+                        catch_if,
+                    }
+                    .into();
                 }
                 FlowModuleValue::BranchOne { branches, default, default_node } => {
                     let mut nbranches = vec![];
@@ -1965,7 +2178,6 @@ async fn lock_modules(
             triggered_by_relative_import,
             job_path,
             Some(&e.id),
-            "flow",
             &temp_script_refs,
         )
         .await;
@@ -2093,8 +2305,10 @@ async fn insert_app_script(
     code: String,
     lock: Option<String>,
     language: Option<ScriptLang>,
+    modules: Option<BTreeMap<String, ScriptModule>>,
 ) -> Result<AppScriptId> {
     let code_sha256 = format!("{:x}", sha2::Sha256::digest(&code));
+    let modules = modules.map(|m| serde_json::to_value(m)).transpose()?;
     let hash = {
         let mut hasher = sha2::Sha256::new();
         hasher.update(app.to_le_bytes());
@@ -2106,14 +2320,18 @@ async fn insert_app_script(
                 relative_imports_bytes(db, Some(&code), &format!("{path}/app"), language).await?,
             );
         }
+        // Only when present, so a runnable without modules keeps the id it already had.
+        if let Some(modules) = modules.as_ref() {
+            hasher.update(modules.to_string());
+        }
         format!("{:x}", hasher.finalize())
     };
 
     // Insert the app script if it doesn't exist.
     sqlx::query_scalar!(
         r#"
-        INSERT INTO app_script (app, hash, lock, code, code_sha256)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO app_script (app, hash, lock, code, code_sha256, modules)
+        VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (hash) DO UPDATE SET app = EXCLUDED.app -- trivial update to return the id
         RETURNING id
         "#,
@@ -2121,7 +2339,8 @@ async fn insert_app_script(
         hash,
         lock,
         code,
-        code_sha256
+        code_sha256,
+        modules
     )
     .fetch_one(db)
     .await
@@ -2245,6 +2464,22 @@ async fn reduce_flow<'c>(
                 )
                 .await?;
             }
+            TryCatch { try_modules, try_node, catch, catch_node, .. } => {
+                for (modules, node) in [(try_modules, try_node), (catch, catch_node)] {
+                    // Without the failure module, as the worker starts a preview's.
+                    tx = insert_flow_modules(
+                        tx,
+                        path,
+                        workspace_id,
+                        None,
+                        same_worker,
+                        preserve_step_tags,
+                        modules,
+                        node,
+                    )
+                    .await?;
+                }
+            }
             BranchOne { branches, default, default_node, .. } => {
                 for branch in branches.iter_mut() {
                     tx = insert_flow_modules(
@@ -2299,6 +2534,7 @@ async fn reduce_app(
     path: &str,
     value: &mut Value,
     app: i64,
+    raw_app_runnables: &RawAppRunnables,
 ) -> Result<()> {
     match value {
         Value::Object(object) => {
@@ -2319,26 +2555,20 @@ async fn reduce_app(
                     Value::String(s) => Some(s),
                     _ => None,
                 });
-                let id = insert_app_script(
-                    db,
-                    path,
-                    app,
-                    code,
-                    lock,
-                    language.map(|v| from_value(v).ok()).flatten(),
-                )
-                .await?;
+                let language: Option<ScriptLang> = language.and_then(|v| from_value(v).ok());
+                let modules = language.and_then(|l| raw_app_runnables.modules_of(path, &code, l));
+                let id = insert_app_script(db, path, app, code, lock, language, modules).await?;
                 // insert the `id` into the `script` object:
                 script.insert("id".to_string(), json!(id.0));
             } else {
                 for (_, value) in object {
-                    Box::pin(reduce_app(db, path, value, app)).await?;
+                    Box::pin(reduce_app(db, path, value, app, raw_app_runnables)).await?;
                 }
             }
         }
         Value::Array(array) => {
             for value in array {
-                Box::pin(reduce_app(db, path, value, app)).await?;
+                Box::pin(reduce_app(db, path, value, app, raw_app_runnables)).await?;
             }
         }
         _ => {}
@@ -2383,6 +2613,7 @@ async fn lock_modules_app(
     raw_workspace_dependencies_o: &Option<RawWorkspaceDependencies>,
     triggered_by_relative_import: bool,
     temp_script_refs: &Option<HashMap<String, String>>,
+    raw_app_runnables: &RawAppRunnables,
 ) -> Result<Value> {
     match value {
         Value::Object(mut m) => {
@@ -2417,15 +2648,18 @@ async fn lock_modules_app(
                                 .to_string();
                             let mut logs = "".to_string();
 
-                            let referenced_paths = extract_referenced_paths(
-                                &content,
-                                &format!("{job_path}/app"),
-                                Some(language),
-                            );
+                            let referenced_paths =
+                                raw_app_runnables.referenced_paths(job_path, &content, language);
+                            // The lock covers what the imported runnables import, and nothing
+                            // records whether one of them changed, so it is never reused.
+                            let modules =
+                                raw_app_runnables.modules_of(job_path, &content, language);
+                            let modules = modules.map(|m| m.into_iter().collect::<HashMap<_, _>>());
 
                             if let Some((l, id)) = locks_to_reload
                                 .as_ref()
                                 .zip(container_id.as_ref())
+                                .filter(|_| modules.is_none())
                                 // TODO: Remove fallback
                                 .and_then(|e| {
                                     if *WMDEBUG_NO_COMPONENTS_TO_RELOCK {
@@ -2447,9 +2681,10 @@ async fn lock_modules_app(
                                         .await?;
                                     return Ok(Value::Object(m.clone()));
                                 }
-                            } else if v
-                                .get("lock")
-                                .is_some_and(|x| !x.as_str().unwrap().trim().is_empty())
+                            } else if modules.is_none()
+                                && v.get("lock")
+                                    .and_then(|x| x.as_str())
+                                    .is_some_and(|s| !s.trim().is_empty())
                             {
                                 if skip_creating_new_lock(&language, &content)
                                     && (MIN_VERSION_SUPPORTS_DEBOUNCING_V2.met().await
@@ -2486,14 +2721,13 @@ async fn lock_modules_app(
                                 base_internal_url,
                                 token,
                                 &format!("{}/app", job.runnable_path()),
-                                None,
+                                modules.as_ref(),
                                 occupancy_metrics,
                                 &None,
                                 existing_lock,
                                 triggered_by_relative_import,
                                 &job.runnable_path(),
                                 container_id.as_deref(),
-                                "app",
                                 temp_script_refs,
                             )
                             .await;
@@ -2549,6 +2783,36 @@ async fn lock_modules_app(
                 }
             }
             for (a, b) in m.clone().into_iter() {
+                if let Some(runnables) = raw_app_runnables_map(&a, &b, container_id.as_ref()) {
+                    let mut locked = serde_json::Map::new();
+                    for (id, runnable) in runnables {
+                        let runnable = lock_modules_app(
+                            runnable.clone(),
+                            job,
+                            mem_peak,
+                            canceled_by,
+                            job_dir,
+                            db,
+                            worker_name,
+                            worker_dir,
+                            job_path,
+                            base_internal_url,
+                            token,
+                            occupancy_metrics,
+                            locks_to_reload,
+                            Some(id.clone()),
+                            dependency_map,
+                            raw_workspace_dependencies_o,
+                            triggered_by_relative_import,
+                            temp_script_refs,
+                            raw_app_runnables,
+                        )
+                        .await?;
+                        locked.insert(id.clone(), runnable);
+                    }
+                    m.insert(a, Value::Object(locked));
+                    continue;
+                }
                 m.insert(
                     a.clone(),
                     lock_modules_app(
@@ -2573,6 +2837,7 @@ async fn lock_modules_app(
                         raw_workspace_dependencies_o,
                         triggered_by_relative_import,
                         temp_script_refs,
+                        raw_app_runnables,
                     )
                     .await?,
                 );
@@ -2602,6 +2867,7 @@ async fn lock_modules_app(
                         raw_workspace_dependencies_o,
                         triggered_by_relative_import,
                         temp_script_refs,
+                        raw_app_runnables,
                     )
                     .await?,
                 );
@@ -2661,31 +2927,31 @@ pub async fn handle_app_dependency_job(
         .and_then(|x| x.get("temp_script_refs"))
         .and_then(|v| serde_json::from_str(v.get()).ok());
 
-    // The version captured at job creation can be stale (the app may have been
-    // redeployed since). Relock the current latest instead, mirroring the flow
-    // dependency handler.
-    let id = if triggered_by_relative_import {
-        let latest_version = sqlx::query_scalar!(
-            "SELECT id FROM app_version WHERE app_id = (SELECT id FROM app WHERE path = $1 AND workspace_id = $2) ORDER BY created_at DESC LIMIT 1",
-            job_path,
-            job.workspace_id
-        )
-        .fetch_optional(db)
-        .await?;
-        match latest_version {
-            Some(latest_version) if latest_version != id => {
-                tracing::info!(
-                    "App version changed since dependency job was queued ({} -> {}), using latest",
-                    id,
-                    latest_version
-                );
-                latest_version
+    // A relative-import relock rewrites the published version in place and deploys no new one,
+    // and that version was tallied by the deploy that published it.
+    if triggered_by_relative_import {
+        *deployment_tallied = true;
+    }
+
+    if triggered_by_relative_import {
+        match published_app_version(db, &job.workspace_id, &job_path).await? {
+            Some(published) if published != id => {
+                // The components were picked in the queued version; the published one may name
+                // them differently.
+                let dependent = DependencyDependent {
+                    importer_path: job_path.clone(),
+                    importer_kind: "app".to_string(),
+                    importer_node_ids: Some(vec![RELOCK_ALL_APP_COMPONENTS.to_string()]),
+                };
+                requeue_for_newer_version(db, &job, dependent).await?;
+                return Ok(());
             }
-            _ => id,
+            _ => {}
         }
-    } else {
-        id
-    };
+    }
+    if let Some(reason) = refused_relock(&job) {
+        return Err(Error::ExecutionErr(reason));
+    }
 
     sqlx::query!(
         "DELETE FROM workspace_runnable_dependencies WHERE app_path = $1 AND workspace_id = $2",
@@ -2695,9 +2961,14 @@ pub async fn handle_app_dependency_job(
     .execute(db)
     .await?;
 
+    // `app_version.id` is one instance-wide sequence and an imported job row carries whatever
+    // `runnable_id` it was given: only a version of an app of the job's workspace is relocked.
+    // Every write below goes through the `id` and `app_id` of this row.
     let record = sqlx::query!(
-        "SELECT app_id, value, raw_app FROM app_version WHERE id = $1",
-        id
+        "SELECT av.app_id, av.value, av.raw_app FROM app_version av JOIN app a ON a.id = av.app_id
+         WHERE av.id = $1 AND a.workspace_id = $2",
+        id,
+        &job.workspace_id
     )
     .fetch_optional(db)
     .await?
@@ -2716,6 +2987,24 @@ pub async fn handle_app_dependency_job(
 
     // TODO: Use transaction for entire segment?
     if let Some((app_id, value, is_raw_app)) = record {
+        // Every selection that can outlive its version is resolved here, against the value
+        // this job writes.
+        let relock_all = components_to_relock
+            .as_ref()
+            .is_some_and(|c| c.iter().any(|c| c == RELOCK_ALL_APP_COMPONENTS));
+        let components_to_relock = if relock_all {
+            Some(app_component_ids(&value)?)
+        } else if is_raw_app {
+            expand_legacy_raw_app_components(components_to_relock, &value)
+        } else {
+            components_to_relock
+        };
+        let read_value = value.clone();
+        let raw_app_runnables = if is_raw_app {
+            RawAppRunnables::from_value(&job_path, &value)
+        } else {
+            RawAppRunnables::default()
+        };
         let value = lock_modules_app(
             value,
             &job,
@@ -2733,8 +3022,11 @@ pub async fn handle_app_dependency_job(
             None,
             &mut dependency_map,
             &raw_workspace_dependencies_o,
-            triggered_by_relative_import,
+            // A relock of every component regenerates every lock: the imported lock hashes a
+            // skip compares are stamped even by a deploy that kept its editor's stale lock.
+            triggered_by_relative_import && !relock_all,
             &temp_script_refs,
+            &raw_app_runnables,
         )
         .await?;
 
@@ -2747,20 +3039,11 @@ pub async fn handle_app_dependency_job(
 
         // Compute a lite version of the app value (w/ `inlineScript.{lock,code}`).
         let mut value_lite = value.clone();
-        reduce_app(db, &job_path, &mut value_lite, app_id).await?;
+        reduce_app(db, &job_path, &mut value_lite, app_id, &raw_app_runnables).await?;
         if let Value::Object(object) = &mut value_lite {
             object.insert("version".to_string(), json!(id));
             object.remove("files");
         }
-        sqlx::query!(
-            "INSERT INTO app_version_lite (id, value) VALUES ($1, $2)
-             ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value",
-            id,
-            sqlx::types::Json(to_raw_value(&value_lite)) as sqlx::types::Json<Box<RawValue>>,
-        )
-        .execute(db)
-        .await?;
-
         // Re-check cancelation to ensure we don't accidentially override an app.
         if sqlx::query_scalar!(
             "SELECT canceled_by IS NOT NULL AS \"canceled!\" FROM v2_job_queue WHERE id = $1",
@@ -2777,27 +3060,63 @@ pub async fn handle_app_dependency_job(
             return Ok(());
         }
 
-        sqlx::query!("UPDATE app_version SET value = $1 WHERE id = $2", value, id,)
-            .execute(db)
-            .await?;
+        let (deployment_message, parent_path) =
+            get_deployment_msg_and_parent_path_from_args(job.args.clone());
 
-        // Re-publish the relocked version as latest for cache invalidation, but
-        // only if it is still the latest: the guard makes this a single atomic,
-        // never-demoting statement. Without it, a concurrent deploy that landed a
-        // newer version (e.g. same git-sync push) would be reverted, pointing a
-        // raw app's bundle_secret at a version with no bundle (404 / white screen).
-        if triggered_by_relative_import {
-            sqlx::query!(
-                "UPDATE app SET versions = array_append(versions, $1::bigint) WHERE path = $2 AND workspace_id = $3 AND versions[array_upper(versions, 1)] = $1::bigint",
-                id,
+        let mut tx = db.begin().await?;
+        // Only the published version is relocked: a raw app's bundle is stored under the
+        // version id it was deployed with, so serving any other version 404s its bundle.
+        // The row lock orders this against a deploy appending a newer version.
+        let superseded = triggered_by_relative_import
+            && sqlx::query_scalar!(
+                "SELECT versions[array_upper(versions, 1)] FROM app WHERE path = $1 AND workspace_id = $2 FOR NO KEY UPDATE",
                 &job_path,
                 &job.workspace_id
             )
-            .execute(db)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+                != Some(id);
+        // Every relock of the app, and the dependency job of the deploy that published it,
+        // write this one row: overwriting a write made since it was read would drop its locks.
+        let current = sqlx::query_scalar!(
+            "SELECT value FROM app_version WHERE id = $1 FOR NO KEY UPDATE",
+            id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if superseded || current.as_ref() != Some(&read_value) {
+            drop(tx);
+            let log_msg = format!(
+                "\nApp version {id} was rewritten or superseded while its locks were generated; discarding them and queueing a relock of the published version"
+            );
+            tracing::info!(workspace_id = %job.workspace_id, job_id = %job.id, "{log_msg}");
+            append_logs(&job.id, &job.workspace_id, log_msg, &db.into()).await;
+            tally_unfinished_dependency_deploy(db, &job, deployment_tallied).await;
+            if current.is_some() {
+                // The version published when the queued relock runs may name its components
+                // differently than this one, and carry its editor's stale locks.
+                let dependent = DependencyDependent {
+                    importer_path: job_path,
+                    importer_kind: "app".to_string(),
+                    importer_node_ids: Some(vec![RELOCK_ALL_APP_COMPONENTS.to_string()]),
+                };
+                requeue_relock(db, &job, dependent, deployment_message, parent_path).await?;
+            }
+            return Ok(());
         }
-        let (deployment_message, parent_path) =
-            get_deployment_msg_and_parent_path_from_args(job.args.clone());
+        sqlx::query!("UPDATE app_version SET value = $1 WHERE id = $2", value, id,)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query!(
+            "INSERT INTO app_version_lite (id, value) VALUES ($1, $2)
+             ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value",
+            id,
+            sqlx::types::Json(to_raw_value(&value_lite)) as sqlx::types::Json<Box<RawValue>>,
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
 
         let deployed_object = if is_raw_app {
             DeployedObject::RawApp { path: job_path, version: id, parent_path: parent_path.clone() }
@@ -2946,7 +3265,7 @@ async fn python_dep(
     py_version: crate::PyV,
     annotations: PythonAnnotations,
 ) -> std::result::Result<String, Error> {
-    use windmill_common::worker::{split_python_requirements, PyVAlias};
+    use windmill_common::worker::split_python_requirements;
 
     create_dependencies_dir(job_dir).await;
 
@@ -2960,7 +3279,7 @@ async fn python_dep(
         worker_name,
         w_id,
         occupancy_metrics,
-        py_version,
+        py_version.clone(),
         annotations.no_cache,
     )
     .await;
@@ -2977,8 +3296,7 @@ async fn python_dep(
             job_dir,
             worker_dir,
             occupancy_metrics,
-            // final_version,
-            PyVAlias::default().into(),
+            py_version,
             None,
         )
         .await;
@@ -3008,13 +3326,33 @@ async fn ansible_dep(
     token: &str,
     base_internal_url: &str,
 ) -> std::result::Result<String, Error> {
-    use windmill_parser_yaml::add_versions_to_requirements_yaml;
-
     use crate::ansible_executor::{
         create_ansible_cfg, get_collection_locks, get_git_ssh_cmd, get_role_locks,
         install_galaxy_collections,
     };
     use windmill_common::client::AuthedClient;
+
+    let py_version = match crate::ansible_executor::ansible_python_version().await {
+        Some(v) => v,
+        None => {
+            let v = crate::PyV::gravitational_version(job_id, w_id, Some(db.clone().into())).await;
+            if !reqs.python_reqs.is_empty() {
+                append_logs(
+                    job_id,
+                    w_id,
+                    format!(
+                        "WARN: could not read the python version of ansible-playbook here, \
+                         the python dependencies are locked for python {}. If ansible runs on \
+                         another version, run dependency jobs on a worker with ansible.\n",
+                        *v
+                    ),
+                    &Connection::Sql(db.clone()),
+                )
+                .await;
+            }
+            v
+        }
+    };
 
     let python_lockfile = python_dep(
         reqs.python_reqs.join("\n").to_string(),
@@ -3027,7 +3365,7 @@ async fn ansible_dep(
         w_id,
         worker_dir,
         &mut Some(occupancy_metrics),
-        crate::PyV::gravitational_version(job_id, w_id, Some(db.clone().into())).await,
+        py_version,
         PythonAnnotations::default(),
     )
     .await?;
@@ -3084,8 +3422,12 @@ async fn ansible_dep(
             (HashMap::new(), String::new())
         };
 
-        let (reqs_yaml, logs3) =
-            add_versions_to_requirements_yaml(&collections, &role_versions, &collection_versions)?;
+        let (reqs_yaml, logs3) = windmill_parse_helper::add_versions_to_requirements_yaml_blocking(
+            &windmill_parse_helper::ParseCtx::NONE,
+            &collections,
+            &role_versions,
+            &collection_versions,
+        )?;
 
         let logs = format!("\n{logs1}\n{logs2}\n{logs3}\n");
 
@@ -3116,14 +3458,12 @@ async fn try_skip_relock(
     w_id: &str,
     base_path: &str,
     step_id: Option<&str>,
-    runnable_type: &str,
     existing_lock: Option<&str>,
 ) -> error::Result<Option<String>> {
     tracing::debug!(
         workspace_id = %w_id,
         base_path = %base_path,
         step_id = ?step_id,
-        runnable_type = %runnable_type,
         has_existing_lock = existing_lock.is_some(),
         "try_skip_relock: checking if we can skip"
     );
@@ -3186,34 +3526,9 @@ async fn try_skip_relock(
         return Ok(None);
     }
 
-    // Fetch existing lock based on runnable type
-    let lock = match (runnable_type, existing_lock) {
-        // A script's module asks with the script's own type and hands over the lock it last
-        // deployed with. The path's lock below is the parent script's, and a module given
-        // that loses whatever it resolves on its own.
-        ("script", Some(module_lock)) => Some(module_lock.to_string()),
-        ("script", None) => sqlx::query_scalar!(
-            "SELECT lock FROM script WHERE path = $1 AND workspace_id = $2 AND lock IS NOT NULL
-             AND deleted = false ORDER BY created_at DESC LIMIT 1",
-            base_path,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?
-        .flatten(),
-
-        ("flow" | "app", existing_lock) => existing_lock.map(|s| s.to_string()),
-        _ => None,
-    };
-
-    tracing::debug!(
-        workspace_id = %w_id,
-        base_path = %base_path,
-        lock_found = lock.is_some(),
-        "try_skip_relock: lock fetch result"
-    );
-
-    Ok(lock)
+    // Nothing to keep when the version being relocked never locked. An earlier version's lock is
+    // no substitute: it was generated from other code, and committing it would clear the failure.
+    Ok(existing_lock.map(|s| s.to_string()))
 }
 
 /// Captures dependencies for a script and generates a lockfile.
@@ -3243,15 +3558,19 @@ async fn capture_dependency_job(
     //   not the `script_path` which may have `/flow` or `/app` appended.
     base_path: &str,
     step_id: Option<&str>,
-    runnable_type: &str, // "script", "flow", or "app"
     // Map of script path -> content hash for resolving imports from temp storage (CLI).
     temp_script_refs: &Option<HashMap<String, String>>,
 ) -> error::Result<String> {
+    // Before the requirements are parsed or `git`/`ansible-galaxy` is started, for scripts,
+    // flow steps and app inline scripts alike.
+    if *job_language == ScriptLang::Ansible {
+        windmill_common::worker::check_ansible_enabled()?;
+    }
     // Check if we can skip relocking:
     // - Must be triggered by relative import
     // - Debug flag must not be set
     if triggered_by_relative_import && !*WMDEBUG_NO_RELOCK_SKIP_OPTIMIZATION {
-        match try_skip_relock(db, w_id, base_path, step_id, runnable_type, existing_lock).await {
+        match try_skip_relock(db, w_id, base_path, step_id, existing_lock).await {
             Ok(Some(lock)) => {
                 let log_msg = match step_id {
                     Some(id) => format!(
@@ -3311,6 +3630,7 @@ async fn capture_dependency_job(
                         &mut locked_v,
                         raw_workspace_dependencies_o,
                         temp_script_refs,
+                        windmill_parser_py_imports::module_sources(script_path, modules).as_ref(),
                     )
                     .await?
                     .0
@@ -3361,7 +3681,10 @@ async fn capture_dependency_job(
 
             #[cfg(feature = "python")]
             {
-                let (_logs, reqs, _) = windmill_parser_yaml::parse_ansible_reqs(job_raw_code)?;
+                let (_logs, reqs, _) = windmill_parse_helper::ansible_requirements_blocking(
+                    &windmill_parse_helper::ParseCtx::NONE,
+                    job_raw_code,
+                )?;
 
                 ansible_dep(
                     reqs.unwrap_or_default(),
@@ -3436,6 +3759,12 @@ async fn capture_dependency_job(
             // TODO: move inside gen_bun_lockfile
             if !wd_exist {
                 write_file(job_dir, "main.ts", job_raw_code)?;
+                // The lock has to cover what the modules import, and the loader resolves a
+                // relative import against these files before asking for a deployed script.
+                if let Some(modules) = modules {
+                    crate::worker::write_module_files(job_dir, modules, None, Some(*job_language))
+                        .await?;
+                }
             }
             if let Some(lock) = gen_bun_lockfile(
                 mem_peak,
@@ -3454,13 +3783,13 @@ async fn capture_dependency_job(
                 &mut Some(occupancy_metrics),
                 temp_script_refs,
                 false,
+                &[],
             )
             .await?
             {
-                // Nothing here writes the module files, so a bundle built now resolves a
-                // multi-file script's relative imports remotely rather than from its
-                // modules; caching that under a key naming them would serve the wrong
-                // code to every run. Leave it to the first run instead.
+                // A runnable with modules bundles on its first run instead: a multi-file
+                // script's per-module lock pass also lands here, once per module, and would
+                // prebundle each module as if it were an entrypoint no run ever asks for.
                 if !wd_exist && modules.map_or(true, |m| m.is_empty()) {
                     crate::bun_executor::prebundle_bun_script(
                         job_raw_code,
@@ -3581,18 +3910,70 @@ async fn capture_dependency_job(
         }
         #[cfg(feature = "rlang")]
         ScriptLang::Rlang => {
-            r_executor::resolve(
-                job_id,
+            let client = windmill_common::client::AuthedClient::new(
+                base_internal_url.to_string(),
+                w_id.to_string(),
+                token.to_string(),
+                None,
+            );
+            let imports = r_executor::source_imports(
                 job_raw_code,
-                mem_peak,
-                canceled_by,
-                job_dir,
-                &Connection::Sql(db.clone()),
-                worker_name,
-                w_id,
-                false,
+                script_path,
+                &client,
+                temp_script_refs.as_ref(),
             )
-            .await?
+            .await?;
+            for (path, _, reason) in &imports.missing {
+                append_logs(
+                    job_id,
+                    w_id,
+                    format!("\nsource() of {path}: {reason}. Its packages are not locked\n"),
+                    &Connection::Sql(db.clone()),
+                )
+                .await;
+            }
+            let deps_code = r_executor::with_source_imports(job_raw_code, &imports.scripts);
+            match workspace_dependencies.get_r()? {
+                Some(lock) => {
+                    r_executor::check_workspace_lock(
+                        job_id,
+                        w_id,
+                        &deps_code,
+                        &lock,
+                        &Connection::Sql(db.clone()),
+                    )
+                    .await?;
+                    lock
+                }
+                None => {
+                    let runtime = r_executor::RRuntime::detect().await?;
+                    if let Some(mismatch) = runtime.mismatch(job_raw_code) {
+                        // The lock is still resolved here, where the deploy runs: its versions may
+                        // not install on the requested R unless dependency jobs run on that worker
+                        // group.
+                        append_logs(
+                            job_id,
+                            w_id,
+                            format!("\n{mismatch}: locking under this worker's R\n"),
+                            &Connection::Sql(db.clone()),
+                        )
+                        .await;
+                    }
+                    r_executor::resolve(
+                        job_id,
+                        &deps_code,
+                        mem_peak,
+                        canceled_by,
+                        job_dir,
+                        &Connection::Sql(db.clone()),
+                        worker_name,
+                        w_id,
+                        false,
+                        &runtime,
+                    )
+                    .await?
+                }
+            }
         }
         ScriptLang::Powershell => workspace_dependencies.get_powershell()?.unwrap_or_default(),
         // for related places search: ADD_NEW_LANG

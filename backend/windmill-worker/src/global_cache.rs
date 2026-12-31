@@ -1,3 +1,6 @@
+// Only the enterprise object-store tar helpers use this; `load_cache` below qualifies
+// `std::time::Instant` directly, so the import is dead in other builds.
+#[cfg(all(feature = "enterprise", feature = "parquet"))]
 use tokio::time::Instant;
 use windmill_common::error;
 
@@ -106,7 +109,7 @@ pub async fn build_tar_and_push(
 
     let tar_file = std::fs::File::create(&tar_path)?;
     let mut tar = tar::Builder::new(tar_file);
-    tar.append_dir_all(".", &folder)?;
+    windmill_common::worker::append_dir_to_tar(&mut tar, std::path::Path::new(&folder))?;
     // Write the trailing zero blocks and close the inner file BEFORE std::fs::read
     // below. Without this, the bytes we upload to S3 are an unfinalized archive.
     drop(tar.into_inner()?);
@@ -199,6 +202,10 @@ pub async fn pull_from_tar(
     Ok(())
 }
 
+// Only `pull_from_tar` (the enterprise object-store cache path) still unpacks a tar
+// through this helper; the codebase-bundle path uses `extract_codebase_tar` instead.
+// Gate it with the caller's cfg so it is not dead code in other builds.
+#[cfg(all(feature = "enterprise", feature = "parquet"))]
 pub fn extract_tar(tar: bytes::Bytes, folder: &str) -> error::Result<()> {
     use bytes::Buf;
 
@@ -207,7 +214,9 @@ pub fn extract_tar(tar: bytes::Bytes, folder: &str) -> error::Result<()> {
 
     let mut ar = tar::Archive::new(tar.reader());
 
-    if let Err(e) = ar.unpack(folder) {
+    if let Err(e) =
+        windmill_common::worker::unpack_dependency_tar(&mut ar, std::path::Path::new(folder))
+    {
         tracing::info!("Failed to untar to {folder}. Error: {:?}", e);
         std::fs::remove_dir_all(&folder)?;
         return Err(error::Error::ExecutionErr(format!(
@@ -389,7 +398,7 @@ pub async fn save_cache(
             );
             let tar_file = std::fs::File::create(&tar_path)?;
             let mut tar = tar::Builder::new(tar_file);
-            tar.append_dir_all(".", &origin)?;
+            windmill_common::worker::append_dir_to_tar(&mut tar, &PathBuf::from(origin))?;
             drop(tar.into_inner()?);
             let tar_metadata = tokio::fs::metadata(&tar_path).await;
             if tar_metadata.is_err() || tar_metadata.as_ref().unwrap().len() == 0 {
@@ -404,6 +413,11 @@ pub async fn save_cache(
         };
 
         let bytes = std::fs::read(&file_to_cache)?;
+        if is_dir {
+            if let Err(e) = tokio::fs::remove_file(&file_to_cache).await {
+                tracing::warn!("Failed to remove cache tar {file_to_cache}: {e}");
+            }
+        }
         let put = bounded_cache_io("uploading", _remote_cache_path, async {
             os.put(&Path::from(_remote_cache_path), bytes.into())
                 .await
@@ -414,9 +428,6 @@ pub async fn save_cache(
             tracing::error!("Failed to put bin to object store: {_remote_cache_path}. Error: {e}");
         } else {
             _cached_to_s3 = true;
-            if is_dir {
-                tokio::fs::remove_dir_all(&file_to_cache).await?;
-            }
         }
     }
 

@@ -89,6 +89,9 @@ export interface SyncOptions {
   includeUsers?: boolean;
   includeGroups?: boolean;
   includeSettings?: boolean;
+  /** With includeSettings: settings.yaml also states who may connect to each data table as which
+   * role. Off by default, since tenants and roles are specific to a workspace and an instance. */
+  includeDatatablePermissions?: boolean;
   includeKey?: boolean;
   skipReencryptOnKeyChange?: boolean;
   skipBranchValidation?: boolean;
@@ -117,6 +120,7 @@ export interface SyncOptions {
 export interface Codebase {
   relative_path: string;
   extra_digest_paths?: string[];
+  per_script_digest?: boolean;
   includes?: string[];
   excludes?: string[];
   assets?: {
@@ -221,6 +225,12 @@ export async function peekWorkspaceEntry(
   if (RESERVED_WORKSPACE_KEYS.has(workspaceName)) {
     return undefined;
   }
+  const entry = (await peekWorkspaces())?.[workspaceName];
+  return typeof entry === "object" && entry !== null ? entry : undefined;
+}
+
+/** The whole `workspaces` block, under the same diagnostics-only contract. */
+export async function peekWorkspaces(): Promise<WorkspacesConfig | undefined> {
   const wmillYamlPath = locateWmillYaml();
   if (!wmillYamlPath) {
     return undefined;
@@ -232,8 +242,16 @@ export async function peekWorkspaceEntry(
       conf?.gitBranches ??
       conf?.environments ??
       conf?.git_branches;
-    const entry = (workspaces as any)?.[workspaceName];
-    return typeof entry === "object" && entry !== null ? entry : undefined;
+    if (typeof workspaces !== "object" || workspaces === null) {
+      return undefined;
+    }
+    // A bare `main:` key parses as null; readConfigFile reads it as {}.
+    return Object.fromEntries(
+      Object.entries(workspaces).map(([k, v]) => [
+        k,
+        typeof v === "object" && v !== null ? v : {},
+      ])
+    ) as WorkspacesConfig;
   } catch (e) {
     log.debug(`Failed to parse ${wmillYamlPath} for workspace lookup: ${e}`);
     return undefined;
@@ -388,6 +406,7 @@ export const DEFAULT_SYNC_OPTIONS: Readonly<
       | "includeUsers"
       | "includeGroups"
       | "includeSettings"
+      | "includeDatatablePermissions"
       | "includeKey"
       | "nonDottedPaths"
       | "syncBehavior"
@@ -410,6 +429,7 @@ export const DEFAULT_SYNC_OPTIONS: Readonly<
   includeUsers: false,
   includeGroups: false,
   includeSettings: false,
+  includeDatatablePermissions: false,
   includeKey: false,
   skipWorkspaceDependencies: false,
   skipDatatableMigrations: false,
@@ -792,6 +812,24 @@ export function getEffectiveWorkspaceId(
   config: WorkspaceEntryConfig
 ): string {
   return config.workspaceId ?? workspaceName;
+}
+
+/**
+ * Whether `name` is a wmill.yaml entry for `workspaceId` itself. The deprecated
+ * --branch flag can name a branch with no entry, or the parent's entry while
+ * the target is a fork.
+ */
+export function isOwnWorkspaceEntry(
+  workspaces: WorkspacesConfig | undefined,
+  name: string | undefined,
+  workspaceId: string,
+): boolean {
+  const entry = name !== undefined ? workspaces?.[name] : undefined;
+  return (
+    !!entry &&
+    getWorkspaceNames(workspaces).includes(name!) &&
+    getEffectiveWorkspaceId(name!, entry as WorkspaceEntryConfig) === workspaceId
+  );
 }
 
 /** Get the effective git branch for a workspace entry (defaults to workspace name). */

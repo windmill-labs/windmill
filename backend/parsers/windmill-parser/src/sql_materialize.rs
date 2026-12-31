@@ -85,90 +85,221 @@ impl WrapError {
 /// it must stay behaviourally aligned with the executor's block splitter (both
 /// route wrap through `classify_wrap`, so the split they see is this one).
 pub fn split_statements(sql: &str) -> Vec<String> {
+    fn flush(cur: &mut String, out: &mut Vec<String>) {
+        let t = cur.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+        cur.clear();
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
-    // Char-wise, not byte-wise: the emitted strings are re-executed
-    // (materialize codegen) and persisted (macro registry), so a Latin-1
-    // `bytes[i] as char` decode would corrupt any multi-byte text inside
-    // statements. All delimiters are ASCII — split positions are unaffected.
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0;
-    let n = chars.len();
-    while i < n {
-        let c = chars[i];
-        // line comment — `--` (SQL) or `//`. The `//` form is not SQL, but it
-        // is how Windmill pipeline annotations (`// materialize`, `// pipeline`,
-        // …) are written, and they sit above the SQL in the same script; strip
-        // them so they don't pollute the first statement block's classification
-        // or the generated setup SQL.
-        if (c == '-' && i + 1 < n && chars[i + 1] == '-')
-            || (c == '/' && i + 1 < n && chars[i + 1] == '/')
-        {
-            while i < n && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // block comment
-        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-            continue;
-        }
-        // single-quoted string
-        if c == '\'' {
-            cur.push(c);
-            i += 1;
-            while i < n {
-                cur.push(chars[i]);
-                if chars[i] == '\'' {
-                    // doubled '' is an escaped quote, stay in string
-                    if i + 1 < n && chars[i + 1] == '\'' {
-                        cur.push('\'');
-                        i += 2;
-                        continue;
+    for (kind, range) in sql_spans(sql) {
+        let text = &sql[range];
+        match kind {
+            SqlSpan::LineComment | SqlSpan::BlockComment => {}
+            SqlSpan::Code => {
+                for (k, part) in text.split(';').enumerate() {
+                    if k > 0 {
+                        flush(&mut cur, &mut out);
                     }
-                    i += 1;
-                    break;
+                    cur.push_str(part);
                 }
-                i += 1;
             }
-            continue;
+            SqlSpan::Str { .. } | SqlSpan::QuotedIdent | SqlSpan::DollarStr => cur.push_str(text),
         }
-        // double-quoted identifier
-        if c == '"' {
-            cur.push(c);
-            i += 1;
-            while i < n {
-                cur.push(chars[i]);
-                if chars[i] == '"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c == ';' {
-            let t = cur.trim();
-            if !t.is_empty() {
-                out.push(t.to_string());
-            }
-            cur.clear();
-            i += 1;
-            continue;
-        }
-        cur.push(c);
-        i += 1;
     }
-    let t = cur.trim();
-    if !t.is_empty() {
-        out.push(t.to_string());
-    }
+    flush(&mut cur, &mut out);
     out
+}
+
+/// A lexical region of SQL text, as DuckDB reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlSpan {
+    /// Anything outside the kinds below.
+    Code,
+    /// `-- …`, or `// …` opening a line, up to the newline. The `//` form is not SQL, but
+    /// it is how pipeline annotations (`// materialize`, `// pipeline`, …) are written
+    /// above the SQL in the same script. Elsewhere `//` is DuckDB's integer division.
+    LineComment,
+    /// `/* … */`.
+    BlockComment,
+    /// `'…'` with `''` escape. `escape` marks an `E'…'` string, where a backslash also
+    /// escapes the character after it.
+    Str { escape: bool },
+    /// `"…"` with `""` escape.
+    QuotedIdent,
+    /// `$tag$ … $tag$`, the tag empty or `[A-Za-z_][A-Za-z0-9_]*`.
+    DollarStr,
+}
+
+/// Splits `sql` into consecutive spans covering it exactly, as byte ranges (every
+/// delimiter is ASCII, so each range is on char boundaries). An unterminated literal or
+/// comment runs to the end. The statement split and the partition substitution both
+/// read quotes through it, so they cannot disagree on where a literal ends.
+pub fn sql_spans(sql: &str) -> Vec<(SqlSpan, std::ops::Range<usize>)> {
+    let b = sql.as_bytes();
+    let n = b.len();
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let find = |from: usize, pat: &str| sql[from.min(n)..].find(pat).map(|p| from + p);
+    let quoted_end = |mut j: usize, quote: u8, backslash: bool| {
+        while j < n {
+            if backslash && b[j] == b'\\' {
+                j += 2;
+            } else if b[j] == quote {
+                if b.get(j + 1) == Some(&quote) {
+                    j += 2;
+                } else {
+                    return j + 1;
+                }
+            } else {
+                j += 1;
+            }
+        }
+        n
+    };
+
+    let mut spans = Vec::new();
+    let mut code_start = 0;
+    let mut i = 0;
+    while i < n {
+        let (kind, end) = match b[i] {
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                (SqlSpan::LineComment, find(i, "\n").unwrap_or(n))
+            }
+            b'/' if b.get(i + 1) == Some(&b'/')
+                && b[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&c| c != b'\n')
+                    .all(|c| c.is_ascii_whitespace()) =>
+            {
+                (SqlSpan::LineComment, find(i, "\n").unwrap_or(n))
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => (
+                SqlSpan::BlockComment,
+                find(i + 2, "*/").map_or(n, |p| p + 2),
+            ),
+            b'\'' => {
+                let escape =
+                    i > 0 && matches!(b[i - 1], b'E' | b'e') && (i < 2 || !is_ident(b[i - 2]));
+                (SqlSpan::Str { escape }, quoted_end(i + 1, b'\'', escape))
+            }
+            b'"' => (SqlSpan::QuotedIdent, quoted_end(i + 1, b'"', false)),
+            b'$' => match dollar_tag_len(b, i) {
+                Some(len) => {
+                    let tag = &sql[i..i + len];
+                    (
+                        SqlSpan::DollarStr,
+                        find(i + len, tag).map_or(n, |p| p + len),
+                    )
+                }
+                None => {
+                    i += 1;
+                    continue;
+                }
+            },
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let end = end.min(n);
+        if code_start < i {
+            spans.push((SqlSpan::Code, code_start..i));
+        }
+        spans.push((kind, i..end));
+        i = end;
+        code_start = end;
+    }
+    if code_start < n {
+        spans.push((SqlSpan::Code, code_start..n));
+    }
+    spans
+}
+
+/// Length of the `$tag$` opening delimiter at `i`, if there is one.
+fn dollar_tag_len(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i + 1;
+    while j < b.len() {
+        let c = b[j];
+        if c == b'$' {
+            return Some(j + 1 - i);
+        }
+        let ok = if j == i + 1 {
+            c.is_ascii_alphabetic() || c == b'_'
+        } else {
+            c.is_ascii_alphanumeric() || c == b'_'
+        };
+        if !ok {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Replaces `token` with `value` so the value is always read as one SQL literal: in
+/// code it becomes a complete `'…'` string literal; inside a string, quoted identifier
+/// or dollar-quoted string it becomes text escaped for that literal, so a token in a
+/// longer literal (`'s3://b/{partition}/*.parquet'`) keeps one literal. Comments are
+/// left as written. Errors when the value would end a dollar-quoted string.
+pub fn substitute_literal(sql: &str, token: &str, value: &str) -> Result<String, String> {
+    let squoted = value.replace('\'', "''");
+    let mut out = String::with_capacity(sql.len());
+    for (kind, range) in sql_spans(sql) {
+        let text = &sql[range];
+        if !text.contains(token) {
+            out.push_str(text);
+            continue;
+        }
+        match kind {
+            SqlSpan::LineComment | SqlSpan::BlockComment => out.push_str(text),
+            SqlSpan::Code => {
+                for (k, part) in text.split(token).enumerate() {
+                    if k > 0 {
+                        // `E'…'` would read backslashes as escapes; any identifier
+                        // character before a literal is apart from it anyway.
+                        let glued = out
+                            .bytes()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
+                        if glued {
+                            out.push(' ');
+                        }
+                        out.push('\'');
+                        out.push_str(&squoted);
+                        out.push('\'');
+                    }
+                    out.push_str(part);
+                }
+            }
+            SqlSpan::Str { escape: false } => out.push_str(&text.replace(token, &squoted)),
+            SqlSpan::Str { escape: true } => {
+                out.push_str(&text.replace(token, &value.replace('\\', "\\\\").replace('\'', "''")))
+            }
+            SqlSpan::QuotedIdent => out.push_str(&text.replace(token, &value.replace('"', "\"\""))),
+            SqlSpan::DollarStr => {
+                let tag_len = dollar_tag_len(text.as_bytes(), 0).unwrap_or(1);
+                let tag = &text[..tag_len];
+                let body_end = if text.len() >= 2 * tag_len && text.ends_with(tag) {
+                    text.len() - tag_len
+                } else {
+                    text.len()
+                };
+                let body = text[tag_len..body_end].replace(token, value);
+                if body.contains(tag) {
+                    return Err(format!(
+                        "the value cannot be placed inside the {tag}…{tag} string"
+                    ));
+                }
+                out.push_str(tag);
+                out.push_str(&body);
+                out.push_str(&text[body_end..]);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Lowercased top-level keyword tokens of a single statement (parens collapsed
@@ -1536,6 +1667,91 @@ mod tests {
         assert_eq!(s[0], "SET x=1");
         assert!(s[1].starts_with("SELECT"));
         assert!(s[1].contains("\"weird;col\""));
+    }
+
+    #[test]
+    fn split_keeps_dollar_quoted_strings_whole() {
+        let s = split_statements("SELECT $$a; b$$ AS x; SELECT $t$c;'$t$ AS y");
+        assert_eq!(s, ["SELECT $$a; b$$ AS x", "SELECT $t$c;'$t$ AS y"]);
+        let s = split_statements("SELECT E'it\\'s; one' AS x; SELECT 2");
+        assert_eq!(s, ["SELECT E'it\\'s; one' AS x", "SELECT 2"]);
+    }
+
+    #[test]
+    fn partition_value_stays_inside_its_literal() {
+        let tok = "{partition}";
+        let value = "it's; next --";
+        let sql =
+            format!("SELECT * FROM read_parquet('s3://b/{tok}/*.parquet') WHERE d LIKE '{tok}%'");
+        let out = substitute_literal(&sql, tok, value).unwrap();
+        assert_eq!(
+            out,
+            "SELECT * FROM read_parquet('s3://b/it''s; next --/*.parquet') \
+             WHERE d LIKE 'it''s; next --%'"
+        );
+        assert_eq!(split_statements(&out), [out.as_str()]);
+        let strs: Vec<_> = sql_spans(&out)
+            .into_iter()
+            .filter(|(k, _)| matches!(k, SqlSpan::Str { .. }))
+            .collect();
+        assert_eq!(strs.len(), 2);
+
+        // `//` inside a statement is integer division, not a comment.
+        assert_eq!(
+            substitute_literal(&format!("SELECT n // 2 FROM t WHERE d = '{tok}'"), tok, value)
+                .unwrap(),
+            "SELECT n // 2 FROM t WHERE d = 'it''s; next --'"
+        );
+        assert_eq!(
+            split_statements("// materialize\nSELECT n // 2 FROM t; SELECT 1"),
+            ["SELECT n // 2 FROM t", "SELECT 1"]
+        );
+
+        // Bare and pre-quoted tokens give one complete literal, as before.
+        let lit = "'it''s; next --'";
+        assert_eq!(
+            substitute_literal(&format!("WHERE a = {tok} AND b = '{tok}'"), tok, value).unwrap(),
+            format!("WHERE a = {lit} AND b = {lit}")
+        );
+        assert_eq!(
+            substitute_literal(&format!("WHERE d = DATE{tok}"), tok, "2024-01-01").unwrap(),
+            "WHERE d = DATE '2024-01-01'"
+        );
+
+        // The documented forms give the SQL a plain textual replacement always gave.
+        for value in [
+            "2024-01-01",
+            "2024-01-01T10",
+            "2024-W03",
+            "o'brien",
+            "a''b",
+            "é 🙂",
+        ] {
+            let lit = format!("'{}'", value.replace('\'', "''"));
+            for sql in [
+                format!("SELECT * FROM src WHERE wm_partition(ts) = {tok}"),
+                format!("SELECT * FROM src WHERE key_col = {tok} AND other = '{tok}'"),
+            ] {
+                let previous = sql.replace(&format!("'{tok}'"), &lit).replace(tok, &lit);
+                assert_eq!(substitute_literal(&sql, tok, value).unwrap(), previous);
+            }
+        }
+
+        // Escape strings, quoted identifiers and dollar-quoted strings.
+        assert_eq!(
+            substitute_literal(&format!("SELECT E'a{tok}b'"), tok, "\\'").unwrap(),
+            "SELECT E'a\\\\''b'"
+        );
+        assert_eq!(
+            substitute_literal(&format!("SELECT 1 AS \"c_{tok}\""), tok, "a\"b").unwrap(),
+            "SELECT 1 AS \"c_a\"\"b\""
+        );
+        assert_eq!(
+            substitute_literal(&format!("SELECT $q$p={tok}$q$"), tok, "it's").unwrap(),
+            "SELECT $q$p=it's$q$"
+        );
+        assert!(substitute_literal(&format!("SELECT $q${tok}$q$"), tok, "$q$; SELECT 1").is_err());
+        assert!(substitute_literal(&format!("SELECT $q${tok}q$"), tok, "$").is_err());
     }
 
     #[test]

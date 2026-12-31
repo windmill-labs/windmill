@@ -16,13 +16,13 @@ use uuid::Uuid;
 use windmill_common::{
     db::UserDB,
     error,
-    jobs::{is_safe_log_file_path, JobKind, JobStatus, JobTriggerKind},
+    jobs::{is_job_log_file_path, JobKind, JobStatus, JobTriggerKind},
     scripts::ScriptLang,
     utils::{paginate, paginate_without_limits, require_admin, Pagination},
     worker::CLOUD_HOSTED,
 };
 
-use windmill_api_auth::ApiAuthed;
+use windmill_api_auth::{check_scopes, ApiAuthed};
 
 #[derive(Serialize, Deserialize)]
 pub struct ExportableCompletedJob {
@@ -36,6 +36,9 @@ pub struct ExportableCompletedJob {
     pub permissioned_as: String,
     pub permissioned_as_email: String,
     pub kind: JobKind,
+    /// Exported for reference only: an id names a row of the exporting workspace, so an import
+    /// never stores one.
+    #[serde(skip_deserializing)]
     pub runnable_id: Option<i64>,
     pub runnable_path: Option<String>,
     pub parent_job: Option<Uuid>,
@@ -327,24 +330,62 @@ pub async fn export_queued_jobs(
 
 pub async fn import_completed_jobs(
     authed: ApiAuthed,
+    Extension(db): Extension<windmill_common::DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(jobs): Json<Vec<ExportableCompletedJob>>,
 ) -> error::Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
 
-    // log_file_index is read back by the log endpoints as paths under the windmill
-    // log directory; an attacker-supplied traversal here would become an arbitrary
-    // file read. Reject anything that could escape the log directory at ingestion.
+    // Self-hosted migration/restore tool, like `import_queued_jobs`.
+    if *CLOUD_HOSTED {
+        return Err(error::Error::BadRequest(
+            "Importing completed jobs is not available on the cloud".to_string(),
+        ));
+    }
+
     for job in &jobs {
         if let Some(file_index) = &job.log_file_index {
-            if file_index.iter().any(|p| !is_safe_log_file_path(p)) {
+            if let Some(p) = file_index
+                .iter()
+                .find(|p| !is_job_log_file_path(&job.id, p))
+            {
                 return Err(error::Error::BadRequest(format!(
-                    "Invalid log_file_index for job {}: entries must be relative paths without '..'",
-                    job.id
+                    "Invalid log_file_index entry {p:?} for job {}: entries must be logs/{}/<file>.txt",
+                    job.id, job.id
                 )));
             }
         }
+    }
+
+    // Imported ids and the jobs they point to (parent, root, retries) must be free or belong to
+    // this workspace: a row is keyed by its id alone in job_logs and in the flow and log readers.
+    let referenced_ids: Vec<Uuid> = jobs
+        .iter()
+        .flat_map(|job| {
+            [
+                Some(job.id),
+                job.parent_job,
+                job.root_job,
+                job.flow_innermost_root_job,
+            ]
+            .into_iter()
+            .flatten()
+            .chain(job.retries.iter().flatten().copied())
+        })
+        .collect();
+    let foreign_id = sqlx::query_scalar!(
+        "SELECT id FROM v2_job WHERE id = ANY($1) AND workspace_id <> $2 LIMIT 1",
+        &referenced_ids,
+        &w_id
+    )
+    .fetch_optional(&db)
+    .await?;
+    if let Some(id) = foreign_id {
+        return Err(error::Error::BadRequest(format!(
+            "Job {id} is not a job of workspace {w_id}: imported job ids and their parent, root \
+             and retry references must be new or belong to this workspace"
+        )));
     }
 
     let mut tx = user_db.begin(&authed).await?;
@@ -434,11 +475,14 @@ pub async fn import_completed_jobs(
 
 pub async fn import_queued_jobs(
     authed: ApiAuthed,
+    Extension(db): Extension<windmill_common::DB>,
     Extension(user_db): Extension<UserDB>,
     Path(w_id): Path<String>,
     Json(jobs): Json<Vec<ExportableQueuedJob>>,
 ) -> error::Result<String> {
     require_admin(authed.is_admin, &authed.username)?;
+    // Imported rows carry their own code and run as soon as a worker picks them up.
+    check_scopes(&authed, || "jobs:run".to_string())?;
 
     // Self-hosted migration/restore tool. It writes queue rows straight to the DB, bypassing the
     // push path and every admission check that lives there, so it has no place on multi-tenant
@@ -468,7 +512,9 @@ pub async fn import_queued_jobs(
 
     let mut tx = user_db.begin(&authed).await?;
 
-    for job in jobs {
+    for mut job in jobs {
+        // A fork's admin is whoever created it, so an imported tag is as untrusted as a pushed one.
+        job.tag = windmill_queue::tags::apply_dev_workspace_suffix(job.tag, &w_id, &db).await?;
         sqlx::query!(
             r#"
             INSERT INTO v2_job (
@@ -545,7 +591,8 @@ pub async fn import_queued_jobs(
             job.worker,
             job.extras as _,
             &job.tag,
-            job.priority
+            // A job without priority sorts as 0 (see `push`); an older export carries NULL.
+            job.priority.unwrap_or(0)
         )
         .execute(&mut *tx)
         .await?;
@@ -622,6 +669,21 @@ pub async fn delete_jobs(
 
     let mut tx = user_db.begin(&authed).await?;
 
+    // job_ids are request-supplied, and resume_job, v2_job_runtime, v2_job_status,
+    // concurrency_key and zombie_job_counter have no workspace_id: keep only this workspace's
+    // jobs, or a workspace admin could erase another workspace's rows by passing its job ids.
+    // (Side-table list kept in sync with windmill_common::jobs::delete_jobs.)
+    let job_ids = sqlx::query_scalar!(
+        "SELECT id FROM v2_job WHERE workspace_id = $1 AND id = ANY($2)",
+        &w_id,
+        &job_ids
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    if job_ids.is_empty() {
+        return Ok("No jobs to delete".to_string());
+    }
+
     let logs_deleted = sqlx::query!(
         "DELETE FROM job_logs WHERE workspace_id = $1 AND job_id = ANY($2)",
         &w_id,
@@ -690,14 +752,8 @@ pub async fn delete_jobs(
     .await?
     .rows_affected();
 
-    // job_ids are request-supplied, so scope every side-table delete to the workspace exactly
-    // like the v2_job delete below — otherwise a workspace admin could erase another
-    // workspace's side rows by passing foreign job ids. zombie_job_counter and
-    // flow_conversation_message have no workspace_id, so scope them via v2_job / their conversation.
-    // (Side-table list kept in sync with windmill_common::jobs::delete_jobs.)
     let zombie_deleted = sqlx::query!(
-        "DELETE FROM zombie_job_counter WHERE job_id IN (SELECT id FROM v2_job WHERE workspace_id = $1 AND id = ANY($2))",
-        &w_id,
+        "DELETE FROM zombie_job_counter WHERE job_id = ANY($1)",
         &job_ids
     )
     .execute(&mut *tx)
@@ -784,6 +840,15 @@ pub async fn delete_jobs(
     .await?
     .rows_affected();
 
+    let token_deleted = sqlx::query!(
+        "DELETE FROM job_token WHERE workspace_id = $1 AND job_id = ANY($2)",
+        &w_id,
+        &job_ids
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
     let jobs_deleted = sqlx::query!(
         "DELETE FROM v2_job WHERE workspace_id = $1 AND id = ANY($2)",
         &w_id,
@@ -810,6 +875,7 @@ pub async fn delete_jobs(
         + memory_deleted
         + conversation_deleted
         + resolution_deleted
+        + token_deleted
         + jobs_deleted;
 
     tracing::info!(

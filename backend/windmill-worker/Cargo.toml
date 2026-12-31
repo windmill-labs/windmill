@@ -7,6 +7,8 @@ edition.workspace = true
 [lib]
 name = "windmill_worker"
 path = "src/lib.rs"
+# src/ has no doctests: remove this line before adding one, or cargo test never runs it.
+doctest = false
 
 [features]
 default = []
@@ -29,17 +31,17 @@ deno_core = ["dep:windmill-runtime-nativets"]
 libffi_mac = ["dep:libffi-sys"]
 otel = ["windmill-common/otel", "dep:opentelemetry", "dep:tracing-opentelemetry"]
 dind = ["dep:bollard"]
-php = ["dep:windmill-parser-php"]
+php = ["dep:windmill-parser-php", "windmill-parse-helper/php"]
 mysql = ["dep:mysql_async"]
 oracledb = ["dep:oracle"]
-python = ["dep:windmill-parser-py", "dep:windmill-parser-py-imports", "windmill-dep-map/python"]
-csharp = ["dep:windmill-parser-csharp"]
-rust = ["dep:windmill-parser-rust"]
-nu = ["dep:windmill-parser-nu"]
-java = ["dep:windmill-parser-java"]
-ruby = ["dep:windmill-parser-ruby"]
-rlang = ["dep:windmill-parser-r"]
-duckdb = ["dep:libloading"]
+python = ["dep:windmill-parser-py", "dep:windmill-parser-py-imports", "windmill-dep-map/python", "windmill-parse-helper/python"]
+csharp = ["dep:windmill-parser-csharp", "windmill-parse-helper/csharp"]
+rust = ["dep:windmill-parser-rust", "windmill-parse-helper/rust"]
+nu = ["dep:windmill-parser-nu", "windmill-parse-helper/nu"]
+java = ["dep:windmill-parser-java", "windmill-parse-helper/java"]
+ruby = ["dep:windmill-parser-ruby", "windmill-parse-helper/ruby"]
+rlang = ["dep:windmill-parser-r", "windmill-parse-helper/rlang"]
+duckdb = []
 quickjs = ["windmill-jseval/quickjs", "windmill-queue/quickjs"]
 bedrock = ["windmill-ai/bedrock"]
 
@@ -57,6 +59,7 @@ windmill-runtime-nativets = { workspace = true, optional = true }
 windmill-mcp = { workspace = true, optional = true }
 windmill-macros.workspace = true
 windmill-parser.workspace = true
+windmill-parse-helper.workspace = true
 windmill-parser-ts.workspace = true
 windmill-parser-go.workspace = true
 windmill-parser-rust = { workspace = true, optional = true }
@@ -98,7 +101,6 @@ dotenv.workspace = true
 rand.workspace = true # TODO: Remove. only used by token creation hack.
 const_format.workspace = true
 mappable-rc.workspace = true
-git-version.workspace = true
 once_cell.workspace = true
 tokio-postgres.workspace = true
 postgres-protocol.workspace = true
@@ -143,7 +145,6 @@ backon.workspace = true
 pep440_rs.workspace = true
 process-wrap.workspace = true
 async-once-cell.workspace = true
-libloading = { workspace = true, optional = true }
 
 opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }

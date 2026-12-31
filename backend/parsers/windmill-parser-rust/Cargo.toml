@@ -7,6 +7,8 @@ authors.workspace = true
 [lib]
 name = "windmill_parser_rust"
 path = "./src/lib.rs"
+# src/ has no doctests: remove this line before adding one, or cargo test never runs it.
+doctest = false
 
 [dependencies]
 windmill-parser.workspace = true
@@ -19,4 +21,5 @@ regex.workspace = true
 pulldown-cmark.workspace = true
 toml.workspace = true
 syn.workspace = true
+proc-macro2.workspace = true
 quote.workspace = true

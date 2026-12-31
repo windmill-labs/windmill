@@ -4,13 +4,17 @@
 	import type { Runnable } from './rawAppPolicy'
 	import { getContext, onMount, untrack } from 'svelte'
 	import {
+		RAW_APP_ALLOW,
 		RAW_APP_SANDBOX_FLAGS,
 		applyRawAppStorageOp,
 		rawAppStorageKey,
+		rawAppCtx,
 		readRawAppStorage,
 		unsandboxedRawAppHtml
 	} from './utils'
+	import { serveRawAppPageApi } from './rawAppPageApi'
 	import { randomSecret } from '$lib/utils/uuid'
+	import { apiPath } from '$lib/apiPathParams'
 
 	// Per-mount secret proving a `windmill:ready` came from the document we loaded.
 	// It is the only thing authenticating that document — a port proves nothing,
@@ -27,14 +31,17 @@
 		 * (publish flow) needs it to read the app's DOM, which is only possible on
 		 * the unsandboxed path. */
 		oniframe?: (iframe: HTMLIFrameElement | undefined) => void
-		/** Mirror the app's own route into the page URL's hash, and start from it. Off where
-		 * the app is embedded in a page that is not its own — an AI session preview tab —
-		 * since there the hash belongs to that page and to whichever app was opened first. */
-		syncHashToUrl?: boolean
+		/** Mirror the app's own route into the page URL's hash, and start from it, its
+		 * `document.title` into the page's, and hand it the page's query. Off where the app is
+		 * embedded in a page that is not its own (an AI session preview tab, the demo
+		 * recorder), since there the address and title belong to that page. */
+		ownsPageUrl?: boolean
 	}
 
-	let { workspace, user, secret, path, runnables, oniframe, syncHashToUrl = true }: Props = $props()
-	const pageHash = () => (syncHashToUrl ? window.location.hash : '')
+	let { workspace, user, secret, path, runnables, oniframe, ownsPageUrl = true }: Props = $props()
+	const pageHash = () => (ownsPageUrl ? window.location.hash : '')
+	const appCtx = (u: UserExt | undefined) =>
+		rawAppCtx(u, workspace, path, ownsPageUrl ? window.location.search : '')
 
 	$effect(() => {
 		const el = unsandboxed ? iframe : undefined
@@ -133,7 +140,7 @@
 			const html = unsandboxedRawAppHtml(
 				workspace,
 				secret,
-				{ ctx: u, workspace },
+				appCtx(u),
 				window.location.origin,
 				pageHash()
 			)
@@ -152,7 +159,21 @@
 				: ''
 		// wm_hs: the handshake nonce, readable only by the document we load here —
 		// see `respondCtx` for what it gates.
-		return `/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
+		return apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.html?${coep}wm_hs=${handshakeNonce}`
+	})
+
+	let stopPageApi: (() => void) | undefined = undefined
+	// Our wrapper says `windmill:ready` before its `load`. A `load` without one is another
+	// document the app navigated the frame to, and the app's access ends with it.
+	let readyBeforeLoad = false
+	function onFrameLoad() {
+		loadedSrc = iframeSrc
+		if (!readyBeforeLoad) stopPageApi?.()
+		readyBeforeLoad = false
+	}
+	$effect(() => {
+		iframeSrc
+		return () => stopPageApi?.()
 	})
 
 	// Revoke blob: URLs (unsandboxed path) when they change or on unmount.
@@ -206,8 +227,9 @@
 			// Same shape as the unsandboxed wrapper: always the object, so
 			// `window.ctx.workspace` works for anonymous viewers too. Snapshotted: a
 			// caller's `$state` user is a proxy, which postMessage cannot clone.
-			ctx: { ctx: $state.snapshot(user), workspace },
+			ctx: appCtx($state.snapshot(user)),
 			initialHash,
+			notificationPermission: globalThis.Notification?.permission,
 			storage: { local: bundleStorage ?? {}, session: {} },
 			// The wrapper turns this into `window.process.env` before it injects the
 			// bundle, which is what a bundled `windmill-client` reads at module load.
@@ -215,6 +237,28 @@
 			...(sdkToken ? { sdk: { token: sdkToken, baseUrl: window.location.origin, workspace } } : {})
 		}
 		port.postMessage(payload)
+	}
+
+	/** Fetches a bundle file for a sandboxed wrapper whose own request failed: from its
+	 * opaque origin it cannot send a proxy's cookie, this page can. Nonce-gated and sent
+	 * on the asker's port, as in `respondCtx`. The text enters the sandbox, so it must be
+	 * the bundle and not, say, the proxy's login page: no redirect, exact content type. */
+	async function respondAsset(ext: unknown, nonceEcho: unknown, port?: MessagePort) {
+		if (!port || nonceEcho !== handshakeNonce || (ext !== 'js' && ext !== 'css')) return
+		let text: string | undefined = undefined
+		try {
+			const res = await fetch(apiPath`/api/w/${workspace}/apps_u/get_data/v/${secret}.${ext}`, {
+				redirect: 'error'
+			})
+			const contentType = res.headers.get('content-type')?.split(';')[0].trim()
+			if (!res.ok || contentType !== (ext === 'js' ? 'text/javascript' : 'text/css')) {
+				throw new Error(`unexpected response: ${res.status} ${contentType}`)
+			}
+			text = await res.text()
+		} catch (e) {
+			console.error(`Could not load the raw app's ${ext} bundle`, e)
+		}
+		port.postMessage(text)
 	}
 
 	onMount(() => {
@@ -241,6 +285,19 @@
 		}
 	})
 
+	// The page's own title, put back when the app clears its title or unmounts. Only
+	// while the tab still shows the app's: anything else is the page's newer title.
+	let pageTitle = ''
+	let appTitle: string | undefined = undefined
+	function setAppTitle(title: string) {
+		if (document.title !== appTitle) pageTitle = document.title
+		appTitle = title.trim().slice(0, 200) || pageTitle
+		document.title = appTitle
+	}
+	onMount(() => () => {
+		if (appTitle !== undefined && document.title === appTitle) document.title = pageTitle
+	})
+
 	$effect(() => {
 		function handleMessage(event: MessageEvent) {
 			const data = event.data
@@ -258,6 +315,9 @@
 			if (data?.type === 'windmill:ready') {
 				// Hand the bundle its context + shared storage before it evaluates.
 				const nonceEcho = typeof data.nonce === 'string' ? data.nonce : undefined
+				// A new document replaced the one the page API was serving.
+				stopPageApi?.()
+				readyBeforeLoad = true
 				const port = event.ports?.[0]
 				if (!framed) {
 					bundleStorage = readRawAppStorage(SHARED_LS_KEY)
@@ -269,6 +329,15 @@
 					pendingNonce = nonceEcho
 					pendingPort = port
 				}
+			} else if (data?.type === 'windmill:asset') {
+				respondAsset(data.ext, data.nonce, event.ports?.[0])
+			} else if (data?.type === 'windmill:pageApi') {
+				// Nonce-gated as in `respondCtx`: the browser's prompts name this origin,
+				// so a document navigated into the frame must not be able to raise them.
+				const port = event.ports?.[0]
+				if (!port || data.nonce !== handshakeNonce) return
+				stopPageApi?.()
+				stopPageApi = serveRawAppPageApi(port, path)
 			} else if (data?.type === 'wm_ls_op') {
 				// The bundle mutated localStorage — apply it to the shared store.
 				if (!framed) {
@@ -283,10 +352,19 @@
 				}
 			} else if (data?.type === 'windmill:hashchange') {
 				// Keep the parent URL hash in sync for shareable URLs.
-				const newHash = data.hash || ''
-				if (syncHashToUrl && window.location.hash !== newHash) {
-					history.replaceState(null, '', newHash || window.location.pathname)
+				// Only a fragment of the current route: anything else would resolve against
+				// this page's URL to another path or origin.
+				const newHash = typeof data.hash === 'string' ? data.hash : ''
+				if (newHash !== '' && !newHash.startsWith('#')) return
+				if (ownsPageUrl && window.location.hash !== newHash) {
+					history.replaceState(
+						null,
+						'',
+						newHash || window.location.pathname + window.location.search
+					)
 				}
+			} else if (data?.type === 'windmill:title') {
+				if (ownsPageUrl) setAppTitle(typeof data.title === 'string' ? data.title : '')
 			} else if (runnerFailed) {
 				refuseRequest(event)
 			} else if (!runner) {
@@ -335,8 +413,9 @@
 		title="raw-app"
 		src={iframeSrc}
 		sandbox={sandboxAttr}
+		allow={RAW_APP_ALLOW}
 		referrerpolicy={unsandboxed ? undefined : 'no-referrer'}
-		onload={() => (loadedSrc = iframeSrc)}
+		onload={onFrameLoad}
 		style="display: block; width: 100%; height: 100%; border: none"
 		style:background={loadedSrc === iframeSrc ? 'white' : 'transparent'}
 	></iframe>

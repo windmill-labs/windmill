@@ -15,7 +15,12 @@ is that one, since both answer the same question about what an assistant can see
 		summarizeAgentBrain,
 		type AIAgentConfig
 	} from '../agentResourceUtils'
-	import { toolDisplayName, type AgentTool } from '../agentToolUtils'
+	import {
+		BUILTIN_TOOLS,
+		builtinToolType,
+		toolDisplayName,
+		type AgentTool
+	} from '../agentToolUtils'
 
 	type Section = 'model' | 'instructions' | 'tools'
 
@@ -70,15 +75,16 @@ is that one, since both answer the same question about what an assistant can see
 
 	function toolKind(tool: AgentTool): string {
 		const value = tool?.value as Record<string, any> | undefined
-		if (value?.tool_type === 'mcp') return 'MCP server'
-		if (value?.tool_type === 'websearch') return 'Web search'
+		if (value?.tool_type === 'mcp') return 'MCP connection'
+		const builtin = builtinToolType(tool)
+		if (builtin) return BUILTIN_TOOLS[builtin].label
 		switch (value?.type) {
 			case 'script':
 				return `Script ${value.path ?? ''}`.trim()
 			case 'flow':
 				return `Flow ${value.path ?? ''}`.trim()
 			case 'rawscript':
-				return 'Inline script'
+				return 'Script in this agent'
 			case 'aiagent':
 				return 'Agent'
 			default:
@@ -141,7 +147,7 @@ is that one, since both answer the same question about what an assistant can see
 				<AssistantToolsSection
 					{tools}
 					providerTools={[]}
-					description="What the agent can call: scripts, flows, other agents, MCP servers and web search."
+					description="What the agent can call: scripts, flows, other agents, MCP connections and web search."
 					active={section === 'tools'}
 					bind:blocksClose={toolsBusy}
 				/>

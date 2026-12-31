@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Button } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import {
 		clearPageDrawerAnchor,
 		setPageDrawerAnchor
@@ -13,21 +13,21 @@
 	import {
 		HttpTriggerService,
 		SettingService,
-		VariableService,
+		WorkspaceService,
 		type AuthenticationMethod,
-		type ErrorHandler,
+		type LargeFileStorage,
 		type HttpTrigger,
 		type NewHttpTrigger,
 		type Retry,
 		type TriggerMode
 	} from '$lib/gen'
-	import { usedTriggerKinds } from '$lib/stores'
+	import { usedTriggerKinds, userWorkspaces } from '$lib/stores'
 	import { capitalize, emptyString, generateRandomString, sendUserToast } from '$lib/utils'
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import Section from '$lib/components/Section.svelte'
-	import { Loader2, Pipette, Plus } from 'lucide-svelte'
+	import { Loader2, Pipette } from 'lucide-svelte'
 	import Label from '$lib/components/Label.svelte'
-	import VariableEditor from '../../VariableEditor.svelte'
+	import VariablePicker from '../../VariablePicker.svelte'
 	import { json } from 'svelte-highlight/languages'
 	import { Highlight } from 'svelte-highlight'
 	import JsonEditor from '$lib/components/JsonEditor.svelte'
@@ -40,11 +40,12 @@
 	import SimpleEditor from '$lib/components/SimpleEditor.svelte'
 	import { isCloudHosted } from '$lib/cloud'
 	import ResourcePicker from '$lib/components/ResourcePicker.svelte'
-	import ItemPicker from '../../ItemPicker.svelte'
 	import { Popover } from '$lib/components/meltComponents'
 	import {
 		HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
 		HUB_SCRIPT_ID,
+		nonAdminFolderWriteAccess,
+		STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
 		allowedOriginsError,
 		isOriginRestricted,
 		parseAllowedOriginsSetting,
@@ -57,7 +58,8 @@
 	import TestingBadge from '../testingBadge.svelte'
 	import TriggerEditorToolbar from '../TriggerEditorToolbar.svelte'
 	import PermissionedAsLine from '../PermissionedAsLine.svelte'
-	import { getHandlerType, handleConfigChange } from '../utils'
+	import { handleConfigChange } from '../utils'
+	import { handlerDraftFromStored, handlerDraftToStored } from '../../handlerDraft.svelte'
 	import autosize from '$lib/autosize'
 	import { untrack } from 'svelte'
 	import Tabs from '$lib/components/common/tabs/Tabs.svelte'
@@ -69,7 +71,7 @@
 	import LocalDraftBanner from '$lib/components/LocalDraftBanner.svelte'
 	import TriggerSuspendedJobsAlert from '../TriggerSuspendedJobsAlert.svelte'
 	import TriggerSuspendedJobsModal from '../TriggerSuspendedJobsModal.svelte'
-	import UserSettings from '$lib/components/UserSettings.svelte'
+	import TokensDrawer from '$lib/components/account/TokensDrawer.svelte'
 	import Tooltip from '$lib/components/Tooltip.svelte'
 	import {
 		useOperatingUser,
@@ -149,6 +151,37 @@
 		}
 	}
 	loadInstanceDefaultOrigins()
+	// Workspace storage settings, and so who may write to a folder, are readable by admins only.
+	const isWorkspaceAdmin = $derived(!!actingUser?.is_admin || !!actingUser?.is_super_admin)
+	let instanceServesWebsitesOnOrigin = $state<boolean | undefined>(undefined)
+	SettingService.getGlobal({ key: STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING })
+		.then((v) => (instanceServesWebsitesOnOrigin = v === true))
+		.catch(() => (instanceServesWebsitesOnOrigin = undefined))
+	// The server keeps a fork's static websites sandboxed whatever the instance setting says.
+	const inFork = $derived(!!$userWorkspaces.find((w) => w.id === wsId)?.parent_workspace_id)
+	const websitesOnInstanceOrigin = $derived(
+		inFork ? false : instanceServesWebsitesOnOrigin
+	)
+	let workspaceStorage = $state<LargeFileStorage | undefined>(undefined)
+	let workspaceStorageLoadedFor: string | undefined = undefined
+	$effect(() => {
+		if (!is_static_website || !isWorkspaceAdmin || !wsId) return
+		if (workspaceStorageLoadedFor === wsId) return
+		const ws = wsId
+		workspaceStorageLoadedFor = ws
+		WorkspaceService.getSettings({ workspace: ws })
+			.then((settings) => (workspaceStorage = settings.large_file_storage ?? undefined))
+			.catch(() => (workspaceStorage = undefined))
+	})
+	const folderWriteAccess = $derived(
+		is_static_website && isWorkspaceAdmin && workspaceStorage && static_asset_config?.s3
+			? nonAdminFolderWriteAccess(
+					workspaceStorage,
+					static_asset_config.storage,
+					static_asset_config.s3
+				)
+			: undefined
+	)
 	let drawerLoading = $state(true)
 	let showLoader = $state(false)
 	let authentication_resource_path = $state('')
@@ -166,14 +199,15 @@
 	let extraPerms = $state<Record<string, boolean> | undefined>(undefined)
 	let summary: string | undefined = $state()
 	let routeDescription: string | undefined = $state()
-	let error_handler_path: string | undefined = $state()
-	let error_handler_args: Record<string, any> = $state({})
+	let errorHandler = $state(handlerDraftFromStored('error', undefined))
+	const storedErrorHandler = $derived(handlerDraftToStored(errorHandler))
+	const error_handler_path = $derived(storedErrorHandler.path)
+	const error_handler_args = $derived(storedErrorHandler.args)
 	let retry: Retry | undefined = $state()
 	// Component references
 	let s3FilePicker = $state<S3FilePicker | undefined>(undefined)
 	let s3Editor = $state<SimpleEditor | undefined>(undefined)
-	let variablePicker = $state<ItemPicker | undefined>(undefined)
-	let variableEditor = $state<VariableEditor | undefined>(undefined)
+	let variablePicker = $state<VariablePicker | undefined>(undefined)
 	let drawer = $state<Drawer | undefined>(undefined)
 	let initialConfig: NewHttpTrigger | undefined = undefined
 	let deploymentLoading = $state(false)
@@ -181,11 +215,19 @@
 	let selectedPermissionedAs = $state<string | undefined>(undefined)
 	let preservePermissionedAs = $state(false)
 	let optionTabSelected: 'request_options' | 'error_handler' | 'retries' = $state('request_options')
-	let errorHandlerSelected: ErrorHandler = $state('slack')
 
 	let suspendedJobsModal = $state<TriggerSuspendedJobsModal | null>(null)
 	let originalConfig = $state<NewHttpTrigger | undefined>(undefined)
-	let userSettings = $state<UserSettings | undefined>(undefined)
+	let userSettings = $state<TokensDrawer | undefined>(undefined)
+
+	// If the user selects "signature" with the "custom_script" option,
+	// we explicitly set the authentication method to "custom_script"
+	// (which is a valid enum on its own in the backend)
+	const effectiveAuthMethod: AuthenticationMethod = $derived(
+		authentication_method === 'signature' && signature_options_type === 'custom_script'
+			? 'custom_script'
+			: authentication_method
+	)
 
 	let hasChanged = $derived(!deepEqual(getRouteConfig(), originalConfig ?? {}))
 	let scopes = $derived(['http_triggers:read:' + path])
@@ -228,10 +270,6 @@
 		value: AuthenticationMethod
 		tooltip?: string
 		resource_type?: string
-	}
-
-	async function loadVariables() {
-		return await VariableService.listVariable({ workspace: wsId ?? '' })
 	}
 
 	const authentication_options: AuthenticationOption[] = [
@@ -349,10 +387,13 @@
 			allowed_origins = defaultValues?.allowed_origins ?? undefined
 			summary = defaultValues?.summary ?? ''
 			routeDescription = defaultValues?.description ?? ''
-			error_handler_path = defaultValues?.error_handler_path ?? undefined
-			error_handler_args = defaultValues?.error_handler_args ?? {}
+			errorHandler = handlerDraftFromStored(
+				'error',
+				defaultValues?.error_handler_path,
+				'script',
+				defaultValues?.error_handler_args
+			)
 			retry = defaultValues?.retry ?? undefined
-			errorHandlerSelected = getHandlerType(error_handler_path ?? '')
 			permissionedAs = undefined
 			selectedPermissionedAs = undefined
 			preservePermissionedAs = false
@@ -397,10 +438,13 @@
 		extraPerms = cfg?.extra_perms ?? undefined
 		permsPath = path
 		permsForWrite = cfg?.extra_perms ?? {}
-		error_handler_path = cfg?.error_handler_path
-		error_handler_args = cfg?.error_handler_args ?? {}
+		errorHandler = handlerDraftFromStored(
+			'error',
+			cfg?.error_handler_path,
+			'script',
+			cfg?.error_handler_args
+		)
 		retry = cfg?.retry
-		errorHandlerSelected = getHandlerType(error_handler_path ?? '')
 		permissionedAs = cfg?.permissioned_as
 		selectedPermissionedAs = cfg?.permissioned_as
 		preservePermissionedAs = !!cfg?.permissioned_as
@@ -460,14 +504,6 @@
 	}
 
 	function getRouteConfig(): NewHttpTrigger {
-		// If the user selects "signature" with the "custom_script" option,
-		// we explicitly set the authentication method to "custom_script"
-		// (which is a valid enum on its own in the backend)
-		const auth_method: AuthenticationMethod =
-			authentication_method === 'signature' && signature_options_type === 'custom_script'
-				? 'custom_script'
-				: authentication_method
-
 		const nCfg = {
 			script_path,
 			is_flow,
@@ -481,7 +517,7 @@
 			raw_string,
 			allowed_origins,
 			authentication_resource_path,
-			authentication_method: auth_method,
+			authentication_method: effectiveAuthMethod,
 			static_asset_config,
 			is_static_website,
 			extra_perms: extraPerms,
@@ -555,7 +591,7 @@
 {/if}
 
 {#if authentication_method === 'windmill'}
-	<UserSettings
+	<TokensDrawer
 		bind:this={userSettings}
 		newTokenWorkspace={wsId}
 		newTokenLabel={`http-${actingUser?.username ?? 'superadmin'}-${generateRandomString(4)}`}
@@ -695,6 +731,35 @@
 										its files will be served under the path above. Use this full path as the base URL
 										of your website to ensure relative imports work correctly.
 									</p>
+									{#if websitesOnInstanceOrigin === false}
+										<Alert type="info" size="xs" title="Served in a sandbox">
+											This website is served in a sandbox: its pages load and run their
+											scripts, but cannot use cookies, local storage or the visitor's Windmill
+											session.
+											{#if inFork}
+												Static websites in a fork are always served this way.
+											{:else}
+												A superadmin can change this in the instance settings.
+											{/if}
+											{#if authentication_method === 'windmill'}
+												Behind Windmill login, its pages load the site's own files through a
+												short-lived link added to their address, so link them with relative URLs
+												(for example <code>./app.js</code>), not with the full route path.
+											{/if}
+										</Alert>
+									{:else if websitesOnInstanceOrigin}
+										<Alert type="warning" size="xs" title="Who can change this site">
+											Anyone who can write to this folder can run scripts as the visitors who are
+											signed in to Windmill.
+											{#if folderWriteAccess?.writable}
+												Members who are not admins can write to it now: {folderWriteAccess.reason}.
+												Restrict it in the workspace object storage settings.
+											{:else if folderWriteAccess}
+												Only admins can write to it through Windmill ({folderWriteAccess.reason}),
+												but anyone holding the storage's credentials still can.
+											{/if}
+										</Alert>
+									{/if}
 								{/if}
 								<div class="flex flex-col gap-4">
 									<div class="flex flex-col w-full gap-1">
@@ -771,7 +836,7 @@
 										bind:itemKind
 										bind:scriptPath={script_path}
 										allowRefresh={can_write}
-										allowEdit={!actingUser?.operator}
+										allowEdit={editRights.roleCanAuthor(itemKind)}
 										clearable
 									/>
 
@@ -806,6 +871,8 @@
 				bind:static_asset_config
 				showTestingBadge={isEditor}
 				isDraftOnly={trigger ? trigger.isDraft : false}
+				authentication_method={effectiveAuthMethod}
+				deployedAuthenticationMethod={edit ? originalConfig?.authentication_method : undefined}
 			/>
 
 			{#if !is_static_website}
@@ -1036,9 +1103,7 @@
 									{optionTabSelected}
 									{itemKind}
 									{can_write}
-									bind:errorHandlerSelected
-									bind:error_handler_path
-									bind:error_handler_args
+									bind:errorHandler
 									bind:retry
 								/>
 							{/if}
@@ -1131,32 +1196,11 @@
 	</Section>
 {/if}
 
-<ItemPicker
+<VariablePicker
+	editable
 	bind:this={variablePicker}
-	pickCallback={(path, _) => {
+	workspace={wsId}
+	onPick={(path) => {
 		variable_path = path
 	}}
-	tooltip="Variables are dynamic values that have a key associated to them and can be retrieved during the execution of a Script or Flow."
-	documentationLink="https://www.windmill.dev/docs/core_concepts/variables_and_secrets"
-	itemName="Variable"
-	extraField="path"
-	loadItems={loadVariables}
-	buttons={{ 'Edit/View': (x) => variableEditor?.editVariable(x) }}
->
-	{#snippet submission()}
-		<div class="flex flex-row">
-			<Button
-				variant="default"
-				size="sm"
-				startIcon={{ icon: Plus }}
-				on:click={() => {
-					variableEditor?.initNew()
-				}}
-			>
-				New variable
-			</Button>
-		</div>
-	{/snippet}
-</ItemPicker>
-
-<VariableEditor bind:this={variableEditor} on:create={(e) => variablePicker?.openDrawer()} />
+/>
