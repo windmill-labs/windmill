@@ -4441,6 +4441,7 @@ pub struct InterpolationBudget {
     resolving: std::sync::Mutex<std::collections::HashSet<String>>,
     variables_seen: std::sync::Mutex<std::collections::HashSet<String>>,
     refuse_secrets: bool,
+    background_poll: bool,
 }
 
 impl InterpolationBudget {
@@ -4452,6 +4453,16 @@ impl InterpolationBudget {
     /// secret variable it references fails it, rather than resolving.
     pub fn refusing_secrets() -> Self {
         Self { refuse_secrets: true, ..Self::default() }
+    }
+
+    /// For a background loop that resolves the same secrets every tick: their reads are
+    /// audited periodically and on change (see `SecretReadAudit::Periodic`), not each time.
+    pub fn for_background_poll() -> Self {
+        Self { background_poll: true, ..Self::default() }
+    }
+
+    pub fn is_background_poll(&self) -> bool {
+        self.background_poll
     }
 
     pub fn refuses_secrets(&self) -> bool {

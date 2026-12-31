@@ -5284,16 +5284,26 @@ const GIT_AUTO_PULL_LOCK_ID: i64 = 737_483_921;
 /// webhooks instead (phase 2).
 #[cfg(feature = "private")]
 pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
-    let mut lock_conn = match db.acquire().await {
-        Ok(c) => c,
+    // Transaction-scoped, with the idle timeout lifted, for the reasons given in
+    // `maintain_git_credentials`: the monitor pass this runs in is aborted at its
+    // deadline, which a session lock on a pooled connection would outlive.
+    let mut lock_tx = match db.begin().await {
+        Ok(tx) => tx,
         Err(e) => {
-            tracing::error!("git auto-pull: failed to acquire connection: {e:#}");
+            tracing::error!("git auto-pull: failed to begin lock tx: {e:#}");
             return;
         }
     };
-    let locked: bool = match sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+    if let Err(e) = sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+        .execute(&mut *lock_tx)
+        .await
+    {
+        tracing::error!("git auto-pull: failed to lift the idle timeout: {e:#}");
+        return;
+    }
+    let locked: bool = match sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
         .bind(GIT_AUTO_PULL_LOCK_ID)
-        .fetch_one(&mut *lock_conn)
+        .fetch_one(&mut *lock_tx)
         .await
     {
         Ok(v) => v,
@@ -5310,14 +5320,7 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
     if let Err(e) = poll_git_auto_pull_inner(db).await {
         tracing::error!("git auto-pull: poll error: {e:#}");
     }
-
-    if let Err(e) = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(GIT_AUTO_PULL_LOCK_ID)
-        .execute(&mut *lock_conn)
-        .await
-    {
-        tracing::error!("git auto-pull: advisory unlock failed: {e:#}");
-    }
+    drop(lock_tx);
 
     // Backstop for the "Windmill CI tests" checks: retry a failed GitHub create or
     // delivery, conclude checks whose tests settled, time out stuck ones, prune old
@@ -5328,20 +5331,12 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
     tokio::spawn(async move { windmill_git_sync::sweep_ci_test_checks(&db).await });
 }
 
+/// Most slack (seconds) subtracted from the effective interval, so a tick landing just
+/// before a poll is due takes it rather than leaving it to a later one. Replicas tick at
+/// arbitrary offsets, so a slack near half the interval lets them poll almost twice per
+/// interval between them: a shorter interval gets at most a quarter of itself.
 #[cfg(feature = "private")]
-lazy_static::lazy_static! {
-    /// Last auto-pull poll time (unix secs) per `workspace|repo_path`, so each repo
-    /// is only probed once per its effective interval instead of every ~60s tick.
-    /// Bounded by the number of auto-pull repos; stale entries for removed repos are
-    /// harmless.
-    static ref AUTO_PULL_LAST_POLL: std::sync::Mutex<std::collections::HashMap<String, i64>> =
-        std::sync::Mutex::new(std::collections::HashMap::new());
-}
-
-/// Slack (seconds) subtracted from the effective interval so a repo whose interval
-/// equals the ~60s tick isn't skipped by tick jitter.
-#[cfg(feature = "private")]
-const AUTO_PULL_POLL_SLACK_S: i64 = 30;
+const AUTO_PULL_POLL_SLACK_S: i64 = 15;
 
 /// Advisory lock id ensuring only one server replica maintains git credentials at
 /// a time (adjacent to GIT_AUTO_PULL_LOCK_ID).
@@ -5530,18 +5525,17 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
             }
 
             // Honor the repo's effective poll interval (relaxed to ~10 min when a
-            // webhook is live) instead of probing every ~60s tick.
+            // webhook is live) instead of probing every tick.
             let interval_s = auto_pull.effective_poll_interval_s() as i64;
-            let poll_key = format!("{}|{}", row.workspace_id, repo.git_repo_resource_path);
-            let now = chrono::Utc::now().timestamp();
+            if !windmill_git_sync::claim_auto_pull_poll(
+                db,
+                &row.workspace_id,
+                &repo.git_repo_resource_path,
+                interval_s - (interval_s / 4).min(AUTO_PULL_POLL_SLACK_S),
+            )
+            .await?
             {
-                let mut last = AUTO_PULL_LAST_POLL.lock().unwrap();
-                if let Some(&t) = last.get(&poll_key) {
-                    if now - t < interval_s - AUTO_PULL_POLL_SLACK_S {
-                        continue;
-                    }
-                }
-                last.insert(poll_key, now);
+                continue;
             }
 
             let head = match windmill_store::resources::get_git_repo_head_for_autopull(

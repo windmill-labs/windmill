@@ -522,6 +522,7 @@ async fn get_value(
         &path,
         q.allow_cache.unwrap_or(false),
         refuse_secret,
+        SecretReadAudit::EveryRead,
     )
     .warn_after_seconds(10)
     .await
@@ -1954,7 +1955,54 @@ pub async fn get_value_internal<'a>(
     path: &str,
     allow_cache: bool,
 ) -> Result<String> {
-    get_value_checked(db_with_opt_authed, w_id, path, allow_cache, false).await
+    get_value_checked(
+        db_with_opt_authed,
+        w_id,
+        path,
+        allow_cache,
+        false,
+        SecretReadAudit::EveryRead,
+    )
+    .await
+}
+
+/// How a secret read reaches the audit log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SecretReadAudit {
+    EveryRead,
+    /// Audit the first read, any read returning a different value, and otherwise one read per
+    /// [`PERIODIC_SECRET_AUDIT_INTERVAL`]. A read that fails leaves no row. Only for a server loop
+    /// reading as the system: a read made for a user or a job must leave its own row.
+    Periodic,
+}
+
+const PERIODIC_SECRET_AUDIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+lazy_static::lazy_static! {
+    /// Digest of the value and time of the last audited [`SecretReadAudit::Periodic`] read, per
+    /// workspace and path. An evicted entry only costs an extra audit row.
+    static ref PERIODIC_SECRET_AUDITS: quick_cache::sync::Cache<String, ([u8; 32], std::time::Instant)> =
+        quick_cache::sync::Cache::new(1000);
+}
+
+async fn audit_periodic_secret_read(
+    db_with_opt_authed: &DbWithOptAuthed<'_, ApiAuthed>,
+    w_id: &str,
+    path: &str,
+    value: &str,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let key = crate::var_resource_cache::cache_key(w_id, path);
+    let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
+    let audited = PERIODIC_SECRET_AUDITS
+        .get(&key)
+        .is_some_and(|(last, at)| last == digest && at.elapsed() < PERIODIC_SECRET_AUDIT_INTERVAL);
+    if !audited {
+        audit_decrypt_secret(db_with_opt_authed, w_id, path).await?;
+        PERIODIC_SECRET_AUDITS.insert(key, (digest, std::time::Instant::now()));
+    }
+    Ok(())
 }
 
 /// [`get_value_internal`], refusing a secret before it is decrypted or audited when
@@ -1965,6 +2013,7 @@ pub async fn get_value_checked<'a>(
     path: &str,
     allow_cache: bool,
     refuse_secret: bool,
+    audit: SecretReadAudit,
 ) -> Result<String> {
     // Scope the cache to the caller's full authorization identity (not just email): the
     // cached value is the decrypted variable, resolved under this caller's RLS context.
@@ -1982,7 +2031,15 @@ pub async fn get_value_checked<'a>(
             // effects a secret read performs (the `variables.decrypt_secret` audit and
             // running-job secret registration) so `allow_cache` never silently skips them.
             if cached.is_secret {
-                audit_decrypt_secret(db_with_opt_authed, &w_id, &path).await?;
+                match audit {
+                    SecretReadAudit::EveryRead => {
+                        audit_decrypt_secret(db_with_opt_authed, &w_id, &path).await?
+                    }
+                    SecretReadAudit::Periodic => {
+                        audit_periodic_secret_read(db_with_opt_authed, &w_id, &path, &cached.value)
+                            .await?
+                    }
+                }
                 if !cached.value.is_empty() {
                     windmill_common::sensitive_log_masks::register_secret_for_all_running_jobs(
                         &cached.value,
@@ -2024,10 +2081,12 @@ pub async fn get_value_checked<'a>(
         return Err(secret_load_refused(path));
     }
     let r = if variable.is_secret {
-        audit_decrypt_secret(db_with_opt_authed, &w_id, &variable.path).await?;
+        if audit == SecretReadAudit::EveryRead {
+            audit_decrypt_secret(db_with_opt_authed, &w_id, &variable.path).await?;
+        }
 
         let value = variable.value;
-        if variable.is_expired.unwrap_or(false) && variable.account.is_some() {
+        let resolved = if variable.is_expired.unwrap_or(false) && variable.account.is_some() {
             #[cfg(feature = "oauth2")]
             {
                 crate::oauth_refresh_oss::_refresh_token(
@@ -2046,7 +2105,12 @@ pub async fn get_value_checked<'a>(
             get_secret_value(db_with_opt_authed.db(), &w_id, &variable.path, &value).await?
         } else {
             "".to_string()
+        };
+        if audit == SecretReadAudit::Periodic {
+            audit_periodic_secret_read(db_with_opt_authed, &w_id, &variable.path, &resolved)
+                .await?;
         }
+        resolved
     } else {
         variable.value
     };
