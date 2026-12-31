@@ -1260,21 +1260,26 @@ export function normalizeLockPath(p: string): string {
 // pool with `beginLockfileBatch()`/`flushLockfileBatch()` so the lockfile is
 // only written once at the end — see `generate-metadata` parallelism.
 let inMemoryLock: Lock | null = null;
+// A batch that changed no entry must leave the file as it is on disk.
+let inMemoryLockDirty = false;
 
 export async function beginLockfileBatch(): Promise<void> {
   if (inMemoryLock) return;
   inMemoryLock = await readLockfile();
+  inMemoryLockDirty = false;
 }
 
 export async function flushLockfileBatch(): Promise<void> {
   if (!inMemoryLock) return;
   // Write first, then clear: if the disk write throws (e.g. ENOSPC), the
   // buffered updates remain in memory and a retry can re-attempt the flush.
-  await writeFile(
-    WMILL_LOCKFILE,
-    yamlStringify(inMemoryLock as Record<string, any>, yamlOptions),
-    "utf-8",
-  );
+  if (inMemoryLockDirty) {
+    await writeFile(
+      WMILL_LOCKFILE,
+      yamlStringify(inMemoryLock as Record<string, any>, yamlOptions),
+      "utf-8",
+    );
+  }
   inMemoryLock = null;
 }
 
@@ -1444,7 +1449,9 @@ export async function clearGlobalLock(path: string): Promise<void> {
         }
       });
     }
-    if (!inMemoryLock) {
+    if (inMemoryLock) {
+      inMemoryLockDirty = true;
+    } else {
       await writeFile(
         WMILL_LOCKFILE,
         yamlStringify(conf as Record<string, any>, yamlOptions),
@@ -1479,7 +1486,9 @@ export async function updateMetadataGlobalLock(
       conf.locks[path] = hash;
     }
   }
-  if (!inMemoryLock) {
+  if (inMemoryLock) {
+    inMemoryLockDirty = true;
+  } else {
     await writeFile(
       WMILL_LOCKFILE,
       yamlStringify(conf as Record<string, any>, yamlOptions),

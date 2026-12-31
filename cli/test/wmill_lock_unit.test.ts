@@ -8,9 +8,11 @@
 
 import { expect, test } from "bun:test";
 import * as path from "node:path";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import {
+  beginLockfileBatch,
+  flushLockfileBatch,
   normalizeLockPath,
   readLockfile,
   updateMetadataGlobalLock,
@@ -433,4 +435,21 @@ test("hash computation: changedScripts comparison works with inline module paths
       changedScripts.includes(inlinePath)
     ).toEqual(true);
   }
+});
+
+test("lockfile batch: writes changed entries once, and leaves an unchanged file as it is", async () => {
+  await withTempDir(async () => {
+    const onDisk = '# kept\nlocks:\n  "f/a": "h1"\nversion: "v2"\n';
+    await writeFile("wmill-lock.yaml", onDisk, "utf-8");
+
+    await beginLockfileBatch();
+    await flushLockfileBatch();
+    expect(await readFile("wmill-lock.yaml", "utf-8")).toEqual(onDisk);
+
+    await beginLockfileBatch();
+    await updateMetadataGlobalLock("f/b", "h2");
+    expect(await readFile("wmill-lock.yaml", "utf-8")).toEqual(onDisk);
+    await flushLockfileBatch();
+    expect((await readLockfile()).locks).toEqual({ "f/a": "h1", "f/b": "h2" });
+  });
 });
