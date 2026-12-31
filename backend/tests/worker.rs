@@ -413,6 +413,100 @@ async fn test_flow_timeout_runs_failure_module(db: Pool<Postgres>) -> anyhow::Re
     Ok(())
 }
 
+/// A subflow can be the failure module: it gets the error, it is recorded on the flow's status, and
+/// its own early stop (here also a skip) leaves the flow failed rather than skipped.
+#[cfg(feature = "quickjs")]
+#[sqlx::test(fixtures("base"))]
+async fn test_subflow_failure_module(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+
+    // Version ids no other test uses: the flow cache is per process and keyed by version id.
+    let deploy = |version: i64, path: &'static str, value: serde_json::Value| {
+        sqlx::query(
+            "WITH v AS (
+                 INSERT INTO flow_version (id, workspace_id, path, schema, value, created_by)
+                 VALUES ($1, 'test-workspace', $2, '{}'::jsonb, $3, 'system'))
+             INSERT INTO flow (workspace_id, summary, description, path, versions, schema, value, edited_by)
+             VALUES ('test-workspace', '', '', $2, ARRAY[$1]::bigint[], '{}'::jsonb, $3, 'system')",
+        )
+        .bind(version)
+        .bind(path)
+        .bind(value)
+        .execute(&db)
+    };
+    let run = |flow: serde_json::Value| {
+        let value: FlowValue = serde_json::from_value(flow).unwrap();
+        RunJob::from(JobPayload::RawFlow { value, path: None, restarted_from: None })
+            .run_until_complete(&db, false, server.addr.port())
+    };
+
+    deploy(
+        2932001,
+        "f/system/on_error",
+        json!({ "modules": [
+            {"id": "h", "value": {"type": "identity"},
+             "stop_after_if": {"expr": "true", "skip_if_stopped": true}},
+            {"id": "i", "value": {"type": "identity"}},
+        ]}),
+    )
+    .await?;
+
+    let job = run(json!({
+        "modules": [{"id": "a", "value": {
+            "type": "rawscript", "language": "bash", "content": "exit 3", "input_transforms": {},
+        }}],
+        "failure_module": {"id": "failure", "value": {
+            "type": "flow", "path": "f/system/on_error",
+            "input_transforms": {"error": {"type": "javascript", "expr": "error"}},
+        }},
+    }))
+    .await;
+
+    let (status, module, step_id): (String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+        "SELECT status::text, flow_status->'failure_module', result->'error'->'step_id'
+         FROM v2_job_completed WHERE id = $1",
+    )
+    .bind(job.id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(status, "failure");
+    assert_eq!(module["type"], "Success");
+    assert_eq!(module["parent_module"], "a");
+    assert_eq!(step_id, "a", "the subflow is given the step's error");
+
+    // A handler that fails and recovers its own failure did not recover the step it handles, here
+    // in a loop, whose iteration reports to the root.
+    let failing_step = json!({"id": "a", "value": {
+        "type": "rawscript", "language": "bash", "content": "exit 3", "input_transforms": {},
+    }});
+    deploy(
+        2932002,
+        "f/system/on_error_recovered",
+        json!({
+            "modules": [failing_step],
+            "failure_module": {"id": "failure", "value": {
+                "type": "rawscript", "language": "bash", "input_transforms": {},
+                "content": "echo '{\"recover\": true}' > result.json",
+            }},
+        }),
+    )
+    .await?;
+    let job = run(json!({
+        "modules": [{"id": "l", "value": {
+            "type": "forloopflow", "skip_failures": false,
+            "iterator": {"type": "static", "value": [1]}, "modules": [failing_step],
+        }}],
+        "failure_module": {"id": "failure", "value": {
+            "type": "flow", "path": "f/system/on_error_recovered", "input_transforms": {},
+        }},
+    }))
+    .await;
+    assert!(!job.success);
+    assert_eq!(job.json_result(), Some(json!([{ "recover": true }])));
+    Ok(())
+}
+
 #[sqlx::test(fixtures("base"))]
 async fn test_subflow_timeout_fails_the_calling_step(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
