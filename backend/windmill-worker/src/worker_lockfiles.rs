@@ -328,6 +328,7 @@ pub async fn handle_dependency_job(
     // when the job was pushed: a deploy can land during the debounce delay, after which that
     // hash names an archived version. What it generates is committed against the live version
     // re-read under a row lock, so a deploy landing mid-generation is caught there too.
+    let mut live_locks = None;
     let target_hash = if triggered_by_relative_import {
         let head = live_head(db, w_id, script_path).await?;
         if head.is_codebase {
@@ -345,6 +346,7 @@ pub async fn handle_dependency_job(
                 json!({ "status": NEWER_VERSION_REQUEUED }),
             ));
         }
+        live_locks = Some((head.lock, head.modules.map(|m| m.0)));
         Some(ScriptHash(head.hash))
     } else {
         job.runnable_id
@@ -361,10 +363,13 @@ pub async fn handle_dependency_job(
         Some(hash) if triggered_by_relative_import => {
             let raw = cache::script::fetch_script_from_db(db, hash, std::panic::Location::caller())
                 .await?;
+            // Forks share the hash, so `raw` may be another workspace's row: same code, but
+            // locked on its own.
+            let (lock, modules) = live_locks.unwrap_or_default();
             Cow::Owned(std::sync::Arc::new(cache::ScriptData {
-                lock: raw.lock,
+                lock,
                 code: raw.content,
-                modules: raw.modules,
+                modules,
             }))
         }
         Some(hash) => match cache::script::fetch(&Connection::from(db.clone()), hash).await {
@@ -449,11 +454,10 @@ pub async fn handle_dependency_job(
                 script_data.modules.as_ref(),
                 occupancy_metrics,
                 &raw_workspace_dependencies_o,
-                None,
+                script_data.lock.as_deref(),
                 triggered_by_relative_import,
                 script_path,
                 None,
-                "script",
                 &temp_script_refs,
             )
             .await
@@ -507,12 +511,9 @@ pub async fn handle_dependency_job(
                             occupancy_metrics,
                             &raw_workspace_dependencies_o,
                             module.lock.as_deref(),
-                            // A module that was never locked has nothing a skip could hand
-                            // back; the path's lock is the parent script's, not its own.
-                            triggered_by_relative_import && module.lock.is_some(),
+                            triggered_by_relative_import,
                             script_path,
                             None,
-                            "script",
                             &None,
                         )
                         .await
@@ -538,6 +539,7 @@ pub async fn handle_dependency_job(
                     w_id,
                     script_path,
                     current_hash,
+                    script_data.lock.is_some(),
                     Some(&content),
                     updated_modules.as_ref(),
                     None,
@@ -724,6 +726,7 @@ pub async fn handle_dependency_job(
                     w_id,
                     script_path,
                     hash,
+                    script_data.lock.is_some(),
                     None,
                     None,
                     Some(&error_logs),
@@ -770,6 +773,8 @@ pub async fn handle_dependency_job(
 
 struct LiveHead {
     hash: i64,
+    lock: Option<String>,
+    modules: Option<Json<HashMap<String, ScriptModule>>>,
     is_codebase: bool,
 }
 
@@ -779,7 +784,7 @@ struct LiveHead {
 async fn live_head(db: &DB, w_id: &str, script_path: &str) -> error::Result<LiveHead> {
     sqlx::query_as!(
         LiveHead,
-        "SELECT hash, codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
+        "SELECT hash, lock, modules AS \"modules: _\", codebase IS NOT NULL AS \"is_codebase!\" FROM script WHERE path = $1 AND workspace_id = $2 AND deleted = false AND archived = false ORDER BY created_at DESC LIMIT 1",
         script_path,
         w_id
     )
@@ -806,13 +811,16 @@ enum RelockOutcome {
 ///
 /// A result equal to the live version's lock and module locks writes nothing: the importer's
 /// dependencies did not move, and a new version would deploy byte-identical content and then
-/// walk its own importers for nothing. A `lock` of `None` is a failed generation and always
-/// deploys, as the version that carries the error.
+/// walk its own importers for nothing. A `lock` of `None` is a failed generation: it deploys a
+/// version that carries the error, but only over a version that `had_lock` when the generation
+/// started. One without was already failed, and takes the new error, or was waiting for its own
+/// dependency job, whose outcome stands whether or not it has landed since.
 async fn commit_relock(
     db: &DB,
     w_id: &str,
     script_path: &str,
     generated_for: ScriptHash,
+    had_lock: bool,
     lock: Option<&str>,
     modules: Option<&HashMap<String, ScriptModule>>,
     lock_error_logs: Option<&str>,
@@ -853,6 +861,19 @@ async fn commit_relock(
             tx.commit().await?;
             return Ok(RelockOutcome::Unchanged);
         }
+    }
+    if lock.is_none() && !had_lock {
+        sqlx::query!(
+            "UPDATE script SET lock_error_logs = $1 WHERE hash = $2 AND workspace_id = $3
+             AND lock IS NULL AND lock_error_logs IS NOT NULL",
+            lock_error_logs,
+            head.hash.0,
+            w_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        return Ok(RelockOutcome::Unchanged);
     }
     let new_hash = deploy_relocked_version(
         &mut tx,
@@ -2157,7 +2178,6 @@ async fn lock_modules(
             triggered_by_relative_import,
             job_path,
             Some(&e.id),
-            "flow",
             &temp_script_refs,
         )
         .await;
@@ -2708,7 +2728,6 @@ async fn lock_modules_app(
                                 triggered_by_relative_import,
                                 &job.runnable_path(),
                                 container_id.as_deref(),
-                                "app",
                                 temp_script_refs,
                             )
                             .await;
@@ -3439,14 +3458,12 @@ async fn try_skip_relock(
     w_id: &str,
     base_path: &str,
     step_id: Option<&str>,
-    runnable_type: &str,
     existing_lock: Option<&str>,
 ) -> error::Result<Option<String>> {
     tracing::debug!(
         workspace_id = %w_id,
         base_path = %base_path,
         step_id = ?step_id,
-        runnable_type = %runnable_type,
         has_existing_lock = existing_lock.is_some(),
         "try_skip_relock: checking if we can skip"
     );
@@ -3509,34 +3526,9 @@ async fn try_skip_relock(
         return Ok(None);
     }
 
-    // Fetch existing lock based on runnable type
-    let lock = match (runnable_type, existing_lock) {
-        // A script's module asks with the script's own type and hands over the lock it last
-        // deployed with. The path's lock below is the parent script's, and a module given
-        // that loses whatever it resolves on its own.
-        ("script", Some(module_lock)) => Some(module_lock.to_string()),
-        ("script", None) => sqlx::query_scalar!(
-            "SELECT lock FROM script WHERE path = $1 AND workspace_id = $2 AND lock IS NOT NULL
-             AND deleted = false ORDER BY created_at DESC LIMIT 1",
-            base_path,
-            w_id
-        )
-        .fetch_optional(db)
-        .await?
-        .flatten(),
-
-        ("flow" | "app", existing_lock) => existing_lock.map(|s| s.to_string()),
-        _ => None,
-    };
-
-    tracing::debug!(
-        workspace_id = %w_id,
-        base_path = %base_path,
-        lock_found = lock.is_some(),
-        "try_skip_relock: lock fetch result"
-    );
-
-    Ok(lock)
+    // Nothing to keep when the version being relocked never locked. An earlier version's lock is
+    // no substitute: it was generated from other code, and committing it would clear the failure.
+    Ok(existing_lock.map(|s| s.to_string()))
 }
 
 /// Captures dependencies for a script and generates a lockfile.
@@ -3566,7 +3558,6 @@ async fn capture_dependency_job(
     //   not the `script_path` which may have `/flow` or `/app` appended.
     base_path: &str,
     step_id: Option<&str>,
-    runnable_type: &str, // "script", "flow", or "app"
     // Map of script path -> content hash for resolving imports from temp storage (CLI).
     temp_script_refs: &Option<HashMap<String, String>>,
 ) -> error::Result<String> {
@@ -3579,7 +3570,7 @@ async fn capture_dependency_job(
     // - Must be triggered by relative import
     // - Debug flag must not be set
     if triggered_by_relative_import && !*WMDEBUG_NO_RELOCK_SKIP_OPTIMIZATION {
-        match try_skip_relock(db, w_id, base_path, step_id, runnable_type, existing_lock).await {
+        match try_skip_relock(db, w_id, base_path, step_id, existing_lock).await {
             Ok(Some(lock)) => {
                 let log_msg = match step_id {
                     Some(id) => format!(
