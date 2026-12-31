@@ -164,7 +164,8 @@ export async function main({
   const start_create = Date.now();
   let nStepsFlow = 0;
   // `add_batch_jobs` tags a job with its language, and one without a language (noop, flows)
-  // `deno`. A tag that is not both in NON_TEST_TAGS and served by the workers never completes here.
+  // `deno`. A job is only counted if its tag is in NON_TEST_TAGS, and only runs if a worker
+  // serves that tag.
   let body: string;
   if (kind === "noop") {
     body = JSON.stringify({
@@ -312,6 +313,11 @@ export async function main({
   let didStart = false;
   while (completedJobs < jobsSent) {
     const loopStart = Date.now();
+    // Checked before the jobs start too: with no worker serving their tag, they never do.
+    // Throwing keeps a made-up throughput out of the published results.
+    if (loopStart - start > POLL_TIMEOUT_MS) {
+      throw new Error(`Timeout: ${kind} did not complete within ${POLL_TIMEOUT_MS / 1000}s (${completedJobs}/${jobsSent} completed)`);
+    }
     if (!didStart) {
       const actual_queue = await getQueueCount(NON_TEST_TAGS);
       if (actual_queue < jobsSent) {
@@ -320,10 +326,6 @@ export async function main({
       }
     } else {
       const elapsed = start ? Date.now() - start : 0;
-      if (elapsed > POLL_TIMEOUT_MS) {
-        // Throwing keeps a made-up throughput out of the published results.
-        throw new Error(`Timeout: ${kind} did not complete within ${POLL_TIMEOUT_MS / 1000}s (${completedJobs}/${jobsSent} completed)`);
-      }
       completedJobs = await getCompletedJobsCount(NON_TEST_TAGS);
       if (nStepsFlow > 0) {
         completedJobs = Math.floor(completedJobs / (nStepsFlow + 1));
