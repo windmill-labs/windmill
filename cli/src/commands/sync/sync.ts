@@ -6482,7 +6482,7 @@ export async function push(
     // This ensures a newly-added default_permissioned_as rule is applied before
     // any item created under that folder in the same push.
     const queue = [...folderMetaGroups, ...groupedChangesArray];
-    const applyStart = performance.now();
+    let itemsStart = performance.now();
     let folderPhaseRemaining = folderMetaGroups.length;
     const effectiveParallelism = () =>
       folderPhaseRemaining > 0 ? 1 : parallelizationFactor;
@@ -7336,7 +7336,10 @@ export async function push(
         // failure path below can close the CI test batch.
         const done = () => {
           pool.delete(promise);
-          if (isFolderGroup) folderPhaseRemaining--;
+          if (isFolderGroup) {
+            folderPhaseRemaining--;
+            itemsStart = performance.now();
+          }
         };
         promise.then(done, done);
       }
@@ -7353,7 +7356,7 @@ export async function push(
         }
       }
     }
-    const applySeconds = Math.round((performance.now() - applyStart) / 1000);
+    const itemsSeconds = Math.floor((performance.now() - itemsStart) / 1000);
     try {
       await pushSharedUi(workspace.workspaceId, opts.keepDeleted);
     } catch (e) {
@@ -7452,10 +7455,12 @@ export async function push(
       if (
         opts.parallel === undefined &&
         groupedChangesArray.length > 1 &&
-        applySeconds >= SLOW_PUSH_SECONDS
+        itemsSeconds >= SLOW_PUSH_SECONDS &&
+        // Its push can wait for an answer.
+        !groupedChanges.has("encryption_key")
       ) {
         log.info(
-          `Items were pushed one at a time, in ${applySeconds}s: use --parallel 10, or \`parallel: 10\` in wmill.yaml, to push several at once`,
+          `Items were pushed one at a time, in ${itemsSeconds}s: use --parallel 10, or \`parallel: 10\` in wmill.yaml, to push several at once`,
         );
       }
     }
