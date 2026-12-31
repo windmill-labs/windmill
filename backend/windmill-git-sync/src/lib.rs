@@ -40,30 +40,180 @@ pub use git_sync_oss::{
 /// keyed by `<workspace_id>|<repository resource path>`. An entry outlives its repository.
 const AUTO_PULL_LAST_POLL_TASK: &str = "git_auto_pull_last_poll";
 
+/// How long a claimed poll keeps the repository to itself unless released. The poller cancels
+/// a poll at this age, so none outlives its claim. A claim never released, its server having
+/// died, runs out this long plus the gap of the next claim after it was made.
+pub const AUTO_PULL_POLL_LEASE_S: i64 = 300;
+
+/// A poll of a repository that no other one overlaps until it is released.
+pub struct AutoPullClaim {
+    stamp: i64,
+    min_gap_s: i64,
+    polled_at: i64,
+}
+
+impl AutoPullClaim {
+    /// The poll was held back by `backoff`: make the next one due no later than it lifts.
+    pub fn held_by(&mut self, backoff: &AutoPullBackoff) {
+        self.polled_at = self.polled_at.min(backoff.retry_at - self.min_gap_s);
+    }
+}
+
 /// Claim this tick's poll of a repository, unless any replica claimed it less than
-/// `min_gap_s` ago. Kept in the database because every replica runs the poller: a
-/// per-process time would let each of them poll every interval.
+/// `min_gap_s` ago or is still polling it. Kept in the database because every replica runs
+/// the poller: a per-process time would let each of them poll every interval. The lease is a
+/// last-poll time in the future, so it needs no connection held for the length of the poll.
+///
+/// AUTHORIZATION: none of its own, like the other `auto_pull` state functions below. For the
+/// server's own poller, with a workspace and repository read from the stored settings.
 pub async fn claim_auto_pull_poll(
     db: &DB,
     w_id: &str,
     repo_resource_path: &str,
     min_gap_s: i64,
-) -> windmill_common::error::Result<bool> {
-    let claimed = sqlx::query_scalar::<_, i32>(
+) -> windmill_common::error::Result<Option<AutoPullClaim>> {
+    let stamp = sqlx::query_scalar::<_, i64>(
         "INSERT INTO background_task_state (name, value)
-         VALUES ($1, jsonb_build_object($2::text, extract(epoch FROM now())::bigint))
+         VALUES ($1, jsonb_build_object($2::text, extract(epoch FROM now())::bigint + $4))
          ON CONFLICT (name) DO UPDATE
          SET value = background_task_state.value || EXCLUDED.value, updated_at = now()
          WHERE COALESCE((background_task_state.value->>$2)::bigint, 0)
              <= extract(epoch FROM now())::bigint - $3
-         RETURNING 1",
+         RETURNING (value->>$2)::bigint",
     )
     .bind(AUTO_PULL_LAST_POLL_TASK)
     .bind(format!("{w_id}|{repo_resource_path}"))
     .bind(min_gap_s)
+    .bind(AUTO_PULL_POLL_LEASE_S)
     .fetch_optional(db)
     .await?;
-    Ok(claimed.is_some())
+    Ok(stamp.map(|stamp| AutoPullClaim {
+        min_gap_s,
+        stamp,
+        polled_at: stamp - AUTO_PULL_POLL_LEASE_S,
+    }))
+}
+
+/// End a claimed poll: the next one is due an interval after this one started. Leaves a claim
+/// made since the lease ran out alone.
+pub async fn release_auto_pull_poll(
+    db: &DB,
+    w_id: &str,
+    repo_resource_path: &str,
+    claim: AutoPullClaim,
+) -> windmill_common::error::Result<()> {
+    sqlx::query(
+        "UPDATE background_task_state
+         SET value = value || jsonb_build_object($2::text, $4::bigint), updated_at = now()
+         WHERE name = $1 AND (value->>$2)::bigint = $3",
+    )
+    .bind(AUTO_PULL_LAST_POLL_TASK)
+    .bind(format!("{w_id}|{repo_resource_path}"))
+    .bind(claim.stamp)
+    .bind(claim.polled_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// `background_task_state.name` of the repositories whose last auto-pull head check failed,
+/// keyed as [`AUTO_PULL_LAST_POLL_TASK`]. In the database for the same reason.
+const AUTO_PULL_BACKOFF_TASK: &str = "git_auto_pull_backoff";
+
+/// Longest wait between two head checks of a failing repository.
+const AUTO_PULL_MAX_BACKOFF_S: i64 = 600;
+
+/// The run of failed head checks a repository is in.
+pub struct AutoPullBackoff {
+    failures: i64,
+    fingerprint: Option<String>,
+    retry_at: i64,
+    waiting: bool,
+}
+
+impl AutoPullBackoff {
+    /// Whether to leave the repository alone for now. Not once `fingerprint` has moved: what
+    /// it is reached with changed, which may be the fix.
+    pub fn holds(&self, fingerprint: &Option<String>) -> bool {
+        self.waiting && self.fingerprint == *fingerprint
+    }
+}
+
+pub async fn get_auto_pull_backoff(
+    db: &DB,
+    w_id: &str,
+    repo_resource_path: &str,
+) -> windmill_common::error::Result<Option<AutoPullBackoff>> {
+    let row = sqlx::query_as::<_, (i64, Option<String>, i64, bool)>(
+        "SELECT (value->$2->>'failures')::bigint, value->$2->>'fingerprint',
+                (value->$2->>'retry_at')::bigint,
+                (value->$2->>'retry_at')::bigint > extract(epoch FROM now())::bigint
+         FROM background_task_state WHERE name = $1 AND value ? $2",
+    )
+    .bind(AUTO_PULL_BACKOFF_TASK)
+    .bind(format!("{w_id}|{repo_resource_path}"))
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(
+        |(failures, fingerprint, retry_at, waiting)| AutoPullBackoff {
+            failures,
+            fingerprint,
+            retry_at,
+            waiting,
+        },
+    ))
+}
+
+/// Record a failed head check: the wait doubles from `interval_s` with each one in a row, less
+/// the slack the claim has. It runs from the start of the poll, as the claim's interval does.
+pub async fn extend_auto_pull_backoff(
+    db: &DB,
+    w_id: &str,
+    repo_resource_path: &str,
+    previous: Option<&AutoPullBackoff>,
+    fingerprint: &Option<String>,
+    interval_s: i64,
+    claim: &AutoPullClaim,
+) -> windmill_common::error::Result<()> {
+    let failures = previous
+        .filter(|p| p.fingerprint == *fingerprint)
+        .map_or(1, |p| p.failures.saturating_add(1));
+    let wait_s = interval_s
+        .max(1)
+        .saturating_mul(1 << (failures - 1).clamp(0, 10))
+        .min(AUTO_PULL_MAX_BACKOFF_S.max(interval_s));
+    sqlx::query(
+        "INSERT INTO background_task_state (name, value)
+         VALUES ($1, jsonb_build_object($2::text, jsonb_build_object(
+             'failures', $3::bigint, 'fingerprint', $4::text,
+             'retry_at', $5::bigint)))
+         ON CONFLICT (name) DO UPDATE
+         SET value = background_task_state.value || EXCLUDED.value, updated_at = now()",
+    )
+    .bind(AUTO_PULL_BACKOFF_TASK)
+    .bind(format!("{w_id}|{repo_resource_path}"))
+    .bind(failures)
+    .bind(fingerprint)
+    .bind(claim.polled_at + wait_s - (interval_s - claim.min_gap_s))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn clear_auto_pull_backoff(
+    db: &DB,
+    w_id: &str,
+    repo_resource_path: &str,
+) -> windmill_common::error::Result<()> {
+    sqlx::query(
+        "UPDATE background_task_state SET value = value - $2::text, updated_at = now()
+         WHERE name = $1",
+    )
+    .bind(AUTO_PULL_BACKOFF_TASK)
+    .bind(format!("{w_id}|{repo_resource_path}"))
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
