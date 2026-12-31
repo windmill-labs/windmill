@@ -7466,6 +7466,16 @@ export async function push(
           ),
         );
       }
+      if (lockJobs.failed.length > 0) {
+        log.info(
+          "A push skips what did not change: fix what failed and push again, or deploy it again from its page",
+        );
+      }
+      if (lockJobs.failed.length > 0 || lockJobs.pending > 0) {
+        log.info(
+          "Use --wait-locks to wait for the locks of a push, and exit with an error if one fails",
+        );
+      }
     }
     // ui/ is pushed outside `changes`, so its failure is not one of them.
     const pushedCount =
