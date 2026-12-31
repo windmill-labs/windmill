@@ -154,7 +154,6 @@ workflows:
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-node@v7.1.0'
         - 'actions/upload-artifact@v4.6.2'
-        - 'denoland/setup-deno@v2.0.5'
         - 'oven-sh/setup-bun@v2.2.0'
     '.github/workflows/go_on_release.yml':
         - 'actions/checkout@v4.4.0'
