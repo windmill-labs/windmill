@@ -53,7 +53,6 @@ test("elementsToMap skips recordings/ at the root of a raw app folder only", asy
   const result = await elementsToMap(
     mockElement(files) as any,
     () => false,
-    false,
     {},
   );
 

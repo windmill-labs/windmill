@@ -63,7 +63,6 @@ async function walkLocalScripts(
       isFileResource(p) ||
       isFilesetResource(p) ||
       (isScriptModulePath(p) && !isModuleEntryPoint(p)),
-    false,
     {},
   );
   return Object.keys(elems);
@@ -77,7 +76,6 @@ async function walkLocalFlowFolders(
     (p, isD) =>
       ignore(p, isD) ||
       (!isD && !p.endsWith(SEP + "flow.yaml") && !p.endsWith(SEP + "flow.json")),
-    false,
     {},
   );
   return Object.keys(elems).map((x) => x.substring(0, x.lastIndexOf(SEP)));
@@ -91,7 +89,6 @@ async function walkLocalAppItems(
     (p, isD) =>
       ignore(p, isD) ||
       (!isD && !p.endsWith(SEP + "raw_app.yaml") && !p.endsWith(SEP + "app.yaml")),
-    false,
     {},
   );
   return Object.keys(elems).map((p) => ({

@@ -1075,7 +1075,6 @@ export async function generateLocksCommand(
             !p.endsWith(SEP + "app.yaml"))
         );
       },
-      false,
       {}
     );
 

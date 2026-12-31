@@ -2933,17 +2933,34 @@ test("Integration: removing a flow or app folder with an inline script", async (
     await writeWmillYaml(tempDir, "nonDottedPaths: true\n");
     const sync = (...args: string[]) =>
       backend.runCLICommand(["sync", ...args, "--yes"], tempDir);
-    // A `--json` checkout has no metadata file, which does not make the item removed.
-    // Its pull exits 1 for the same reason, once the files are written.
-    await sync("pull", "--json");
-    await rm(join(tempDir, "f", "test", `gone_flow_${id}__flow`, "a.ts"));
-    expect((await sync("push", "--json")).code).not.toEqual(0);
+    expect((await sync("pull")).code).toEqual(0);
+    const flowFolder = join(tempDir, "f", "test", `gone_flow_${id}__flow`);
+    const expectRefused = async (run: ReturnType<typeof sync>) => {
+      const { code, stdout, stderr } = await run;
+      expect(code).not.toEqual(0);
+      expect(stdout + stderr).toContain("no longer stores items as JSON");
+    };
+    // The JSON format is refused, not ignored: such a checkout has no YAML, so a push
+    // would delete everything.
+    await expectRefused(sync("push", "--json"));
+    await writeWmillYaml(tempDir, "nonDottedPaths: true\njson: true\n");
+    await expectRefused(sync("push"));
+
+    // A metadata file missing because it is excluded does not make the item removed.
+    await writeFile(
+      join(tempDir, "wmill.yaml"),
+      `defaultTs: bun\nincludes: ["**"]\nexcludes: ["**/flow.yaml"]\nnonDottedPaths: true\n`
+    );
+    await rm(join(flowFolder, "flow.yaml"));
+    await rm(join(flowFolder, "a.ts"));
+    await sync("push");
     const kept = await backend.apiRequest!(
       `/api/w/${backend.workspace}/flows/get/f/test/gone_flow_${id}`
     );
     expect(kept.status).toEqual(200);
     await kept.text();
 
+    await writeWmillYaml(tempDir, "nonDottedPaths: true\n");
     expect((await sync("pull")).code).toEqual(0);
     const folders = [`gone_flow_${id}__flow`, `gone_app_${id}__app`];
     const files = await listFilesRecursive(tempDir);

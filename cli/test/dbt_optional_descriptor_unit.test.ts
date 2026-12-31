@@ -59,7 +59,7 @@ describe("a dbt project without a descriptor", () => {
   // script and the whole project silently never deploys.
   test("is still discovered, as an empty descriptor", async () => {
     const root = await FSFSElement(dir, [], true);
-    const map = await elementsToMap(root, () => false, false, {});
+    const map = await elementsToMap(root, () => false, {});
     expect(normalized(map)["f/analytics/analytics__dbt/wm_dbt.yaml"]).toBe("");
   });
 
@@ -287,10 +287,9 @@ describe("a dbt project without a descriptor", () => {
     const local = await elementsToMap(
       await FSFSElement(dir, [], true),
       () => false,
-      false,
       {},
     );
-    const remoteMap = await elementsToMap(remote as any, () => false, false, {});
+    const remoteMap = await elementsToMap(remote as any, () => false, {});
     const key = "f/analytics/analytics__dbt/wm_dbt.yaml";
     expect(normalized(local)[key]).toBe("");
     expect(normalized(remoteMap)[key]).toBe("");

@@ -1858,7 +1858,6 @@ export async function generateMetadata(
           (isScriptModulePath(p) && !isModuleEntryPoint(p))
         );
       },
-      false,
       {}
     );
     let hasAny = false;

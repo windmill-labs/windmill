@@ -73,7 +73,6 @@ async function diff(
     localEl as any,
     remoteEl as any,
     noIgnore,
-    false,
     skips as any,
     true,
     [],
@@ -208,7 +207,6 @@ test("push: an inline script the checkout names differently from the step summar
   const render = (content: string, withCheckout: boolean) =>
     ZipFSElement(
       remoteFlow(content),
-      true,
       "bun",
       {},
       {},
@@ -255,7 +253,6 @@ test("only a checkout name of the shape sync writes, for an unchanged language, 
       localFlow(content, file, "bun"),
       ZipFSElement(
         remoteFlow(content, remoteLanguage),
-        true,
         "bun",
         {},
         {},
@@ -317,7 +314,7 @@ test("push: a checkout name that collides with another step's summary-derived na
   // Nothing local: every rendered file is a "deleted" row, one per path.
   const rows = await diff(
     local({}),
-    ZipFSElement(zip, true, "bun", {}, {}, false, true, checkoutNames) as any,
+    ZipFSElement(zip, "bun", {}, {}, false, true, checkoutNames) as any,
     { includeSchedules: false },
   );
   expect(rows.filter((r) => r.endsWith(".py")).sort()).toEqual([
@@ -401,7 +398,7 @@ function remoteRawApp(customPath?: string, files: Record<string, string> = {}) {
     }),
     { createFolders: false },
   );
-  return ZipFSElement(zip, true, "bun", {}, {}, false, true) as any;
+  return ZipFSElement(zip, "bun", {}, {}, false, true) as any;
 }
 
 async function rendered(el: Mock): Promise<Record<string, string>> {
@@ -428,7 +425,6 @@ async function diffIn(
     (pull ? remoteEl : localEl) as any,
     (pull ? localEl : remoteEl) as any,
     ignore,
-    false,
     {} as any,
     !pull,
     [],
