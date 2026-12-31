@@ -2081,11 +2081,7 @@ def main(x = None):
             run.run_until_complete(&db, false, port),
         )
         .await?;
-        assert!(job
-            .json_result()
-            .unwrap()
-            .to_string()
-            .contains("exited before completing"));
+        assert!(job.json_result().unwrap().to_string().contains("exited before completing"));
         assert!(!job.success);
         Ok(())
     }
@@ -2128,12 +2124,7 @@ export function main(c: any) {
             ],
         }}]});
         for (version, path, value, on_behalf_of) in [
-            (
-                3000000000000201i64,
-                "f/system/called",
-                &called,
-                Some("u/test-user"),
-            ),
+            (3000000000000201i64, "f/system/called", &called, Some("u/test-user")),
             (3000000000000202, "f/system/outer", &outer, None),
         ] {
             sqlx::query(
