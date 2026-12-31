@@ -5367,10 +5367,11 @@ async fn try_background_lock(
     })
 }
 
-/// Advisory lock id ensuring only one server replica sweeps the CI test checks at a time
-/// (adjacent to RESTART_LOCK_ID).
+/// Advisory lock id ensuring only one server replica sweeps the CI test checks at a time. Must
+/// not reuse one of the other background locks (737_483_920..=737_483_926): both sides would
+/// skip while the other runs.
 #[cfg(all(feature = "enterprise", feature = "private"))]
-const CI_TEST_SWEEP_LOCK_ID: i64 = 737_483_925;
+const CI_TEST_SWEEP_LOCK_ID: i64 = 737_483_927;
 
 /// Advisory lock id ensuring only one server replica maintains git credentials at
 /// a time (adjacent to RESTART_LOCK_ID).
