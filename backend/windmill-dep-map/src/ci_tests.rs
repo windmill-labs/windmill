@@ -5,6 +5,7 @@ pub use crate::ci_tests_ee::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use windmill_common::cache::workspace_dependencies::EXISTS_CACHE_TIMEOUT;
 use windmill_common::error;
@@ -203,6 +204,10 @@ const DEFERRED_BATCH_POLL: Duration = Duration::from_secs(2);
 /// a stuck lock job cannot leave the batch untested.
 const DEFERRED_BATCH_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// Nothing limits how many batches wait at once: this bounds the database load and the pool
+/// connections they take on a server. Past it they are checked less often.
+static DEFERRED_BATCH_CHECKS: Semaphore = Semaphore::const_new(4);
+
 /// `trigger_ci_tests_for_batch` once nothing is pending, for a caller that does not wait. Same
 /// permission contract. The batch is only in memory: like the relocks it waits for
 /// (`LOCKED_DEPLOY_RELOCK_DELAY`), it is lost when the server stops.
@@ -214,6 +219,7 @@ pub async fn queue_ci_tests_once_locked(
     let start = std::time::Instant::now();
     let items = loop {
         tokio::time::sleep(DEFERRED_BATCH_POLL).await;
+        let _permit = DEFERRED_BATCH_CHECKS.acquire().await;
         let overdue = start.elapsed() > DEFERRED_BATCH_MAX_WAIT;
         match expand_ci_test_batch(db, w_id, batch.clone()).await {
             Ok(b) if b.pending.is_empty() || overdue => break b.items,
