@@ -790,9 +790,9 @@ pub fn is_cloud_production_host() -> bool {
 /// Use this for hot-path checks (e.g. per-job dispatch) to avoid read-locking WORKER_CONFIG.
 pub static NATIVE_MODE_RESOLVED: AtomicBool = AtomicBool::new(false);
 
-/// Notified when a dedicated worker group's config is re-saved unchanged, which is how a deploy
-/// of one of its scripts reaches every worker of the group: they reload their dedicated
-/// subprocesses in place rather than restart.
+/// Notified when a dedicated worker group gets a config change event but its config is the same,
+/// which is how a deploy of one of its scripts reaches every worker of the group: they reload
+/// their dedicated subprocesses in place rather than restart.
 pub static DEDICATED_WORKER_RELOAD: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
 

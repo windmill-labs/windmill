@@ -6295,7 +6295,7 @@ pub async fn reload_worker_config(db: &DB, tx: KillpillSender, kill_if_change: b
                     tracing::info!("Dedicated worker config changed, sending killpill. Expecting to be restarted by supervisor.");
                     let _ = kill.send();
                 } else if has_dedicated {
-                    // Re-saved unchanged: a dedicated script of this group was deployed.
+                    // Nothing changed: a dedicated script of this group was deployed.
                     windmill_common::worker::DEDICATED_WORKER_RELOAD.notify_one();
                 }
 

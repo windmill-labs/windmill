@@ -530,13 +530,14 @@ pub fn start_background_processor(
                         }
                     }
                     if is_dependency_job && is_dedicated_worker {
-                        // Re-saving the config unchanged notifies every worker of the group,
-                        // this one included, to reload its dedicated subprocesses.
+                        // The event of a config save, which every worker of the group, this one
+                        // included, takes as a cue to reload its dedicated subprocesses. Not an
+                        // update of the config: a group set up by DEDICATED_WORKER may have none.
                         tracing::info!("Dedicated worker executed a dependency job, a new version has been deployed. Notifying the worker group to reload.");
-                        if let Err(e) = sqlx::query!(
-                            "UPDATE config SET config = config WHERE name = $1",
-                            format!("worker__{}", *WORKER_GROUP)
+                        if let Err(e) = sqlx::query(
+                            "INSERT INTO notify_event (channel, payload) VALUES ('notify_config_change', $1)",
                         )
+                        .bind(format!("worker__{}", *WORKER_GROUP))
                         .execute(&db)
                         .await
                         {

@@ -288,6 +288,76 @@ mod dedicated_worker_tests {
         Ok(())
     }
 
+    /// A group set up by the DEDICATED_WORKER env variable may have no config row: its workers
+    /// must still be told to reload when a dedicated script is deployed.
+    #[sqlx::test(fixtures("base", "dedicated_flows"))]
+    #[serial]
+    async fn test_dedicated_deploy_notifies_group_without_config(
+        db: Pool<Postgres>,
+    ) -> anyhow::Result<()> {
+        initialize_tracing().await;
+        let server = ApiServer::start(db.clone()).await?;
+        let port = server.addr.port();
+        let group = format!("worker__{}", *windmill_common::worker::WORKER_GROUP);
+
+        let deploy = async {
+            // The harness configures its worker through a row: drop it once it has been read.
+            let warm_up = RunJob::from(JobPayload::Noop).push(&db).await;
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM v2_job_completed WHERE id = $1)",
+            )
+            .bind(warm_up)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            sqlx::query("DELETE FROM config WHERE name = $1")
+                .bind(&group)
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM notify_event")
+                .execute(&db)
+                .await
+                .unwrap();
+
+            RunJob::from(JobPayload::Dependencies {
+                path: "f/system/dedicated_double".to_string(),
+                hash: windmill_common::scripts::ScriptHash(300001),
+                language: windmill_common::scripts::ScriptLang::Bun,
+                debouncing_settings: Default::default(),
+                dedicated_worker: Some(true),
+            })
+            .push(&db)
+            .await;
+            loop {
+                let notified: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM notify_event
+                     WHERE channel = 'notify_config_change' AND payload = $1)",
+                )
+                .bind(&group)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                if notified {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        in_test_worker_dedicated(
+            db.clone(),
+            tokio::time::timeout(std::time::Duration::from_secs(60), deploy),
+            port,
+            vec![wp("test-workspace", "f/system/dedicated_double")],
+        )
+        .await
+        .expect("the worker group was not told to reload");
+        Ok(())
+    }
+
     /// Test runner groups: two scripts sharing a workspace dependency are auto-grouped
     /// into a single runner process. Both should execute correctly.
     #[sqlx::test(fixtures("base", "dedicated_flows"))]
