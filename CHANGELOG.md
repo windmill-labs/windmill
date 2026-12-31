@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.924.1](https://github.com/windmill-labs/windmill/compare/v1.924.0...v1.924.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* poll each auto-pull repo once per interval across replicas ([#13570](https://github.com/windmill-labs/windmill/issues/13570)) ([3df3038](https://github.com/windmill-labs/windmill/commit/3df30384f0d8cebf2479d613ad73f5405f5234b6))
+* **worker:** give each dedicated process its own directory ([#13568](https://github.com/windmill-labs/windmill/issues/13568)) ([3c70a98](https://github.com/windmill-labs/windmill/commit/3c70a989ef7e039b6b14f0246af89ecf6ba550cd))
+
 ## [1.924.0](https://github.com/windmill-labs/windmill/compare/v1.923.0...v1.924.0) (2026-12-31)
 
 
