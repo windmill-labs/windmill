@@ -36,6 +36,36 @@ pub use git_sync_oss::{
     tally_deployed_object_changes,
 };
 
+/// `background_task_state.name` of the last auto-pull poll of each repository: unix seconds
+/// keyed by `<workspace_id>|<repository resource path>`. An entry outlives its repository.
+const AUTO_PULL_LAST_POLL_TASK: &str = "git_auto_pull_last_poll";
+
+/// Claim this tick's poll of a repository, unless any replica claimed it less than
+/// `min_gap_s` ago. Kept in the database because every replica runs the poller: a
+/// per-process time would let each of them poll every interval.
+pub async fn claim_auto_pull_poll(
+    db: &DB,
+    w_id: &str,
+    repo_resource_path: &str,
+    min_gap_s: i64,
+) -> windmill_common::error::Result<bool> {
+    let claimed = sqlx::query_scalar::<_, i32>(
+        "INSERT INTO background_task_state (name, value)
+         VALUES ($1, jsonb_build_object($2::text, extract(epoch FROM now())::bigint))
+         ON CONFLICT (name) DO UPDATE
+         SET value = background_task_state.value || EXCLUDED.value, updated_at = now()
+         WHERE COALESCE((background_task_state.value->>$2)::bigint, 0)
+             <= extract(epoch FROM now())::bigint - $3
+         RETURNING 1",
+    )
+    .bind(AUTO_PULL_LAST_POLL_TASK)
+    .bind(format!("{w_id}|{repo_resource_path}"))
+    .bind(min_gap_s)
+    .fetch_optional(db)
+    .await?;
+    Ok(claimed.is_some())
+}
+
 #[derive(Clone, Debug)]
 pub enum DeployedObject {
     Script {
