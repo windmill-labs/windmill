@@ -5320,7 +5320,7 @@ async function checkServerLockJobs(
     changedPaths.some(
       (p) =>
         p.startsWith(scriptPath) &&
-        /^($|\.|__(flow|mod)\/)/.test(p.slice(scriptPath.length)),
+        /^($|\.|__(flow|mod|dbt)\/)/.test(p.slice(scriptPath.length)),
     );
   // Raw fetch: the checked-in generated client predates the `created_after` /
   // `success` filters on the job list routes (see the `apiGet` note in
