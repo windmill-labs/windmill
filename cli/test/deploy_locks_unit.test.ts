@@ -57,10 +57,19 @@ test("waits for every lock and reports the ones that failed", async () => {
 });
 
 test("a lock that never lands is a failure", async () => {
-  answers = { "f/stuck": [{}] };
-  expect(await waitForLocks("w", [script("f/stuck")], 0)).toEqual([
-    { ...script("f/stuck"), error: "its lock is still not generated" },
-  ]);
+  answers = {
+    "f/stuck": [{}],
+    "f/dedicated": [{ dedicated_worker: true, hash: "h1" }],
+    h1: [{ job_id: "gone" }],
+  };
+  const items = [
+    script("f/stuck"),
+    { ...script("f/dedicated"), unchanged: true },
+  ];
+  const error = "its lock is still not generated";
+  expect(await waitForLocks("w", items, 0)).toEqual(
+    items.map((i) => ({ ...i, error })),
+  );
 });
 
 test("reports what an earlier push left without a lock", async () => {

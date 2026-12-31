@@ -78,16 +78,17 @@ async function lockOutcome(
   if (script.lock_error_logs != null) {
     return script.lock_error_logs || "no logs";
   }
+  // A codebase script carries its imports in its bundle and is never locked.
+  const recorded = script.lock != null || script.codebase ? "" : undefined;
   if (script.dedicated_worker) {
     // Its job runs even when it was deployed with a lock, and can still fail it.
     const { job_id } = await wmill.getScriptDeploymentStatus({
       workspace,
       hash: script.hash,
     });
-    if (job_id) return jobOutcomeOr(workspace, job_id, item, "");
+    if (job_id) return jobOutcomeOr(workspace, job_id, item, recorded);
   }
-  // A codebase script carries its imports in its bundle and is never locked.
-  return script.lock != null || script.codebase ? "" : undefined;
+  return recorded;
 }
 
 /**
