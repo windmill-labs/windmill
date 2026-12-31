@@ -1154,7 +1154,6 @@ export async function generateLocks(
               !p.endsWith(SEP + "flow.json"))
           );
         },
-        false,
         {}
       )
     ).map((x) => x.substring(0, x.lastIndexOf(SEP)));

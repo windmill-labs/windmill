@@ -118,6 +118,8 @@ test(
         "--config-dir",
         backend.testConfigDir,
         "dev",
+        // On Windows the browser would keep the temp folder it starts in from being deleted.
+        "--no-open",
       ];
 
       let proc: Subprocess | null = null;

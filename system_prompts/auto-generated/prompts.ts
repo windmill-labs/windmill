@@ -4899,7 +4899,6 @@ sync local with a remote workspaces or the opposite (push or pull)
   - \`--yes\` - Pull without needing confirmation
   - \`--dry-run\` - Show changes that would be pulled without actually pushing
   - \`--plain-secrets\` - Pull secrets as plain text
-  - \`--json\` - Use JSON instead of YAML
   - \`--skip-variables\` - Skip syncing variables (including secrets)
   - \`--skip-secrets\` - Skip syncing only secrets variables
   - \`--include-secrets\` - Include secrets in sync (overrides skipSecrets in wmill.yaml)
@@ -4931,7 +4930,6 @@ sync local with a remote workspaces or the opposite (push or pull)
   - \`--yes\` - Push without needing confirmation
   - \`--dry-run\` - Show changes that would be pushed without actually pushing
   - \`--plain-secrets\` - Push secrets as plain text
-  - \`--json\` - Use JSON instead of YAML
   - \`--skip-variables\` - Skip syncing variables (including secrets)
   - \`--skip-secrets\` - Skip syncing only secrets variables
   - \`--include-secrets\` - Include secrets in sync (overrides skipSecrets in wmill.yaml)

@@ -86,7 +86,6 @@ test("elementsToMap: remote base file is NOT skipped when configured as branch-s
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging", // branchOverride
@@ -118,7 +117,6 @@ test("elementsToMap: local base file IS skipped when configured as branch-specif
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging", // branchOverride
@@ -148,7 +146,6 @@ test("elementsToMap: local branch-specific file is mapped to base path (isRemote
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging", // branchOverride
@@ -196,7 +193,6 @@ test("elementsToMap: pull scenario - remote and local maps should align correctl
   const remoteMap = await elementsToMap(
     remoteElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -207,7 +203,6 @@ test("elementsToMap: pull scenario - remote and local maps should align correctl
   const localMap = await elementsToMap(
     localElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -244,7 +239,6 @@ test("elementsToMap: non-configured items included regardless of isRemote", asyn
   const remoteResult = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -255,7 +249,6 @@ test("elementsToMap: non-configured items included regardless of isRemote", asyn
   const localResult = await elementsToMap(
     createMockDynFSElement(files),
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -288,7 +281,6 @@ test("elementsToMap: remote resource base file not skipped when configured", asy
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -319,7 +311,6 @@ test("elementsToMap: remote trigger base file not skipped when configured", asyn
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     { includeTriggers: true }, // Must include triggers explicitly
     config,
     "staging",
@@ -350,7 +341,6 @@ test("elementsToMap: remote settings.yaml not skipped when configured", async ()
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     { includeSettings: true },
     config,
     "staging",
@@ -381,7 +371,6 @@ test("elementsToMap: remote folder meta not skipped when configured", async () =
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -413,7 +402,6 @@ test("elementsToMap: isRemote undefined behaves like local (backward compatible)
   const result = await elementsToMap(
     mockElement,
     noIgnore,
-    false,
     defaultSkips,
     config,
     "staging",
@@ -444,7 +432,6 @@ test("elementsToMap: script modules are excluded when skipScripts is set", async
   const kept = await elementsToMap(
     createMockDynFSElement(files),
     noIgnore,
-    false,
     defaultSkips,
   );
   expect(
@@ -454,7 +441,6 @@ test("elementsToMap: script modules are excluded when skipScripts is set", async
   const skipped = await elementsToMap(
     createMockDynFSElement(files),
     noIgnore,
-    false,
     { skipScripts: true },
   );
   expect(

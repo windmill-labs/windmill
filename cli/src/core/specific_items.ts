@@ -34,8 +34,8 @@ export interface SpecificItemsConfig {
 }
 
 // Define all workspace-specific file type *kinds* (extension-less). The
-// actual on-disk file is `<kind>.yaml` or `<kind>.json` depending on
-// opts.json — every helper below treats both as equivalent.
+// actual on-disk file is `<kind>.yaml`; every helper below treats
+// `<kind>.json` as equivalent.
 function getWorkspaceSpecificTypeKinds(): string[] {
   return [
     'variable',
@@ -201,7 +201,7 @@ function matchesPatterns(path: string, patterns: string[]): boolean {
 /**
  * Normalize a `.json` extension to `.yaml` for pattern matching. Patterns in
  * wmill.yaml (and those appended by mergeWsSpecificFromServer) are expressed
- * with `.yaml` regardless of opts.json, so a `.json` local file would never
+ * with `.yaml`, so a `.json` local file would never
  * match without this. The rest of `isSpecificItem`/`isItemTypeConfigured`
  * checks `endsWith('.X.yaml')`, so normalizing once at the entry point keeps
  * both the helpers and the patterns single-extension.

@@ -265,11 +265,9 @@ export type SharedLockReaders = {
   unreadable: string[];
 };
 
-export async function collectSharedLockReaders(
-  json: boolean,
-): Promise<SharedLockReaders> {
-  const metaExt = json ? ".script.json" : ".script.yaml";
-  const modMeta = json ? "__mod/script.json" : "__mod/script.yaml";
+export async function collectSharedLockReaders(): Promise<SharedLockReaders> {
+  const metaExt = ".script.yaml";
+  const modMeta = "__mod/script.yaml";
   const readers: SharedLockReaders = { byRef: new Map(), unreadable: [] };
   const walk = async (dir: string): Promise<void> => {
     let entries: Dirent[];
@@ -292,10 +290,10 @@ export async function collectSharedLockReaders(
       if (!rel.endsWith(metaExt) && !rel.endsWith(modMeta)) continue;
       const content = await readTextFile(full);
       // The `lock` field, not the raw text: a folded line, a summary quoting
-      // the path, or a stale twin of the other format would each answer wrongly.
-      const ref = sharedLockRefOf(rel, content, json);
+      // the path, or a stale JSON twin would each answer wrongly.
+      const ref = sharedLockRefOf(rel, content, false);
       if (ref === undefined) {
-        if (metadataLockUnreadable(rel, content, json)) readers.unreadable.push(rel);
+        if (metadataLockUnreadable(rel, content, false)) readers.unreadable.push(rel);
         continue;
       }
       const existing = readers.byRef.get(ref);
@@ -313,14 +311,13 @@ export async function collectSharedLockReaders(
  * Whether the metadata beside a script lockfile still points at it. Read from
  * disk, after the pull has applied (or refused) every metadata change, because
  * that is the only moment the answer is settled - and from the `lock` field of
- * the twin this sync reads, not the raw text: a folded line, a summary quoting
- * the path, or a stale twin of the other format would each answer wrongly.
+ * the YAML metadata, not the raw text: a folded line, a summary quoting the
+ * path, or a stale JSON twin would each answer wrongly.
  *
  * Returns the reason it is kept, or undefined when nothing reads it.
  */
 async function lockStillReadBecause(
   lockPath: string,
-  json: boolean,
   sharedReaders: SharedLockReaders,
 ): Promise<string | undefined> {
   const n = lockPath.replaceAll(SEP, "/");
@@ -337,9 +334,8 @@ async function lockStillReadBecause(
     return undefined;
   }
   const metaPath = n.endsWith("__mod/script.lock")
-    ? n.slice(0, -".lock".length) + (json ? ".json" : ".yaml")
-    : n.slice(0, -".script.lock".length) +
-      (json ? ".script.json" : ".script.yaml");
+    ? n.slice(0, -".lock".length) + ".yaml"
+    : n.slice(0, -".script.lock".length) + ".script.yaml";
   let content: string;
   try {
     content = await readTextFile(metaPath.replaceAll("/", SEP));
@@ -347,9 +343,7 @@ async function lockStillReadBecause(
     return undefined; // no metadata: nothing reads it
   }
   try {
-    const parsed = json
-      ? JSON.parse(content)
-      : yamlParseContent(metaPath, content);
+    const parsed = yamlParseContent(metaPath, content);
     return parsed?.["lock"] === "!inline " + n
       ? `${metaPath} still references it`
       : undefined;
@@ -436,7 +430,7 @@ async function mergeWsSpecificFromServer(
     if (!merged[configKey]) {
       merged[configKey] = [];
     }
-    // Patterns are .yaml regardless of opts.json — isSpecificItem normalizes
+    // Patterns are .yaml — isSpecificItem normalizes
     // .json file paths to .yaml before matching, so a single .yaml pattern
     // covers both extensions for the same item.
     merged[configKey]!.push(`${item.path}.${item.item_kind}.yaml`);
@@ -1284,7 +1278,6 @@ export function remoteKeyWithinFolder(
 
 export function ZipFSElement(
   zip: JSZip,
-  useYaml: boolean,
   defaultTs: "bun" | "deno",
   resourceTypeToFormatExtension: Record<string, string>,
   resourceTypeToIsFileset: Record<string, boolean>,
@@ -1362,7 +1355,7 @@ export function ZipFSElement(
       } else if (kind == "dependencies") {
         return p;
       } else {
-        return useYaml && isJson ? p.replaceAll(".json", ".yaml") : p;
+        return isJson ? p.replaceAll(".json", ".yaml") : p;
       }
     }
 
@@ -1834,9 +1827,7 @@ export function ZipFSElement(
             }
             // Modules are stored as files in __mod/ folder, not in metadata
             delete parsed["modules"];
-            return useYaml
-              ? yamlStringify(parsed, yamlOptions)
-              : JSON.stringify(parsed, null, 2);
+            return yamlStringify(parsed, yamlOptions);
           }
 
           if (kind == "resource") {
@@ -1864,9 +1855,7 @@ export function ZipFSElement(
                 ".resource.file." +
                 formatExtension;
             }
-            return useYaml
-              ? yamlStringify(parsed, yamlOptions)
-              : JSON.stringify(parsed, null, 2);
+            return yamlStringify(parsed, yamlOptions);
           }
 
           if (isJson && kind != "dependencies") {
@@ -1892,9 +1881,7 @@ export function ZipFSElement(
                   delete parsed["edited_by"];
                 }
               }
-              return useYaml
-                ? yamlStringify(parsed, yamlOptions)
-                : JSON.stringify(parsed, null, 2);
+              return yamlStringify(parsed, yamlOptions);
             } catch (error) {
               log.error(`Failed to parse JSON content at path: ${p}`);
               throw error;
@@ -1923,7 +1910,7 @@ export function ZipFSElement(
       const isDbt = isDbtModules(scriptModules);
 
       // Compute base path and module folder
-      const metaExt = useYaml ? ".yaml" : ".json";
+      const metaExt = ".yaml";
       const scriptBasePath = removeSuffix(
         removeSuffix(finalPath, metaExt),
         ".script",
@@ -2059,12 +2046,10 @@ export function ZipFSElement(
         const obj = { custom_path: customPath };
         r.push({
           isDirectory: false,
-          path: appPath + (useYaml ? ".custom_path.yaml" : ".custom_path.json"),
+          path: appPath + ".custom_path.yaml",
           async *getChildren() {},
           async getContentText() {
-            return useYaml
-              ? yamlStringify(obj, yamlOptions)
-              : JSON.stringify(obj, null, 2);
+            return yamlStringify(obj, yamlOptions);
           },
         });
       }
@@ -2188,7 +2173,6 @@ type Change = Added | Deleted | Edit | WsSpecificFlag;
 export async function elementsToMap(
   els: DynFSElement,
   ignore: (path: string, isDirectory: boolean) => boolean,
-  json: boolean,
   skips: Skips,
   specificItems?: SpecificItemsConfig,
   branchOverride?: string,
@@ -2233,12 +2217,8 @@ export async function elementsToMap(
       !isRawAppFile(path) &&
       !isWorkspaceDependencies(path)
     ) {
-      // The metadata format decides which of the two metadata twins is read,
-      // and drops the other. A dbt descriptor is not metadata and is not
-      // reached here: it lives inside the project folder, so the module branch
-      // above already took it, in both modes.
-      if (json && path.endsWith(".yaml")) continue;
-      if (!json && path.endsWith(".json")) continue;
+      // Metadata is YAML: a JSON twin beside it is not read.
+      if (path.endsWith(".json")) continue;
 
       if (
         ![
@@ -2291,7 +2271,7 @@ export async function elementsToMap(
     )
       continue;
 
-    const ext = json ? ".json" : ".yaml";
+    const ext = ".yaml";
     if (!skips.includeSchedules && path.endsWith(".schedule" + ext)) continue;
     if (
       !skips.includeTriggers &&
@@ -2361,20 +2341,11 @@ export async function elementsToMap(
     if (skips.skipSecrets && path.endsWith(".variable" + ext)) {
       try {
         let o;
-        if (json) {
-          try {
-            o = JSON.parse(content);
-          } catch (error) {
-            log.error(`Failed to parse JSON variable content at path: ${path}`);
-            throw error;
-          }
-        } else {
-          try {
-            o = yamlParseContent(path, content);
-          } catch (error) {
-            log.error(`Failed to parse YAML variable content at path: ${path}`);
-            throw error;
-          }
+        try {
+          o = yamlParseContent(path, content);
+        } catch (error) {
+          log.error(`Failed to parse YAML variable content at path: ${path}`);
+          throw error;
         }
         if (o["is_secret"]) {
           continue;
@@ -2957,7 +2928,6 @@ function stripUnappliedSettingsFields(
  */
 function liftInFileCustomPaths(
   localMap: Record<string, string>,
-  json: boolean,
   ignore: (path: string, isDirectory: boolean) => boolean,
 ): void {
   for (const key of Object.keys(localMap)) {
@@ -2967,13 +2937,11 @@ function liftInFileCustomPaths(
       : isAppFolderMetadataFile(normalized)
         ? "app"
         : undefined;
-    if (!type || normalized.endsWith(json ? ".yaml" : ".json")) continue;
+    if (!type || normalized.endsWith(".json")) continue;
     const appPath = extractResourceName(normalized, type);
     let obj: any;
     try {
-      obj = json
-        ? JSON.parse(localMap[key])
-        : yamlParseContent(key, localMap[key]);
+      obj = yamlParseContent(key, localMap[key]);
     } catch {
       continue;
     }
@@ -2982,17 +2950,11 @@ function liftInFileCustomPaths(
     }
     const customPath = obj.custom_path;
     delete obj.custom_path;
-    localMap[key] = json
-      ? JSON.stringify(obj, null, 2)
-      : yamlStringify(obj, yamlOptions);
-    const fileKey =
-      appPath.replaceAll("/", SEP) +
-      (json ? ".custom_path.json" : ".custom_path.yaml");
+    localMap[key] = yamlStringify(obj, yamlOptions);
+    const fileKey = appPath.replaceAll("/", SEP) + ".custom_path.yaml";
     if (customPath && !(fileKey in localMap) && !ignore(fileKey, false)) {
       const file = { custom_path: customPath };
-      localMap[fileKey] = json
-        ? JSON.stringify(file, null, 2)
-        : yamlStringify(file, yamlOptions);
+      localMap[fileKey] = yamlStringify(file, yamlOptions);
     }
   }
 }
@@ -3001,7 +2963,6 @@ export async function compareDynFSElement(
   els1: DynFSElement,
   els2: DynFSElement | undefined,
   ignore: (path: string, isDirectory: boolean) => boolean,
-  json: boolean,
   skips: Skips & LockDedupOptions,
   ignoreMetadataDeletion: boolean,
   codebases: SyncCodebase[],
@@ -3020,7 +2981,6 @@ export async function compareDynFSElement(
         elementsToMap(
           els1,
           ignore,
-          json,
           skips,
           specificItems,
           branchOverride,
@@ -3029,7 +2989,6 @@ export async function compareDynFSElement(
         elementsToMap(
           els2,
           ignore,
-          json,
           skips,
           specificItems,
           branchOverride,
@@ -3040,7 +2999,6 @@ export async function compareDynFSElement(
         await elementsToMap(
           els1,
           ignore,
-          json,
           skips,
           specificItems,
           branchOverride,
@@ -3126,14 +3084,14 @@ export async function compareDynFSElement(
   }
 
   if (isEls1Remote === false) {
-    liftInFileCustomPaths(m1, json, ignore);
+    liftInFileCustomPaths(m1, ignore);
     // `custom_path: ''` clears the deployed one, after which the export has
     // no file to match it: an empty value with nothing deployed is in sync.
     for (const [k, v] of Object.entries(m1)) {
       if (!isCustomPathFile(k) || k in m2) continue;
       let value: unknown;
       try {
-        value = (json ? JSON.parse(v) : yamlParseContent(k, v))?.custom_path;
+        value = yamlParseContent(k, v)?.custom_path;
       } catch {
         continue;
       }
@@ -3596,7 +3554,6 @@ export async function ignoreF(wmillconf: {
   skipResourceTypes?: boolean;
   skipWorkspaceDependencies?: boolean;
   skipDatatableMigrations?: boolean;
-  json?: boolean;
   includeUsers?: boolean;
   includeGroups?: boolean;
   includeSettings?: boolean;
@@ -3642,8 +3599,7 @@ export async function ignoreF(wmillconf: {
     ) {
       return true;
     }
-    const ext = wmillconf.json ? ".json" : ".yaml";
-    if (!isDirectory && p.endsWith(".resource-type" + ext)) {
+    if (!isDirectory && p.endsWith(".resource-type.yaml")) {
       return wmillconf.skipResourceTypes ?? false;
     }
 
@@ -4120,6 +4076,21 @@ export async function pushParentScriptForModule(
   }
 }
 
+const REMOVED_JSON_FORMAT = "Removed: sync stores items as YAML";
+
+/**
+ * Still declared, so that a checkout made of JSON files is refused: read as YAML
+ * it is empty, and a push from it would delete what those files stand for.
+ */
+function refuseJsonFormat(opts: { json?: boolean }) {
+  if (!opts.json) return;
+  throw new Error(
+    "`wmill sync` no longer stores items as JSON (`--json`, or `json: true` in wmill.yaml), which never saved flows and apps. " +
+      "Remove the option and run `wmill sync pull` in a new folder to get every item as YAML. " +
+      "Do not push from a folder of JSON files without the option: its items would count as deleted.",
+  );
+}
+
 export async function pull(
   opts: GlobalOptions &
     SyncOptions & {
@@ -4149,6 +4120,7 @@ export async function pull(
     return merged;
   };
   opts = await withConfigFile();
+  refuseJsonFormat(opts);
 
   // Resolve workspace name for config lookups.
   // --branch resolves git branch → workspace name (deprecated but still supported).
@@ -4324,6 +4296,7 @@ export async function pull(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
+  refuseJsonFormat(opts);
   const allowedIncludes = (originalCliOpts as any).gitDeployAllowedIncludes;
   if (allowedIncludes) {
     const { options, ignored } = gitDeployRestrictedOptions(
@@ -4390,7 +4363,6 @@ export async function pull(
 
   const remote = ZipFSElement(
     zipFile!,
-    !opts.json,
     opts.defaultTs ?? "bun",
     resourceTypeToFormatExtension,
     resourceTypeToIsFileset,
@@ -4411,7 +4383,6 @@ export async function pull(
       workspace.workspaceId,
       hasOwnEntry,
     ),
-    opts.json ?? false,
     opts,
     false,
     codebases,
@@ -4666,12 +4637,11 @@ export async function pull(
     const sharedReaders = deferredLockDeletions.some((d) =>
       isSharedLockPath(d.path),
     )
-      ? await collectSharedLockReaders(opts.json ?? false)
+      ? await collectSharedLockReaders()
       : { byRef: new Map(), unreadable: [] };
     for (const deferred of deferredLockDeletions) {
       const keptBecause = await lockStillReadBecause(
         deferred.path,
-        opts.json ?? false,
         sharedReaders,
       );
       if (keptBecause !== undefined) {
@@ -4926,7 +4896,6 @@ export async function dedupeLockfilesOnDisk(args: {
   const map = await elementsToMap(
     await FSFSElement(process.cwd(), codebases, true),
     ignore,
-    opts.json ?? false,
     opts,
   );
   const plan = computeSharedLockPlan(map, {
@@ -5320,7 +5289,7 @@ async function checkServerLockJobs(
     changedPaths.some(
       (p) =>
         p.startsWith(scriptPath) &&
-        /^($|\.|__(flow|mod)\/)/.test(p.slice(scriptPath.length)),
+        /^($|\.|__(flow|mod|dbt)\/)/.test(p.slice(scriptPath.length)),
     );
   // Raw fetch: the checked-in generated client predates the `created_after` /
   // `success` filters on the job list routes (see the `apiGet` note in
@@ -5509,6 +5478,7 @@ export async function push(
   if ((originalCliOpts as any).includeSecrets) {
     opts.skipSecrets = false;
   }
+  refuseJsonFormat(opts);
 
   // Resolve workspace name for config lookups (same logic as pull)
   const hasExplicitCredentials = !!opts.baseUrl;
@@ -5587,6 +5557,7 @@ export async function push(
 
   // Merge CLI flags with resolved settings (CLI flags take precedence only for explicit overrides)
   opts = mergeCliWithEffectiveOptions(originalCliOpts, effectiveOpts);
+  refuseJsonFormat(opts);
   const parentOwnsScheduleEnabled = opts.includeSchedules || opts.includeTriggers
     ? await parentOwnedScheduleEnabled(workspace.workspaceId)
     : undefined;
@@ -5677,7 +5648,6 @@ export async function push(
       opts.syncBehavior,
       opts.includeDatatablePermissions,
     ))!,
-    !opts.json,
     opts.defaultTs ?? "bun",
     resourceTypeToFormatExtension,
     resourceTypeToIsFileset,
@@ -5702,7 +5672,6 @@ export async function push(
       workspace.workspaceId,
       hasOwnEntry,
     ),
-    opts.json ?? false,
     opts,
     true,
     codebases,
@@ -5770,7 +5739,7 @@ export async function push(
     const referrers = scriptsReferencingSharedLock(localMap, change.path);
     if (treeReaders === undefined) {
       try {
-        treeReaders = await collectSharedLockReaders(opts.json ?? false);
+        treeReaders = await collectSharedLockReaders();
       } catch (e) {
         // The walk is fail-loud because a deletion hangs on it. Nothing hangs
         // on an advisory, so an unreadable directory costs the advisory, not
@@ -6547,7 +6516,7 @@ export async function push(
     // from groups that can run in parallel, and a second delete is a 404.
     const deletedItems = new Set<string>();
     // The folders of the items this push removes, which can outlive their files.
-    // A missing metadata file alone does not tell: `--json` leaves it out.
+    // A missing metadata file alone does not tell: `excludes` can leave it out.
     const removedFolders = new Set<string>();
     for (const c of changes) {
       const file = c.path.replaceAll(SEP, "/");
@@ -7692,7 +7661,7 @@ const command = new Command()
     "Show changes that would be pulled without actually pushing",
   )
   .option("--plain-secrets", "Pull secrets as plain text")
-  .option("--json", "Use JSON instead of YAML")
+  .option("--json", REMOVED_JSON_FORMAT, { hidden: true })
   .option("--skip-variables", "Skip syncing variables (including secrets)")
   .option("--skip-secrets", "Skip syncing only secrets variables")
   .option(
@@ -7759,7 +7728,7 @@ const command = new Command()
     "Show changes that would be pushed without actually pushing",
   )
   .option("--plain-secrets", "Push secrets as plain text")
-  .option("--json", "Use JSON instead of YAML")
+  .option("--json", REMOVED_JSON_FORMAT, { hidden: true })
   .option("--skip-variables", "Skip syncing variables (including secrets)")
   .option("--skip-secrets", "Skip syncing only secrets variables")
   .option(

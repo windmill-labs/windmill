@@ -56,7 +56,7 @@ async function writeTree(el: any) {
 }
 
 beforeAll(async () => {
-  await writeTree(ZipFSElement(exportZip(), true, "bun", {}, {}, false, true));
+  await writeTree(ZipFSElement(exportZip(), "bun", {}, {}, false, true));
 });
 
 // On Windows the pull leaves a multi-file script's entry point outside its `__mod/` folder
