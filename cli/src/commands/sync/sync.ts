@@ -5229,6 +5229,9 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
   );
 }
 
+/** From how long a push of one item at a time points to `--parallel`. */
+const SLOW_PUSH_SECONDS = 10;
+
 // A script pushed without a local lock queues a server-side dependency job; if
 // that job fails the script deploys broken (no lock/assets) with no CLI signal.
 // One-shot (no polling): report this push's already-failed + still-running
@@ -6479,6 +6482,7 @@ export async function push(
     // This ensures a newly-added default_permissioned_as rule is applied before
     // any item created under that folder in the same push.
     const queue = [...folderMetaGroups, ...groupedChangesArray];
+    const applyStart = performance.now();
     let folderPhaseRemaining = folderMetaGroups.length;
     const effectiveParallelism = () =>
       folderPhaseRemaining > 0 ? 1 : parallelizationFactor;
@@ -7349,6 +7353,7 @@ export async function push(
         }
       }
     }
+    const applySeconds = Math.round((performance.now() - applyStart) / 1000);
     try {
       await pushSharedUi(workspace.workspaceId, opts.keepDeleted);
     } catch (e) {
@@ -7444,6 +7449,15 @@ export async function push(
           )}ms)`,
         ),
       );
+      if (
+        opts.parallel === undefined &&
+        groupedChangesArray.length > 1 &&
+        applySeconds >= SLOW_PUSH_SECONDS
+      ) {
+        log.info(
+          `Items were pushed one at a time, in ${applySeconds}s: use --parallel 10, or \`parallel: 10\` in wmill.yaml, to push several at once`,
+        );
+      }
     }
     // Both delete handlers move the item to the workspace trashbin first; without
     // this the CLI is the only surface that never says so, and the deletion reads
