@@ -22,6 +22,7 @@
 	import { createEventDispatcher } from 'svelte'
 	import Badge from '../badge/Badge.svelte'
 	import Button from '../button/Button.svelte'
+	import DeployFailedIndicator from './DeployFailedIndicator.svelte'
 	import Row from './Row.svelte'
 	import { selectMenuItems, type RowSelection } from './rowSelection'
 	import { sendUserToast } from '$lib/toast'
@@ -178,10 +179,6 @@
 	{rowSelection}
 >
 	{#snippet badges()}
-		{#if script.has_deploy_errors}
-			<Badge color="red" baseClass="border border-red-200">Deployment failed</Badge>
-		{/if}
-
 		{#if script.archived}
 			<Badge color="red" baseClass="border">Archived</Badge>
 		{/if}
@@ -228,7 +225,12 @@
 	{/snippet}
 
 	{#snippet titleBadge()}
-		<LanguageTag lang={script.language} />
+		<span class="flex items-center gap-1.5">
+			<LanguageTag lang={script.language} />
+			{#if script.has_deploy_errors}
+				<DeployFailedIndicator />
+			{/if}
+		</span>
 	{/snippet}
 
 	{#snippet actions()}
