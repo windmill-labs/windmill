@@ -5304,11 +5304,28 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
 
     // Backstop for the "Windmill CI tests" checks: retry a failed GitHub create or
     // delivery, conclude checks whose tests settled, time out stuck ones, prune old
-    // rows. Detached: its writes are guarded (claimed conclude, greatest-id upsert), it is
-    // single-flight, and its GitHub calls must not hold up the next pass.
-    let db = db.clone();
-    tokio::spawn(async move { windmill_git_sync::sweep_ci_test_checks(&db).await });
+    // rows. Detached: its GitHub calls must not hold up the next pass. One replica at a time:
+    // two retrying the same create would leave a check run nothing concludes.
+    #[cfg(feature = "enterprise")]
+    {
+        let db = db.clone();
+        tokio::spawn(async move {
+            if let Some(_lock) =
+                try_background_lock(&db, CI_TEST_SWEEP_LOCK_ID, "git ci-test checks").await
+            {
+                windmill_git_sync::sweep_ci_test_checks(&db).await;
+            }
+        });
+    }
 }
+
+/// Deadlines of the first two steps of a poll, which can wait on a secret backend that has none
+/// of its own. Together well under `AUTO_PULL_POLL_LEASE_S`, so that a head check that hangs is
+/// recorded and backed off as a failure rather than cancelled with the whole poll.
+#[cfg(feature = "private")]
+const AUTO_PULL_FINGERPRINT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(feature = "private")]
+const AUTO_PULL_HEAD_CHECK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Most slack (seconds) subtracted from the effective interval, so a tick landing just
 /// before a poll is due takes it rather than leaving it to a later one. Replicas tick at
@@ -5316,6 +5333,44 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
 /// interval between them: a shorter interval gets at most a quarter of itself.
 #[cfg(feature = "private")]
 const AUTO_PULL_POLL_SLACK_S: i64 = 15;
+
+/// Take an advisory lock for a background pass that talks to git hosts, held until the returned
+/// transaction is dropped. `None` when another replica holds it.
+///
+/// Transaction-scoped, as for the schedule reconcile above: a session lock on a pooled
+/// connection would ride back into the pool still held if the pass died before unlocking, and
+/// wedge it on every replica until a restart. The transaction only owns the lock; the pass
+/// commits its own writes as it goes.
+#[cfg(all(feature = "enterprise", feature = "private"))]
+async fn try_background_lock(
+    db: &Pool<Postgres>,
+    lock_id: i64,
+    pass: &str,
+) -> Option<sqlx::Transaction<'static, Postgres>> {
+    let locked = async {
+        let mut tx = db.begin().await?;
+        // The transaction stays idle while the pass talks to git hosts, and the pool's
+        // ten-minute idle-in-transaction timeout would end it, lock included, partway
+        // through one over enough slow hosts. Lifted for this transaction only.
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .execute(&mut *tx)
+            .await?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(lock_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        Ok::<_, sqlx::Error>(locked.then_some(tx))
+    };
+    locked.await.unwrap_or_else(|e| {
+        tracing::error!("{pass}: could not take the advisory lock: {e:#}");
+        None
+    })
+}
+
+/// Advisory lock id ensuring only one server replica sweeps the CI test checks at a time
+/// (adjacent to RESTART_LOCK_ID).
+#[cfg(all(feature = "enterprise", feature = "private"))]
+const CI_TEST_SWEEP_LOCK_ID: i64 = 737_483_925;
 
 /// Advisory lock id ensuring only one server replica maintains git credentials at
 /// a time (adjacent to RESTART_LOCK_ID).
@@ -5327,43 +5382,10 @@ const GIT_CREDENTIAL_LOCK_ID: i64 = 737_483_923;
 /// sync down on its expiry date.
 #[cfg(all(feature = "enterprise", feature = "private"))]
 async fn maintain_git_credentials(db: &Pool<Postgres>) {
-    // Transaction-scoped advisory lock, as for the schedule reconcile above: a
-    // session lock on a pooled connection would ride back into the pool still
-    // held if the sweep died before unlocking, and wedge the pass on every
-    // replica until a restart. The transaction only owns the lock; the sweep
-    // commits each status and each rotated token on its own as it goes.
-    let mut lock_tx = match db.begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            tracing::error!("git credentials: failed to begin lock tx: {e:#}");
-            return;
-        }
-    };
-    // The transaction stays idle while the sweep talks to git hosts, and the
-    // pool's ten-minute idle-in-transaction timeout would end it, lock included,
-    // partway through a sweep over enough slow hosts. Lifted for this
-    // transaction only; it dies with the connection either way.
-    if let Err(e) = sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
-        .execute(&mut *lock_tx)
-        .await
-    {
-        tracing::error!("git credentials: failed to lift the idle timeout: {e:#}");
+    let Some(lock_tx) = try_background_lock(db, GIT_CREDENTIAL_LOCK_ID, "git credentials").await
+    else {
         return;
-    }
-    let locked: bool = match sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(GIT_CREDENTIAL_LOCK_ID)
-        .fetch_one(&mut *lock_tx)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!("git credentials: advisory lock failed: {e:#}");
-            return;
-        }
     };
-    if !locked {
-        return;
-    }
 
     if let Err(e) = maintain_git_credentials_inner(db).await {
         tracing::error!("git credentials: maintenance error: {e:#}");
@@ -5523,8 +5545,8 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
             let db = db.clone();
             tokio::spawn(async move {
                 let _room = room;
-                // Not everything a poll waits on has a deadline of its own (a secret backend, for
-                // one), and a poll that never ended would keep its room for good.
+                // Not everything a poll waits on has a deadline of its own, and a poll that never
+                // ended would keep its room for good.
                 if tokio::time::timeout(
                     Duration::from_secs(windmill_git_sync::AUTO_PULL_POLL_LEASE_S as u64),
                     poll_git_repository(&db, &w_id, &repo_path, interval_s, &mut claim),
@@ -5607,42 +5629,54 @@ async fn poll_git_repository(
         });
     // Taken before the head check: one taken after would match a credential fixed
     // while the check ran, and hold back the retry.
-    let fingerprint =
-        windmill_store::resources::auto_pull_credential_fingerprint(db, w_id, repo_path).await;
+    let fingerprint = tokio::time::timeout(
+        AUTO_PULL_FINGERPRINT_TIMEOUT,
+        windmill_store::resources::auto_pull_credential_fingerprint(db, w_id, repo_path),
+    )
+    .await
+    .unwrap_or(None);
     if let Some(backoff) = backoff.as_ref().filter(|b| b.holds(&fingerprint)) {
         claim.held_by(backoff);
         return;
     }
 
-    let head = match windmill_store::resources::get_git_repo_head_for_autopull(db, w_id, repo_path)
-        .await
-    {
-        Ok(Some(h)) => Ok(Some(h)),
-        // App-backed repos store a tokenless URL, so the ls-remote head
-        // check can't authenticate and returns None. Poll the head over
-        // the GitHub API with a minted installation token instead. This
-        // is the polling fallback/safety-net for auto- and polling-mode
-        // app repos whose webhook isn't live (unreachable instance,
-        // missing permission, or a dropped delivery). `webhook`-mode
-        // repos are skipped above and stay webhook-only.
-        Ok(None) => {
-            #[cfg(feature = "enterprise")]
-            {
-                windmill_common::git_sync_ee::get_app_repo_head_for_autopull(
-                    db,
-                    w_id,
-                    repo_path,
-                    windmill_common::ssrf::GitRemoteCaller::AdminOrSystem,
-                )
-                .await
+    let head_check = async {
+        match windmill_store::resources::get_git_repo_head_for_autopull(db, w_id, repo_path).await {
+            Ok(Some(h)) => Ok(Some(h)),
+            // App-backed repos store a tokenless URL, so the ls-remote head
+            // check can't authenticate and returns None. Poll the head over
+            // the GitHub API with a minted installation token instead. This
+            // is the polling fallback/safety-net for auto- and polling-mode
+            // app repos whose webhook isn't live (unreachable instance,
+            // missing permission, or a dropped delivery). `webhook`-mode
+            // repos are skipped above and stay webhook-only.
+            Ok(None) => {
+                #[cfg(feature = "enterprise")]
+                {
+                    windmill_common::git_sync_ee::get_app_repo_head_for_autopull(
+                        db,
+                        w_id,
+                        repo_path,
+                        windmill_common::ssrf::GitRemoteCaller::AdminOrSystem,
+                    )
+                    .await
+                }
+                #[cfg(not(feature = "enterprise"))]
+                {
+                    Ok(None)
+                }
             }
-            #[cfg(not(feature = "enterprise"))]
-            {
-                Ok(None)
-            }
+            Err(e) => Err(e),
         }
-        Err(e) => Err(e),
     };
+    let head = tokio::time::timeout(AUTO_PULL_HEAD_CHECK_TIMEOUT, head_check)
+        .await
+        .unwrap_or_else(|_| {
+            Err(error::Error::internal_err(format!(
+                "timed out after {}s",
+                AUTO_PULL_HEAD_CHECK_TIMEOUT.as_secs()
+            )))
+        });
 
     let recorded = if head.is_err() {
         windmill_git_sync::extend_auto_pull_backoff(

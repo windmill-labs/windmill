@@ -41,7 +41,8 @@ pub use git_sync_oss::{
 const AUTO_PULL_LAST_POLL_TASK: &str = "git_auto_pull_last_poll";
 
 /// How long a claimed poll keeps the repository to itself unless released. The poller cancels
-/// a poll at this age, so none outlives its claim.
+/// a poll at this age, so none outlives its claim. A claim never released, its server having
+/// died, runs out this long plus the gap of the next claim after it was made.
 pub const AUTO_PULL_POLL_LEASE_S: i64 = 300;
 
 /// A poll of a repository that no other one overlaps until it is released.
