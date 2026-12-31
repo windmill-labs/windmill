@@ -155,7 +155,12 @@ export async function closeCiTestBatch(workspace: string): Promise<void> {
   const items = takeBatch();
   if (items.length === 0) return;
   try {
-    await queueCiTests(workspace, items, true);
+    const { deferred, job_ids } = await queueCiTests(workspace, items, true);
+    if (deferred || job_ids.length > 0) {
+      log.info(
+        "Their results are not checked by this push: use --wait-ci-tests to wait for them, and exit with an error if one fails",
+      );
+    }
   } catch (e: any) {
     // A server that predates this endpoint already ran the tests on each deploy.
     if (e?.status === 404) return;
