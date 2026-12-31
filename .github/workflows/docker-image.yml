@@ -368,7 +368,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4.4.0
         with:
-          ref: ${{ github.ref }}
           fetch-depth: 0
       - name: Prepare test run
         if: ${{ ! startsWith(github.ref, 'refs/tags/v') }}
