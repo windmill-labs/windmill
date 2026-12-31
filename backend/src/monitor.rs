@@ -5313,7 +5313,20 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
             if let Some(_lock) =
                 try_background_lock(&db, CI_TEST_SWEEP_LOCK_ID, "git ci-test checks").await
             {
-                windmill_git_sync::sweep_ci_test_checks(&db).await;
+                // The lock stops the sweep on every replica, so one stuck on a secret backend
+                // that never answers must not keep it.
+                if tokio::time::timeout(
+                    CI_TEST_SWEEP_TIMEOUT,
+                    windmill_git_sync::sweep_ci_test_checks(&db),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::error!(
+                        "git ci-test checks: the sweep did not finish within {}s and was aborted",
+                        CI_TEST_SWEEP_TIMEOUT.as_secs()
+                    );
+                }
             }
         });
     }
@@ -5372,6 +5385,9 @@ async fn try_background_lock(
 /// skip while the other runs.
 #[cfg(all(feature = "enterprise", feature = "private"))]
 const CI_TEST_SWEEP_LOCK_ID: i64 = 737_483_927;
+
+#[cfg(all(feature = "enterprise", feature = "private"))]
+const CI_TEST_SWEEP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Advisory lock id ensuring only one server replica maintains git credentials at
 /// a time (adjacent to RESTART_LOCK_ID).
