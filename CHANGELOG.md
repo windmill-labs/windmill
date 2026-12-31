@@ -1,5 +1,32 @@
 # Changelog
 
+## [1.924.0](https://github.com/windmill-labs/windmill/compare/v1.923.0...v1.924.0) (2026-12-31)
+
+
+### Features
+
+* **cli:** add --wait-locks to sync push ([#13553](https://github.com/windmill-labs/windmill/issues/13553)) ([a8338eb](https://github.com/windmill-labs/windmill/commit/a8338ebd3c562d2f87175e5ac549f2833ebd2fcd))
+* **cli:** point to --parallel after a slow sync push, and fix its order ([#13556](https://github.com/windmill-labs/windmill/issues/13556)) ([c5bfa40](https://github.com/windmill-labs/windmill/commit/c5bfa40537ff7f434a6e1097b690d85da8c621c1))
+* **git-sync:** sync extra_perms for resources ([#13547](https://github.com/windmill-labs/windmill/issues/13547)) ([510902b](https://github.com/windmill-labs/windmill/commit/510902b6b2b3c1bbbb7153af273fdc83542daade))
+* let the server wait for locks before CI tests, add --wait-ci-tests ([#13548](https://github.com/windmill-labs/windmill/issues/13548)) ([0154850](https://github.com/windmill-labs/windmill/commit/01548504375ad708129bcc1ae4fc8e601c7b002c))
+* show failed deployments in the home list and let them be retried ([#13554](https://github.com/windmill-labs/windmill/issues/13554)) ([68c394c](https://github.com/windmill-labs/windmill/commit/68c394c5308453b0c1d4e5036adbbb8c70ad92de))
+
+
+### Bug Fixes
+
+* **benchmarks:** tag batch jobs so that the workers run them ([#13565](https://github.com/windmill-labs/windmill/issues/13565)) ([eef55f7](https://github.com/windmill-labs/windmill/commit/eef55f7ef38741b318f6eeac65bca0fea7b6b5a9))
+* **cli:** delete a removed flow or app only once per push ([#13555](https://github.com/windmill-labs/windmill/issues/13555)) ([6252c3d](https://github.com/windmill-labs/windmill/commit/6252c3d30bda64b2b477954aec1938c33b8c9dc9))
+* **cli:** remove the JSON format from sync, fix the windows dev test ([#13559](https://github.com/windmill-labs/windmill/issues/13559)) ([8a8d6eb](https://github.com/windmill-labs/windmill/commit/8a8d6ebf265da6c754869b17d58d24f813e4ec8c))
+* **cli:** write wmill-lock.yaml once per pull ([#13545](https://github.com/windmill-labs/windmill/issues/13545)) ([9fc4a5f](https://github.com/windmill-labs/windmill/commit/9fc4a5f27d6335298f0d161d8f7622a0fb003d8d))
+* **deps:** keep cron on 0.17 ([#13561](https://github.com/windmill-labs/windmill/issues/13561)) ([c1cb910](https://github.com/windmill-labs/windmill/commit/c1cb9101d5aa3d74db5db6552189a72b6b96409e))
+* **deps:** update ws, fast-uri, undici, parse5 and tar ([#13543](https://github.com/windmill-labs/windmill/issues/13543)) ([aba4faa](https://github.com/windmill-labs/windmill/commit/aba4faa0cb370249e0dadb08031be36c2356918e))
+* do not relock a script with the lock of an older version ([#13552](https://github.com/windmill-labs/windmill/issues/13552)) ([ffa6dce](https://github.com/windmill-labs/windmill/commit/ffa6dcefe6c4452dc7515192c78abdead41476d5))
+* **git-sync:** run git sync on CLI 1.923.1-gitsync.0 ([#13563](https://github.com/windmill-labs/windmill/issues/13563)) ([1663f16](https://github.com/windmill-labs/windmill/commit/1663f16030d695cab8f94041c64b20ea1180c776))
+* install the SAP HANA dbt adapter under its real package name ([#13542](https://github.com/windmill-labs/windmill/issues/13542)) ([6001fe2](https://github.com/windmill-labs/windmill/commit/6001fe2626a40a9f5065f45c3c68570a5aea403d))
+* resolve secret refs and extra indexes in registry overrides ([#13551](https://github.com/windmill-labs/windmill/issues/13551)) ([90cdf68](https://github.com/windmill-labs/windmill/commit/90cdf687ebe554dd5b74710abc28ba1e00531977))
+* retry a hub script fetch that stalls while its body is read ([#13566](https://github.com/windmill-labs/windmill/issues/13566)) ([04f69c9](https://github.com/windmill-labs/windmill/commit/04f69c9ce9594369633f5576b8b1a8ab4237b159))
+* **worker:** reload dedicated workers on deploy without a group config ([#13567](https://github.com/windmill-labs/windmill/issues/13567)) ([9ef690e](https://github.com/windmill-labs/windmill/commit/9ef690e30bcd0561b8480e3cdb63e46bf5ed5b79))
+
 ## [1.923.0](https://github.com/windmill-labs/windmill/compare/v1.922.2...v1.923.0) (2026-12-30)
 
 
