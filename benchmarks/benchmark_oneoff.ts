@@ -163,10 +163,14 @@ export async function main({
 
   const start_create = Date.now();
   let nStepsFlow = 0;
+  // `add_batch_jobs` tags a job with its language, and one without a language (noop, flows)
+  // `deno`. A job is only counted if its tag is in NON_TEST_TAGS, and only runs if a worker
+  // serves that tag.
   let body: string;
   if (kind === "noop") {
     body = JSON.stringify({
       kind: "noop",
+      tag: "bun",
     });
   } else if (
     ["python", "go", "bash", "dedicated", "bun", "nativets", "dedicated_nativets"].includes(
@@ -176,6 +180,7 @@ export async function main({
     body = JSON.stringify({
       kind: "script",
       path: "f/benchmarks/" + kind,
+      tag: kind === "nativets" ? "nativets" : undefined,
     });
   } else if (WAC_KINDS.includes(kind)) {
     // WAC v2 scripts are deployed as bun scripts, run via script path
@@ -190,6 +195,7 @@ export async function main({
     body = JSON.stringify({
       kind: "flow",
       flow_value: payload.value,
+      tag: "flow",
     });
   } else if (["2steps", "bigscriptinflow"].includes(kind)) {
     nStepsFlow = kind == "2steps" ? 2 : 1;
@@ -197,6 +203,7 @@ export async function main({
     body = JSON.stringify({
       kind: "flow",
       flow_value: payload.value,
+      tag: "flow",
     });
   } else if (kind.startsWith("flow:")) {
     console.log("Detected custom flow ");
@@ -206,6 +213,7 @@ export async function main({
     body = JSON.stringify({
       kind: "flow",
       path: flow_path,
+      tag: "flow",
     });
   } else if (kind.startsWith("script:")) {
     console.log("Detected custom script");
@@ -305,6 +313,11 @@ export async function main({
   let didStart = false;
   while (completedJobs < jobsSent) {
     const loopStart = Date.now();
+    // Checked before the jobs start too: with no worker serving their tag, they never do.
+    // Throwing keeps a made-up throughput out of the published results.
+    if (loopStart - start > POLL_TIMEOUT_MS) {
+      throw new Error(`Timeout: ${kind} did not complete within ${POLL_TIMEOUT_MS / 1000}s (${completedJobs}/${jobsSent} completed)`);
+    }
     if (!didStart) {
       const actual_queue = await getQueueCount(NON_TEST_TAGS);
       if (actual_queue < jobsSent) {
@@ -313,10 +326,6 @@ export async function main({
       }
     } else {
       const elapsed = start ? Date.now() - start : 0;
-      if (elapsed > POLL_TIMEOUT_MS) {
-        console.error(`\nTimeout: benchmark did not complete within ${POLL_TIMEOUT_MS / 1000}s (${completedJobs}/${jobsSent} completed)`);
-        break;
-      }
       completedJobs = await getCompletedJobsCount(NON_TEST_TAGS);
       if (nStepsFlow > 0) {
         completedJobs = Math.floor(completedJobs / (nStepsFlow + 1));

@@ -108,8 +108,11 @@ export async function createBenchScript(
       summary: scriptPattern + " benchmark",
       description: "",
       language: language as api.NewScript.language,
+      // Left unset rather than false: `add_batch_jobs` ignores the batch's tag when it is false.
       dedicated_worker:
-        scriptPattern === "dedicated" || scriptPattern === "dedicated_nativets",
+        scriptPattern === "dedicated" || scriptPattern === "dedicated_nativets"
+          ? true
+          : undefined,
       schema: {
         $schema: "https://json-schema.org/draft/2020-12/schema",
         properties: schemaProperties,
