@@ -221,3 +221,37 @@ async fn a_failing_repository_is_retried_at_once_when_its_credential_changes(
         .is_none());
     Ok(())
 }
+
+#[sqlx::test]
+async fn reconnecting_the_github_app_changes_the_fingerprint(
+    db: Pool<Postgres>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO resource (workspace_id, path, value, resource_type)
+         VALUES ('admins', 'u/admin/app',
+                 '{\"url\": \"https://github.com/acme/repo\", \"is_github_app\": true}', 'git_repository')",
+    )
+    .execute(&db)
+    .await?;
+    let fingerprint = |jwt: &'static str, token: &'static str| {
+        let db = &db;
+        async move {
+            sqlx::query(
+                "UPDATE workspace_settings SET git_app_installations = $1 WHERE workspace_id = 'admins'",
+            )
+            .bind(serde_json::json!([{
+                "installation_id": 42, "account_id": "acme", "jwt_token": jwt,
+                "installation_token": token, "installation_token_expiration": 4102444800i64
+            }]))
+            .execute(db)
+            .await?;
+            anyhow::Ok(auto_pull_credential_fingerprint(db, "admins", "$res:u/admin/app").await)
+        }
+    };
+    let before = fingerprint("old", "a").await?;
+    assert!(before.is_some());
+    // Minted hourly: were it counted, a failing repository would never stay held back.
+    assert_eq!(fingerprint("old", "b").await?, before);
+    assert_ne!(fingerprint("new", "b").await?, before);
+    Ok(())
+}

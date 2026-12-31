@@ -5380,16 +5380,28 @@ pub async fn auto_pull_credential_fingerprint(
         .ok()?;
     #[cfg(all(feature = "enterprise", feature = "private"))]
     let app = if value.get("is_github_app").and_then(|v| v.as_bool()) == Some(true) {
-        let (_, installations) = windmill_common::git_sync_ee::git_app_installations_for(db, w_id)
-            .await
-            .ok()?;
+        let (holder, installations) =
+            windmill_common::git_sync_ee::git_app_installations_for(db, w_id)
+                .await
+                .ok()?;
+        // Reconnecting the managed App replaces this under the same installation id. The
+        // installation tokens beside it are left out: they rotate every hour.
+        let jwts = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+            "SELECT jsonb_path_query_array(git_app_installations, '$[*].jwt_token')
+             FROM workspace_settings WHERE workspace_id = $1",
+        )
+        .bind(&holder)
+        .fetch_optional(db)
+        .await
+        .ok()?
+        .flatten();
         let config = windmill_common::global_settings::load_value_from_global_settings(
             db,
             windmill_common::global_settings::GITHUB_ENTERPRISE_APP_SETTING,
         )
         .await
         .ok()?;
-        Some((installations, config))
+        Some((installations, jwts, config))
     } else {
         None
     };
