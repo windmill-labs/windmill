@@ -3450,6 +3450,8 @@ export async function compareDynFSElement(
   return { changes, localMap };
 }
 
+const SCHEDULE_ORDER = 14;
+
 function getOrderFromPath(p: string) {
   const typ = getTypeStrFromPath(p);
   // Order by dependencies: items that others depend on should be pushed first
@@ -3482,7 +3484,7 @@ function getOrderFromPath(p: string) {
   } else if (typ == "custom_path") {
     return 13;
   } else if (typ == "schedule") {
-    return 14;
+    return SCHEDULE_ORDER;
   } else if (
     typ == "http_trigger" ||
     typ == "websocket_trigger" ||
@@ -5229,6 +5231,9 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
   );
 }
 
+/** From how long a push of one item at a time points to `--parallel`. */
+const SLOW_PUSH_SECONDS = 10;
+
 // A script pushed without a local lock queues a server-side dependency job; if
 // that job fails the script deploys broken (no lock/assets) with no CLI signal.
 // One-shot (no polling): report this push's already-failed + still-running
@@ -6504,6 +6509,11 @@ export async function push(
     // This ensures a newly-added default_permissioned_as rule is applied before
     // any item created under that folder in the same push.
     const queue = [...folderMetaGroups, ...groupedChangesArray];
+    // Schedules and triggers, which sort last, cannot be created before what they run.
+    const runsAnItem = ([_, groupChanges]: [string, typeof changes]) =>
+      getOrderFromPath(groupChanges[0].path) >= SCHEDULE_ORDER;
+    let runnablesDone = false;
+    let itemsStart = performance.now();
     let folderPhaseRemaining = folderMetaGroups.length;
     const effectiveParallelism = () =>
       folderPhaseRemaining > 0 ? 1 : parallelizationFactor;
@@ -6531,6 +6541,10 @@ export async function push(
       // During the folder-meta phase this is 1 (sequential) so no item change
       // starts before all folder.meta updates have been applied to the backend.
       while (pool.size < effectiveParallelism() && queue.length > 0) {
+        if (!runnablesDone && runsAnItem(queue[0])) {
+          if (pool.size > 0) break;
+          runnablesDone = true;
+        }
         const [groupBasePath, initialChanges] = queue.shift()!;
         let changes = initialChanges;
         const isFolderGroup =
@@ -7341,7 +7355,10 @@ export async function push(
         // failure path below can close the CI test batch.
         const done = () => {
           pool.delete(promise);
-          if (isFolderGroup) folderPhaseRemaining--;
+          if (isFolderGroup) {
+            folderPhaseRemaining--;
+            itemsStart = performance.now();
+          }
         };
         promise.then(done, done);
       }
@@ -7358,6 +7375,7 @@ export async function push(
         }
       }
     }
+    const itemsSeconds = Math.floor((performance.now() - itemsStart) / 1000);
     try {
       await pushSharedUi(workspace.workspaceId, opts.keepDeleted);
     } catch (e) {
@@ -7453,6 +7471,17 @@ export async function push(
           )}ms)`,
         ),
       );
+      if (
+        opts.parallel === undefined &&
+        groupedChangesArray.length > 1 &&
+        itemsSeconds >= SLOW_PUSH_SECONDS &&
+        // Its push can wait for an answer.
+        !groupedChanges.has("encryption_key")
+      ) {
+        log.info(
+          `Items were pushed one at a time, in ${itemsSeconds}s: set \`parallel: 10\` in wmill.yaml, or pass --parallel 10 to \`wmill sync push\`, to push several at once`,
+        );
+      }
     }
     // Both delete handlers move the item to the workspace trashbin first; without
     // this the CLI is the only surface that never says so, and the deletion reads
