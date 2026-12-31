@@ -140,10 +140,6 @@ jobs:
         with:
           bun-version: 1.5.0
 
-      - uses: denoland/setup-deno@v2.0.5
-        with:
-          deno-version: v2.x
-
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: "20"
@@ -190,7 +186,6 @@ jobs:
         env:
           DATABASE_URL: postgres://postgres:changeme@localhost:5432/windmill
           LICENSE_KEY: ${{ secrets.WM_LICENSE_KEY_CI }}
-          DENO_PATH: deno
           BUN_PATH: bun
           NODE_BIN_PATH: node
           # The auto-pull poller's SSRF guard rejects localhost git remotes;
