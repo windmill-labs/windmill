@@ -4,7 +4,7 @@ Windmill integration tests
 Integration that are run on every push to the main branch (excluding tags)
 
 The concept is the following:
-1. It pulls the latest published image with the version from (version.txt)[../version.txt] and deploys a Windmill stack using the (docker-compose.yml)[docker-compose.yml]
+1. It pulls the image of the newest release published before this commit (set `WM_VERSION` to use another one) and deploys a Windmill stack using the (docker-compose.yml)[docker-compose.yml]
 2. It runs the tests using python testing framework (`python -m unittest -v test`). All test classes exported in (__init__.py)[./test/__init__py] will be run
 3. Then it upgrades the stack to the latest (unpublished) version of Windmill built for this commit. It expects a docker image with the tag `dev` to be present.
 4. It re-runs the tests with the following env var: `WMILL_RUNNING_DEV` set to `1`

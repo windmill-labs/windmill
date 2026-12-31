@@ -8,10 +8,15 @@ source ${script_dirpath}/common.sh
 docker pull ${WM_IMAGE}:${WM_VERSION}
 docker pull ${WM_IMAGE}:${WM_VERSION_DEV}
 
-previous_version=${WM_VERSION}
+# run.sh runs in a later step, by which time a newer release may have been published
+if [ -n "${GITHUB_ENV:-}" ]; then
+  echo "WM_VERSION=${WM_VERSION}" >> "${GITHUB_ENV}"
+fi
+
+source_version=$(cat "${root_dirpath}/version.txt")
 custom_version="${WM_VERSION}-dev"
 
-echo "Previous version was: ${previous_version}"
+echo "Upgrading from ${WM_VERSION}, source version is ${source_version}"
 ${root_dirpath}/.github/change-versions.sh ${custom_version}
 
 # Publishing Windmill SDK package to private NPM registry
@@ -27,4 +32,4 @@ docker compose down
 
 # TODO: publish Python SDK to private PyPI registry
   
-${root_dirpath}/.github/change-versions.sh ${previous_version}
+${root_dirpath}/.github/change-versions.sh ${source_version}
