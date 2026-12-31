@@ -5331,10 +5331,10 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
     tokio::spawn(async move { windmill_git_sync::sweep_ci_test_checks(&db).await });
 }
 
-/// Most slack (seconds) subtracted from the effective interval so a repo whose interval
-/// equals the ~60s tick isn't skipped by tick jitter. Replicas tick at arbitrary offsets,
-/// so a slack near half the interval lets each of them poll every interval: a shorter
-/// interval gets at most a quarter of itself.
+/// Most slack (seconds) subtracted from the effective interval, so a tick landing just
+/// before a poll is due takes it rather than leaving it to a later one. Replicas tick at
+/// arbitrary offsets, so a slack near half the interval lets them poll almost twice per
+/// interval between them: a shorter interval gets at most a quarter of itself.
 #[cfg(feature = "private")]
 const AUTO_PULL_POLL_SLACK_S: i64 = 15;
 
@@ -5525,7 +5525,7 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
             }
 
             // Honor the repo's effective poll interval (relaxed to ~10 min when a
-            // webhook is live) instead of probing every ~60s tick.
+            // webhook is live) instead of probing every tick.
             let interval_s = auto_pull.effective_poll_interval_s() as i64;
             if !windmill_git_sync::claim_auto_pull_poll(
                 db,

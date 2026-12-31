@@ -2031,7 +2031,15 @@ pub async fn get_value_checked<'a>(
             // effects a secret read performs (the `variables.decrypt_secret` audit and
             // running-job secret registration) so `allow_cache` never silently skips them.
             if cached.is_secret {
-                audit_decrypt_secret(db_with_opt_authed, &w_id, &path).await?;
+                match audit {
+                    SecretReadAudit::EveryRead => {
+                        audit_decrypt_secret(db_with_opt_authed, &w_id, &path).await?
+                    }
+                    SecretReadAudit::Periodic => {
+                        audit_periodic_secret_read(db_with_opt_authed, &w_id, &path, &cached.value)
+                            .await?
+                    }
+                }
                 if !cached.value.is_empty() {
                     windmill_common::sensitive_log_masks::register_secret_for_all_running_jobs(
                         &cached.value,
