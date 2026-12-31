@@ -7378,7 +7378,7 @@ export async function push(
     if (!opts.jsonOutput) {
       for (const f of lockJobs.failed) {
         log.warn(
-          `⚠ server-side lock generation FAILED for ${f.path} — the deployed script is broken until it locks.` +
+          `⚠ server-side lock generation FAILED for ${f.path} — runs by path use its last version that locked, if any.` +
             (f.error ? `\n  ${f.error.split("\n")[0]}` : ""),
         );
       }

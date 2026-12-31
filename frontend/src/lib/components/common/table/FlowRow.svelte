@@ -12,6 +12,7 @@
 	import { createEventDispatcher } from 'svelte'
 	import Badge from '../badge/Badge.svelte'
 	import Button from '../button/Button.svelte'
+	import DeployFailedIndicator from './DeployFailedIndicator.svelte'
 	import Row from './Row.svelte'
 	import { selectMenuItems, type RowSelection } from './rowSelection'
 	import { sendUserToast } from '$lib/toast'
@@ -54,6 +55,7 @@
 			/** Projected from the flow value by the listing; a chat-input flow opens
 			 * as a conversation and is badged as such. */
 			chat_input_enabled?: boolean
+			has_deploy_errors?: boolean
 		}
 		marked: string | undefined
 		shareModal: ShareModal
@@ -137,8 +139,15 @@
 	<FlowHistory bind:this={flowHistory} path={flow.path} />
 {/if}
 
-{#snippet chatBadge()}
-	<ChatFlowBadge />
+{#snippet titleBadge()}
+	<span class="flex items-center gap-1.5">
+		{#if flow.chat_input_enabled}
+			<ChatFlowBadge />
+		{/if}
+		{#if flow.has_deploy_errors}
+			<DeployFailedIndicator />
+		{/if}
+	</span>
 {/snippet}
 
 <Row
@@ -155,7 +164,7 @@
 	canFavorite={!flow.draft_only}
 	{depth}
 	{rowSelection}
-	titleBadge={flow.chat_input_enabled ? chatBadge : undefined}
+	titleBadge={flow.chat_input_enabled || flow.has_deploy_errors ? titleBadge : undefined}
 >
 	{#snippet badges()}
 		{#if flow.archived}
