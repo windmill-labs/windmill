@@ -3450,6 +3450,8 @@ export async function compareDynFSElement(
   return { changes, localMap };
 }
 
+const SCHEDULE_ORDER = 14;
+
 function getOrderFromPath(p: string) {
   const typ = getTypeStrFromPath(p);
   // Order by dependencies: items that others depend on should be pushed first
@@ -3482,7 +3484,7 @@ function getOrderFromPath(p: string) {
   } else if (typ == "custom_path") {
     return 13;
   } else if (typ == "schedule") {
-    return 14;
+    return SCHEDULE_ORDER;
   } else if (
     typ == "http_trigger" ||
     typ == "websocket_trigger" ||
@@ -6482,6 +6484,10 @@ export async function push(
     // This ensures a newly-added default_permissioned_as rule is applied before
     // any item created under that folder in the same push.
     const queue = [...folderMetaGroups, ...groupedChangesArray];
+    // Schedules and triggers, which sort last, cannot be created before what they run.
+    const runsAnItem = ([_, groupChanges]: [string, typeof changes]) =>
+      getOrderFromPath(groupChanges[0].path) >= SCHEDULE_ORDER;
+    let runnablesDone = false;
     let itemsStart = performance.now();
     let folderPhaseRemaining = folderMetaGroups.length;
     const effectiveParallelism = () =>
@@ -6510,6 +6516,10 @@ export async function push(
       // During the folder-meta phase this is 1 (sequential) so no item change
       // starts before all folder.meta updates have been applied to the backend.
       while (pool.size < effectiveParallelism() && queue.length > 0) {
+        if (!runnablesDone && runsAnItem(queue[0])) {
+          if (pool.size > 0) break;
+          runnablesDone = true;
+        }
         const [groupBasePath, initialChanges] = queue.shift()!;
         let changes = initialChanges;
         const isFolderGroup =
@@ -7460,7 +7470,7 @@ export async function push(
         !groupedChanges.has("encryption_key")
       ) {
         log.info(
-          `Items were pushed one at a time, in ${itemsSeconds}s: use --parallel 10, or \`parallel: 10\` in wmill.yaml, to push several at once`,
+          `Items were pushed one at a time, in ${itemsSeconds}s: set \`parallel: 10\` in wmill.yaml, or pass --parallel 10 to \`wmill sync push\`, to push several at once`,
         );
       }
     }
