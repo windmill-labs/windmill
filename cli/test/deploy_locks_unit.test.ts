@@ -66,16 +66,27 @@ test("a lock that never lands is a failure", async () => {
 test("reports what an earlier push left without a lock", async () => {
   answers = {
     "f/bad": [{ lock_error_logs: "no such package" }],
-    // Its job is not read: it may be gone.
     "f/bad_flow": [{ lock_error_logs: "step a failed", job_id: "gone" }],
-    "f/flow": [{ lock_error_logs: "" }, { job_id: "gone" }],
+    "f/cancelled": [{ lock_error_logs: "", job_id: "cancelled" }],
+    cancelled: [{ type: "CompletedJob", success: false, canceled: true }],
+    // Relocked since its own job failed.
+    "f/flow": [{ job_id: "cancelled" }],
+    "f/dedicated": [{ lock: "x", dedicated_worker: true, hash: "h1" }],
+    h1: [{ job_id: "gone" }],
   };
-  const items = [script("f/bad"), flow("f/bad_flow"), flow("f/flow")];
+  const items = [
+    ...["f/bad", "f/dedicated"].map(script),
+    ...["f/bad_flow", "f/cancelled", "f/flow"].map(flow),
+  ];
   const failed = await waitForLocks(
     "w",
     [...items, flow("f/not_deployed")].map((i) => ({ ...i, unchanged: true })),
   );
-  expect(failed.map((f) => f.path).sort()).toEqual(["f/bad", "f/bad_flow"]);
+  expect(failed.map((f) => f.path).sort()).toEqual([
+    "f/bad",
+    "f/bad_flow",
+    "f/cancelled",
+  ]);
 });
 
 test("a temporary server error is retried", async () => {
@@ -94,6 +105,7 @@ test("finds the scripts and flows of a folder", () => {
     "f/b.flow/step.ts",
     "f/c.app/inline.ts",
     "f/r.resource.yaml",
+    "migrations/datatable/main/20260101000000_init.up.sql",
   ].map((f) => f.replaceAll("/", SEP));
   expect(lockedItemsOf(files)).toEqual([
     script("f/a"),

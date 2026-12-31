@@ -39,11 +39,28 @@ async function jobOutcome(
     : (result?.error?.message ?? "its lock job failed");
 }
 
+/** The outcome of an item's latest job, or `otherwise` when that job is gone. */
+async function jobOutcomeOr(
+  workspace: string,
+  id: string,
+  { unchanged }: Item,
+  otherwise: string | undefined,
+): Promise<string | undefined> {
+  try {
+    return await jobOutcome(workspace, id);
+  } catch (e: any) {
+    // Old jobs are deleted.
+    if (unchanged && e?.status === 404) return otherwise;
+    throw e;
+  }
+}
+
 /** The error of a failed lock, "" once locked, undefined while neither is known. */
 async function lockOutcome(
   workspace: string,
-  { kind, path, unchanged }: Item,
+  item: Item,
 ): Promise<string | undefined> {
+  const { kind, path, unchanged } = item;
   if (kind === "flow") {
     // The error is the flow's, not the version's: a job of an earlier version or
     // of an import can still change it, so the version's own job decides.
@@ -51,25 +68,23 @@ async function lockOutcome(
       workspace,
       path,
     });
-    // The job of an earlier push may be gone.
-    const outcome = job_id && !unchanged
-      ? await jobOutcome(workspace, job_id)
-      : lock_error_logs === ""
-        ? undefined
-        : (lock_error_logs ?? "");
+    const recorded = lock_error_logs === "" ? undefined : (lock_error_logs ?? "");
+    // A relock since then can have changed what the job of an earlier push left.
+    if (!job_id || (unchanged && recorded !== undefined)) return recorded;
+    const outcome = await jobOutcomeOr(workspace, job_id, item, recorded);
     return outcome && (lock_error_logs || outcome);
   }
   const script = await wmill.getScriptByPath({ workspace, path });
   if (script.lock_error_logs != null) {
     return script.lock_error_logs || "no logs";
   }
-  if (script.dedicated_worker && !unchanged) {
+  if (script.dedicated_worker) {
     // Its job runs even when it was deployed with a lock, and can still fail it.
     const { job_id } = await wmill.getScriptDeploymentStatus({
       workspace,
       hash: script.hash,
     });
-    if (job_id) return jobOutcome(workspace, job_id);
+    if (job_id) return jobOutcomeOr(workspace, job_id, item, "");
   }
   // A codebase script carries its imports in its bundle and is never locked.
   return script.lock != null || script.codebase ? "" : undefined;

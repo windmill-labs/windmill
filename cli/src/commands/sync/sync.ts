@@ -5234,6 +5234,7 @@ function syncPushDestructiveWarning(keepDeleted?: boolean): string {
 export function lockedItemsOf(files: string[]): LockedItem[] {
   const items = new Map<string, LockedItem>();
   for (const file of files.map((f) => f.replaceAll(SEP, "/"))) {
+    if (isDatatableMigrationPath(file)) continue;
     let item: LockedItem | undefined;
     if (isFlowFolderMetadataFile(file)) {
       item = { kind: "flow", path: extractResourceName(file, "flow")! };
