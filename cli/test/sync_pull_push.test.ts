@@ -2933,6 +2933,17 @@ test("Integration: removing a flow or app folder with an inline script", async (
     await writeWmillYaml(tempDir, "nonDottedPaths: true\n");
     const sync = (...args: string[]) =>
       backend.runCLICommand(["sync", ...args, "--yes"], tempDir);
+    // A `--json` checkout has no metadata file, which does not make the item removed.
+    // Its pull exits 1 for the same reason, once the files are written.
+    await sync("pull", "--json");
+    await rm(join(tempDir, "f", "test", `gone_flow_${id}__flow`, "a.ts"));
+    expect((await sync("push", "--json")).code).not.toEqual(0);
+    const kept = await backend.apiRequest!(
+      `/api/w/${backend.workspace}/flows/get/f/test/gone_flow_${id}`
+    );
+    expect(kept.status).toEqual(200);
+    await kept.text();
+
     expect((await sync("pull")).code).toEqual(0);
     const folders = [`gone_flow_${id}__flow`, `gone_app_${id}__app`];
     const files = await listFilesRecursive(tempDir);

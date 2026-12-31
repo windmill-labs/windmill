@@ -6453,6 +6453,18 @@ export async function push(
     // Each file of a removed flow or app folder asks for the item to be deleted,
     // from groups that can run in parallel, and a second delete is a 404.
     const deletedItems = new Set<string>();
+    // The folders of the items this push removes, which can outlive their files.
+    // A missing metadata file alone does not tell: `--json` leaves it out.
+    const removedFolders = new Set<string>();
+    for (const c of changes) {
+      const file = c.path.replaceAll(SEP, "/");
+      if (
+        c.name === "deleted" &&
+        (isFlowFolderMetadataFile(file) || isAppFolderMetadataFile(file))
+      ) {
+        removedFolders.add(file.slice(0, file.lastIndexOf("/") + 1));
+      }
+    }
     const deleteOnce = async (kind: "flow" | "app", path: string) => {
       const key = `${kind}:${path}`;
       if (deletedItems.has(key)) return;
@@ -7001,17 +7013,16 @@ export async function push(
                   } else {
                     // Inline script file deleted within flow folder
                     const flowFolder = extractFolderPath(target, "flow");
-                    let flowExists = false;
-                    if (flowFolder) {
+                    let flowFolderExists = false;
+                    if (flowFolder && !removedFolders.has(flowFolder)) {
                       try {
-                        // Not the folder: it can outlive its files.
-                        await stat(flowFolder + "flow.yaml");
-                        flowExists = true;
+                        await stat(flowFolder);
+                        flowFolderExists = true;
                       } catch {
-                        // flow doesn't exist
+                        // folder doesn't exist
                       }
                     }
-                    if (flowExists) {
+                    if (flowFolderExists) {
                       // Re-push the entire flow so the backend gets the updated definition
                       await pushObj(
                         workspaceId,
@@ -7023,7 +7034,7 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // Flow doesn't exist locally — delete on server
+                      // Flow removed locally — delete on server
                       const remotePath = extractResourceName(target, "flow");
                       if (remotePath) await deleteOnce("flow", remotePath);
                     }
@@ -7039,17 +7050,16 @@ export async function push(
                   } else {
                     // Inline script file deleted within app folder
                     const appFolder = extractFolderPath(target, "app");
-                    let appExists = false;
-                    if (appFolder) {
+                    let appFolderExists = false;
+                    if (appFolder && !removedFolders.has(appFolder)) {
                       try {
-                        // Not the folder: it can outlive its files.
-                        await stat(appFolder + "app.yaml");
-                        appExists = true;
+                        await stat(appFolder);
+                        appFolderExists = true;
                       } catch {
-                        // app doesn't exist
+                        // folder doesn't exist
                       }
                     }
-                    if (appExists) {
+                    if (appFolderExists) {
                       // Re-push the entire app so the backend gets the updated definition
                       await pushObj(
                         workspaceId,
@@ -7061,7 +7071,7 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // App doesn't exist locally — delete on server
+                      // App removed locally — delete on server
                       const remotePath = extractResourceName(target, "app");
                       if (remotePath) await deleteOnce("app", remotePath);
                     }
