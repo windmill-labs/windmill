@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.924.2](https://github.com/windmill-labs/windmill/compare/v1.924.1...v1.924.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* keep failing git hosts from delaying auto-pull and maintenance ([#13572](https://github.com/windmill-labs/windmill/issues/13572)) ([8f73d0a](https://github.com/windmill-labs/windmill/commit/8f73d0aa9ebaeb8d9f2ea20479d2cc830a60a0de))
+
 ## [1.924.1](https://github.com/windmill-labs/windmill/compare/v1.924.0...v1.924.1) (2026-12-31)
 
 
