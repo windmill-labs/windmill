@@ -29,6 +29,7 @@ import {
   ciTestBatchDeployed,
   ciTestBatchSkip,
   closeCiTestBatch,
+  runCiTestBatch,
   openCiTestBatch,
 } from "../../core/ci_test_batch.ts";
 import { RETIRED_SETTINGS, SETTINGS_MANAGED_ONLY_WHEN_PRESENT } from "../../core/settings.ts";
@@ -5414,6 +5415,7 @@ export async function push(
       branch?: string;
       keepDeleted?: boolean;
       acceptOverridingPermissionedAsWithSelf?: boolean;
+      waitCiTests?: boolean;
     },
 ) {
   if ((opts as any).jsonOutput) log.setSilent(true);
@@ -7401,7 +7403,11 @@ export async function push(
       pushStartedAt,
       changes.map((c) => c.path.replaceAll(SEP, "/")),
     );
+    const ciTests = opts.waitCiTests
+      ? await runCiTestBatch(workspace.workspaceId)
+      : undefined;
     await closeCiTestBatch(workspace.workspaceId);
+    const ciTestsFailed = (ciTests?.failed.length ?? 0) > 0;
     if (!opts.jsonOutput) {
       for (const f of lockJobs.failed) {
         log.warn(
@@ -7422,8 +7428,9 @@ export async function push(
       changes.length - failedChanges.filter((f) => f.path !== "ui/").length;
     if (opts.jsonOutput) {
       const result = {
-        success: failedChanges.length === 0,
+        success: failedChanges.length === 0 && !ciTestsFailed,
         lock_jobs: lockJobs,
+        ...(ciTests ? { ci_tests: ciTests } : {}),
         ...(failedChanges.length > 0 ? { failed: failedChanges } : {}),
         message:
           failedChanges.length > 0
@@ -7499,7 +7506,14 @@ export async function push(
         ),
       );
     }
-    if (failedChanges.length > 0) {
+    if (ciTests && ciTestsFailed) {
+      log.error(
+        colors.bold.red(
+          `The changes are deployed, but ${ciTests.failed.length} CI test(s) failed or could not run`,
+        ),
+      );
+    }
+    if (failedChanges.length > 0 || ciTestsFailed) {
       // Not process.exit: under Node a piped stdout write is async, so exiting
       // here would truncate the JSON result mid-object for CI consumers.
       process.exitCode = 1;
@@ -7704,6 +7718,10 @@ const command = new Command()
   .option(
     "--accept-overriding-permissioned-as-with-self",
     "Accept that items with a different permissioned_as will be updated with your own user",
+  )
+  .option(
+    "--wait-ci-tests",
+    "Wait for the CI tests of the pushed changes to finish, and exit with an error if one fails or cannot run. The changes stay deployed",
   )
   .action(push as any)
   // Internal: invoked only by the git-sync hub script. Hidden from help and

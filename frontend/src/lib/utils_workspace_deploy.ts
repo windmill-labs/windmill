@@ -447,9 +447,10 @@ const CI_TEST_BATCH_POLL_MS = 2000
 const CI_TEST_BATCH_MAX_WAIT_MS = 10 * 60 * 1000
 
 /**
- * Queue the CI tests of items deployed with `skipCiTests`, once the server reports none of
- * them is still being locked; after `CI_TEST_BATCH_MAX_WAIT_MS` they are queued regardless,
- * so a stuck lock job cannot leave the batch untested.
+ * Queue the CI tests of items deployed with `skipCiTests`, once none of them is still being
+ * locked. The server does the waiting, so the page can be closed; one that predates `defer`
+ * answers without `deferred`, and is polled instead. After `CI_TEST_BATCH_MAX_WAIT_MS` the
+ * tests are queued regardless, so a stuck lock job cannot leave the batch untested.
  */
 export async function triggerCiTestsForBatch(
 	workspace: string,
@@ -461,9 +462,9 @@ export async function triggerCiTestsForBatch(
 		const ignorePending = Date.now() >= deadline
 		const res = await ScriptService.triggerCiTestsBatch({
 			workspace,
-			requestBody: { items, ignore_pending: ignorePending }
+			requestBody: { items, ignore_pending: ignorePending, defer: true }
 		})
-		if (res.pending.length === 0 || ignorePending) return res.job_ids
+		if (res.deferred || res.pending.length === 0 || ignorePending) return res.job_ids
 		await new Promise((r) => setTimeout(r, CI_TEST_BATCH_POLL_MS))
 	}
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT DISTINCT imported_path FROM dependency_map WHERE workspace_id = $1 AND importer_path = $2 AND importer_kind = 'script'",
+  "query": "SELECT DISTINCT imported_path FROM dependency_map WHERE workspace_id = $1 AND importer_path = ANY($2) AND importer_kind = 'script'",
   "describe": {
     "columns": [
       {
@@ -12,12 +12,12 @@
     "parameters": {
       "Left": [
         "Text",
-        "Text"
+        "TextArray"
       ]
     },
     "nullable": [
       false
     ]
   },
-  "hash": "6af668cd83504e0fe701647047295c32938dcc2b3484e6d2951fb6520e76ebc6"
+  "hash": "f50cc2aa1f17f1d68779a8d0c4d9783b1d7c3b105c82231fb65bcbbedc73c988"
 }

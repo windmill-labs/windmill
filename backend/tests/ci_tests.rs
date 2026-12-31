@@ -580,17 +580,21 @@ mod ci_tests {
             .await?
             .error_for_status()?;
 
-        let trigger_batch = || async {
-            http.post(format!("{api}/trigger_ci_tests_batch"))
-                .bearer_auth("SECRET_TOKEN")
-                .json(&serde_json::json!({
-                    "items": [{ "kind": "script", "path": "u/test-user/batch_target" }]
-                }))
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await
+        let trigger_batch = |defer: bool| {
+            let (http, api) = (&http, &api);
+            async move {
+                http.post(format!("{api}/trigger_ci_tests_batch"))
+                    .bearer_auth("SECRET_TOKEN")
+                    .json(&serde_json::json!({
+                        "items": [{ "kind": "script", "path": "u/test-user/batch_target" }],
+                        "defer": defer
+                    }))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<serde_json::Value>()
+                    .await
+            }
         };
         let ci_jobs = || {
             sqlx::query_scalar!(
@@ -600,7 +604,7 @@ mod ci_tests {
             .fetch_one(&db)
         };
 
-        let pending = trigger_batch().await?;
+        let pending = trigger_batch(false).await?;
         assert_eq!(
             pending["pending"],
             serde_json::json!(["u/test-user/batch_target"])
@@ -616,10 +620,69 @@ mod ci_tests {
             "the lock generation queued a CI test"
         );
 
-        let triggered = trigger_batch().await?;
+        let triggered = trigger_batch(false).await?;
         assert_eq!(triggered["pending"], serde_json::json!([]));
         assert_eq!(triggered["job_ids"].as_array().map(|a| a.len()), Some(1));
         assert_eq!(ci_jobs().await?, Some(1));
+
+        // Handed to the server, the same batch waits for a lock job, then is queued once.
+        let lock_job = uuid::Uuid::new_v4();
+        sqlx::query!(
+            "WITH j AS (INSERT INTO v2_job (id, workspace_id, kind, runnable_path) \
+                 VALUES ($1, 'test-workspace', 'dependencies', 'u/test-user/batch_target')) \
+             INSERT INTO v2_job_queue (id, workspace_id, scheduled_for) \
+             VALUES ($1, 'test-workspace', now())",
+            lock_job
+        )
+        .execute(&db)
+        .await?;
+        let deferred = trigger_batch(true).await?;
+        assert_eq!(deferred["deferred"], serde_json::json!(true));
+        let poll = std::time::Duration::from_secs(3);
+        tokio::time::sleep(poll).await;
+        assert_eq!(ci_jobs().await?, Some(1), "queued before the lock landed");
+        sqlx::query!("DELETE FROM v2_job_queue WHERE id = $1", lock_job)
+            .execute(&db)
+            .await?;
+        tokio::time::sleep(poll * 2).await;
+        assert_eq!(ci_jobs().await?, Some(2));
+
+        // A flow that shares the tested script's path and failed to lock is not what is tested.
+        sqlx::query(
+            "INSERT INTO flow (workspace_id, path, summary, description, value, edited_by, lock_error_logs) \
+             VALUES ('test-workspace', 'u/test-user/batch_target', '', '', '{\"modules\": []}', 'test-user', 'failed')",
+        )
+        .execute(&db)
+        .await?;
+        assert_eq!(
+            trigger_batch(false).await?["lock_failed"],
+            serde_json::json!([])
+        );
+        // Running the script by path would run the version before the one left without a lock.
+        sqlx::query(
+            "UPDATE script SET lock = NULL \
+             WHERE workspace_id = 'test-workspace' AND path = 'u/test-user/batch_target'",
+        )
+        .execute(&db)
+        .await?;
+        let unlocked = trigger_batch(false).await?;
+        assert_eq!(
+            unlocked["lock_failed"],
+            serde_json::json!(["u/test-user/batch_target"])
+        );
+        let queued = ci_jobs().await?;
+
+        // Archiving cancels the lock jobs a batch waits for, which must not release its tests.
+        sqlx::query!("UPDATE workspace SET deleted = true WHERE id = 'test-workspace'")
+            .execute(&db)
+            .await?;
+        let batch = vec![windmill_dep_map::ci_tests::CiTestBatchItem {
+            kind: "script".to_string(),
+            path: "u/test-user/batch_target".to_string(),
+        }];
+        windmill_dep_map::ci_tests::queue_ci_tests_once_locked(&db, "test-workspace", batch)
+            .await?;
+        assert_eq!(ci_jobs().await?, queued, "an archived workspace ran tests");
 
         Ok(())
     }

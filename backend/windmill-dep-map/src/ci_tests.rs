@@ -5,13 +5,12 @@ pub use crate::ci_tests_ee::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use windmill_common::cache::workspace_dependencies::EXISTS_CACHE_TIMEOUT;
 use windmill_common::error;
 use windmill_common::scripts::ScriptLang;
 use windmill_common::workspace_dependencies::WorkspaceDependencies;
-
-use crate::scoped_dependency_map::ScopedDependencyMap;
 
 /// `skip_ci_tests` on a deploy endpoint. A caller deploying several items in a row sets it
 /// and queues the CI tests once the whole batch has landed (`trigger_ci_tests_for_batch`): a
@@ -39,6 +38,13 @@ pub struct CiTestBatchOutcome {
     pub pending: Vec<String>,
     pub job_ids: Vec<Uuid>,
     pub skipped: Vec<CiTestSkip>,
+    /// The server queues the tests itself once nothing is pending: the caller is done.
+    pub deferred: bool,
+    /// What the tests read whose latest version has no valid lock. Running such a script by path
+    /// runs the last version that did lock, so a test that passes says nothing about the latest.
+    pub lock_failed: Vec<String>,
+    /// CI tests cover the batch, but this build runs none.
+    pub unsupported: bool,
 }
 
 /// A CI test run that was not queued, and why.
@@ -159,6 +165,99 @@ pub async fn trigger_ci_tests_for_batch(
     items: Vec<CiTestBatchItem>,
     ignore_pending: bool,
 ) -> error::Result<CiTestBatchOutcome> {
+    let ExpandedBatch { items, pending, scripts, flows } =
+        expand_ci_test_batch(db, w_id, items).await?;
+    if !pending.is_empty() && !ignore_pending {
+        return Ok(CiTestBatchOutcome { pending, ..Default::default() });
+    }
+    // A cancelled lock job leaves a script with neither a lock nor an error.
+    let lock_failed = sqlx::query_scalar!(
+        "SELECT path AS \"path!\" FROM ( \
+             SELECT DISTINCT ON (path) path, lock, lock_error_logs FROM script \
+             WHERE workspace_id = $1 AND path = ANY($2) AND NOT archived AND NOT deleted \
+             ORDER BY path, created_at DESC \
+         ) s WHERE (lock IS NULL OR lock_error_logs IS NOT NULL) AND path <> ALL($4) \
+         UNION \
+         SELECT path FROM flow WHERE workspace_id = $1 AND path = ANY($3) AND NOT archived \
+             AND lock_error_logs IS NOT NULL AND path <> ALL($4)",
+        w_id,
+        &scripts,
+        &flows,
+        &pending
+    )
+    .fetch_all(db)
+    .await?;
+    let runs = trigger_ci_tests_for_items(db, w_id, &items).await?;
+    Ok(CiTestBatchOutcome {
+        lock_failed,
+        unsupported: cfg!(not(feature = "private")) && !items.is_empty(),
+        pending,
+        job_ids: runs.job_ids,
+        skipped: runs.skipped,
+        deferred: false,
+    })
+}
+
+const DEFERRED_BATCH_POLL: Duration = Duration::from_secs(2);
+
+/// How long a deferred batch waits for its locks. Past it the tests are queued regardless, so
+/// a stuck lock job cannot leave the batch untested.
+const DEFERRED_BATCH_MAX_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// Nothing limits how many batches wait at once: this bounds the database load and the pool
+/// connections they take on a server. Past it they are checked less often.
+static DEFERRED_BATCH_CHECKS: Semaphore = Semaphore::const_new(4);
+
+/// `trigger_ci_tests_for_batch` once nothing is pending, for a caller that does not wait. Same
+/// permission contract. The batch is only in memory: like the relocks it waits for
+/// (`LOCKED_DEPLOY_RELOCK_DELAY`), it is lost when the server stops.
+pub async fn queue_ci_tests_once_locked(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    batch: Vec<CiTestBatchItem>,
+) -> error::Result<()> {
+    let start = std::time::Instant::now();
+    let items = loop {
+        tokio::time::sleep(DEFERRED_BATCH_POLL).await;
+        let _permit = DEFERRED_BATCH_CHECKS.acquire().await;
+        let overdue = start.elapsed() > DEFERRED_BATCH_MAX_WAIT;
+        match expand_ci_test_batch(db, w_id, batch.clone()).await {
+            Ok(b) if b.pending.is_empty() || overdue => break b.items,
+            Err(e) if overdue => return Err(e),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("Checking the locks of a CI test batch in {w_id}: {e:#}"),
+        }
+    };
+    // Archiving a workspace cancels its lock jobs, which must not release the tests.
+    let live = sqlx::query_scalar!(
+        "SELECT EXISTS (SELECT 1 FROM workspace WHERE id = $1 AND NOT deleted) AS \"live!\"",
+        w_id
+    )
+    .fetch_one(db)
+    .await?;
+    if live {
+        trigger_ci_tests_for_items(db, w_id, &items).await?;
+    }
+    Ok(())
+}
+
+/// Empty when no CI test covers the batch.
+#[derive(Default)]
+struct ExpandedBatch {
+    /// The batch with the scripts its deploys relock.
+    items: Vec<CiTestBatchItem>,
+    /// The scripts and flows its tests read.
+    scripts: Vec<String>,
+    flows: Vec<String>,
+    /// The paths of either still being locked.
+    pending: Vec<String>,
+}
+
+async fn expand_ci_test_batch(
+    db: &sqlx::Pool<sqlx::Postgres>,
+    w_id: &str,
+    items: Vec<CiTestBatchItem>,
+) -> error::Result<ExpandedBatch> {
     let mut items: BTreeSet<CiTestBatchItem> = items
         .into_iter()
         .filter(|i| matches!(i.kind.as_str(), "script" | "flow" | "resource"))
@@ -170,18 +269,23 @@ pub async fn trigger_ci_tests_for_batch(
         .map(|i| i.path.clone())
         .collect();
     let mut relocks: Vec<(String, String)> = vec![];
-    while let Some(path) = frontier.pop() {
-        for d in ScopedDependencyMap::get_dependents(&path, w_id, db).await? {
-            if d.importer_kind != "script" {
-                continue;
-            }
-            relocks.push((path.clone(), d.importer_path.clone()));
+    while !frontier.is_empty() {
+        let dependents = sqlx::query!(
+            "SELECT DISTINCT imported_path, importer_path FROM dependency_map \
+             WHERE workspace_id = $1 AND imported_path = ANY($2) AND importer_kind = 'script'",
+            w_id,
+            &std::mem::take(&mut frontier)
+        )
+        .fetch_all(db)
+        .await?;
+        for d in dependents {
             if items.insert(CiTestBatchItem {
                 kind: "script".to_string(),
                 path: d.importer_path.clone(),
             }) {
-                frontier.push(d.importer_path);
+                frontier.push(d.importer_path.clone());
             }
+            relocks.push((d.imported_path, d.importer_path));
         }
     }
 
@@ -195,25 +299,28 @@ pub async fn trigger_ci_tests_for_batch(
     // What a test run reads: the tested item, the test script and everything either imports.
     // Any of them still being locked would have the test run on its previous lock.
     let mut watched: BTreeSet<String> = BTreeSet::new();
+    let mut flows: BTreeSet<String> = BTreeSet::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut to_visit: Vec<String> = vec![];
     for r in refs {
-        let mut tested = items
-            .iter()
-            .filter(|i| {
-                i.kind == r.tested_item_kind
-                    && if r.has_wildcard {
-                        windmill_common::schema::ci_test_path_matches(&i.path, &r.tested_item_path)
-                    } else {
-                        i.path == r.tested_item_path
-                    }
-            })
-            .peekable();
-        if tested.peek().is_none() {
+        let named = CiTestBatchItem { kind: r.tested_item_kind, path: r.tested_item_path };
+        let tested: Vec<_> = if r.has_wildcard {
+            let matches = |i: &&CiTestBatchItem| {
+                i.kind == named.kind
+                    && windmill_common::schema::ci_test_path_matches(&i.path, &named.path)
+            };
+            items.iter().filter(matches).collect()
+        } else {
+            items.get(&named).into_iter().collect()
+        };
+        if tested.is_empty() {
             continue;
         }
         for i in tested {
             watched.insert(i.path.clone());
+            if i.kind == "flow" {
+                flows.insert(i.path.clone());
+            }
             if i.kind == "script" && visited.insert(i.path.clone()) {
                 to_visit.push(i.path.clone());
             }
@@ -224,14 +331,14 @@ pub async fn trigger_ci_tests_for_batch(
     }
     // Waiting on the batch's locks is only worth it when there is a test to run after them.
     if to_visit.is_empty() {
-        return Ok(CiTestBatchOutcome::default());
+        return Ok(ExpandedBatch::default());
     }
-    while let Some(path) = to_visit.pop() {
+    while !to_visit.is_empty() {
         let imported = sqlx::query_scalar!(
             "SELECT DISTINCT imported_path FROM dependency_map \
-             WHERE workspace_id = $1 AND importer_path = $2 AND importer_kind = 'script'",
+             WHERE workspace_id = $1 AND importer_path = ANY($2) AND importer_kind = 'script'",
             w_id,
-            &path
+            &std::mem::take(&mut to_visit)
         )
         .fetch_all(db)
         .await?;
@@ -241,9 +348,10 @@ pub async fn trigger_ci_tests_for_batch(
             }
         }
     }
-    watched.extend(visited);
+    let scripts: Vec<String> = visited.into_iter().collect();
+    watched.extend(scripts.iter().cloned());
 
-    let watched: Vec<String> = watched.into_iter().collect();
+    let watched_paths: Vec<String> = watched.iter().cloned().collect();
     let mut pending = sqlx::query_scalar!(
         "SELECT DISTINCT j.runnable_path AS \"path!\" FROM v2_job_queue q
          JOIN v2_job j ON j.id = q.id
@@ -251,7 +359,7 @@ pub async fn trigger_ci_tests_for_batch(
            AND j.kind IN ('dependencies', 'flowdependencies')
            AND j.runnable_path = ANY($2)",
         w_id,
-        &watched
+        &watched_paths
     )
     .fetch_all(db)
     .await?;
@@ -293,13 +401,12 @@ pub async fn trigger_ci_tests_for_batch(
             pending.push(path);
         }
     }
-    if !pending.is_empty() && !ignore_pending {
-        return Ok(CiTestBatchOutcome { pending, ..Default::default() });
-    }
-
-    let items: Vec<CiTestBatchItem> = items.into_iter().collect();
-    let runs = trigger_ci_tests_for_items(db, w_id, &items).await?;
-    Ok(CiTestBatchOutcome { pending, job_ids: runs.job_ids, skipped: runs.skipped })
+    Ok(ExpandedBatch {
+        items: items.into_iter().collect(),
+        scripts,
+        flows: flows.into_iter().collect(),
+        pending,
+    })
 }
 
 /// Queue the CI tests a script's new lock affects, once its dependency job has committed it:

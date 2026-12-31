@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH j AS (INSERT INTO v2_job (id, workspace_id, kind, runnable_path) VALUES ($1, 'test-workspace', 'dependencies', 'u/test-user/batch_target')) INSERT INTO v2_job_queue (id, workspace_id, scheduled_for) VALUES ($1, 'test-workspace', now())",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a6e9542818b6cd61d4cec9fecd8a37e8f4883fc4d3addf69af5f9d3530a782e5"
+}

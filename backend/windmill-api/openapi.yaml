@@ -13333,9 +13333,9 @@ paths:
         Queues the CI tests of items deployed with `skip_ci_tests`, plus those of the scripts
         importing them, once nothing those tests read (the tested items, the test scripts and
         their imports) still has a dependency job queued or running. While one does, nothing is
-        queued and `pending` lists those paths: call again later, or pass `ignore_pending` to
-        queue them anyway. The caller must be able to deploy each item. Each test runs as its
-        own script's identity (its on-behalf-of identity, else its last deployer); a test whose
+        queued and `pending` lists those paths: call again later, pass `defer` to have the
+        server queue them once the jobs are done, or pass `ignore_pending` to queue them anyway.
+        The caller must be able to deploy each item. Each test runs as its own script's identity (its on-behalf-of identity, else its last deployer); a test whose
         identity is no longer an active member, or cannot write the tested item, is not queued
         and is listed in `skipped` with the reason.
       operationId: triggerCiTestsBatch
@@ -13363,6 +13363,11 @@ paths:
                     required: [path, kind]
                 ignore_pending:
                   type: boolean
+                defer:
+                  type: boolean
+                  description: |
+                    When something is pending, have the server queue the tests itself once nothing
+                    is, or after 10 minutes. The response then has `deferred` set.
               required: [items]
       responses:
         "200":
@@ -13393,7 +13398,20 @@ paths:
                         reason:
                           type: string
                       required: [test_script_path, tested_item, reason]
-                required: [pending, job_ids, skipped]
+                  deferred:
+                    type: boolean
+                    description: the server queues the tests itself, no other call is needed
+                  lock_failed:
+                    type: array
+                    items:
+                      type: string
+                    description: |
+                      paths the tests read whose latest version has no valid lock. Running such a
+                      script by path runs its last version that did lock
+                  unsupported:
+                    type: boolean
+                    description: CI tests cover the items, but this server runs none
+                required: [pending, job_ids, skipped, deferred, lock_failed, unsupported]
   /w/{workspace}/scripts/check_schema_contracts:
     post:
       summary: check a script's asset references against captured producer schemas
