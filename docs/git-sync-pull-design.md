@@ -722,8 +722,8 @@ corresponds to; the check reflects that fork's current results on the PR head.
   `GIT_SYNC_PULL_SCRIPT_PATH`).
 - **Drivers** — a per-`ci_test`-job completion hook (low latency) and the git-sync poller
   (the backstop: retries the GitHub create/deliver, times stuck checks out after 30 min,
-  prunes old rows; runs after the auto-pull advisory lock is released so its GitHub calls
-  never extend the tick). Both call one idempotent `evaluate_and_conclude`, which claims the
+  prunes old rows; runs detached from the auto-pull pass so its GitHub calls never delay the
+  next one). Both call one idempotent `evaluate_and_conclude`, which claims the
   decision with a guarded `UPDATE ... WHERE NOT concluded RETURNING` (exactly-once) and
   decouples GitHub delivery via `github_posted` so a failed PATCH is retried, not hung.
 

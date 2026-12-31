@@ -4697,9 +4697,8 @@ async fn get_git_ssh_cmd(
 }
 
 /// Run a git remote probe with a hard per-command deadline. The auto-pull poller
-/// walks every repository sequentially in one monitor pass, so a single
-/// unresponsive remote must not stall the whole pass (or leave a hung child
-/// process behind — `output_with_timeout` kills and reaps its whole process group).
+/// polls a bounded number of repositories at once, so an unresponsive remote must
+/// not keep its place among them (or leave a hung child process behind — `output_with_timeout` kills and reaps its whole process group).
 const GIT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// `git` command for a remote probe, with HTTP redirects disabled. `validate_git_url`
@@ -5348,6 +5347,60 @@ pub async fn resolve_git_repository_resource(
         .unwrap_or(git_repo_resource_path);
 
     get_git_sync_resource_value(&git_sync_system_dba(db), w_id, resource_path, allow_cache).await
+}
+
+/// Digest of what the auto-pull poller reaches a repository with: its resolved resource, the
+/// credential Windmill stores for its URL, the Azure resource that URL may name and the GitHub
+/// App installations. The poller retries a failing repository at once when it changes. Keyed
+/// with the workspace's encryption key, so that the stored digest gives no way to test guesses
+/// of a credential. `None` when one of them cannot be read.
+///
+/// SECURITY: reads under the system identity, bypassing resource RLS, with the caller
+/// obligations of [`resolve_git_repository_resource`]. For the auto-pull poller; never return
+/// the digest to a client.
+pub async fn auto_pull_credential_fingerprint(
+    db: &DB,
+    w_id: &str,
+    git_repo_resource_path: &str,
+) -> Option<String> {
+    let value = resolve_git_repository_resource(db, w_id, git_repo_resource_path, true)
+        .await
+        .ok()??;
+    let url = value.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    let azure = match parse_azure_devops_placeholder(url.trim()) {
+        Ok(Some((_, path))) => {
+            get_git_sync_resource_value(&git_sync_system_dba(db), w_id, path, true)
+                .await
+                .ok()?
+        }
+        _ => None,
+    };
+    let url = windmill_common::git_sync_oss::with_stored_credential(db, w_id, url.to_string())
+        .await
+        .ok()?;
+    #[cfg(all(feature = "enterprise", feature = "private"))]
+    let app = if value.get("is_github_app").and_then(|v| v.as_bool()) == Some(true) {
+        let (_, installations) = windmill_common::git_sync_ee::git_app_installations_for(db, w_id)
+            .await
+            .ok()?;
+        let config = windmill_common::global_settings::load_value_from_global_settings(
+            db,
+            windmill_common::global_settings::GITHUB_ENTERPRISE_APP_SETTING,
+        )
+        .await
+        .ok()?;
+        Some((installations, config))
+    } else {
+        None
+    };
+    #[cfg(not(all(feature = "enterprise", feature = "private")))]
+    let app = ();
+    let key = windmill_common::variables::get_workspace_key(w_id, db)
+        .await
+        .ok()?;
+    Some(windmill_common::utils::calculate_hash(
+        &serde_json::json!([key, value, url, azure, app]).to_string(),
+    ))
 }
 
 /// Resolve a workspace git-sync repository and return its current head commit

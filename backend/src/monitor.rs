@@ -4817,12 +4817,15 @@ pub async fn monitor_db(
     };
 
     // Poll git-sync repositories for new commits and pull them into the
-    // workspace (repo → Windmill auto-pull). Runs every 2 iterations.
+    // workspace (repo → Windmill auto-pull). Runs every 2 iterations. Spawned rather than
+    // joined: git hosts that hang would hold up, then have cancelled, everything else in
+    // the join below.
     let git_auto_pull_f = async {
         #[cfg(feature = "private")]
         if server_mode && iteration.is_some() && iteration.as_ref().unwrap().should_run(2) {
             if let Some(db) = conn.as_sql() {
-                poll_git_auto_pull(db).await;
+                let db = db.clone();
+                tokio::spawn(async move { poll_git_auto_pull(&db).await });
             }
         }
     };
@@ -5025,7 +5028,7 @@ pub async fn monitor_db(
 }
 
 /// Advisory lock id ensuring only one server replica reconciles schedules at a
-/// time (adjacent to GIT_AUTO_PULL_LOCK_ID).
+/// time (adjacent to RESTART_LOCK_ID).
 const SCHEDULE_RECONCILE_LOCK_ID: i64 = 737_483_922;
 
 /// Consecutive reconciliation passes an enabled schedule must be observed with no
@@ -5271,62 +5274,38 @@ async fn reconcile_unarmed_schedules_inner(db: &Pool<Postgres>) -> error::Result
     Ok(())
 }
 
-/// Advisory lock id ensuring only one server replica runs the git auto-pull
-/// poll at a time (adjacent to RESTART_LOCK_ID used for restart coordination).
+/// Repositories this server polls at once: enough that a few hanging hosts leave room for the
+/// others, few enough for the `git` processes and database connections they take.
 #[cfg(feature = "private")]
-const GIT_AUTO_PULL_LOCK_ID: i64 = 737_483_921;
+const AUTO_PULL_POLL_CONCURRENCY: usize = 8;
+
+#[cfg(feature = "private")]
+static AUTO_PULL_POLLS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(AUTO_PULL_POLL_CONCURRENCY);
+
+/// Held by the pass going through the repositories, which waits for room in
+/// `AUTO_PULL_POLLS`: a second one would only queue behind it.
+#[cfg(feature = "private")]
+static AUTO_PULL_PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Poll every git-sync repository with auto-pull enabled and enqueue a pull when
 /// the tracked branch has new commits (repo → Windmill direction).
 ///
-/// Runs on a single replica at a time (advisory lock). Detection is
-/// `git ls-remote`; GitHub-App repositories are skipped here and sync via
-/// webhooks instead (phase 2).
+/// Every replica runs this, and a repository is polled by whichever claims it. A pass starts
+/// the polls without waiting for them, so a hanging host delays its own repository only.
 #[cfg(feature = "private")]
 pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
-    // Transaction-scoped, with the idle timeout lifted, for the reasons given in
-    // `maintain_git_credentials`: the monitor pass this runs in is aborted at its
-    // deadline, which a session lock on a pooled connection would outlive.
-    let mut lock_tx = match db.begin().await {
-        Ok(tx) => tx,
-        Err(e) => {
-            tracing::error!("git auto-pull: failed to begin lock tx: {e:#}");
-            return;
-        }
-    };
-    if let Err(e) = sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
-        .execute(&mut *lock_tx)
-        .await
-    {
-        tracing::error!("git auto-pull: failed to lift the idle timeout: {e:#}");
+    let Ok(_pass) = AUTO_PULL_PASS.try_lock() else {
         return;
-    }
-    let locked: bool = match sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(GIT_AUTO_PULL_LOCK_ID)
-        .fetch_one(&mut *lock_tx)
-        .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!("git auto-pull: advisory lock failed: {e:#}");
-            return;
-        }
     };
-    if !locked {
-        // Another replica is already polling this tick.
-        return;
-    }
-
     if let Err(e) = poll_git_auto_pull_inner(db).await {
         tracing::error!("git auto-pull: poll error: {e:#}");
     }
-    drop(lock_tx);
 
     // Backstop for the "Windmill CI tests" checks: retry a failed GitHub create or
     // delivery, conclude checks whose tests settled, time out stuck ones, prune old
-    // rows. Detached and outside the advisory lock: its writes are guarded (claimed
-    // conclude, greatest-id upsert), it is single-flight, and its GitHub calls must not
-    // count against the monitor pass's budget.
+    // rows. Detached: its writes are guarded (claimed conclude, greatest-id upsert), it is
+    // single-flight, and its GitHub calls must not hold up the next pass.
     let db = db.clone();
     tokio::spawn(async move { windmill_git_sync::sweep_ci_test_checks(&db).await });
 }
@@ -5339,7 +5318,7 @@ pub async fn poll_git_auto_pull(db: &Pool<Postgres>) {
 const AUTO_PULL_POLL_SLACK_S: i64 = 15;
 
 /// Advisory lock id ensuring only one server replica maintains git credentials at
-/// a time (adjacent to GIT_AUTO_PULL_LOCK_ID).
+/// a time (adjacent to RESTART_LOCK_ID).
 #[cfg(all(feature = "enterprise", feature = "private"))]
 const GIT_CREDENTIAL_LOCK_ID: i64 = 737_483_923;
 
@@ -5484,7 +5463,7 @@ async fn maintain_git_credentials_inner(db: &Pool<Postgres>) -> error::Result<()
 
 #[cfg(feature = "private")]
 async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
-    use windmill_common::workspaces::{AutoPullMode, WorkspaceGitSyncSettings};
+    use windmill_common::workspaces::WorkspaceGitSyncSettings;
 
     // Join `workspace` and skip deleted/archived ones: their `workspace_settings`
     // rows persist (archive is a soft delete, and change_workspace_id leaves the old
@@ -5516,173 +5495,276 @@ async fn poll_git_auto_pull_inner(db: &Pool<Postgres>) -> error::Result<()> {
             }
         };
 
-        for repo in &settings.repositories {
-            let Some(auto_pull) = &repo.auto_pull else {
+        for repo in settings.repositories {
+            let Some(auto_pull) = polled_auto_pull(&repo) else {
                 continue;
             };
-            if !auto_pull.enabled || auto_pull.mode == AutoPullMode::Webhook {
-                continue;
-            }
-
             // Honor the repo's effective poll interval (relaxed to ~10 min when a
             // webhook is live) instead of probing every tick.
             let interval_s = auto_pull.effective_poll_interval_s() as i64;
-            if !windmill_git_sync::claim_auto_pull_poll(
+            let slack_s = (interval_s / 4).min(AUTO_PULL_POLL_SLACK_S);
+
+            // Before the claim: a repository claimed and left waiting for room would be
+            // kept from the replicas that have some.
+            let Ok(room) = AUTO_PULL_POLLS.acquire().await else {
+                return Ok(());
+            };
+            let (w_id, repo_path) = (row.workspace_id.clone(), repo.git_repo_resource_path);
+            let Some(mut claim) = windmill_git_sync::claim_auto_pull_poll(
                 db,
-                &row.workspace_id,
-                &repo.git_repo_resource_path,
-                interval_s - (interval_s / 4).min(AUTO_PULL_POLL_SLACK_S),
+                &w_id,
+                &repo_path,
+                interval_s - slack_s,
             )
             .await?
-            {
+            else {
                 continue;
-            }
-
-            let head = match windmill_store::resources::get_git_repo_head_for_autopull(
-                db,
-                &row.workspace_id,
-                &repo.git_repo_resource_path,
-            )
-            .await
-            {
-                Ok(Some(h)) => Ok(Some(h)),
-                // App-backed repos store a tokenless URL, so the ls-remote head
-                // check can't authenticate and returns None. Poll the head over
-                // the GitHub API with a minted installation token instead. This
-                // is the polling fallback/safety-net for auto- and polling-mode
-                // app repos whose webhook isn't live (unreachable instance,
-                // missing permission, or a dropped delivery). `webhook`-mode
-                // repos are skipped above and stay webhook-only.
-                Ok(None) => {
-                    #[cfg(feature = "enterprise")]
-                    {
-                        windmill_common::git_sync_ee::get_app_repo_head_for_autopull(
-                            db,
-                            &row.workspace_id,
-                            &repo.git_repo_resource_path,
-                            windmill_common::ssrf::GitRemoteCaller::AdminOrSystem,
-                        )
-                        .await
-                    }
-                    #[cfg(not(feature = "enterprise"))]
-                    {
-                        Ok(None)
-                    }
-                }
-                Err(e) => Err(e),
             };
-
-            match head {
-                Ok(Some((git_ref, sha))) => {
-                    // Shared reconcile (also used by the webhook receiver):
-                    // checks should_pull, enqueues, and records status/failure.
-                    match windmill_git_sync::reconcile_and_enqueue_pull(
-                        db,
-                        &row.workspace_id,
-                        repo,
-                        &git_ref,
-                        &sha,
-                        None,
-                    )
-                    .await
-                    {
-                        // The webhook should have brought this head already: it stopped
-                        // reaching us, so poll every minute again until it delivers. Not for
-                        // a ref's first sync, which no delivery could have brought, nor after
-                        // a failed pull: its rollback re-offers a head the webhook did deliver,
-                        // and demoting would retry the failing pull every minute.
-                        Ok(Some(_))
-                            if auto_pull.webhook_verified()
-                                && auto_pull.last_synced_sha.contains_key(&git_ref)
-                                && auto_pull
-                                    .last_pull_status
-                                    .as_ref()
-                                    .map_or(true, |s| s.success) =>
-                        {
-                            tracing::warn!(
-                                "git auto-pull: {}/{} moved without a webhook delivery, polling every minute until one arrives",
-                                row.workspace_id,
-                                repo.git_repo_resource_path
-                            );
-                            if let Err(e) =
-                                windmill_common::workspaces::set_auto_pull_webhook_verified_id(
-                                    db,
-                                    &row.workspace_id,
-                                    &repo.git_repo_resource_path,
-                                    None,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    "git auto-pull: could not record the missed delivery for {}/{}: {e:#}",
-                                    row.workspace_id,
-                                    repo.git_repo_resource_path
-                                );
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                "git auto-pull: reconcile failed for {}/{}: {e:#}",
-                                row.workspace_id,
-                                repo.git_repo_resource_path
-                            );
-                        }
-                    }
-
-                    // Parent-managed fork sync: list the fork branches' heads in
-                    // the same poll tick (one extra ls-remote / API call) and
-                    // route each into its fork workspace. Needs the concrete
-                    // tracked branch name to scope `wm-fork/<branch>/*`; a
-                    // branch-less resource resolves its default branch via
-                    // `ls-remote --symref`, so "HEAD" only remains when that
-                    // resolution failed.
-                    if auto_pull.sync_forks && git_ref != "HEAD" {
-                        poll_git_fork_branches(
-                            db,
-                            &row.workspace_id,
-                            &repo.git_repo_resource_path,
-                            &git_ref,
-                        )
-                        .await;
-                    }
-
-                    // The pull request "Windmill diff" check, for heads no webhook
-                    // delivery has checked (an instance the host cannot reach).
-                    #[cfg(feature = "enterprise")]
-                    if git_ref != "HEAD" {
-                        if let Err(e) = windmill_api::git_sync_ee::poll_pr_diff_checks(
-                            db,
-                            &row.workspace_id,
-                            repo,
-                            &git_ref,
-                        )
-                        .await
-                        {
-                            tracing::warn!(
-                                "git auto-pull: PR diff check poll failed for {}/{}: {e:#}",
-                                row.workspace_id,
-                                repo.git_repo_resource_path
-                            );
-                        }
-                    }
+            let db = db.clone();
+            tokio::spawn(async move {
+                let _room = room;
+                // Not everything a poll waits on has a deadline of its own (a secret backend, for
+                // one), and a poll that never ended would keep its room for good.
+                if tokio::time::timeout(
+                    Duration::from_secs(windmill_git_sync::AUTO_PULL_POLL_LEASE_S as u64),
+                    poll_git_repository(&db, &w_id, &repo_path, interval_s, &mut claim),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::error!(
+                        "git auto-pull: the poll of {w_id}/{repo_path} did not finish within {}s and was aborted",
+                        windmill_git_sync::AUTO_PULL_POLL_LEASE_S
+                    );
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    windmill_git_sync::record_auto_pull_failure(
-                        db,
-                        &row.workspace_id,
-                        &repo.git_repo_resource_path,
-                        &auto_pull.last_synced_sha,
-                        format!("head check failed: {e}"),
-                    )
-                    .await;
+                if let Err(e) =
+                    windmill_git_sync::release_auto_pull_poll(&db, &w_id, &repo_path, claim).await
+                {
+                    tracing::error!(
+                        "git auto-pull: could not release the poll of {w_id}/{repo_path}: {e:#}"
+                    );
                 }
-            }
+            });
         }
     }
 
     Ok(())
+}
+
+/// The auto-pull settings of a repository the poller covers: auto-pull is on, and not left to
+/// its webhook alone.
+#[cfg(feature = "private")]
+fn polled_auto_pull(
+    repo: &windmill_common::workspaces::GitRepositorySettings,
+) -> Option<&windmill_common::workspaces::AutoPullSettings> {
+    repo.auto_pull
+        .as_ref()
+        .filter(|a| a.enabled && a.mode != windmill_common::workspaces::AutoPullMode::Webhook)
+}
+
+/// The settings of a repository the poller covers, `None` once it no longer does.
+#[cfg(feature = "private")]
+async fn load_git_sync_repository(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    repo_path: &str,
+) -> error::Result<Option<windmill_common::workspaces::GitRepositorySettings>> {
+    let git_sync = sqlx::query_scalar::<_, Option<serde_json::Value>>(
+        "SELECT ws.git_sync FROM workspace_settings ws JOIN workspace w ON w.id = ws.workspace_id
+         WHERE ws.workspace_id = $1 AND NOT w.deleted",
+    )
+    .bind(w_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    let Some(git_sync) = git_sync else {
+        return Ok(None);
+    };
+    let settings: windmill_common::workspaces::WorkspaceGitSyncSettings =
+        serde_json::from_value(git_sync)
+            .map_err(|e| error::Error::internal_err(format!("invalid git_sync settings: {e}")))?;
+    Ok(settings
+        .repositories
+        .into_iter()
+        .find(|r| r.git_repo_resource_path == repo_path && polled_auto_pull(r).is_some()))
+}
+
+#[cfg(feature = "private")]
+async fn poll_git_repository(
+    db: &Pool<Postgres>,
+    w_id: &str,
+    repo_path: &str,
+    interval_s: i64,
+    claim: &mut windmill_git_sync::AutoPullClaim,
+) {
+    let backoff = windmill_git_sync::get_auto_pull_backoff(db, w_id, repo_path)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                "git auto-pull: could not read the backoff of {w_id}/{repo_path}: {e:#}"
+            );
+            None
+        });
+    // Taken before the head check: one taken after would match a credential fixed
+    // while the check ran, and hold back the retry.
+    let fingerprint =
+        windmill_store::resources::auto_pull_credential_fingerprint(db, w_id, repo_path).await;
+    if let Some(backoff) = backoff.as_ref().filter(|b| b.holds(&fingerprint)) {
+        claim.held_by(backoff);
+        return;
+    }
+
+    let head = match windmill_store::resources::get_git_repo_head_for_autopull(db, w_id, repo_path)
+        .await
+    {
+        Ok(Some(h)) => Ok(Some(h)),
+        // App-backed repos store a tokenless URL, so the ls-remote head
+        // check can't authenticate and returns None. Poll the head over
+        // the GitHub API with a minted installation token instead. This
+        // is the polling fallback/safety-net for auto- and polling-mode
+        // app repos whose webhook isn't live (unreachable instance,
+        // missing permission, or a dropped delivery). `webhook`-mode
+        // repos are skipped above and stay webhook-only.
+        Ok(None) => {
+            #[cfg(feature = "enterprise")]
+            {
+                windmill_common::git_sync_ee::get_app_repo_head_for_autopull(
+                    db,
+                    w_id,
+                    repo_path,
+                    windmill_common::ssrf::GitRemoteCaller::AdminOrSystem,
+                )
+                .await
+            }
+            #[cfg(not(feature = "enterprise"))]
+            {
+                Ok(None)
+            }
+        }
+        Err(e) => Err(e),
+    };
+
+    let recorded = if head.is_err() {
+        windmill_git_sync::extend_auto_pull_backoff(
+            db,
+            w_id,
+            repo_path,
+            backoff.as_ref(),
+            &fingerprint,
+            interval_s,
+            claim,
+        )
+        .await
+    } else if backoff.is_some() {
+        windmill_git_sync::clear_auto_pull_backoff(db, w_id, repo_path).await
+    } else {
+        Ok(())
+    };
+    if let Err(e) = recorded {
+        tracing::error!("git auto-pull: could not update the backoff of {w_id}/{repo_path}: {e:#}");
+    }
+
+    // Read after the head check, which can take a minute: a webhook may have brought this head
+    // meanwhile, and acting on older settings would pull it again and roll its state back.
+    let repo = match load_git_sync_repository(db, w_id, repo_path).await {
+        Ok(Some(repo)) => repo,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::error!(
+                "git auto-pull: could not read the settings of {w_id}/{repo_path}: {e:#}"
+            );
+            return;
+        }
+    };
+    let Some(auto_pull) = polled_auto_pull(&repo) else {
+        return;
+    };
+
+    match head {
+        Ok(Some((git_ref, sha))) => {
+            // Shared reconcile (also used by the webhook receiver):
+            // checks should_pull, enqueues, and records status/failure.
+            match windmill_git_sync::reconcile_and_enqueue_pull(
+                db, w_id, &repo, &git_ref, &sha, None,
+            )
+            .await
+            {
+                // The webhook should have brought this head already: it stopped
+                // reaching us, so poll every minute again until it delivers. Not for
+                // a ref's first sync, which no delivery could have brought, nor after
+                // a failed pull: its rollback re-offers a head the webhook did deliver,
+                // and demoting would retry the failing pull every minute.
+                Ok(Some(_))
+                    if auto_pull.webhook_verified()
+                        && auto_pull.last_synced_sha.contains_key(&git_ref)
+                        && auto_pull
+                            .last_pull_status
+                            .as_ref()
+                            .map_or(true, |s| s.success) =>
+                {
+                    tracing::warn!(
+                        "git auto-pull: {w_id}/{repo_path} moved without a webhook delivery, polling every minute until one arrives"
+                    );
+                    if let Err(e) = windmill_common::workspaces::set_auto_pull_webhook_verified_id(
+                        db, w_id, repo_path, None,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "git auto-pull: could not record the missed delivery for {}/{}: {e:#}",
+                            w_id,
+                            repo_path
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "git auto-pull: reconcile failed for {}/{}: {e:#}",
+                        w_id,
+                        repo_path
+                    );
+                }
+            }
+
+            // Parent-managed fork sync: list the fork branches' heads in
+            // the same poll tick (one extra ls-remote / API call) and
+            // route each into its fork workspace. Needs the concrete
+            // tracked branch name to scope `wm-fork/<branch>/*`; a
+            // branch-less resource resolves its default branch via
+            // `ls-remote --symref`, so "HEAD" only remains when that
+            // resolution failed.
+            if auto_pull.sync_forks && git_ref != "HEAD" {
+                poll_git_fork_branches(db, w_id, repo_path, &git_ref).await;
+            }
+
+            // The pull request "Windmill diff" check, for heads no webhook
+            // delivery has checked (an instance the host cannot reach).
+            #[cfg(feature = "enterprise")]
+            if git_ref != "HEAD" {
+                if let Err(e) =
+                    windmill_api::git_sync_ee::poll_pr_diff_checks(db, w_id, &repo, &git_ref).await
+                {
+                    tracing::warn!(
+                        "git auto-pull: PR diff check poll failed for {}/{}: {e:#}",
+                        w_id,
+                        repo_path
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            windmill_git_sync::record_auto_pull_failure(
+                db,
+                w_id,
+                repo_path,
+                &auto_pull.last_synced_sha,
+                format!("head check failed: {e}"),
+            )
+            .await;
+        }
+    }
 }
 
 /// Poll-side half of parent-managed fork sync (`sync_forks`): list every
