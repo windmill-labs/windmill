@@ -4,6 +4,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      gitsync_prerelease:
+        description: "From main: publish only the CLI, as a pre-release for the git sync hub scripts to pin"
+        type: boolean
+        default: false
 
 # Every job publishes by npm trusted publishing (OIDC). npm accepts it only from GitHub-hosted
 # runners with npm >= 11.5.1, and matches this file name and the `npm` environment: changing
@@ -11,8 +16,11 @@ on:
 permissions:
   contents: read
 
+# The `npm` environment also admits main, for the pre-release: the `if` on every other job is what
+# keeps a manual run there from publishing to `latest`.
 jobs:
   publish_typescript_client:
+    if: github.ref_type == 'tag' && !inputs.gitsync_prerelease
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -26,6 +34,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - run: cd typescript-client && ./publish.sh --access=public && cd ..
   publish_chat_sdk:
+    if: github.ref_type == 'tag' && !inputs.gitsync_prerelease
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -39,6 +48,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - run: cd chat-sdk && npm ci && npm run build && npm publish --access public
   publish_cli:
+    if: github.ref_type == 'tag' && !inputs.gitsync_prerelease
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -54,7 +64,41 @@ jobs:
         with:
           bun-version: latest
       - run: cd cli && ./build.sh && cd npm && npm publish --access public
+  # Lets the git sync hub scripts pin, and be tested with, the CLI of a release before its tag
+  # exists. Versioned as the next patch, so it sorts between the last release and the next one.
+  publish_cli_prerelease:
+    if: github.ref == 'refs/heads/main' && inputs.gitsync_prerelease
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "24.x"
+          registry-url: "https://registry.npmjs.org"
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: latest
+      - name: Set the pre-release version
+        run: |
+          published=$(npm view windmill-cli versions --json)
+          version=$(PUBLISHED="$published" node -e '
+            const [major, minor, patch] = require("fs").readFileSync("version.txt", "utf8").trim().split(".")
+            const prefix = `${major}.${minor}.${+patch + 1}-gitsync.`
+            const used = JSON.parse(process.env.PUBLISHED)
+              .filter((v) => v.startsWith(prefix))
+              .map((v) => +v.slice(prefix.length))
+            console.log(prefix + (Math.max(-1, ...used) + 1))
+          ')
+          sed -i "s/^export const VERSION = .*/export const VERSION = \"$version\";/" cli/src/core/constants.ts
+          grep -qF "VERSION = \"$version\"" cli/src/core/constants.ts
+          echo "Publishing \`windmill-cli@$version\` from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - run: cd cli && ./build.sh && cd npm && npm publish --access public --tag gitsync
   publish_utils_internal:
+    if: github.ref_type == 'tag' && !inputs.gitsync_prerelease
     runs-on: ubuntu-latest
     environment: npm
     permissions:
