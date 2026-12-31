@@ -1920,6 +1920,24 @@ fn resolve_env_option(field: &mut Option<StringOrSecretRef>) -> Result<(), Strin
     Ok(())
 }
 
+/// Resolve every `{ "envRef": "VAR_NAME" }` object in an untyped setting, at any depth.
+fn resolve_env_json(value: &mut serde_json::Value) -> Result<(), String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.len() == 1 {
+                if let Some(var_name) = map.get("envRef").and_then(|v| v.as_str()) {
+                    let resolved = std::env::var(var_name).map_err(|_| var_name.to_string())?;
+                    *value = serde_json::Value::String(resolved);
+                    return Ok(());
+                }
+            }
+            map.values_mut().try_for_each(resolve_env_json)
+        }
+        serde_json::Value::Array(items) => items.iter_mut().try_for_each(resolve_env_json),
+        _ => Ok(()),
+    }
+}
+
 /// Resolve all `EnvRef` fields in `GlobalSettings` by reading the
 /// corresponding environment variables. Each resolved `EnvRef` is replaced
 /// with a `Literal`. Returns `Err(var_name)` if a referenced env var is not set.
@@ -1927,6 +1945,29 @@ pub fn resolve_env_refs(settings: &mut GlobalSettings) -> Result<(), String> {
     resolve_env_option(&mut settings.license_key)?;
     resolve_env_option(&mut settings.hub_api_secret)?;
     resolve_env_option(&mut settings.scim_token)?;
+
+    // Package registry credentials
+    resolve_env_option(&mut settings.pip_index_url)?;
+    resolve_env_option(&mut settings.pip_extra_index_url)?;
+    resolve_env_option(&mut settings.npm_config_registry)?;
+    resolve_env_option(&mut settings.bunfig_install_scopes)?;
+    resolve_env_option(&mut settings.npmrc)?;
+    resolve_env_option(&mut settings.nuget_config)?;
+    resolve_env_option(&mut settings.maven_repos)?;
+    resolve_env_option(&mut settings.ruby_repos)?;
+    resolve_env_option(&mut settings.cran_repo_url)?;
+    resolve_env_option(&mut settings.powershell_repo_url)?;
+    resolve_env_option(&mut settings.powershell_repo_pat)?;
+
+    if let Some(registries) = &mut settings.workspace_registries {
+        registries
+            .values_mut()
+            .flat_map(|ws| ws.values_mut())
+            .try_for_each(resolve_env_json)?;
+    }
+
+    // Untyped settings, e.g. cargo_registries
+    settings.extra.values_mut().try_for_each(resolve_env_json)?;
 
     if let Some(smtp) = &mut settings.smtp_settings {
         resolve_env_option(&mut smtp.smtp_password)?;
@@ -3385,6 +3426,40 @@ mod tests {
 
         let err = resolve_env_refs(&mut gs).unwrap_err();
         assert_eq!(err, "__WM_TEST_NONEXISTENT_12345");
+    }
+
+    #[test]
+    fn resolve_env_refs_handles_registries() {
+        unsafe { std::env::set_var("__WM_TEST_PIP_URL", "https://u:p@pypi.test/simple") };
+
+        let mut gs: GlobalSettings = serde_json::from_value(serde_json::json!({
+            "pip_index_url": {"envRef": "__WM_TEST_PIP_URL"},
+            "cargo_registries": {"envRef": "__WM_TEST_PIP_URL"},
+            "workspace_registries": {
+                "ws": {
+                    "pip_extra_index_url": {"envRef": "__WM_TEST_PIP_URL"},
+                    "npmrc": "literal"
+                }
+            }
+        }))
+        .unwrap();
+        resolve_env_refs(&mut gs).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&gs).unwrap(),
+            serde_json::json!({
+                "pip_index_url": "https://u:p@pypi.test/simple",
+                "cargo_registries": "https://u:p@pypi.test/simple",
+                "workspace_registries": {
+                    "ws": {
+                        "pip_extra_index_url": "https://u:p@pypi.test/simple",
+                        "npmrc": "literal"
+                    }
+                }
+            })
+        );
+
+        unsafe { std::env::remove_var("__WM_TEST_PIP_URL") };
     }
 
     #[test]

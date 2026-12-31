@@ -52,6 +52,7 @@
 
 	import { PLAN_MODE_MESSAGES } from '$lib/components/copilot/chat/planModeMessages'
 	import { sendUserToast } from '$lib/toast'
+	import { retryKeepsRunAs, retryScriptDeploy } from '$lib/utils_retry_deploy'
 	import { latestRequest } from '$lib/utils/latestRequest'
 	import NoDirectDeployAlert from '$lib/components/NoDirectDeployAlert.svelte'
 	import MacrosNotLoadedAlert from '$lib/components/assets/MacrosNotLoadedAlert.svelte'
@@ -255,6 +256,20 @@
 		sendUserToast(`Unarchived script`)
 		loadScript(ns)
 		onNavigate(`/scripts/get/${ns}`)
+	}
+
+	let retryingDeploy = $state(false)
+	async function retryDeploy(hash: string): Promise<void> {
+		retryingDeploy = true
+		try {
+			const newHash = await retryScriptDeploy(workspace!, hash)
+			loadScript(newHash)
+			onNavigate(`/scripts/get/${newHash}?workspace=${workspace}`)
+		} catch (e) {
+			sendUserToast(`Could not retry the deployment: ${e?.body ?? e?.message ?? e}`, true)
+		} finally {
+			retryingDeploy = false
+		}
 	}
 
 	async function syncer(): Promise<void> {
@@ -1005,10 +1020,28 @@
 							{#if script.lock_error_logs || topHash || script.archived || script.deleted}
 								<div class="flex flex-col gap-2 my-2">
 									{#if script.lock_error_logs}
-										<Alert type="error" title="Deployment failed">
+										<Alert
+											type="error"
+											title="Deployment failed"
+											actions={canEdit &&
+											showEditButtons &&
+											retryKeepsRunAs(actingUser, script) &&
+											!script.codebase &&
+											!topHash &&
+											!script.archived &&
+											!script.deleted
+												? [
+														{
+															label: 'Retry deployment',
+															onClick: () => retryDeploy(script!.hash),
+															loading: retryingDeploy
+														}
+													]
+												: undefined}
+										>
 											<p>
-												This script has not been deployed successfully because of the following
-												errors:
+												The dependencies of this version could not be locked. Runs by path use the
+												last version that deployed successfully, if there is one.
 											</p>
 											<LogViewer
 												content={script.lock_error_logs}

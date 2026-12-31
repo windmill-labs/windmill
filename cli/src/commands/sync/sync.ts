@@ -3458,6 +3458,8 @@ export async function compareDynFSElement(
   return { changes, localMap };
 }
 
+const SCHEDULE_ORDER = 14;
+
 function getOrderFromPath(p: string) {
   const typ = getTypeStrFromPath(p);
   // Order by dependencies: items that others depend on should be pushed first
@@ -3490,7 +3492,7 @@ function getOrderFromPath(p: string) {
   } else if (typ == "custom_path") {
     return 13;
   } else if (typ == "schedule") {
-    return 14;
+    return SCHEDULE_ORDER;
   } else if (
     typ == "http_trigger" ||
     typ == "websocket_trigger" ||
@@ -4705,62 +4707,69 @@ export async function pull(
     const rawWorkspaceDependencies: Record<string, string> =
       await getRawWorkspaceDependencies(true);
 
-    for (const change of tracker.scripts) {
-      await generateScriptMetadataInternal(
-        change,
-        workspace,
-        opts,
-        false,
-        true,
-        rawWorkspaceDependencies,
-        codebases,
-        true,
-      );
-    }
-    for (const change of tracker.flows) {
-      log.info(`Updating lock for flow ${change}`);
-      await generateFlowLockInternal(
-        change,
-        false,
-        workspace,
-        opts,
-        true,
-        false,
-      );
-    }
+    // Unbatched, every item rereads and rewrites the whole lockfile, which makes
+    // a large pull quadratic.
+    await beginLockfileBatch();
+    try {
+      for (const change of tracker.scripts) {
+        await generateScriptMetadataInternal(
+          change,
+          workspace,
+          opts,
+          false,
+          true,
+          rawWorkspaceDependencies,
+          codebases,
+          true,
+        );
+      }
+      for (const change of tracker.flows) {
+        log.info(`Updating lock for flow ${change}`);
+        await generateFlowLockInternal(
+          change,
+          false,
+          workspace,
+          opts,
+          true,
+          false,
+        );
+      }
 
-    if (tracker.apps.length > 0) {
-      log.info(
-        colors.gray(
-          `Apps ${tracker.apps.join(
-            ", ",
-          )} inline scripts were changed but ignoring metadata regeneration for now`,
-        ),
-      );
-    }
-    for (const change of tracker.rawApps) {
-      log.info(`Updating lock metadata for raw app ${change}`);
-      await generateAppLocksInternal(
-        change,
-        true,
-        false,
-        workspace,
-        opts,
-        true,
-        true,
-      );
-    }
-    for (const change of tracker.apps) {
-      log.info(`Updating lock metadata for app ${change}`);
-      await generateAppLocksInternal(
-        change,
-        false,
-        false,
-        workspace,
-        opts,
-        true,
-        true,
-      );
+      if (tracker.apps.length > 0) {
+        log.info(
+          colors.gray(
+            `Apps ${tracker.apps.join(
+              ", ",
+            )} inline scripts were changed but ignoring metadata regeneration for now`,
+          ),
+        );
+      }
+      for (const change of tracker.rawApps) {
+        log.info(`Updating lock metadata for raw app ${change}`);
+        await generateAppLocksInternal(
+          change,
+          true,
+          false,
+          workspace,
+          opts,
+          true,
+          true,
+        );
+      }
+      for (const change of tracker.apps) {
+        log.info(`Updating lock metadata for app ${change}`);
+        await generateAppLocksInternal(
+          change,
+          false,
+          false,
+          workspace,
+          opts,
+          true,
+          true,
+        );
+      }
+    } finally {
+      await flushLockfileBatch();
     }
 
     if (opts.jsonOutput) {
@@ -5289,20 +5298,29 @@ function reportFailedLocks(failedLocks: LockFailure[]) {
   );
 }
 
-// A script pushed without a local lock queues a server-side dependency job; if
-// that job fails the script deploys broken (no lock/assets) with no CLI signal.
+/** From how long a push of one item at a time points to `--parallel`. */
+const SLOW_PUSH_SECONDS = 10;
+
+// A script or flow pushed without a local lock queues a server-side dependency job;
+// if that job fails it deploys broken (no lock/assets) with no CLI signal.
 // One-shot (no polling): report this push's already-failed + still-running
 // dependency jobs.
 async function checkServerLockJobs(
   workspaceId: string,
   sinceIso: string,
   changedPaths: string[],
-): Promise<{ pending: number; failed: { path: string; error?: string }[] }> {
-  // A dependency job's script_path has no file extension; changed paths do.
+): Promise<{
+  pending: number;
+  failed: { kind: "script" | "flow"; path: string; error?: string }[];
+}> {
+  // A dependency job's script_path has no file extension or folder suffix;
+  // changed paths do.
   const belongsToPush = (scriptPath?: string) =>
     !!scriptPath &&
     changedPaths.some(
-      (p) => p === scriptPath || p.startsWith(scriptPath + "."),
+      (p) =>
+        p.startsWith(scriptPath) &&
+        /^($|\.|__(flow|mod)\/)/.test(p.slice(scriptPath.length)),
     );
   // Raw fetch: the checked-in generated client predates the `created_after` /
   // `success` filters on the job list routes (see the `apiGet` note in
@@ -5319,18 +5337,24 @@ async function checkServerLockJobs(
     const since = encodeURIComponent(sinceIso);
     const [queued, completed] = await Promise.all([
       listJobs(
-        `/w/${workspaceId}/jobs/queue/list?job_kinds=dependencies&created_after=${since}`,
+        `/w/${workspaceId}/jobs/queue/list?job_kinds=dependencies,flowdependencies&created_after=${since}`,
       ),
       listJobs(
-        `/w/${workspaceId}/jobs/completed/list?job_kinds=dependencies&created_after=${since}&success=false`,
+        `/w/${workspaceId}/jobs/completed/list?job_kinds=dependencies,flowdependencies&created_after=${since}&success=false`,
       ),
     ]);
     const pending = (queued as { script_path?: string }[]).filter((j) =>
       belongsToPush(j.script_path),
     ).length;
-    const failed = (completed as { script_path?: string; result?: unknown }[])
+    const failed = (
+      completed as { job_kind?: string; script_path?: string; result?: unknown }[]
+    )
       .filter((j) => belongsToPush(j.script_path))
       .map((j) => ({
+        kind:
+          j.job_kind === "flowdependencies"
+            ? ("flow" as const)
+            : ("script" as const),
         path: j.script_path!,
         error: (j.result as { error?: { message?: string } } | undefined)?.error
           ?.message,
@@ -6518,6 +6542,31 @@ export async function push(
       basePath.endsWith(`${SEP}folder`) || basePath === "folder";
     const folderMetaGroups = allGrouped.filter(isFolderMetaGroup);
     const groupedChangesArray = allGrouped.filter((g) => !isFolderMetaGroup(g));
+
+    // Each file of a removed flow or app folder asks for the item to be deleted,
+    // from groups that can run in parallel, and a second delete is a 404.
+    const deletedItems = new Set<string>();
+    // The folders of the items this push removes, which can outlive their files.
+    // A missing metadata file alone does not tell: `--json` leaves it out.
+    const removedFolders = new Set<string>();
+    for (const c of changes) {
+      const file = c.path.replaceAll(SEP, "/");
+      if (
+        c.name === "deleted" &&
+        (isFlowFolderMetadataFile(file) || isAppFolderMetadataFile(file))
+      ) {
+        removedFolders.add(file.slice(0, file.lastIndexOf("/") + 1));
+      }
+    }
+    const deleteOnce = async (kind: "flow" | "app", path: string) => {
+      const key = `${kind}:${path}`;
+      if (deletedItems.has(key)) return;
+      deletedItems.add(key);
+      const target = { workspace: workspace.workspaceId, path };
+      await (kind === "flow"
+        ? wmill.deleteFlowByPath(target)
+        : wmill.deleteApp(target));
+    };
     log.info(
       `found changes for ${
         allGrouped.length
@@ -6541,6 +6590,11 @@ export async function push(
     // This ensures a newly-added default_permissioned_as rule is applied before
     // any item created under that folder in the same push.
     const queue = [...folderMetaGroups, ...groupedChangesArray];
+    // Schedules and triggers, which sort last, cannot be created before what they run.
+    const runsAnItem = ([_, groupChanges]: [string, typeof changes]) =>
+      getOrderFromPath(groupChanges[0].path) >= SCHEDULE_ORDER;
+    let runnablesDone = false;
+    let itemsStart = performance.now();
     let folderPhaseRemaining = folderMetaGroups.length;
     const effectiveParallelism = () =>
       folderPhaseRemaining > 0 ? 1 : parallelizationFactor;
@@ -6568,6 +6622,10 @@ export async function push(
       // During the folder-meta phase this is 1 (sequential) so no item change
       // starts before all folder.meta updates have been applied to the backend.
       while (pool.size < effectiveParallelism() && queue.length > 0) {
+        if (!runnablesDone && runsAnItem(queue[0])) {
+          if (pool.size > 0) break;
+          runnablesDone = true;
+        }
         const [groupBasePath, initialChanges] = queue.shift()!;
         let changes = initialChanges;
         const isFolderGroup =
@@ -7050,18 +7108,15 @@ export async function push(
                 case "flow":
                   if (isFlowFolderMetadataFile(target)) {
                     // Metadata file deleted — delete the entire flow
-                    await wmill.deleteFlowByPath({
-                      workspace: workspaceId,
-                      path: removeSuffix(
-                        target,
-                        getDeleteSuffix("flow", "json"),
-                      ),
-                    });
+                    await deleteOnce(
+                      "flow",
+                      removeSuffix(target, getDeleteSuffix("flow", "json")),
+                    );
                   } else {
                     // Inline script file deleted within flow folder
                     const flowFolder = extractFolderPath(target, "flow");
                     let flowFolderExists = false;
-                    if (flowFolder) {
+                    if (flowFolder && !removedFolders.has(flowFolder)) {
                       try {
                         await stat(flowFolder);
                         flowFolderExists = true;
@@ -7081,32 +7136,24 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // Flow folder doesn't exist locally — delete on server
+                      // Flow removed locally — delete on server
                       const remotePath = extractResourceName(target, "flow");
-                      if (remotePath) {
-                        await wmill.deleteFlowByPath({
-                          workspace: workspaceId,
-                          path: remotePath,
-                        });
-                      }
+                      if (remotePath) await deleteOnce("flow", remotePath);
                     }
                   }
                   break;
                 case "app":
                   if (isAppFolderMetadataFile(target)) {
                     // Metadata file deleted — delete the entire app
-                    await wmill.deleteApp({
-                      workspace: workspaceId,
-                      path: removeSuffix(
-                        target,
-                        getDeleteSuffix("app", "json"),
-                      ),
-                    });
+                    await deleteOnce(
+                      "app",
+                      removeSuffix(target, getDeleteSuffix("app", "json")),
+                    );
                   } else {
                     // Inline script file deleted within app folder
                     const appFolder = extractFolderPath(target, "app");
                     let appFolderExists = false;
-                    if (appFolder) {
+                    if (appFolder && !removedFolders.has(appFolder)) {
                       try {
                         await stat(appFolder);
                         appFolderExists = true;
@@ -7126,14 +7173,9 @@ export async function push(
                         { message: opts.message, permissionedAsContext },
                       );
                     } else {
-                      // App folder doesn't exist locally — delete on server
+                      // App removed locally — delete on server
                       const remotePath = extractResourceName(target, "app");
-                      if (remotePath) {
-                        await wmill.deleteApp({
-                          workspace: workspaceId,
-                          path: remotePath,
-                        });
-                      }
+                      if (remotePath) await deleteOnce("app", remotePath);
                     }
                   }
                   break;
@@ -7394,7 +7436,10 @@ export async function push(
         // failure path below can close the CI test batch.
         const done = () => {
           pool.delete(promise);
-          if (isFolderGroup) folderPhaseRemaining--;
+          if (isFolderGroup) {
+            folderPhaseRemaining--;
+            itemsStart = performance.now();
+          }
         };
         promise.then(done, done);
       }
@@ -7411,6 +7456,7 @@ export async function push(
         }
       }
     }
+    const itemsSeconds = Math.floor((performance.now() - itemsStart) / 1000);
     try {
       await pushSharedUi(workspace.workspaceId, opts.keepDeleted);
     } catch (e) {
@@ -7455,14 +7501,18 @@ export async function push(
     if (!opts.jsonOutput && !failedLocks) {
       for (const f of lockJobs.failed) {
         log.warn(
-          `⚠ server-side lock generation FAILED for ${f.path} — the deployed script is broken until it locks.` +
+          `⚠ server-side lock generation FAILED for ${f.kind} ${f.path} — ${
+            f.kind === "flow"
+              ? "it already runs, and its steps without a lock may fail."
+              : "runs by path use its last version that locked, if any."
+          }` +
             (f.error ? `\n  ${f.error.split("\n")[0]}` : ""),
         );
       }
       if (lockJobs.pending > 0) {
         log.info(
           colors.gray(
-            `${lockJobs.pending} server-side lock job(s) still running — locks (and inferred assets) land when they finish; check the Runs page if a script stays broken.`,
+            `${lockJobs.pending} server-side lock job(s) still running — locks (and inferred assets) land when they finish; check the Runs page if a script or flow stays broken.`,
           ),
         );
       }
@@ -7534,6 +7584,17 @@ export async function push(
           )}ms)`,
         ),
       );
+      if (
+        opts.parallel === undefined &&
+        groupedChangesArray.length > 1 &&
+        itemsSeconds >= SLOW_PUSH_SECONDS &&
+        // Its push can wait for an answer.
+        !groupedChanges.has("encryption_key")
+      ) {
+        log.info(
+          `Items were pushed one at a time, in ${itemsSeconds}s: set \`parallel: 10\` in wmill.yaml, or pass --parallel 10 to \`wmill sync push\`, to push several at once`,
+        );
+      }
     }
     // Both delete handlers move the item to the workspace trashbin first; without
     // this the CLI is the only surface that never says so, and the deletion reads

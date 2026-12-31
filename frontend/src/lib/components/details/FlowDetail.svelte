@@ -34,6 +34,7 @@
 	import { useEditRights } from '$lib/operatorWriteRights'
 	import { PLAN_MODE_MESSAGES } from '$lib/components/copilot/chat/planModeMessages'
 	import { sendUserToast } from '$lib/toast'
+	import { flowHasUnlockedStep, retryFlowDeploy, retryKeepsRunAs } from '$lib/utils_retry_deploy'
 	import DeployWorkspaceDrawer from '$lib/components/DeployWorkspaceDrawer.svelte'
 	import SavedInputsV2 from '$lib/components/SavedInputsV2.svelte'
 	import AIFormAssistant from '$lib/components/copilot/AIFormAssistant.svelte'
@@ -290,6 +291,19 @@
 
 	let isValid = $state(true)
 	let loading = $state(false)
+
+	let retryingDeploy = $state(false)
+	async function retryDeploy(): Promise<void> {
+		retryingDeploy = true
+		try {
+			await retryFlowDeploy(workspace!, path, flow?.version_id)
+			await loadFlow()
+		} catch (e) {
+			sendUserToast(`Could not retry the deployment: ${e?.body ?? e?.message ?? e}`, true)
+		} finally {
+			retryingDeploy = false
+		}
+	}
 
 	async function syncer(): Promise<void> {
 		if (flow) {
@@ -851,9 +865,28 @@
 								</div>
 							{/if}
 							{#if flow.lock_error_logs && flow.lock_error_logs != ''}
-								<Alert type="error" title="Deployment failed">
+								<Alert
+									type="error"
+									title="Deployment failed"
+									actions={can_write &&
+									canAuthorFlow &&
+									showEditButtons &&
+									retryKeepsRunAs(actingUser, flow) &&
+									flowHasUnlockedStep(flow) &&
+									pinnedVersion === undefined &&
+									!flow.archived
+										? [
+												{
+													label: 'Retry deployment',
+													onClick: retryDeploy,
+													loading: retryingDeploy
+												}
+											]
+										: undefined}
+								>
 									<p>
-										This flow has not been deployed successfully because of the following errors:
+										The dependencies of some steps could not be locked. Runs already use this
+										version: a step without a lock may fail, the others use the lock they have.
 									</p>
 									<LogViewer content={flow.lock_error_logs} isLoading={false} tag={undefined} />
 								</Alert>

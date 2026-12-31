@@ -2875,3 +2875,92 @@ describe("keep deleted", () => {
     });
   });
 });
+
+// Each file of the folder is a deletion of its own, in a group of its own with
+// this layout, and deleting an item twice fails the push.
+test("Integration: removing a flow or app folder with an inline script", async () => {
+  await withTestBackend(async (backend, tempDir) => {
+    const id = Date.now();
+    const inline = {
+      language: "bun",
+      content: "export function main() { return 1 }",
+    };
+    const create = async (kind: string, body: unknown) => {
+      const resp = await backend.apiRequest!(
+        `/api/w/${backend.workspace}/${kind}/create`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      );
+      expect(resp.status).toBeLessThan(300);
+      await resp.text();
+    };
+    await create("flows", {
+      path: `f/test/gone_flow_${id}`,
+      summary: "",
+      schema: {},
+      value: {
+        modules: [
+          { id: "a", value: { type: "rawscript", input_transforms: {}, ...inline } },
+        ],
+      },
+    });
+    const runnable = {
+      type: "runnableByName",
+      name: "s",
+      inlineScript: { ...inline, path: `f/test/gone_app_${id}/s` },
+    };
+    const componentInput = {
+      type: "runnable",
+      fieldType: "any",
+      fields: {},
+      runnable,
+    };
+    await create("apps", {
+      path: `f/test/gone_app_${id}`,
+      summary: "",
+      policy: { execution_mode: "publisher", triggerables: {} },
+      value: {
+        grid: [{ id: "a", data: { type: "buttoncomponent", componentInput } }],
+        hiddenInlineScripts: [],
+        unusedInlineScripts: [],
+        fullscreen: false,
+      },
+    });
+
+    await writeWmillYaml(tempDir, "nonDottedPaths: true\n");
+    const sync = (...args: string[]) =>
+      backend.runCLICommand(["sync", ...args, "--yes"], tempDir);
+    // A `--json` checkout has no metadata file, which does not make the item removed.
+    // Its pull exits 1 for the same reason, once the files are written.
+    await sync("pull", "--json");
+    await rm(join(tempDir, "f", "test", `gone_flow_${id}__flow`, "a.ts"));
+    expect((await sync("push", "--json")).code).not.toEqual(0);
+    const kept = await backend.apiRequest!(
+      `/api/w/${backend.workspace}/flows/get/f/test/gone_flow_${id}`
+    );
+    expect(kept.status).toEqual(200);
+    await kept.text();
+
+    expect((await sync("pull")).code).toEqual(0);
+    const folders = [`gone_flow_${id}__flow`, `gone_app_${id}__app`];
+    const files = await listFilesRecursive(tempDir);
+    for (const folder of folders) {
+      expect(files.filter((f) => f.includes(folder)).length).toBeGreaterThan(1);
+      await rm(join(tempDir, "f", "test", folder), { recursive: true });
+    }
+    // An empty folder left behind is no app.
+    await mkdir(join(tempDir, "f", "test", folders[1]));
+
+    expect((await sync("push")).code).toEqual(0);
+    for (const path of [`flows/get/f/test/gone_flow_${id}`, `apps/get/p/f/test/gone_app_${id}`]) {
+      const resp = await backend.apiRequest!(
+        `/api/w/${backend.workspace}/${path}`
+      );
+      expect(resp.status).toEqual(404);
+      await resp.text();
+    }
+  });
+});
