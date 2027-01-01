@@ -41,6 +41,9 @@ pub(crate) const SELF_TIMEOUT_EXIT: i32 = 86;
 
 /// Serves requests until the parent closes stdin, then exits the process.
 pub fn run() -> ! {
+    #[cfg(unix)]
+    crate::sandbox::drop_root();
+
     // Parser panics carry fragments of the source in their message: the message goes back to
     // the caller in the response, and only where it happened is printed.
     std::panic::set_hook(Box::new(|info| {
