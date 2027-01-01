@@ -25,7 +25,6 @@ use lazy_static::lazy_static;
 use regex::Regex;
 #[cfg(feature = "quickjs")]
 use rquickjs::{
-    async_with,
     prelude::{Async, Func, MutFn},
     AsyncContext, AsyncRuntime, CatchResultExt, FromJs, IntoJs, Object, Value,
 };
@@ -873,6 +872,31 @@ fn map_quickjs_error(
     }
 }
 
+/// The error of an evaluation that stopped because one of its promise jobs threw: out of memory,
+/// or interrupted.
+#[cfg(feature = "quickjs")]
+async fn job_error(
+    context: &AsyncContext,
+    err: rquickjs::JobError,
+    memory_limit: usize,
+    env_override: Option<&str>,
+) -> anyhow::Error {
+    context
+        .async_with(async |ctx| {
+            let thrown = match err.into_value(&ctx) {
+                Ok(value) => ctx.throw(value),
+                Err(e) => e,
+            };
+            map_quickjs_error(
+                rquickjs::CaughtError::from_error(&ctx, thrown),
+                memory_limit,
+                env_override,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| anyhow::anyhow!("QuickJS evaluation error: {e}"))
+}
+
 #[cfg(feature = "quickjs")]
 async fn eval_quickjs_inner(
     expr: &str,
@@ -911,7 +935,7 @@ async fn eval_quickjs_inner(
         format!("__loadResults({})", serde_json::to_string(&step_ids)?)
     };
 
-    let result: anyhow::Result<Box<RawValue>> = async_with!(context => |ctx| {
+    let result = context.async_with(async |ctx| -> anyhow::Result<Box<RawValue>> {
         let globals = ctx.globals();
 
         // Set up context variables
@@ -1044,6 +1068,10 @@ async fn eval_quickjs_inner(
         Ok(unsafe_raw(json_str))
     })
     .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(e) => Err(job_error(&context, e, memory_limit, Some("QUICKJS_MEMORY_LIMIT_MB")).await),
+    };
     // Whatever the interrupt surfaced as, it is the expression's own time limit.
     match result {
         Err(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
@@ -1442,7 +1470,7 @@ async fn eval_simple_js_inner(
     }
     let context = AsyncContext::full(&runtime).await?;
 
-    async_with!(context => |ctx| {
+    let result = context.async_with(async |ctx| -> anyhow::Result<Box<RawValue>> {
         let js_globals = ctx.globals();
 
         // Set up each named global
@@ -1466,7 +1494,14 @@ async fn eval_simple_js_inner(
 
         Ok(unsafe_raw(result))
     })
-    .await
+    .await;
+    match result {
+        Ok(result) => result,
+        Err(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
+            Err(time_limit(deadline.map(|d| d.saturating_duration_since(started)).unwrap_or_default()))
+        }
+        Err(e) => Err(job_error(&context, e, memory_limit, None).await),
+    }
 }
 
 // ── Fallback stubs when quickjs is disabled ──────────────────────────
