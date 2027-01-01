@@ -835,17 +835,27 @@ async fn rows_are_copied_by_a_role_holding_fork_data_except_under_roles(
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let port = server.addr.port();
-    sqlx::query(
-        "UPDATE workspace_settings SET datatable = jsonb_set(datatable, '{datatables,plain}',
-             '{\"database\": {\"resource_type\": \"instance\", \"resource_path\": \"dt_plain\"}}')
-         WHERE workspace_id = 'test-workspace'",
+    // Roles are cached process-wide by workspace id, and this test changes them: in a workspace
+    // the other tests share, one running alongside would put back the roles it is replacing.
+    sqlx::raw_sql(
+        "INSERT INTO workspace (id, name, owner) VALUES ('dt-rows', 'dt-rows', 'test-user');
+         INSERT INTO workspace_key (workspace_id, kind, key) VALUES ('dt-rows', 'cloud', 'test-key');
+         INSERT INTO group_ (workspace_id, name, summary, extra_perms)
+             VALUES ('dt-rows', 'all', 'All users', '{}');
+         INSERT INTO usr (workspace_id, email, username, is_admin, role) VALUES
+             ('dt-rows', 'test@windmill.dev', 'test-user', true, 'Admin'),
+             ('dt-rows', 'test2@windmill.dev', 'test-user-2', false, 'User');
+         INSERT INTO workspace_settings (workspace_id, datatable)
+             SELECT 'dt-rows', jsonb_set(datatable, '{datatables,plain}',
+                 '{\"database\": {\"resource_type\": \"instance\", \"resource_path\": \"dt_plain\"}}')
+             FROM workspace_settings WHERE workspace_id = 'test-workspace'",
     )
     .execute(&db)
     .await?;
     let fork = |name: &str| {
         authed(
             client().post(format!(
-                "http://localhost:{port}/api/w/test-workspace/workspaces/create_fork"
+                "http://localhost:{port}/api/w/dt-rows/workspaces/create_fork"
             )),
             "SECRET_TOKEN_2",
         )
@@ -864,7 +874,7 @@ async fn rows_are_copied_by_a_role_holding_fork_data_except_under_roles(
 
     let resp = authed(
         client().post(format!(
-            "http://localhost:{port}/api/w/test-workspace/workspaces/role_overrides"
+            "http://localhost:{port}/api/w/dt-rows/workspaces/role_overrides"
         )),
         "SECRET_TOKEN",
     )
