@@ -80,13 +80,23 @@ pub(crate) fn in_child(_parent: libc::pid_t, _limits: &Limits) -> std::io::Resul
 #[cfg(target_os = "linux")]
 const UNPRIVILEGED_ID: libc::uid_t = 65534;
 
+/// From `linux/capability.h`; `libc` does not define it.
+#[cfg(target_os = "linux")]
+const CAP_KILL: libc::c_ulong = 5;
+
 /// Gives up root in a helper started by it. Called once the helper's binary is loaded, before it
-/// reads a request. A helper that is not root, or that may not change user, runs as it is.
+/// reads a request. A helper that is not root, that may not change user, or whose parent could no
+/// longer stop it, runs as it is.
 pub(crate) fn drop_root() {
     #[cfg(target_os = "linux")]
     // SAFETY: plain system calls, made before any other thread is started.
     unsafe {
         if libc::geteuid() != 0 {
+            return;
+        }
+        // Without CAP_KILL the parent could not stop a helper that runs as another user.
+        if libc::prctl(libc::PR_CAPBSET_READ, CAP_KILL, 0, 0, 0) != 1 {
+            eprintln!("parse helper: no CAP_KILL to stop it with, it keeps its parent's user");
             return;
         }
         let parent = libc::getppid();
