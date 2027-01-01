@@ -11,6 +11,7 @@
 	import { createAttachedFileContextElement, type ContextElement } from './context'
 	import ToolExecutionDisplay from './ToolExecutionDisplay.svelte'
 	import CompactionBoundary from './CompactionBoundary.svelte'
+	import ChatEventLine from './ChatEventLine.svelte'
 	import { messageDraft, segments } from './chatDraft'
 	import { lineCountLabel } from './pasteTokens'
 	import ExpandableImage from '$lib/components/common/image/ExpandableImage.svelte'
@@ -51,6 +52,8 @@
 		showAnswerActions?: boolean
 		/** Rendered inside a tool group, which owns the horizontal padding and the preview chip. */
 		inGroup?: boolean
+		/** The turn's failure is shown after its last row, so not under this user message. */
+		errorShownBelow?: boolean
 	}
 
 	let {
@@ -59,9 +62,11 @@
 		editingMessageIndex = $bindable(null),
 		isLast = false,
 		showAnswerActions = true,
-		inGroup = false
+		inGroup = false,
+		errorShownBelow = false
 	}: Props = $props()
 
+	const showsError = $derived(message.role === 'user' && !!message.error && !errorShownBelow)
 	const pinnable = $derived(!!chatHost.supportsPinning && isPinnable(message))
 	const pinned = $derived(pinnable && (chatHost.isPinned?.(message) ?? false))
 
@@ -88,6 +93,22 @@
 
 {#if message.role === 'summary'}
 	<CompactionBoundary content={message.content} files={message.files} />
+{:else if message.role === 'event'}
+	<ChatEventLine kind={message.kind} text={message.content} {isLast} />
+{:else if message.role === 'user' && message.synthetic}
+	<!-- Sent by the chat itself when a background job ends: nothing the user typed, so not a bubble. -->
+	<ChatEventLine
+		kind="job_finished"
+		text={message.content.replace(/\.$/, '')}
+		isLast={isLast && !showsError}
+	/>
+	{#if showsError}
+		<FailedMessageNotice
+			errorDetail={message.errorDetail}
+			workspace={messageWorkspace}
+			onRetry={() => chatHost.retryRequest(messageIndex)}
+		/>
+	{/if}
 {:else}
 	<div
 		class={twMerge(
@@ -255,7 +276,7 @@
 			</div>
 		{/if}
 	</div>
-	{#if message.role === 'user' && message.error}
+	{#if message.role === 'user' && showsError}
 		<FailedMessageNotice
 			errorDetail={message.errorDetail}
 			workspace={messageWorkspace}

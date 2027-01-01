@@ -1529,6 +1529,34 @@ describe('AIChatManager queued messages', () => {
 		expect(cm.getSelectedContext()).toEqual([chipA])
 	})
 
+	it('a bare retry of a job auto-resume stays synthetic, an edit does not', async () => {
+		replyWith('done')
+		const manager = createManager(createInputMock())
+		const seed = () => {
+			manager.displayMessages = [
+				{
+					role: 'user',
+					content: 'A background job just finished.',
+					index: 0,
+					synthetic: true,
+					error: true
+				}
+			]
+			manager.messages = [{ role: 'user', content: 'A background job just finished.' }]
+		}
+		const resent = () => manager.displayMessages.find((m) => m.role === 'user' && !m.error)
+
+		seed()
+		manager.restartGeneration(0)
+		await vi.waitFor(() => expect(resent()).toBeDefined())
+		expect(resent()).toHaveProperty('synthetic', true)
+
+		seed()
+		manager.restartGeneration(0, 'my own words')
+		await vi.waitFor(() => expect(resent()?.content).toBe('my own words'))
+		expect(resent()).not.toHaveProperty('synthetic', true)
+	})
+
 	// The loop, not the send, owns the vision strip: it re-applies it per iteration
 	// for whatever model that iteration runs on, so a mid-loop switch in either
 	// direction sees the right view. A copy stripped at send time could never be
@@ -1806,7 +1834,7 @@ describe('AIChatManager queued messages', () => {
 		// the dropped message resolves no images...
 		expect(manager.storedImages(0)).toBeUndefined()
 		// ...while the surviving one still resolves its own
-		expect(manager.storedImages(2)?.[0]?.dataUrl).toBe('data:image/png;base64,NEW')
+		expect(manager.storedImages(3)?.[0]?.dataUrl).toBe('data:image/png;base64,NEW')
 	})
 
 	// Enter with an image but no text must send, not silently discard the image
@@ -3458,8 +3486,21 @@ describe('AIChatManager context compaction', () => {
 		expect(manager.displayMessages.map((m) => ('index' in m ? m.index : undefined))).toEqual([
 			-2,
 			undefined,
+			undefined,
 			0,
 			1
+		])
+		// One line marks where the model's history now starts, however often it compacts.
+		manager.messages = [...manager.messages, { role: 'user', content: 'e' }]
+		manager.displayMessages = [...manager.displayMessages, { role: 'user', content: 'e', index: 2 }]
+		manager.compactOldestMessages(1)
+		expect(manager.displayMessages.map((m) => (m.role === 'event' ? m.kind : m.content))).toEqual([
+			'first',
+			'answer',
+			'second',
+			'third',
+			'dropped',
+			'e'
 		])
 	})
 
