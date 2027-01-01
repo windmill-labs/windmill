@@ -119,7 +119,8 @@
 	} from '$lib/utils/editInFork'
 	import { isCloudHosted } from '$lib/cloud'
 	import EditInForkDialog from '$lib/components/gitModel/EditInForkDialog.svelte'
-	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
+	import GitSaveMark from '$lib/components/gitModel/GitSaveMark.svelte'
+	import { gitModelState, gitModelStateReady } from '$lib/components/gitModel/gitModel.svelte'
 	import { isWorkflowAsCode } from '$lib/components/graph/wacToFlow'
 	import WacDiagram from '$lib/components/graph/WacDiagram.svelte'
 	import { twMerge } from 'tailwind-merge'
@@ -569,6 +570,19 @@
 		const state = gitModelState(workspace)
 		return !!state?.enabled && !state.fork
 	})
+	const gitModelKnown = $derived(!workspace || gitModelState(workspace) !== undefined)
+
+	async function editOnceGitModelKnown(e: Event | undefined, url: string) {
+		e?.preventDefault()
+		if (!workspace) return
+		if (!(await gitModelStateReady(workspace))) {
+			sendUserToast('Could not reach the server: try Edit again', true)
+			return
+		}
+		await tick()
+		if (editsInFork) editInForkDialog?.open()
+		else await onNavigate(url)
+	}
 
 	let moveDrawer: MoveDrawer | undefined = $state()
 	let deploymentDrawer: DeployWorkspaceDrawer | undefined = $state()
@@ -611,7 +625,15 @@
 			})
 		}
 
-		if (script && caps.code && !isCloudHosted() && editInForkAllowed(workspace, $userWorkspaces)) {
+		// A fork made here would not be a branch: with the model on, Edit makes the fork.
+		if (
+			script &&
+			caps.code &&
+			!isCloudHosted() &&
+			gitModelKnown &&
+			!editsInFork &&
+			editInForkAllowed(workspace, $userWorkspaces)
+		) {
 			buttons.push({
 				label: editInForkLabel(workspace, $userWorkspaces),
 				description: editInForkDescription('script', workspace, $userWorkspaces),
@@ -705,10 +727,12 @@
 				buttons.push({
 					label: 'Edit',
 					buttonProps: {
-						href: editsInFork ? undefined : operatingHref(editUrl),
+						href: editsInFork || !gitModelKnown ? undefined : operatingHref(editUrl),
 						onClick: editsInFork
 							? () => editInForkDialog?.open()
-							: interceptNav(onNavigate, editUrl),
+							: gitModelKnown
+								? interceptNav(onNavigate, editUrl)
+								: (e?: Event) => editOnceGitModelKnown(e, editUrl),
 						unifiedSize: 'md',
 						startIcon: Pen,
 						variant: 'accent',
@@ -986,6 +1010,7 @@
 						></Badge
 					>
 				{/if}
+				<GitSaveMark {workspace} path={script?.path} />
 				<OnBehalfOfBadge
 					onBehalfOf={script?.on_behalf_of}
 					onBehalfOfEmail={script?.on_behalf_of_email}

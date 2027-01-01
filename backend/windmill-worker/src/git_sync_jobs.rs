@@ -12,6 +12,21 @@ pub(crate) async fn on_deployment_callback_completed(
     result: &str,
 ) {
     maybe_post_git_sync_check(db, job_id, workspace_id, success, result).await;
+    {
+        // Detached: on success it calls the Git host, and this runs in the serial result loop.
+        let (db, job_id, w_id, result) = (
+            db.clone(),
+            *job_id,
+            workspace_id.to_string(),
+            result.to_string(),
+        );
+        tokio::spawn(async move {
+            windmill_git_sync::git_sync_oss::git_model_push_completed(
+                &db, &job_id, &w_id, success, &result,
+            )
+            .await
+        });
+    }
     if success {
         maybe_reconcile_git_sync_auto_pull(db, job_id, workspace_id, true, result).await;
         maybe_record_git_sync_pushed_head(db, job_id, workspace_id, result).await;

@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS git_model (
 
 CREATE TABLE IF NOT EXISTS git_fork (
     fork_workspace_id TEXT PRIMARY KEY REFERENCES workspace(id) ON DELETE CASCADE,
-    parent_workspace_id TEXT NOT NULL,
+    parent_workspace_id TEXT NOT NULL REFERENCES workspace(id) ON DELETE CASCADE,
     repo_resource_path TEXT NOT NULL,
     branch TEXT NOT NULL,
     base_sha TEXT NOT NULL,
