@@ -3,7 +3,7 @@
 	import { Button } from '$lib/components/common'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import { CalendarOff, KeyRound, Loader2 } from 'lucide-svelte'
-	import { GitModelService } from '$lib/gen'
+	import { GitModelService, type GitModelConnection } from '$lib/gen'
 	import { userStore } from '$lib/stores'
 	import { goto } from '$lib/navigation'
 	import { sendUserToast } from '$lib/toast'
@@ -26,6 +26,15 @@
 	let isOpen = $state(false)
 	let name = $state('')
 	let creating = $state(false)
+	let connections: GitModelConnection[] | undefined = $state(undefined)
+	let showAllConnections = $state(false)
+
+	const SHOWN_CONNECTIONS = 5
+	const forksGet: Record<GitModelConnection['mode'], string> = {
+		none: 'not available',
+		test: 'test value',
+		live: 'live value'
+	}
 
 	const repository = $derived(gitModelState(workspace)?.repository ?? undefined)
 	const branch = $derived(forkBranchName($userStore?.username ?? '', name))
@@ -35,6 +44,12 @@
 		name = `Change ${itemLabel}`
 		creating = false
 		isOpen = true
+		connections = undefined
+		showAllConnections = false
+		GitModelService.listGitModelConnections({ workspace }).then(
+			(list) => (connections = list),
+			() => (connections = [])
+		)
 	}
 
 	async function create() {
@@ -96,9 +111,37 @@
 					<CalendarOff size={14} class="shrink-0 mt-0.5" />
 					<span>Live flows, schedules and triggers keep running in {workspaceName}.</span>
 				</li>
-				<li class="flex items-start gap-2">
+				<li class="flex items-start gap-2" data-testid="edit-in-fork-connections">
 					<KeyRound size={14} class="shrink-0 mt-0.5" />
-					<span>Connections in forks are set by your admin.</span>
+					<div class="flex flex-col gap-1 min-w-0">
+						<span>Connections in forks, set by your admin:</span>
+						{#if connections === undefined}
+							<Loader2 size={12} class="animate-spin" />
+						{:else if connections.length === 0}
+							<span>No connections in {workspaceName}.</span>
+						{:else}
+							<ul class="flex flex-col gap-0.5">
+								{#each showAllConnections ? connections : connections.slice(0, SHOWN_CONNECTIONS) as c (`${c.kind}:${c.path}`)}
+									<li data-testid="edit-in-fork-connection" title={c.path}>
+										<span class="font-mono text-2xs text-primary">{c.path.split('/').pop()}</span>:
+										{forksGet[c.mode]}
+									</li>
+								{/each}
+								{#if connections.length > SHOWN_CONNECTIONS && !showAllConnections}
+									<li>
+										<Button
+											variant="subtle"
+											unifiedSize="2xs"
+											onclick={() => (showAllConnections = true)}
+											data-testid="edit-in-fork-connections-more"
+										>
+											and {connections.length - SHOWN_CONNECTIONS} more
+										</Button>
+									</li>
+								{/if}
+							</ul>
+						{/if}
+					</div>
 				</li>
 			</ul>
 		</div>

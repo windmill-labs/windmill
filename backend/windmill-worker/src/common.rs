@@ -436,6 +436,12 @@ use windmill_common::workspaces::{
     InterpolationBudget, MAX_RESOURCE_INTERPOLATION_DEPTH as MAX_INTERPOLATION_DEPTH,
 };
 
+/// A read refused by a Git model fork's "In forks" rule fails the step with that sentence alone.
+fn fork_refusal(e: &anyhow::Error) -> Option<Error> {
+    windmill_common::git_fork_access_oss::fork_refusal_in(&format!("{e:#}"))
+        .map(Error::ExecutionErr)
+}
+
 #[async_recursion]
 pub async fn transform_json_value(
     name: &str,
@@ -457,7 +463,9 @@ pub async fn transform_json_value(
             let path = y.strip_prefix("$var:").unwrap();
             budget.lookup()?;
             let v = client.get_variable_value(path).await.map_err(|e| {
-                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+                fork_refusal(&e).unwrap_or_else(|| {
+                    Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+                })
             })?;
             budget.charge_variable(path, v.len())?;
             Ok(json!(v))
@@ -466,7 +474,9 @@ pub async fn transform_json_value(
             let path = y.strip_prefix("$jsonvar:").unwrap();
             budget.lookup()?;
             let v = client.get_variable_value(path).await.map_err(|e| {
-                Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+                fork_refusal(&e).unwrap_or_else(|| {
+                    Error::NotFound(format!("Variable {path} not found for `{name}`: {e:#}"))
+                })
             })?;
             budget.charge_variable(path, v.len())?;
             serde_json::from_str::<serde_json::Value>(&v).map_err(|e| {
@@ -492,7 +502,9 @@ pub async fn transform_json_value(
                 )
                 .await
                 .map_err(|e| {
-                    Error::NotFound(format!("Resource {path} not found for `{name}`: {e:#}"))
+                    fork_refusal(&e).unwrap_or_else(|| {
+                        Error::NotFound(format!("Resource {path} not found for `{name}`: {e:#}"))
+                    })
                 })?;
             budget.remember(path, &v);
             Ok(v)
