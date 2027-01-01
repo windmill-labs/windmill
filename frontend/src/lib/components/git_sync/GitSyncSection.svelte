@@ -12,8 +12,10 @@
 	import GitSyncRepositoryCard from './GitSyncRepositoryCard.svelte'
 	import type { GitSyncRepository } from './GitSyncContext.svelte'
 	import GitSyncModalManager from './GitSyncModalManager.svelte'
-	import { enterpriseLicense, workspaceStore, userWorkspaces } from '$lib/stores'
-	import { WorkspaceService } from '$lib/gen'
+	import { enterpriseLicense, workspaceStore, userWorkspaces, userStore } from '$lib/stores'
+	import { GitModelService, WorkspaceService } from '$lib/gen'
+	import Toggle from '$lib/components/Toggle.svelte'
+	import { gitModelState, refreshGitModel } from '$lib/components/gitModel/gitModel.svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { apiErrorMessage } from '$lib/utils'
 	import { untrack } from 'svelte'
@@ -110,6 +112,39 @@
 	})
 
 	const repositories = $derived(gitSyncContext?.repositories ?? [])
+
+	// The Git model works through the primary sync repository, so it is offered only in live
+	// once that repository is saved.
+	const gitModelRepo = $derived(
+		!isFork && $userStore?.is_admin && !primarySync?.repo.isUnsavedConnection
+			? primarySync?.repo.git_repo_resource_path?.trim() || undefined
+			: undefined
+	)
+	const gitModelOn = $derived(!!gitModelState($workspaceStore ?? undefined)?.enabled)
+	let gitModelBusy = $state(false)
+
+	async function setGitModel(on: boolean) {
+		const workspace = $workspaceStore
+		if (!workspace || !gitModelRepo) return
+		gitModelBusy = true
+		try {
+			const message = on
+				? await GitModelService.enableGitModel({
+						workspace,
+						requestBody: { repo_resource_path: gitModelRepo }
+					})
+				: await GitModelService.disableGitModel({ workspace })
+			sendUserToast(message)
+		} catch (e) {
+			sendUserToast(
+				`Could not turn the Git model ${on ? 'on' : 'off'}: ${apiErrorMessage(e)}`,
+				true
+			)
+		} finally {
+			await refreshGitModel(workspace)
+			gitModelBusy = false
+		}
+	}
 	const rows = $derived(repositories.map((repo, idx) => ({ repo, idx })))
 	const syncRows = $derived(rows.filter((r) => !r.repo.use_individual_branch))
 	const promotionRows = $derived(rows.filter((r) => r.repo.use_individual_branch))
@@ -292,6 +327,24 @@
 						{/each}
 					{/if}
 				</div>
+
+				{#if gitModelRepo}
+					<div
+						class="mt-3 flex flex-col gap-1 border rounded-md bg-surface-tertiary px-4 py-3"
+						data-testid="git-model-setting"
+					>
+						<Toggle
+							checked={gitModelOn}
+							disabled={gitModelBusy}
+							options={{ right: 'Work through Git: forks are branches, reviews are pull requests' }}
+							on:change={(e) => setGitModel(e.detail)}
+						/>
+						<p class="text-2xs text-secondary">
+							Edit on a live item starts a fork with its own branch in this repository. Live changes
+							only when a review is merged, and no longer pulls new commits by itself.
+						</p>
+					</div>
+				{/if}
 
 				{#if showAddSync || showAddPromotion}
 					<div class="flex gap-4 mt-3">
