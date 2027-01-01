@@ -240,8 +240,8 @@ async fn test_service_accounts_are_exempt(db: Pool<Postgres>) -> anyhow::Result<
 
 /// A token's own tokens expire no later than it does, and only a session is renewed; a session
 /// stands for its user, so neither applies to it, and a token a session created with
-/// `unbounded_mint_expiry` mints like one. An expiration the caller names past its own is refused,
-/// not shortened.
+/// `unbounded_mint_expiry` mints like one. An expiration a personal token names past its own is
+/// refused, not shortened; an impersonation or job token's is still shortened.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -252,6 +252,12 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
         ("SHORT_TOKEN", "short", parent_expiry, false),
         ("SESSION_TOKEN", "session", from_now(DAY), false),
         ("UNBOUNDED_TOKEN", "cli-login:test2", from_now(DAY), true),
+        (
+            "IMPERSONATION_TOKEN",
+            "impersonation:test2@windmill.dev",
+            parent_expiry,
+            false,
+        ),
     ] {
         sqlx::query(
             "INSERT INTO token
@@ -294,8 +300,25 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
     );
     assert!((header - from_short).num_seconds().abs() <= 1, "{header}");
 
-    let within = mint("SHORT_TOKEN", "from-short-within", Some(from_now(600))).await?;
+    // The editor asks for a 72h language-server token while impersonating a 24h service account.
+    let impersonating = mint(
+        "IMPERSONATION_TOKEN",
+        "from-impersonation",
+        Some(from_now(3 * DAY)),
+    )
+    .await?;
+    assert_eq!(impersonating.status(), 201);
+    let shortened = stored_expiration(&db, "from-impersonation").await.unwrap();
+    assert!(
+        (shortened - parent_expiry).num_seconds().abs() <= 1,
+        "{shortened}"
+    );
+
+    let asked = from_now(600);
+    let within = mint("SHORT_TOKEN", "from-short-within", Some(asked)).await?;
     assert_eq!(within.status(), 201);
+    let kept = stored_expiration(&db, "from-short-within").await.unwrap();
+    assert!((kept - asked).num_seconds().abs() <= 1, "{kept} vs {asked}");
 
     assert_eq!(
         mint("SESSION_TOKEN", "from-session", Some(from_now(30 * DAY)))
@@ -331,10 +354,44 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
             .status(),
         400
     );
-    assert_eq!(
-        flag("SESSION_TOKEN", "flag-from-session").await?.status(),
-        201
+    // The flagged token the session creates expires in an hour, yet mints a 30-day token.
+    let granted = client()
+        .post(format!("{base}/users/tokens/create"))
+        .bearer_auth("SESSION_TOKEN")
+        .json(&json!({
+            "label": "flag-from-session",
+            "unbounded_mint_expiry": true,
+            "expiration": from_now(3600),
+        }))
+        .send()
+        .await?;
+    assert_eq!(granted.status(), 201);
+    let flagged_token = granted.text().await?;
+    let long = client()
+        .post(format!("{base}/users/tokens/create"))
+        .bearer_auth(&flagged_token)
+        .json(&json!({ "label": "from-flag-from-session", "expiration": from_now(30 * DAY) }))
+        .send()
+        .await?;
+    assert_eq!(long.status(), 201);
+    assert!(
+        stored_expiration(&db, "from-flag-from-session")
+            .await
+            .unwrap()
+            > from_now(29 * DAY)
     );
+    // A system label hides a token's other risks, not this one.
+    let borrowed = client()
+        .post(format!("{base}/users/tokens/create"))
+        .bearer_auth("SESSION_TOKEN")
+        .json(&json!({
+            "label": "debugger-token",
+            "unbounded_mint_expiry": true,
+            "expiration": from_now(3600),
+        }))
+        .send()
+        .await?;
+    assert_eq!(borrowed.status(), 201);
     let flagged = |label: &'static str| {
         sqlx::query_scalar::<_, bool>("SELECT unbounded_mint_expiry FROM token WHERE label = $1")
             .bind(label)
@@ -350,6 +407,11 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
         risks.contains(&"unbounded_mint_expiry".to_string()),
         "{risks:?}"
     );
+    let risks: Vec<String> =
+        sqlx::query_scalar("SELECT risks FROM token_risk WHERE label = 'debugger-token'")
+            .fetch_one(&db)
+            .await?;
+    assert_eq!(risks, vec!["unbounded_mint_expiry".to_string()]);
 
     let refresh = |bearer: &'static str| {
         client()

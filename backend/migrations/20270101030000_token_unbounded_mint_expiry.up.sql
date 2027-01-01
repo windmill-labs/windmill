@@ -20,7 +20,11 @@ SELECT
     r.admin,
     r.super_admin,
     m.self_managed,
-    CASE WHEN m.self_managed THEN ARRAY[]::text[] ELSE array_remove(ARRAY[
+    -- The flag is reported even on a self-managed token: nothing the system mints carries it, so
+    -- on one it means a session gave a token borrowing a system label the power to outlive itself.
+    CASE WHEN m.self_managed THEN array_remove(
+        ARRAY[CASE WHEN t.unbounded_mint_expiry THEN 'unbounded_mint_expiry' END], NULL
+    ) ELSE array_remove(ARRAY[
         -- Scopes or read-only mode narrow a token's rights; a job tag filter alone does not
         -- (windmill-api-auth/src/scopes.rs).
         CASE WHEN m.unrestricted AND r.super_admin THEN 'superadmin' END,

@@ -243,6 +243,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'users.setpassword',
 	'users.token.create',
 	'users.token.delete',
+	'users.token.expire',
 	'users.token.invalidate_old_sessions',
 	'users.token.refresh',
 	'users.token.update_label',

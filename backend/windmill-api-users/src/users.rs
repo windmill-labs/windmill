@@ -3760,12 +3760,16 @@ async fn create_token(
     }
 
     // A session, or a token a session created with `unbounded_mint_expiry`, may create tokens
-    // outliving it; any other token's tokens expire no later than it does. An expiration the request names is refused
-    // rather than shortened past that point: the caller asked for a lifetime it would not get,
-    // and a token that quietly dies weeks early fails far from its cause. One left unset is
-    // still given the ceiling, which nothing asked to exceed.
-    let ceiling = windmill_api_auth::minted_token_expiry_ceiling(&db, &authed, &token).await?;
-    if let (Some(requested), Some(ceiling)) = (token_config.expiration, ceiling) {
+    // outliving it; any other credential's tokens expire no later than it does. For a token a
+    // person holds, an expiration the request names past that point is refused rather than
+    // shortened: the caller asked for a lifetime it would not get, and a token that quietly dies
+    // weeks early fails far from its cause. A job or impersonation token is still shortened (see
+    // `MintedTokenExpiryLimit::refuse_beyond`), and so is an expiration left unset.
+    let limit = windmill_api_auth::minted_token_expiry_limit(&db, &authed, &token).await?;
+    let ceiling = limit.ceiling;
+    if let (true, Some(requested), Some(ceiling)) =
+        (limit.refuse_beyond, token_config.expiration, ceiling)
+    {
         if requested > ceiling {
             return Err(Error::BadRequest(format!(
                 "the token making this request expires at {}, so it cannot create one expiring \
@@ -3802,12 +3806,12 @@ async fn create_token(
 
 /// The expiration a new token was given, for callers to check against the one they asked for:
 /// the instance-wide ceiling still shortens it without an error (see `cap_token_expiration`).
-/// Absent when the token does not expire.
+/// Microsecond precision, as Postgres stores it. Absent when the token does not expire.
 fn granted_expiration_header(granted: Option<chrono::DateTime<chrono::Utc>>) -> http::HeaderMap {
     let mut headers = http::HeaderMap::new();
     if let Some(granted) = granted {
         if let Ok(value) = http::HeaderValue::from_str(
-            &granted.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &granted.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         ) {
             headers.insert(GRANTED_TOKEN_EXPIRATION_HEADER, value);
         }

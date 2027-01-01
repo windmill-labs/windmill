@@ -1983,12 +1983,13 @@ async fn report_token_expiration(db: &DB, token: &TokenRow, expired: bool) {
     }
 }
 
-/// Records the sweep deleting an expired user token in the audit log, next to its
-/// `users.token.create`: without it the token just stops appearing, and only the server log says
-/// why. Attributed to the server, the owner and label go in the parameters.
+/// Records the sweep deleting an expired user token in the audit log, under `global` like the
+/// token's `users.token.create` and `delete`: without it the token just stops appearing, and only
+/// the server log says why. Attributed to a reserved internal identity no user can hold; the
+/// owner, label and workspace go in the parameters.
 async fn audit_token_expiry_deletion(db: &DB, token: &TokenRow, prefix: &str) {
     let author = windmill_common::audit::AuditAuthor {
-        username: "token_expiry_cleanup".to_string(),
+        username: windmill_common::users::SUPERADMIN_NOTIFICATION_EMAIL.to_string(),
         email: windmill_common::users::SUPERADMIN_NOTIFICATION_EMAIL.to_string(),
         username_override: None,
         token_prefix: None,
@@ -2000,12 +2001,15 @@ async fn audit_token_expiry_deletion(db: &DB, token: &TokenRow, prefix: &str) {
     if let Some(label) = token.label.as_deref() {
         parameters.insert("label", label);
     }
+    if let Some(workspace_id) = token.workspace_id.as_deref() {
+        parameters.insert("workspace", workspace_id);
+    }
     if let Err(e) = windmill_audit::audit_oss::audit_log(
         db,
         &author,
         "users.token.expire",
         windmill_audit::ActionKind::Delete,
-        token.workspace_id.as_deref().unwrap_or("global"),
+        "global",
         Some(prefix),
         Some(parameters),
     )

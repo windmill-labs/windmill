@@ -54,7 +54,7 @@ export const TOKEN_RISK_INFO: Record<
 		badge: 'Mints longer-lived tokens',
 		color: 'orange',
 		tooltip:
-			'Can create tokens that expire later than itself, so a leaked copy can outlive its own expiration',
+			'Can create tokens that expire later than itself: a leaked copy can mint a new token that keeps working after this one expires or is deleted',
 		summary: (n) =>
 			n === 1
 				? '1 token can create tokens that outlive it'

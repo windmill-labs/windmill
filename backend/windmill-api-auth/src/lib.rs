@@ -558,21 +558,53 @@ pub async fn minted_token_expiry_ceiling(
     authed: &ApiAuthed,
     token: &str,
 ) -> error::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    Ok(minted_token_expiry_limit(db, authed, token).await?.ceiling)
+}
+
+/// How far a token minted by a credential may outlive it.
+pub struct MintedTokenExpiryLimit {
+    /// See `minted_token_expiry_ceiling`.
+    pub ceiling: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whether an expiration asked for beyond `ceiling` is refused rather than shortened. Only
+    /// for a token a person holds: a job's token and a service-account impersonation token live
+    /// a lifetime their holder does not choose and cannot read, and their callers (the SDK's
+    /// `create_token` in a job, the editor's language-server token) ask for a fixed one, so they
+    /// keep being shortened, which the granted-expiration header reports.
+    pub refuse_beyond: bool,
+}
+
+pub async fn minted_token_expiry_limit(
+    db: &DB,
+    authed: &ApiAuthed,
+    token: &str,
+) -> error::Result<MintedTokenExpiryLimit> {
     if authed.is_session_token {
-        return Ok(None);
+        return Ok(MintedTokenExpiryLimit { ceiling: None, refuse_beyond: false });
     }
+    let mut refuse_beyond = false;
     if authed.job_id.is_none() && !token.starts_with("jwt_") {
         // Read from the row rather than cached on `authed`: tokens are minted rarely.
-        let unbounded: Option<bool> =
-            sqlx::query_scalar("SELECT unbounded_mint_expiry FROM token WHERE token_hash = $1")
+        let row: Option<(bool, Option<String>)> =
+            sqlx::query_as("SELECT unbounded_mint_expiry, label FROM token WHERE token_hash = $1")
                 .bind(windmill_common::auth::hash_token(token))
                 .fetch_optional(db)
                 .await?;
-        if unbounded == Some(true) {
-            return Ok(None);
+        match row {
+            Some((true, _)) => {
+                return Ok(MintedTokenExpiryLimit { ceiling: None, refuse_beyond: false })
+            }
+            Some((false, label)) => {
+                refuse_beyond = !label
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("impersonation:"));
+            }
+            None => {}
         }
     }
-    caller_credential_expiry(db, authed, token).await
+    Ok(MintedTokenExpiryLimit {
+        ceiling: caller_credential_expiry(db, authed, token).await?,
+        refuse_beyond,
+    })
 }
 
 /// `requested`, no later than `ceiling`.
