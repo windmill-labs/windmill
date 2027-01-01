@@ -47,6 +47,7 @@ async fn fork_resolves_registries_over_its_lineage(db: Pool<Postgres>) -> anyhow
     let resolved = workspace_registry_overrides("wm-fork-reg", &sql).await;
     assert_eq!(resolved.cache_scope.as_deref(), Some("wm-fork-reg"));
     assert_ne!(refused.cache_scope, resolved.cache_scope);
+    assert!(refused.lineage_unresolved && !resolved.lineage_unresolved);
 
     let job = sqlx::query_scalar::<_, uuid::Uuid>(
         "INSERT INTO v2_job (id, workspace_id, tag, kind) VALUES

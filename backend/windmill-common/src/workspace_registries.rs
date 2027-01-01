@@ -12,6 +12,9 @@ pub struct EffectiveRegistries {
     /// The workspace whose name goes on caches filled through these registries, `None` when
     /// nothing is overridden and the caches shared by the whole instance apply.
     pub cache_scope: Option<String>,
+    /// The fork lineage could not be resolved, so inherited overrides may be missing. Nothing
+    /// installed through these registries may be cached under a name `cache_scope` is not part of.
+    pub lineage_unresolved: bool,
 }
 
 impl EffectiveRegistries {

@@ -3187,9 +3187,19 @@ pub async fn handle_bun_job(
         )?;
     }
 
+    // The server names an agent's bundle after the registries it resolved itself, so an agent
+    // that could not resolve them builds its bundle without caching it.
+    let agent_registries_unresolved = matches!(conn, Connection::Http(_))
+        && crate::workspace_registry_overrides(&job.workspace_id, conn)
+            .await
+            .lineage_unresolved;
+
     let (mut has_bundle_cache, cache_logs, local_path, remote_path) = if let (Some(lock), true) = (
         maybe_lock.get_lock(),
-        !annotation.nobundling && !*DISABLE_BUNDLING && codebase.is_none(),
+        !annotation.nobundling
+            && !*DISABLE_BUNDLING
+            && codebase.is_none()
+            && !agent_registries_unresolved,
     ) {
         let (local_path, remote_path) = match conn {
             Connection::Sql(db) => {

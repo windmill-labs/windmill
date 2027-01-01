@@ -3539,6 +3539,9 @@ pub async fn fork_ancestor_chain(db: &crate::DB, w_id: &str) -> Result<Vec<Strin
 
 /// [`fork_ancestor_chain`] for a worker, which may be an agent with no database. A failed lookup
 /// answers with the last chain this process resolved, expired or not, and errors without one.
+///
+/// Reads lineage for any `w_id` with no authorization check, like [`fork_ancestor_chain`], so the
+/// caller must already be authorized for it, as a worker is for the workspace of its job.
 pub async fn fork_ancestor_chain_from_conn(
     conn: &crate::worker::Connection,
     w_id: &str,
