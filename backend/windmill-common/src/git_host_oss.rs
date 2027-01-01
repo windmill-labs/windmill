@@ -4,6 +4,20 @@ pub use crate::git_host_ee::*;
 
 use crate::{error::Result, DB};
 
+/// Without the enterprise build there are no model forks, so deleting one leaves nothing on a host.
+#[cfg(not(all(feature = "private", feature = "enterprise")))]
+pub struct ForkTeardown;
+
+#[cfg(not(all(feature = "private", feature = "enterprise")))]
+impl ForkTeardown {
+    pub async fn run(self) {}
+}
+
+#[cfg(not(all(feature = "private", feature = "enterprise")))]
+pub async fn git_model_fork_teardown(_db: &DB, _w_id: &str) -> Option<ForkTeardown> {
+    None
+}
+
 /// Git sync settings name a repository resource as `$res:<path>`, the Git model's tables store
 /// `<path>`: compare the two only through this.
 pub fn repo_resource_path(path: &str) -> &str {

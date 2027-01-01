@@ -1231,6 +1231,9 @@ pub(crate) async fn delete_workspace(
             tracing::warn!("deleting workspace {w_id}: preparing storage purge: {e:#}");
             vec![]
         });
+    // The fork's `git_fork` row and review cascade with it: what to close on the host is read now.
+    let git_model_teardown =
+        windmill_common::git_host_oss::git_model_fork_teardown(&db, &w_id).await;
 
     delete_workspace_rows(&mut tx, &w_id).await?;
 
@@ -1303,6 +1306,9 @@ pub(crate) async fn delete_workspace(
     .await?;
     tx.commit().await?;
     windmill_api_auth::auth::invalidate_workspace_from_cache(&w_id);
+    if let Some(teardown) = git_model_teardown {
+        tokio::spawn(teardown.run());
+    }
 
     // Physical ducklake-namespace cleanup, post-commit, from the pre-read snapshot: fork
     // namespaces are deterministic from (id, lake), so an orphan would silently REATTACH to a

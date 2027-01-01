@@ -734,6 +734,23 @@ pub(crate) async fn tarball_workspace(
         (include_key, include_users, include_groups, include_settings);
     let mut plain_secrets = plain_secret.or(plain_secrets);
     if let Some(job_id) = authed.job_id {
+        // The export reads every resource's value in bulk, where a fork's "In forks" rule cannot
+        // apply per item: in a model fork only its push job exports.
+        if windmill_common::git_fork_access_oss::is_model_fork(&db, &w_id).await?
+            && sqlx::query_scalar::<_, String>(
+                "SELECT kind::text FROM v2_job WHERE id = $1 AND workspace_id = $2",
+            )
+            .bind(job_id)
+            .bind(&w_id)
+            .fetch_optional(&db)
+            .await?
+            .as_deref()
+                != Some("deploymentcallback")
+        {
+            return Err(Error::PermissionDenied(
+                "Exporting the workspace is not available to jobs in forks".to_string(),
+            ));
+        }
         narrow_git_sync_job_export(
             &db,
             &w_id,

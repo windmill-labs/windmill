@@ -7,6 +7,7 @@
 	import { useSessionDeployModel } from './sessionDeployModel.svelte'
 	import type { DeployItem } from './sessionDeployModel'
 	import type { DeployResult } from '$lib/utils_workspace_deploy'
+	import { gitModelState } from '$lib/components/gitModel/gitModel.svelte'
 
 	// Session "Edits" drawer. Builds the deploy model over the session
 	// workspace's drafts and hands it to WorkspaceDiffDrawer, which renders the
@@ -85,9 +86,12 @@
 
 	// Compare page = the batch/PR surface. The footer hands off THIS session's
 	// edits via `from_session`, so the compare page opens preselected.
+	// A Git model fork reaches live only through its review, never the compare page.
 	const compareSessionHref = $derived(
-		`/forks/compare?workspace_id=${encodeURIComponent(workspaceId)}&mode=${isFork ? 'fork' : 'draft'}` +
-			(chatId ? `&from_session=${encodeURIComponent(chatId)}` : '')
+		gitModelState(workspaceId)?.fork
+			? undefined
+			: `/forks/compare?workspace_id=${encodeURIComponent(workspaceId)}&mode=${isFork ? 'fork' : 'draft'}` +
+					(chatId ? `&from_session=${encodeURIComponent(chatId)}` : '')
 	)
 
 	export function open(focusKey?: string) {
