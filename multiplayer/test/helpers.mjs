@@ -182,6 +182,7 @@ export async function startMultiplayerServer(env = {}, attemptsLeft = 5) {
     get output() {
       return output
     },
+    pid: child.pid,
     /** How the child died, or null while it is still running. */
     get exitStatus() {
       if (child.exitCode !== null) return `exited with code ${child.exitCode}`
