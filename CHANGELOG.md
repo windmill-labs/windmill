@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.924.3](https://github.com/windmill-labs/windmill/compare/v1.924.2...v1.924.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cli:** send a folder's empty owners when the file states grants ([#13577](https://github.com/windmill-labs/windmill/issues/13577)) ([c2d4ed7](https://github.com/windmill-labs/windmill/commit/c2d4ed746ac8e9fe6fa0dc362e03b5c28a92763a))
+* **deps:** upgrade rquickjs to 0.15 ([#13582](https://github.com/windmill-labs/windmill/issues/13582)) ([e9d5b85](https://github.com/windmill-labs/windmill/commit/e9d5b85cbd3256acfd69e3b5e35b6e5007f99621))
+
 ## [1.924.2](https://github.com/windmill-labs/windmill/compare/v1.924.1...v1.924.2) (2026-12-31)
 
 
