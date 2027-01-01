@@ -391,12 +391,15 @@ export function modernizeTrigger(file: any) {
   delete file.is_async;
 }
 
-/** A folder always has an owner: a file listing none states nothing, and the server refuses it. */
+/**
+ * No owners and no grants, as `folder new` writes, state nothing. Beside grants an empty
+ * `owners` is stated: the server makes whoever creates a folder its owner, and grants sent
+ * without `owners` would leave that owner without one, which the server refuses.
+ */
 export function dropEmptyFolderAccess(folder: any) {
+  if (folder.extra_perms && Object.keys(folder.extra_perms).length > 0) return;
+  delete folder.extra_perms;
   if (folder.owners?.length === 0) delete folder.owners;
-  if (folder.extra_perms && Object.keys(folder.extra_perms).length === 0) {
-    delete folder.extra_perms;
-  }
 }
 
 /** The file without the fields a push never applies. */

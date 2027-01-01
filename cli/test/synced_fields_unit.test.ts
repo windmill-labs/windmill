@@ -143,3 +143,18 @@ test("a Postgres trigger stating its publication is pushed, as the export cannot
   expect(listed("postgres_trigger", { publication: { transaction_to_track: ["insert"] } }, {})).toBe(true);
   expect(listed("postgres_trigger", { basic_mode: false }, {})).toBe(false);
 });
+
+test("a folder stating no owners beside its grants drops the owner its creation added", () => {
+  const file = { owners: [], extra_perms: { "g/all": true } };
+  const created = { owners: ["u/me"], extra_perms: { "g/all": true, "u/me": true } };
+  expect(listed("folder", file, created)).toBe(true);
+  const body = withResets("folder", file, created);
+  expect(body).toMatchObject(file);
+  expect(listed("folder", file, { ...created, ...body })).toBe(false);
+});
+
+test("a folder stating neither owners nor grants leaves the deployed ones alone", () => {
+  const template = { owners: [], extra_perms: {} };
+  const created = { owners: ["u/me"], extra_perms: { "u/me": true } };
+  expect(listed("folder", template, created)).toBe(false);
+});
