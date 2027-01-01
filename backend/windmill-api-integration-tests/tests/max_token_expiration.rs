@@ -239,7 +239,8 @@ async fn test_service_accounts_are_exempt(db: Pool<Postgres>) -> anyhow::Result<
 }
 
 /// A token's own tokens expire no later than it does, and only a session is renewed; a session
-/// stands for its user, so neither applies to it.
+/// stands for its user, so neither applies to it, and a CLI login (which only a session can mint)
+/// mints like one. An expiration the caller names past its own is refused, not shortened.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
@@ -249,6 +250,7 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
     for (token, label, expiration) in [
         ("SHORT_TOKEN", "short", parent_expiry),
         ("SESSION_TOKEN", "session", from_now(DAY)),
+        ("CLI_LOGIN_TOKEN", "cli-login:test2", from_now(DAY)),
     ] {
         sqlx::query(
             "INSERT INTO token (token_hash, token_prefix, email, label, expiration)
@@ -260,18 +262,62 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
         .execute(&db)
         .await?;
     }
-    let mint = |bearer: &'static str, label: &'static str| {
+    let mint = |bearer: &'static str, label: &'static str, expiration: Option<DateTime<Utc>>| {
         client()
             .post(format!("{base}/users/tokens/create"))
             .bearer_auth(bearer)
-            .json(&json!({ "label": label, "expiration": from_now(30 * DAY) }))
+            .json(&json!({ "label": label, "expiration": expiration }))
             .send()
     };
-    assert_eq!(mint("SHORT_TOKEN", "from-short").await?.status(), 201);
-    assert_eq!(mint("SESSION_TOKEN", "from-session").await?.status(), 201);
-    let from_short = stored_expiration(&db, "from-short").await.unwrap();
-    assert!((from_short - parent_expiry).num_seconds().abs() <= 1, "{from_short}");
+    let refused = mint("SHORT_TOKEN", "from-short", Some(from_now(30 * DAY))).await?;
+    assert_eq!(refused.status(), 400);
+    assert!(refused
+        .text()
+        .await?
+        .contains("cannot create one expiring later"));
+
+    let unset = mint("SHORT_TOKEN", "from-short-unset", None).await?;
+    assert_eq!(unset.status(), 201);
+    let header = unset
+        .headers()
+        .get("x-windmill-token-expiration")
+        .expect("granted expiration header")
+        .to_str()?
+        .parse::<DateTime<Utc>>()?;
+    let from_short = stored_expiration(&db, "from-short-unset").await.unwrap();
+    assert!(
+        (from_short - parent_expiry).num_seconds().abs() <= 1,
+        "{from_short}"
+    );
+    assert!((header - from_short).num_seconds().abs() <= 1, "{header}");
+
+    let within = mint("SHORT_TOKEN", "from-short-within", Some(from_now(600))).await?;
+    assert_eq!(within.status(), 201);
+
+    assert_eq!(
+        mint("SESSION_TOKEN", "from-session", Some(from_now(30 * DAY)))
+            .await?
+            .status(),
+        201
+    );
     assert!(stored_expiration(&db, "from-session").await.unwrap() > from_now(29 * DAY));
+    assert_eq!(
+        mint("CLI_LOGIN_TOKEN", "from-cli", Some(from_now(30 * DAY)))
+            .await?
+            .status(),
+        201
+    );
+    assert!(stored_expiration(&db, "from-cli").await.unwrap() > from_now(29 * DAY));
+
+    // The label that earns the exemption cannot be taken by any other caller.
+    let forged = mint("SHORT_TOKEN", "cli-login:test2", None).await?;
+    assert_eq!(forged.status(), 400);
+    assert_eq!(
+        mint("SESSION_TOKEN", "cli-login:test2", Some(from_now(DAY)))
+            .await?
+            .status(),
+        201
+    );
 
     let refresh = |bearer: &'static str| {
         client()

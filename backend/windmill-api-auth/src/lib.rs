@@ -549,6 +549,36 @@ pub async fn caller_credential_expiry(
     }
 }
 
+/// The latest a token minted by the credential `token` may expire, `None` when it does not bound
+/// it. A browser session acts as its user, who may create tokens outliving it, and so does a CLI
+/// login token (`cli-login:` label): it is the user's interactive sign-in, minted by the CLI
+/// authorization page from a session, and `create_token` refuses that label to any other caller,
+/// so holding a short-lived token is not a way to get one. Any other credential's tokens expire
+/// no later than it does (`caller_credential_expiry`). The instance-wide ceiling
+/// (`max_token_expiration_days`) applies either way.
+pub async fn minted_token_expiry_ceiling(
+    db: &DB,
+    authed: &ApiAuthed,
+    token: &str,
+) -> error::Result<Option<chrono::DateTime<chrono::Utc>>> {
+    if authed.is_session_token {
+        return Ok(None);
+    }
+    if authed.job_id.is_none() && authed.scopes.is_none() && !token.starts_with("jwt_") {
+        let label: Option<String> =
+            sqlx::query_scalar("SELECT label FROM token WHERE token_hash = $1")
+                .bind(windmill_common::auth::hash_token(token))
+                .fetch_optional(db)
+                .await?
+                .flatten();
+        if label.is_some_and(|l| l.starts_with(windmill_common::auth::CLI_LOGIN_TOKEN_LABEL_PREFIX))
+        {
+            return Ok(None);
+        }
+    }
+    caller_credential_expiry(db, authed, token).await
+}
+
 /// `requested`, no later than `ceiling`.
 pub fn expiry_within(
     requested: Option<chrono::DateTime<chrono::Utc>>,
