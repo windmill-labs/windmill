@@ -46,15 +46,16 @@ use windmill_common::{
     db::UserDB,
     error::{Error, JsonResult},
     global_settings::{
-        BUNFIG_INSTALL_SCOPES_SETTING, EXTRA_PIP_INDEX_URL_SETTING, NPMRC_SETTING,
-        NPM_CONFIG_REGISTRY_SETTING, PIP_INDEX_URL_SETTING, UV_INDEX_STRATEGY_SETTING,
-        WORKSPACE_REGISTRIES_SETTING,
+        BUNFIG_INSTALL_SCOPES_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
+        FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING, NPMRC_SETTING, NPM_CONFIG_REGISTRY_SETTING,
+        PIP_INDEX_URL_SETTING, UV_INDEX_STRATEGY_SETTING, WORKSPACE_REGISTRIES_SETTING,
     },
     jobs::JobKind,
     jwt::JWT_SECRET,
     scripts::ScriptLang,
     users::username_to_permissioned_as,
-    workspaces::check_role_can_code,
+    workspace_registries::{effective_registries, EffectiveRegistries, WorkspaceRegistryMap},
+    workspaces::{check_role_can_code, workspace_with_fork_ancestors},
     DB,
 };
 
@@ -216,7 +217,7 @@ const EPHEMERAL_TOKEN_MARKER: &str = "EPHEMERAL_TOKEN";
 
 /// Every `global_settings` key [`get_registry_config`] reads, in one query. A setting
 /// resolved there but missing here reads as unset, whatever the instance has stored.
-const REGISTRY_SETTINGS: [&str; 7] = [
+const REGISTRY_SETTINGS: [&str; 8] = [
     NPM_CONFIG_REGISTRY_SETTING,
     NPMRC_SETTING,
     BUNFIG_INSTALL_SCOPES_SETTING,
@@ -224,6 +225,7 @@ const REGISTRY_SETTINGS: [&str; 7] = [
     EXTRA_PIP_INDEX_URL_SETTING,
     UV_INDEX_STRATEGY_SETTING,
     WORKSPACE_REGISTRIES_SETTING,
+    FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING,
 ];
 
 /// Which half of the settings a session installs with, from the language its token was signed
@@ -245,7 +247,7 @@ fn registry_settings_for_language(language: &str) -> (bool, bool) {
 /// workspace can blank one out.
 fn resolve_registry_setting(
     stored: &std::collections::HashMap<String, serde_json::Value>,
-    workspace_overrides: Option<&serde_json::Value>,
+    workspace_overrides: &EffectiveRegistries,
     key: &str,
     env_var: &str,
 ) -> Option<String> {
@@ -254,7 +256,9 @@ fn resolve_registry_setting(
         .ok()
         .or_else(|| as_str(stored.get(key)))
         .or_else(|| std::env::var(env_var).ok());
-    as_str(workspace_overrides.and_then(|w| w.get(key)))
+    workspace_overrides
+        .get_str(key)
+        .map(str::to_string)
         .or(instance_value)
         .filter(|v| !v.trim().is_empty())
 }
@@ -297,13 +301,29 @@ async fn get_registry_config(
     .map(|r| (r.name, r.value))
     .collect::<std::collections::HashMap<_, _>>();
 
-    let workspace_overrides = stored
-        .get(WORKSPACE_REGISTRIES_SETTING)
-        .and_then(|v| v.get(&claims.workspace_id));
+    let workspace_overrides = match stored.get(WORKSPACE_REGISTRIES_SETTING) {
+        Some(registries) => {
+            let registries =
+                serde_json::from_value::<Option<WorkspaceRegistryMap>>(registries.clone())
+                    .map_err(|e| {
+                        Error::internal_err(format!("parsing workspace_registries: {e:#}"))
+                    })?
+                    .unwrap_or_default();
+            let inherit = stored.get(FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING)
+                != Some(&serde_json::Value::Bool(false));
+            let chain = if inherit {
+                workspace_with_fork_ancestors(&db, &claims.workspace_id).await?
+            } else {
+                vec![claims.workspace_id.clone()]
+            };
+            effective_registries(&registries, &chain)
+        }
+        None => EffectiveRegistries::default(),
+    };
     let (npm, python) = registry_settings_for_language(&claims.language);
     let resolve = |serve: bool, key: &str, env_var: &str| {
         serve
-            .then(|| resolve_registry_setting(&stored, workspace_overrides, key, env_var))
+            .then(|| resolve_registry_setting(&stored, &workspace_overrides, key, env_var))
             .flatten()
     };
 
@@ -865,21 +885,28 @@ mod tests {
         .collect::<std::collections::HashMap<_, _>>();
         // Never set, so the environment fallback stays out of the comparison.
         let env_var = "WM_TEST_DEBUG_REGISTRY_UNSET";
-        let resolve = |overrides: Option<&serde_json::Value>| {
-            resolve_registry_setting(&stored, overrides, NPM_CONFIG_REGISTRY_SETTING, env_var)
+        let resolve = |overrides: serde_json::Value| {
+            let overrides = EffectiveRegistries {
+                values: serde_json::from_value(overrides).unwrap(),
+                ..Default::default()
+            };
+            resolve_registry_setting(&stored, &overrides, NPM_CONFIG_REGISTRY_SETTING, env_var)
         };
 
-        assert_eq!(resolve(None).as_deref(), Some("https://instance.example/"));
+        assert_eq!(
+            resolve(serde_json::json!({})).as_deref(),
+            Some("https://instance.example/")
+        );
         let workspace = serde_json::json!({ "npm_config_registry": "https://workspace.example/" });
         assert_eq!(
-            resolve(Some(&workspace)).as_deref(),
+            resolve(workspace).as_deref(),
             Some("https://workspace.example/")
         );
         let blanked = serde_json::json!({ "npm_config_registry": "  " });
-        assert_eq!(resolve(Some(&blanked)), None);
+        assert_eq!(resolve(blanked), None);
         let unrelated = serde_json::json!({ "npmrc": "//other/:_authToken=x" });
         assert_eq!(
-            resolve(Some(&unrelated)).as_deref(),
+            resolve(unrelated).as_deref(),
             Some("https://instance.example/")
         );
     }

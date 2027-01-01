@@ -78,25 +78,23 @@ pub(crate) async fn write_uv_jail_profile(
     Ok(())
 }
 
-/// The pip index settings a job resolves and installs from, and whether its workspace
-/// overrides any registry.
+/// The pip index settings a job resolves and installs from, and the workspace whose registry
+/// overrides they come under, if any.
 ///
 /// Both come from one snapshot of the workspace's overrides: read separately, a settings
 /// reload in between could file an install from an overridden index under a shared cache name.
 pub(crate) struct PipIndexes {
     extra_index_url: Option<String>,
     index_url: Option<String>,
-    /// Caches filled through these URLs must not be shared with other workspaces.
-    pub(crate) ws_scoped: bool,
+    /// Caches filled through these URLs are named after this workspace, so that one with
+    /// other registries does not read them.
+    pub(crate) ws_scope: Option<String>,
 }
 
 impl PipIndexes {
-    pub(crate) async fn snapshot(w_id: &str) -> Self {
-        let overrides = crate::workspace_registry_overrides(w_id).await;
-        let ws_value = |key: &str| match overrides.get(key) {
-            Some(serde_json::Value::String(s)) => Some(s.clone()),
-            _ => None,
-        };
+    pub(crate) async fn snapshot(w_id: &str, conn: &Connection) -> Self {
+        let overrides = crate::workspace_registry_overrides(w_id, conn).await;
+        let ws_value = |key: &str| overrides.get_str(key).map(str::to_string);
         // An empty value means unset, and an empty workspace override unsets the global one.
         Self {
             extra_index_url: ws_value("pip_extra_index_url")
@@ -105,7 +103,7 @@ impl PipIndexes {
             index_url: ws_value("pip_index_url")
                 .or(PIP_INDEX_URL.read().await.clone())
                 .filter(|s| !s.trim().is_empty()),
-            ws_scoped: !overrides.is_empty(),
+            ws_scope: overrides.cache_scope,
         }
     }
 

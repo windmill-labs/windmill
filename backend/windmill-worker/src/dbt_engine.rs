@@ -261,13 +261,13 @@ async fn provision_core_1x(
         Some(v) => format!("{}=={v}", adapter.pip_requirement()),
         None => adapter.pip_requirement(),
     };
-    let indexes = PipIndexes::snapshot(w_id).await;
+    let indexes = PipIndexes::snapshot(w_id, conn).await;
     // A venv resolved through a workspace's own index must not serve another workspace.
-    let ws_suffix = if indexes.ws_scoped {
-        format!("-ws{}", digest(w_id))
-    } else {
-        String::new()
-    };
+    let ws_suffix = indexes
+        .ws_scope
+        .as_deref()
+        .map(|scope| format!("-ws{}", digest(scope)))
+        .unwrap_or_default();
     let dir = PathBuf::from(&*DBT_CACHE_DIR).join(format!(
         "core1x-{}-{}{ws_suffix}",
         digest(&version_spec),

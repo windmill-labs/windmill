@@ -1228,6 +1228,16 @@ export const settings: Record<string, Setting[]> = {
 			fieldType: 'password',
 			storage: 'setting',
 			ee_only: ''
+		},
+		{
+			label: 'Forks inherit workspace registry overrides',
+			description:
+				'Forks and dev workspaces use the workspace-specific registry overrides of their parent workspaces for every setting they do not override themselves. When off, they use the instance registries unless they have their own overrides.',
+			key: 'forks_inherit_workspace_registries',
+			fieldType: 'boolean',
+			defaultValue: () => true,
+			storage: 'setting',
+			ee_only: ''
 		}
 	],
 	Alerts: [
@@ -1824,12 +1834,13 @@ export function buildSearchableSettingItems(
 	return items
 }
 
-/** Registry settings that support per-workspace overrides. Excludes instance_python_version, uv_index_strategy, and uv_python_install_mirror which are instance-wide only. */
+/** Registry settings that support per-workspace overrides. Excludes the settings that are instance-wide only. */
 export const WORKSPACE_REGISTRY_SETTINGS: Setting[] = settings['Registries'].filter(
 	(s) =>
 		s.key !== 'instance_python_version' &&
 		s.key !== 'uv_index_strategy' &&
-		s.key !== 'uv_python_install_mirror'
+		s.key !== 'uv_python_install_mirror' &&
+		s.key !== 'forks_inherit_workspace_registries'
 )
 
 export const SENSITIVE_UNCHANGED = '__SENSITIVE_AND_UNCHANGED__'

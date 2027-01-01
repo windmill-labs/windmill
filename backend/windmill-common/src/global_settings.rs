@@ -503,6 +503,8 @@ pub fn validate_webhook_base_url(value: &str) -> Result<(), String> {
 
 pub const INSTANCE_EVENTS_WEBHOOK_SETTING: &str = "instance_events_webhook";
 pub const WORKSPACE_REGISTRIES_SETTING: &str = "workspace_registries";
+/// Whether a fork uses the `workspace_registries` overrides of its ancestors. On unless false.
+pub const FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING: &str = "forks_inherit_workspace_registries";
 pub const RESTART_COORDINATION_SETTING: &str = "_restart_coordination";
 pub const ALERT_CONFIG_SETTING: &str = "alert_job_queue_waiting";
 

@@ -2995,8 +2995,11 @@ pub async fn compute_bundle_local_and_remote_path_for(
         }
     }
 
-    let ws_suffix = crate::workspace_registry_cache_suffix(w_id).await;
-    input_src.push_str(&ws_suffix);
+    if let Some(db) = db {
+        let ws_suffix =
+            crate::workspace_registry_cache_suffix(w_id, &Connection::Sql(db.clone())).await;
+        input_src.push_str(&ws_suffix);
+    }
 
     // The loader resolves relative imports against the module files in the job dir, so
     // their content is inlined into the bundle this name covers.
@@ -3184,9 +3187,19 @@ pub async fn handle_bun_job(
         )?;
     }
 
+    // The server names an agent's bundle after the registries it resolved itself, so an agent
+    // that could not resolve them builds its bundle without caching it.
+    let agent_registries_unresolved = matches!(conn, Connection::Http(_))
+        && crate::workspace_registry_overrides(&job.workspace_id, conn)
+            .await
+            .lineage_unresolved;
+
     let (mut has_bundle_cache, cache_logs, local_path, remote_path) = if let (Some(lock), true) = (
         maybe_lock.get_lock(),
-        !annotation.nobundling && !*DISABLE_BUNDLING && codebase.is_none(),
+        !annotation.nobundling
+            && !*DISABLE_BUNDLING
+            && codebase.is_none()
+            && !agent_registries_unresolved,
     ) {
         let (local_path, remote_path) = match conn {
             Connection::Sql(db) => {

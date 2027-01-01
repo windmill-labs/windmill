@@ -312,7 +312,7 @@ Your Gemfile syntax will continue to work as-is."
         }
     }
 
-    let ws_suffix = crate::workspace_registry_cache_suffix(w_id).await;
+    let ws_suffix = crate::workspace_registry_cache_suffix(w_id, conn).await;
     let req_hash = format!("ruby-{}{ws_suffix}", calculate_hash(&gemfile));
     if let Some(db) = conn.as_sql() {
         if let Some(cached) = sqlx::query_scalar!(

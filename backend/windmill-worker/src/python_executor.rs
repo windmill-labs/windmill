@@ -266,12 +266,12 @@ pub async fn uv_pip_compile(
     #[cfg(feature = "enterprise")]
     let requirements = replace_pip_secret(conn, w_id, &requirements, worker_name, job_id).await?;
 
-    let pip_indexes = PipIndexes::snapshot(w_id).await;
-    let ws_suffix = if pip_indexes.ws_scoped {
-        format!(":ws:{w_id}")
-    } else {
-        String::new()
-    };
+    let pip_indexes = PipIndexes::snapshot(w_id, conn).await;
+    let ws_suffix = pip_indexes
+        .ws_scope
+        .as_deref()
+        .map(|scope| format!(":ws:{scope}"))
+        .unwrap_or_default();
     let exclude_newer_suffix = uv_exclude_newer
         .as_deref()
         .map(|v| format!("-en{}", v))
@@ -2948,18 +2948,16 @@ pub async fn handle_python_reqs(
         job_id
     );
 
-    let pip_indexes = PipIndexes::snapshot(w_id).await;
-    let ws_scoped = pip_indexes.ws_scoped;
+    let pip_indexes = PipIndexes::snapshot(w_id, conn).await;
+    let ws_scope = pip_indexes.ws_scope.clone();
     let pip_indexes = pip_indexes.urls(job_id, w_id, conn).await;
     // The wheel dir is shared by every workspace on the worker, and by every worker through
     // the object store, under a name that says nothing of the index it was filled from. A
     // workspace with its own registries gets its own, as its resolution cache does. The id
     // is hashed: it is not restricted to characters safe in a file name.
-    let ws_dir_suffix = if ws_scoped {
-        format!("-ws-{}", &calculate_hash(w_id)[..16])
-    } else {
-        String::new()
-    };
+    let ws_dir_suffix = ws_scope
+        .map(|scope| format!("-ws-{}", &calculate_hash(&scope)[..16]))
+        .unwrap_or_default();
 
     // Cached paths
     let mut req_with_penv: Vec<(String, String)> = vec![];
