@@ -3537,27 +3537,36 @@ pub async fn fork_ancestor_chain(db: &crate::DB, w_id: &str) -> Result<Vec<Strin
     Ok(chain)
 }
 
-/// [`fork_ancestor_chain`] for a worker, which may be an agent with no database.
+/// [`fork_ancestor_chain`] for a worker, which may be an agent with no database. A failed lookup
+/// answers with the last chain this process resolved, expired or not, and errors without one.
 pub async fn fork_ancestor_chain_from_conn(
     conn: &crate::worker::Connection,
     w_id: &str,
 ) -> Result<Vec<String>> {
-    let client = match conn {
-        crate::worker::Connection::Sql(db) => return fork_ancestor_chain(db, w_id).await,
-        crate::worker::Connection::Http(client) => client,
-    };
     let now = chrono::Utc::now().timestamp();
-    if let Some((chain, expiry)) = FORK_ANCESTOR_CHAIN_CACHE.get(w_id) {
-        if expiry > now {
-            return Ok(chain);
+    let cached = FORK_ANCESTOR_CHAIN_CACHE.get(w_id);
+    if let Some((chain, expiry)) = &cached {
+        if *expiry > now {
+            return Ok(chain.clone());
         }
     }
-    let chain = client
-        .get::<Vec<String>>(&format!("/api/w/{w_id}/agent_workers/fork_ancestors"))
-        .await
-        .map_err(Error::from)?;
-    FORK_ANCESTOR_CHAIN_CACHE.insert(w_id.to_string(), (chain.clone(), now + 60));
-    Ok(chain)
+    let resolved = match conn {
+        crate::worker::Connection::Sql(db) => fork_ancestor_chain(db, w_id).await,
+        crate::worker::Connection::Http(client) => client
+            .get::<Vec<String>>(&format!("/api/w/{w_id}/agent_workers/fork_ancestors"))
+            .await
+            .map_err(Error::from)
+            .inspect(|chain| {
+                FORK_ANCESTOR_CHAIN_CACHE.insert(w_id.to_string(), (chain.clone(), now + 60));
+            }),
+    };
+    match (resolved, cached) {
+        (Err(e), Some((chain, _))) => {
+            tracing::warn!("using the last known fork ancestors of {w_id}: {e:#}");
+            Ok(chain)
+        }
+        (resolved, _) => resolved,
+    }
 }
 
 /// `w_id` followed by its fork ancestors, nearest-first: the id sequence to match a

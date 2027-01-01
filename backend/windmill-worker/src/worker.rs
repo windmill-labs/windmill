@@ -1066,10 +1066,11 @@ pub async fn workspace_registry_overrides(w_id: &str, conn: &Connection) -> Effe
         .as_ref()
         .map(|m| effective_registries(m, &chain))
         .unwrap_or_default();
-    // A later lookup of the same job may resolve the lineage, so what it installs from an
-    // inherited registry must not land in the caches shared by the whole instance.
+    // These registries may differ from the ones the workspace resolves to, and a later lookup of
+    // the same job may find those, so neither the shared caches nor the workspace's own may be
+    // filled: a workspace id holds no '.', so no resolved scope has this name.
     if unresolved {
-        effective.cache_scope = Some(w_id.to_string());
+        effective.cache_scope = Some(format!("{w_id}.unresolved"));
     }
     effective
 }

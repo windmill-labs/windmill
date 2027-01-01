@@ -1232,7 +1232,7 @@ export const settings: Record<string, Setting[]> = {
 		{
 			label: 'Forks inherit workspace registry overrides',
 			description:
-				'A fork or dev workspace uses the workspace-specific registry overrides of its parent workspaces, for every setting it does not override itself. On by default. Turned off, it uses the instance registries unless it has its own overrides.',
+				'Forks and dev workspaces use the workspace-specific registry overrides of their parent workspaces for every setting they do not override themselves. When off, they use the instance registries unless they have their own overrides.',
 			key: 'forks_inherit_workspace_registries',
 			fieldType: 'boolean',
 			defaultValue: () => true,
