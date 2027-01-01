@@ -75,3 +75,36 @@ pub(crate) fn in_child(_parent: libc::pid_t, _limits: &Limits) -> std::io::Resul
     }
     Ok(())
 }
+
+/// The user and group a helper started by root runs as: `nobody`.
+#[cfg(target_os = "linux")]
+const UNPRIVILEGED_ID: libc::uid_t = 65534;
+
+/// Gives up root in a helper started by it. Called once the helper's binary is loaded, before it
+/// reads a request. A helper that is not root, or that may not change user, runs as it is.
+pub(crate) fn drop_root() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain system calls, made before any other thread is started.
+    unsafe {
+        if libc::geteuid() != 0 {
+            return;
+        }
+        let parent = libc::getppid();
+        // Leaving uid 0 for good also clears every capability.
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setresgid(UNPRIVILEGED_ID, UNPRIVILEGED_ID, UNPRIVILEGED_ID) != 0
+            || libc::setresuid(UNPRIVILEGED_ID, UNPRIVILEGED_ID, UNPRIVILEGED_ID) != 0
+        {
+            eprintln!(
+                "parse helper: cannot give up root, it keeps its parent's user: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        // The kernel forgets the death signal when a process changes user.
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+        if libc::getppid() != parent {
+            libc::_exit(0);
+        }
+    }
+}
