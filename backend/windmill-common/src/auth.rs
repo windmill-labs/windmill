@@ -74,8 +74,7 @@ pub const RAW_APP_SDK_TOKEN_LABEL_PREFIX: &str = "sdk_app:";
 /// `wmill` logins. Reserved in [`is_user_token`], whose SQL and frontend mirrors spell it out:
 /// the CLI signs in again on its own once that token expires, so an expiry email for it asks
 /// the user to do nothing. Not in [`is_server_minted_label`], since the page mints it through
-/// `/users/tokens/create`; that handler accepts it from a browser session only, because a token
-/// carrying it may mint tokens outliving it (`minted_token_expiry_ceiling` in windmill-api-auth).
+/// `/users/tokens/create`.
 pub const CLI_LOGIN_TOKEN_LABEL_PREFIX: &str = "cli-login:";
 
 /// Label prefix, followed by the host of the instance deploying with it, of the token the

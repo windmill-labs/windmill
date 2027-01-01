@@ -82,6 +82,9 @@
 	let reach = $state<'workspace' | 'all'>('all')
 	let carryAdmin = $state(false)
 	let carrySuperAdmin = $state(false)
+	// On by default: `wmill token create` run from this login can then give tokens their own
+	// lifetime, as the browser can. The server refuses a later expiration than the login's otherwise.
+	let unboundedMintExpiry = $state(true)
 	const isAdminSomewhere = $derived(!!$userStore?.is_admin || !!$superadmin)
 
 	async function authorizeToken(): Promise<void> {
@@ -100,7 +103,8 @@
 				expiration,
 				workspace_id: reach === 'workspace' ? cliWorkspace : undefined,
 				admin: carryAdmin,
-				super_admin: carrySuperAdmin
+				super_admin: carrySuperAdmin,
+				unbounded_mint_expiry: unboundedMintExpiry
 			}
 		})
 
@@ -195,6 +199,17 @@
 			{/if}
 		</div>
 	{/if}
+	<div class="pt-4">
+		<Toggle
+			bind:checked={unboundedMintExpiry}
+			options={{
+				right: 'Let the CLI create tokens that outlive this login',
+				rightTooltip:
+					'For `wmill token create --expiration`, as the browser can. Off, tokens the CLI creates expire no later than this login, and asking for a later expiration is refused.'
+			}}
+			size="xs"
+		/>
+	</div>
 	{#if isAdminSomewhere && !carryAdmin && !carrySuperAdmin}
 		<div class="pt-4">
 			<AdminRelianceNotice

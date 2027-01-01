@@ -239,26 +239,29 @@ async fn test_service_accounts_are_exempt(db: Pool<Postgres>) -> anyhow::Result<
 }
 
 /// A token's own tokens expire no later than it does, and only a session is renewed; a session
-/// stands for its user, so neither applies to it, and a CLI login (which only a session can mint)
-/// mints like one. An expiration the caller names past its own is refused, not shortened.
+/// stands for its user, so neither applies to it, and a token a session created with
+/// `unbounded_mint_expiry` mints like one. An expiration the caller names past its own is refused,
+/// not shortened.
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> anyhow::Result<()> {
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
     let base = format!("http://localhost:{}/api", server.addr.port());
     let parent_expiry = from_now(3600);
-    for (token, label, expiration) in [
-        ("SHORT_TOKEN", "short", parent_expiry),
-        ("SESSION_TOKEN", "session", from_now(DAY)),
-        ("CLI_LOGIN_TOKEN", "cli-login:test2", from_now(DAY)),
+    for (token, label, expiration, unbounded) in [
+        ("SHORT_TOKEN", "short", parent_expiry, false),
+        ("SESSION_TOKEN", "session", from_now(DAY), false),
+        ("UNBOUNDED_TOKEN", "cli-login:test2", from_now(DAY), true),
     ] {
         sqlx::query(
-            "INSERT INTO token (token_hash, token_prefix, email, label, expiration)
-             VALUES (encode(sha256($1::bytea), 'hex'), 'TEST', 'test2@windmill.dev', $2, $3)",
+            "INSERT INTO token
+                 (token_hash, token_prefix, email, label, expiration, unbounded_mint_expiry)
+             VALUES (encode(sha256($1::bytea), 'hex'), 'TEST', 'test2@windmill.dev', $2, $3, $4)",
         )
         .bind(token)
         .bind(label)
         .bind(expiration)
+        .bind(unbounded)
         .execute(&db)
         .await?;
     }
@@ -302,21 +305,50 @@ async fn test_token_minted_by_a_token_expires_with_it(db: Pool<Postgres>) -> any
     );
     assert!(stored_expiration(&db, "from-session").await.unwrap() > from_now(29 * DAY));
     assert_eq!(
-        mint("CLI_LOGIN_TOKEN", "from-cli", Some(from_now(30 * DAY)))
-            .await?
-            .status(),
+        mint(
+            "UNBOUNDED_TOKEN",
+            "from-unbounded",
+            Some(from_now(30 * DAY))
+        )
+        .await?
+        .status(),
         201
     );
-    assert!(stored_expiration(&db, "from-cli").await.unwrap() > from_now(29 * DAY));
+    assert!(stored_expiration(&db, "from-unbounded").await.unwrap() > from_now(29 * DAY));
 
-    // The label that earns the exemption cannot be taken by any other caller.
-    let forged = mint("SHORT_TOKEN", "cli-login:test2", None).await?;
-    assert_eq!(forged.status(), 400);
+    // Only a session grants the flag, and a token carrying it cannot pass it on.
+    let flag = |bearer: &'static str, label: &'static str| {
+        client()
+            .post(format!("{base}/users/tokens/create"))
+            .bearer_auth(bearer)
+            .json(&json!({ "label": label, "unbounded_mint_expiry": true }))
+            .send()
+    };
+    assert_eq!(flag("SHORT_TOKEN", "flag-from-short").await?.status(), 400);
     assert_eq!(
-        mint("SESSION_TOKEN", "cli-login:test2", Some(from_now(DAY)))
+        flag("UNBOUNDED_TOKEN", "flag-from-unbounded")
             .await?
             .status(),
+        400
+    );
+    assert_eq!(
+        flag("SESSION_TOKEN", "flag-from-session").await?.status(),
         201
+    );
+    let flagged = |label: &'static str| {
+        sqlx::query_scalar::<_, bool>("SELECT unbounded_mint_expiry FROM token WHERE label = $1")
+            .bind(label)
+            .fetch_one(&db)
+    };
+    assert!(flagged("flag-from-session").await?);
+    assert!(!flagged("from-unbounded").await?);
+    let risks: Vec<String> =
+        sqlx::query_scalar("SELECT risks FROM token_risk WHERE label = 'flag-from-session'")
+            .fetch_one(&db)
+            .await?;
+    assert!(
+        risks.contains(&"unbounded_mint_expiry".to_string()),
+        "{risks:?}"
     );
 
     let refresh = |bearer: &'static str| {

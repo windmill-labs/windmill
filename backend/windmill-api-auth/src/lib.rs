@@ -48,8 +48,7 @@ use windmill_common::scopes::scope_contains;
 // Re-export key auth types and functions
 pub use auth::{
     get_end_user_email, invalidate_token_from_cache, is_no_auth, is_superadmin_secret, AuthCache,
-    ExpiringAuthCache,
-    OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE, SUPERADMIN_SECRET,
+    ExpiringAuthCache, OptTokened, Tokened, TruncatedTokenWithEmail, AUTH_CACHE, SUPERADMIN_SECRET,
 };
 
 // ------------ ApiAuthed & OptJobAuthed types ------------
@@ -550,12 +549,10 @@ pub async fn caller_credential_expiry(
 }
 
 /// The latest a token minted by the credential `token` may expire, `None` when it does not bound
-/// it. A browser session acts as its user, who may create tokens outliving it, and so does a CLI
-/// login token (`cli-login:` label): it is the user's interactive sign-in, minted by the CLI
-/// authorization page from a session, and `create_token` refuses that label to any other caller,
-/// so holding a short-lived token is not a way to get one. Any other credential's tokens expire
-/// no later than it does (`caller_credential_expiry`). The instance-wide ceiling
-/// (`max_token_expiration_days`) applies either way.
+/// it. A browser session acts as its user, who may create tokens outliving it, and so does a token
+/// a session created with `unbounded_mint_expiry` (the CLI sign-in page asks for it by default).
+/// Any other credential's tokens expire no later than it does (`caller_credential_expiry`). The
+/// instance-wide ceiling (`max_token_expiration_days`) applies either way.
 pub async fn minted_token_expiry_ceiling(
     db: &DB,
     authed: &ApiAuthed,
@@ -564,15 +561,14 @@ pub async fn minted_token_expiry_ceiling(
     if authed.is_session_token {
         return Ok(None);
     }
-    if authed.job_id.is_none() && authed.scopes.is_none() && !token.starts_with("jwt_") {
-        let label: Option<String> =
-            sqlx::query_scalar("SELECT label FROM token WHERE token_hash = $1")
+    if authed.job_id.is_none() && !token.starts_with("jwt_") {
+        // Read from the row rather than cached on `authed`: tokens are minted rarely.
+        let unbounded: Option<bool> =
+            sqlx::query_scalar("SELECT unbounded_mint_expiry FROM token WHERE token_hash = $1")
                 .bind(windmill_common::auth::hash_token(token))
                 .fetch_optional(db)
-                .await?
-                .flatten();
-        if label.is_some_and(|l| l.starts_with(windmill_common::auth::CLI_LOGIN_TOKEN_LABEL_PREFIX))
-        {
+                .await?;
+        if unbounded == Some(true) {
             return Ok(None);
         }
     }
@@ -832,7 +828,9 @@ pub fn mixes_mcp_scopes(scopes: Option<&[String]>) -> bool {
         .iter()
         .filter(|s| !s.starts_with("if_jobs:filter_tags:"))
         .map(|s| s.starts_with("mcp:"));
-    scopes.next().is_some_and(|first| scopes.any(|s| s != first))
+    scopes
+        .next()
+        .is_some_and(|first| scopes.any(|s| s != first))
 }
 
 /// Refuses giving a token MCP scopes next to regular ones: an MCP token calls tools only, and a
@@ -1065,7 +1063,8 @@ pub fn build_scope_path_predicate(
             return true;
         }
         let required =
-            match ScopeDefinition::from_required_scope_string(&format!("{domain}:{action}:{path}")) {
+            match ScopeDefinition::from_required_scope_string(&format!("{domain}:{action}:{path}"))
+            {
                 Ok(r) => r,
                 Err(_) => return false,
             };
@@ -1602,6 +1601,11 @@ pub struct NewToken {
     /// validates it and holds it within the caller's own.
     #[serde(default)]
     pub allowed_ips: Option<Vec<String>>,
+    /// Lets the token mint tokens expiring later than itself, as a browser session may
+    /// ([`minted_token_expiry_ceiling`]). Only a session may ask for it (`create_token`); every
+    /// other mint stores `false`, so a token carrying it cannot pass it on.
+    #[serde(default)]
+    pub unbounded_mint_expiry: Option<bool>,
 }
 
 impl NewToken {
@@ -1623,6 +1627,7 @@ impl NewToken {
             super_admin: None,
             admin: None,
             allowed_ips: None,
+            unbounded_mint_expiry: None,
         }
     }
 }
@@ -1697,10 +1702,14 @@ pub async fn create_token_internal(
             ));
         }
     }
+    // Honoured only from a browser session, whose own tokens already outlive it: anything else
+    // asking for it is refused in `create_token`, and internal mints never set it.
+    let unbounded_mint_expiry =
+        authed.is_session_token && token_config.unbounded_mint_expiry.unwrap_or(false);
     let rows = sqlx::query!(
         "INSERT INTO token
-            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, workspace_id, read_only, allowed_ips, admin)
-            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[]::cidr[], $12
+            (token_hash, token_prefix, token, email, label, expiration, super_admin, scopes, workspace_id, read_only, allowed_ips, admin, unbounded_mint_expiry)
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[]::cidr[], $12, $13
             WHERE $9::varchar IS NULL OR NOT EXISTS(
                 SELECT 1 FROM workspace WHERE id = $9 AND deleted = true
             )",
@@ -1716,6 +1725,7 @@ pub async fn create_token_internal(
         token_config.read_only.unwrap_or(false),
         allowed_ips.as_deref(),
         carries_admin,
+        unbounded_mint_expiry,
     )
     .execute(&mut *tx)
     .await?;
@@ -1744,6 +1754,10 @@ pub async fn create_token_internal(
         super_admin: is_super_admin,
     }
     .params();
+    let mut grant = grant;
+    if unbounded_mint_expiry {
+        grant.push(("unbounded_mint_expiry", "true".to_string()));
+    }
     audit_log(
         &mut *tx,
         authed,
@@ -2656,20 +2670,28 @@ mod tests {
             vec!["mcp:all", "users:write"],
             vec!["mcp:all", "mcp:workspaces:a"],
         ] {
-            assert!(ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
-                .is_err());
+            assert!(
+                ensure_scopes_within_caller(&fenced, opt_scopes(Some(requested)).as_deref())
+                    .is_err()
+            );
         }
         assert!(ensure_scopes_within_caller(
             &fenced,
-            opt_scopes(Some(vec!["mcp:all", "mcp:workspaces:a", "users:write", "mcp:session"]))
-                .as_deref()
+            opt_scopes(Some(vec![
+                "mcp:all",
+                "mcp:workspaces:a",
+                "users:write",
+                "mcp:session"
+            ]))
+            .as_deref()
         )
         .is_ok());
         // A grant without MCP scopes is held to ordinary containment.
-        assert!(
-            ensure_scopes_within_caller(&fenced, opt_scopes(Some(vec!["users:write"])).as_deref())
-                .is_ok()
-        );
+        assert!(ensure_scopes_within_caller(
+            &fenced,
+            opt_scopes(Some(vec!["users:write"])).as_deref()
+        )
+        .is_ok());
     }
 
     #[test]

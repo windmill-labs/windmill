@@ -3732,20 +3732,12 @@ async fn create_token(
             "label collides with a reserved system-token namespace".to_string(),
         ));
     }
-    // A CLI login token may mint tokens that outlive it (`minted_token_expiry_ceiling`), so the
-    // label must mean what it says: only the CLI authorization page, which runs in a browser
-    // session, creates one.
-    if !authed.is_session_token
-        && token_config
-            .label
-            .as_deref()
-            .is_some_and(|l| l.starts_with(windmill_common::auth::CLI_LOGIN_TOKEN_LABEL_PREFIX))
-    {
-        return Err(Error::BadRequest(format!(
-            "the '{}' label is reserved for the token the CLI sign-in page creates from a browser \
-             session",
-            windmill_common::auth::CLI_LOGIN_TOKEN_LABEL_PREFIX
-        )));
+    // Only a session may let a token mint tokens outliving it: it is a power a session holds,
+    // and a token granting it to another would let one leaked token renew itself forever.
+    if token_config.unbounded_mint_expiry == Some(true) && !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "only a browser session can create a token with unbounded_mint_expiry".to_string(),
+        ));
     }
 
     // A token asked for here carries its owner's admin and superadmin rights only when the
@@ -3767,8 +3759,8 @@ async fn create_token(
         ));
     }
 
-    // A session or a CLI login acts as its user, who may create tokens outliving it; any other
-    // token's tokens expire no later than it does. An expiration the request names is refused
+    // A session, or a token a session created with `unbounded_mint_expiry`, may create tokens
+    // outliving it; any other token's tokens expire no later than it does. An expiration the request names is refused
     // rather than shortened past that point: the caller asked for a lifetime it would not get,
     // and a token that quietly dies weeks early fails far from its cause. One left unset is
     // still given the ceiling, which nothing asked to exceed.
@@ -3778,7 +3770,7 @@ async fn create_token(
             return Err(Error::BadRequest(format!(
                 "the token making this request expires at {}, so it cannot create one expiring \
                  later ({}): ask for an expiration no later than that, or create the token from \
-                 a browser session or a CLI login",
+                 a browser session",
                 ceiling.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                 requested.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             )));
@@ -3801,7 +3793,11 @@ async fn create_token(
     let token = create_token_internal(&mut *tx, &db, &authed, token_config).await?;
 
     tx.commit().await?;
-    Ok((StatusCode::CREATED, granted_expiration_header(granted), token))
+    Ok((
+        StatusCode::CREATED,
+        granted_expiration_header(granted),
+        token,
+    ))
 }
 
 /// The expiration a new token was given, for callers to check against the one they asked for:
@@ -4563,6 +4559,7 @@ pub struct TokenRiskCounts {
     pub all_workspaces: i64,
     pub never_expires: i64,
     pub unused: i64,
+    pub unbounded_mint_expiry: i64,
 }
 
 impl TokenRiskCounts {
@@ -4576,6 +4573,7 @@ impl TokenRiskCounts {
                 Some("all_workspaces") => c.all_workspaces = n,
                 Some("never_expires") => c.never_expires = n,
                 Some("unused") => c.unused = n,
+                Some("unbounded_mint_expiry") => c.unbounded_mint_expiry = n,
                 _ => {}
             }
         }
@@ -4979,8 +4977,8 @@ async fn update_token_limits(
                     requested,
                 )
                 .await?;
-                // As on create, only a session or a CLI login gives a token a life longer than
-                // its own. Refused rather than shortened: the caller's expiry may be earlier than
+                // As on create, only a session (or a token with `unbounded_mint_expiry`) gives a
+                // token a life longer than its own. Refused rather than shortened: the caller's expiry may be earlier than
                 // the stored one.
                 let caller_expiry =
                     windmill_api_auth::minted_token_expiry_ceiling(&db, &authed, &caller_token)
