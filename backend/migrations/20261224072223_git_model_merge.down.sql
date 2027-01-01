@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS git_deploy;
+ALTER TABLE git_model DROP COLUMN IF EXISTS live_sha, DROP COLUMN IF EXISTS live_sha_at;

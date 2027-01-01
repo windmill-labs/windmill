@@ -2601,6 +2601,11 @@ pub(crate) const KEPT_ON_DELETE: &[(&str, &str, &str)] = &[
         "current_job_workspace_id",
         "the job a worker runs now",
     ),
+    (
+        "git_deploy",
+        "fork_workspace_id",
+        "a merge stays in live's history after its fork is gone",
+    ),
 ];
 
 /// Clears rows that older versions' deletion left under `w_id`, before a workspace takes the id.

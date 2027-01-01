@@ -17,11 +17,13 @@
 	import GitBranchLabel from './GitBranchLabel.svelte'
 	import ReviewCommentCard from './ReviewCommentCard.svelte'
 	import AskForReviewDialog from './AskForReviewDialog.svelte'
-	import { gitModelState } from './gitModel.svelte'
+	import DeployPanel from './DeployPanel.svelte'
+	import { gitModelState, refreshGitModel } from './gitModel.svelte'
 	import {
 		errorText,
 		gitModelReview,
 		reloadGitModelReview,
+		reviewStage,
 		setGitModelReview
 	} from './gitModelReview.svelte'
 
@@ -41,7 +43,35 @@
 	)
 
 	let comment = $state('')
-	let busy: 'comment' | 'approve' | 'changes' | undefined = $state(undefined)
+	let busy: 'comment' | 'approve' | 'changes' | 'merge' | 'retry' | 'revert' | undefined =
+		$state(undefined)
+	const archived = $derived(fork?.state === 'archived')
+	const toApply = $derived((review?.merge_items ?? []).filter((i) => i.action !== 'keep'))
+
+	async function deployAction(kind: 'merge' | 'retry' | 'revert') {
+		if (!review) return
+		// The merge is pinned to the head shown: the server refuses it once the head moved.
+		const expected_head_sha = review.head_sha
+		busy = kind
+		try {
+			const r =
+				kind === 'merge'
+					? await GitModelService.mergeGitModelReview({
+							workspace,
+							requestBody: { expected_head_sha }
+						})
+					: kind === 'retry'
+						? await GitModelService.retryGitModelDeploy({ workspace })
+						: await GitModelService.revertGitModelMerge({ workspace })
+			setGitModelReview(workspace, r)
+			if (r?.deploy?.state === 'deployed') await refreshGitModel(workspace)
+		} catch (e) {
+			sendUserToast(errorText(e), true)
+			await reloadGitModelReview(workspace)
+		} finally {
+			busy = undefined
+		}
+	}
 	let askDialog: AskForReviewDialog | undefined = $state()
 
 	type Comment = GitModelReviewComment
@@ -64,16 +94,7 @@
 		return out.sort((a, b) => (a.key === '' ? -1 : b.key === '' ? 1 : a.key.localeCompare(b.key)))
 	})
 
-	const stateBadge = $derived.by(
-		(): { text: string; color: 'blue' | 'green' | 'red' | 'violet' | 'gray' } => {
-			if (!review) return { text: '', color: 'gray' }
-			if (review.state === 'merged') return { text: 'Merged', color: 'violet' }
-			if (review.state === 'closed') return { text: 'Closed', color: 'gray' }
-			if (review.verdict.state === 'success') return { text: 'Approved', color: 'green' }
-			if (review.verdict.state === 'failure') return { text: 'Changes requested', color: 'red' }
-			return { text: 'In review', color: 'blue' }
-		}
-	)
+	const stateBadge = $derived(review ? reviewStage(review) : { text: '', color: 'gray' as const })
 
 	async function act(kind: 'comment' | 'approve' | 'changes') {
 		if (!review) return
@@ -124,7 +145,7 @@
 	{/if}
 {/snippet}
 
-<div class="max-w-6xl mx-auto px-6 py-8 flex flex-col gap-6" data-testid="review-page">
+<div class="w-full max-w-6xl mx-auto px-6 py-8 flex flex-col gap-6" data-testid="review-page">
 	{#if model === undefined || (fork && review === undefined)}
 		<Loader2 size={16} class="animate-spin" />
 	{:else if !fork}
@@ -155,9 +176,11 @@
 			<p class="text-sm text-secondary">
 				This fork has not asked for review yet. Live does not change until a review is merged.
 			</p>
-			<Button variant="accent" unifiedSize="md" onclick={() => askDialog?.open()}>
-				Ask for review
-			</Button>
+			{#if !archived}
+				<Button variant="accent" unifiedSize="md" onclick={() => askDialog?.open()}>
+					Ask for review
+				</Button>
+			{/if}
 		</div>
 		<AskForReviewDialog bind:this={askDialog} {workspace} />
 	{:else if review}
@@ -186,6 +209,14 @@
 				</a>
 			</div>
 		</div>
+		{#if review.deploy}
+			<DeployPanel
+				deploy={review.deploy}
+				busy={busy === 'retry' || busy === 'revert' ? busy : undefined}
+				onRetry={() => deployAction('retry')}
+				onRevert={() => deployAction('revert')}
+			/>
+		{/if}
 		{#if review.state === 'closed'}
 			<div
 				class="flex items-center gap-3 rounded-md border p-3 text-xs"
@@ -337,20 +368,42 @@
 							</Button>
 						</div>
 					{/if}
-					<div class="flex flex-col gap-1 pt-1 border-t">
-						<Button
-							variant="default"
-							unifiedSize="sm"
-							disabled
-							startIcon={{ icon: GitMerge }}
-							data-testid="review-merge"
-						>
-							Merge
-						</Button>
-						<span class="text-2xs text-secondary" data-testid="review-merge-reason"
-							>{review.merge_blocked_reason}</span
-						>
-					</div>
+					{#if !review.deploy && review.state === 'open'}
+						<div class="flex flex-col gap-1 pt-1 border-t">
+							<Button
+								variant={review.can_merge ? 'accent' : 'default'}
+								unifiedSize="sm"
+								disabled={!review.can_merge || !!busy}
+								loading={busy === 'merge'}
+								startIcon={{ icon: GitMerge }}
+								onclick={() => deployAction('merge')}
+								data-testid="review-merge"
+							>
+								Merge and deploy to live
+							</Button>
+							{#if !review.can_merge}
+								<span class="text-2xs text-secondary" data-testid="review-merge-reason"
+									>{review.merge_blocked_reason}</span
+								>
+							{/if}
+							{#if toApply.length > 0}
+								<div class="flex flex-col gap-0.5 pt-1" data-testid="review-merge-items">
+									<span class="text-2xs text-secondary">When merged, live gets:</span>
+									{#each toApply as item (item.kind + item.path)}
+										<span class="text-2xs text-primary truncate" title={item.path}
+											>{item.action === 'create'
+												? 'New'
+												: item.action === 'delete'
+													? 'Deleted'
+													: 'Changed'}
+											{item.kind}
+											{item.name}</span
+										>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</section>
 
 				<section class="rounded-md border p-4 flex flex-col gap-2" data-testid="review-checks">
