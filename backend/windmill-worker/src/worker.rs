@@ -5377,6 +5377,10 @@ async fn handle_queued_job_inner(
     if let Some(e) = &job.pre_run_error {
         return Err(Error::ExecutionErr(e.to_string()));
     }
+    // Jobs queued before the pause, or inserted without going through `push` (imports).
+    if let Some(db) = conn.as_sql() {
+        windmill_common::workspaces::check_free_jobs_not_paused(db, &job.workspace_id).await?;
+    }
 
     match job.kind {
         JobKind::UnassignedScript | JobKind::UnassignedFlow | JobKind::UnassignedSinglestepFlow => {
