@@ -141,13 +141,14 @@ use windmill_worker::{
     result_processor::handle_job_error, JobCompletedSender, JobIsolationLevel,
     OtelTracingProxySettings, SameWorkerSender, StepFailureKind, WorkspaceRegistryMap,
     BUNFIG_INSTALL_SCOPES, BUN_INSTALL_MIN_RELEASE_AGE, BUN_PRODUCTION_MODE, CARGO_REGISTRIES,
-    INSTANCE_PYTHON_VERSION, JAVA_HOME_DIR, JOB_DEFAULT_TIMEOUT, JOB_ISOLATION, KEEP_JOB_DIR,
-    MAVEN_REPOS, MAVEN_SETTINGS_XML, NO_DEFAULT_MAVEN, NPMRC, NPM_CONFIG_REGISTRY,
-    NSJAIL_AVAILABLE, NSJAIL_TMPFS_SIZE_MB, NSJAIL_TMP_BACKING, NUGET_CONFIG,
-    OTEL_TRACING_PROXY_SETTINGS, PIP_EXTRA_INDEX_URL, PIP_INDEX_URL, POWERSHELL_REPO_PAT,
-    POWERSHELL_REPO_URL, SANDBOX_IMAGE_CACHE_MAX_MB, SANDBOX_IMAGE_DEFAULT_REGISTRY,
-    SANDBOX_IMAGE_MAX_SIZE_MB, SANDBOX_IMAGE_PULL_POLICY, SANDBOX_REGISTRY_AUTH, UNSHARE_PATH,
-    UV_EXCLUDE_NEWER, UV_INDEX_STRATEGY, UV_PYTHON_INSTALL_MIRROR, WORKSPACE_REGISTRIES,
+    FORKS_INHERIT_WORKSPACE_REGISTRIES, INSTANCE_PYTHON_VERSION, JAVA_HOME_DIR,
+    JOB_DEFAULT_TIMEOUT, JOB_ISOLATION, KEEP_JOB_DIR, MAVEN_REPOS, MAVEN_SETTINGS_XML,
+    NO_DEFAULT_MAVEN, NPMRC, NPM_CONFIG_REGISTRY, NSJAIL_AVAILABLE, NSJAIL_TMPFS_SIZE_MB,
+    NSJAIL_TMP_BACKING, NUGET_CONFIG, OTEL_TRACING_PROXY_SETTINGS, PIP_EXTRA_INDEX_URL,
+    PIP_INDEX_URL, POWERSHELL_REPO_PAT, POWERSHELL_REPO_URL, SANDBOX_IMAGE_CACHE_MAX_MB,
+    SANDBOX_IMAGE_DEFAULT_REGISTRY, SANDBOX_IMAGE_MAX_SIZE_MB, SANDBOX_IMAGE_PULL_POLICY,
+    SANDBOX_REGISTRY_AUTH, UNSHARE_PATH, UV_EXCLUDE_NEWER, UV_INDEX_STRATEGY,
+    UV_PYTHON_INSTALL_MIRROR, WORKSPACE_REGISTRIES,
 };
 
 #[cfg(feature = "parquet")]
@@ -816,6 +817,11 @@ pub async fn initial_load(
             gs::WORKSPACE_REGISTRIES_SETTING,
             true,
             apply_workspace_registries_setting,
+        );
+        pass.setting(
+            gs::FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING,
+            true,
+            |v| async move { apply_forks_inherit_workspace_registries_setting(v) },
         );
     }
 
@@ -3353,6 +3359,26 @@ pub async fn apply_workspace_registries_setting(value: Option<serde_json::Value>
             *WORKSPACE_REGISTRIES.write().await = None;
         }
     }
+}
+
+pub async fn reload_forks_inherit_workspace_registries_setting(conn: &Connection) {
+    match load_value_from_global_settings_with_conn(
+        conn,
+        windmill_common::global_settings::FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING,
+        true,
+    )
+    .await
+    {
+        Ok(v) => apply_forks_inherit_workspace_registries_setting(v),
+        Err(e) => tracing::error!("Error loading forks inherit workspace registries: {e:#}"),
+    }
+}
+
+pub fn apply_forks_inherit_workspace_registries_setting(value: Option<serde_json::Value>) {
+    FORKS_INHERIT_WORKSPACE_REGISTRIES.store(
+        value != Some(serde_json::Value::Bool(false)),
+        Ordering::Relaxed,
+    );
 }
 
 pub async fn reload_hub_api_secret_setting(conn: &Connection) {

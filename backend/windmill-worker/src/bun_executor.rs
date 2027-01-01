@@ -2995,8 +2995,11 @@ pub async fn compute_bundle_local_and_remote_path_for(
         }
     }
 
-    let ws_suffix = crate::workspace_registry_cache_suffix(w_id).await;
-    input_src.push_str(&ws_suffix);
+    if let Some(db) = db {
+        let ws_suffix =
+            crate::workspace_registry_cache_suffix(w_id, &Connection::Sql(db.clone())).await;
+        input_src.push_str(&ws_suffix);
+    }
 
     // The loader resolves relative imports against the module files in the job dir, so
     // their content is inlined into the bundle this name covers.

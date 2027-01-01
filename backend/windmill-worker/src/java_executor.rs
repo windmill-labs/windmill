@@ -230,14 +230,10 @@ async fn get_java_home_with_ws_settings(
     job_dir: &str,
     conn: &Connection,
 ) -> String {
-    let ws_settings_xml = {
-        let registries = crate::WORKSPACE_REGISTRIES.read().await;
-        registries
-            .as_ref()
-            .and_then(|m| m.get(w_id))
-            .and_then(|ws| ws.get("maven_settings_xml"))
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-    };
+    let ws_settings_xml = crate::workspace_registry_overrides(w_id, conn)
+        .await
+        .get_str("maven_settings_xml")
+        .map(str::to_string);
     if let Some(ref content) = ws_settings_xml {
         if !content.trim().is_empty() {
             if cfg!(feature = "enterprise") {
@@ -290,7 +286,7 @@ pub async fn resolve<'a>(
         deps.join("\n")
     };
 
-    let ws_suffix = crate::workspace_registry_cache_suffix(w_id).await;
+    let ws_suffix = crate::workspace_registry_cache_suffix(w_id, conn).await;
     let req_hash = format!("java-{}{ws_suffix}", calculate_hash(&deps));
     if let Connection::Sql(db) = conn {
         if let Some(cached) = sqlx::query_scalar!(
@@ -454,11 +450,10 @@ impl Coordinate {
 /// get a directory of their own. `artifacts` rather than `JAVA_REPOSITORY_DIR`, together with
 /// [`ARTIFACT_HANDLE_PREFIX`], keeps directories and object-store entries installed under an
 /// earlier layout from being taken as installed.
-fn repository_dir(w_id: &str, ws_suffix: &str) -> String {
-    if ws_suffix.is_empty() {
-        format!("{}/artifacts/shared", *JAVA_CACHE_DIR)
-    } else {
-        format!("{}/artifacts/ws/{w_id}", *JAVA_CACHE_DIR)
+fn repository_dir(ws_scope: Option<&str>) -> String {
+    match ws_scope {
+        None => format!("{}/artifacts/shared", *JAVA_CACHE_DIR),
+        Some(scope) => format!("{}/artifacts/ws/{scope}", *JAVA_CACHE_DIR),
     }
 }
 const ARTIFACT_HANDLE_PREFIX: &str = "artifact";
@@ -472,8 +467,13 @@ async fn install<'a>(
     JobHandlerInput { worker_name, job, conn, job_dir, .. }: &mut JobHandlerInput<'a>,
     deps: String,
 ) -> Result<Installed, Error> {
-    let ws_suffix = crate::workspace_registry_cache_suffix(&job.workspace_id).await;
-    let repository_dir = repository_dir(&job.workspace_id, &ws_suffix);
+    let ws_scope = crate::workspace_registry_overrides(&job.workspace_id, conn)
+        .await
+        .cache_scope;
+    let repository_dir = repository_dir(ws_scope.as_deref());
+    let ws_suffix = ws_scope
+        .map(|scope| format!(":ws:{scope}"))
+        .unwrap_or_default();
     let deps = deps
         .lines()
         .map(|line| {
@@ -817,7 +817,7 @@ async fn compile<'a>(
         );
         crate::worker::artifact_cache_name(base, modules)
     }
-    let ws_suffix = crate::workspace_registry_cache_suffix(&job.workspace_id).await;
+    let ws_suffix = crate::workspace_registry_cache_suffix(&job.workspace_id, conn).await;
     let mut hash = compute_hash(inner_content, *requirements_o, *modules);
     hash.push_str(&ws_suffix);
     let bin_path = format!("{}/{hash}", *JAVA_CACHE_DIR);

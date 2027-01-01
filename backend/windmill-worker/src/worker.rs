@@ -715,6 +715,7 @@ lazy_static::lazy_static! {
     pub static ref CARGO_REGISTRIES: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
 
     pub static ref WORKSPACE_REGISTRIES: Arc<RwLock<Option<WorkspaceRegistryMap>>> = Arc::new(RwLock::new(None));
+    pub static ref FORKS_INHERIT_WORKSPACE_REGISTRIES: AtomicBool = AtomicBool::new(true);
 
     pub static ref PIP_EXTRA_INDEX_URL: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     pub static ref PIP_INDEX_URL: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
@@ -880,8 +881,8 @@ fn spawn_dedicated_in_flight_pinger(
     });
 }
 
-pub type WorkspaceRegistryMap =
-    std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>;
+pub use windmill_common::workspace_registries::WorkspaceRegistryMap;
+use windmill_common::workspace_registries::{effective_registries, EffectiveRegistries};
 
 type Envs = Vec<(String, String)>;
 
@@ -954,17 +955,10 @@ pub async fn read_ee_registry_with_workspace_override(
     w_id: &str,
     conn: &Connection,
 ) -> Option<String> {
-    let ws_value = {
-        let registries = WORKSPACE_REGISTRIES.read().await;
-        registries
-            .as_ref()
-            .and_then(|m| m.get(w_id))
-            .and_then(|ws| ws.get(setting_key))
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => Some(s.clone()),
-                _ => None,
-            })
-    };
+    let ws_value = workspace_registry_overrides(w_id, conn)
+        .await
+        .get_str(setting_key)
+        .map(str::to_string);
     // An empty/whitespace-only value (from either source) means "unset" — a
     // workspace override of `""` still takes precedence over the global
     // value, but neither triggers the spurious "requires Enterprise" warning
@@ -982,14 +976,11 @@ pub async fn read_ee_registry_bool_with_workspace_override(
     w_id: &str,
     conn: &Connection,
 ) -> bool {
-    let ws_value = {
-        let registries = WORKSPACE_REGISTRIES.read().await;
-        registries
-            .as_ref()
-            .and_then(|m| m.get(w_id))
-            .and_then(|ws| ws.get(setting_key))
-            .and_then(|v| v.as_bool())
-    };
+    let ws_value = workspace_registry_overrides(w_id, conn)
+        .await
+        .values
+        .get(setting_key)
+        .and_then(|v| v.as_bool());
     let value = ws_value.unwrap_or(global_value);
     if !cfg!(feature = "enterprise") && value {
         append_logs(
@@ -1013,66 +1004,74 @@ pub async fn read_ee_registry_url_list_with_workspace_override(
     w_id: &str,
     conn: &Connection,
 ) -> Option<Vec<url::Url>> {
-    let ws_value = {
-        let registries = WORKSPACE_REGISTRIES.read().await;
-        registries
-            .as_ref()
-            .and_then(|m| m.get(w_id))
-            .and_then(|ws| ws.get(setting_key))
-            .and_then(|v| match v {
-                serde_json::Value::String(s) => {
-                    let urls: Vec<url::Url> = s
-                        .split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|s| url::Url::parse(s).ok())
-                        .collect();
-                    if urls.is_empty() {
-                        None
-                    } else {
-                        Some(urls)
-                    }
-                }
-                _ => None,
-            })
-    };
+    let ws_value = workspace_registry_overrides(w_id, conn)
+        .await
+        .get_str(setting_key)
+        .map(|s| {
+            s.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| url::Url::parse(s).ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|urls| !urls.is_empty());
     let value = ws_value.or(global_value);
     read_ee_registry(value, display_name, job_id, w_id, conn).await
 }
 
-/// Returns a cache key suffix for workspace-specific registry overrides.
-/// If the workspace has any registry overrides, returns `":ws:<w_id>"` to namespace
-/// the resolution cache. Otherwise returns empty string.
-///
-/// Called on every job's cache lookup path. When no workspace overrides are
-/// configured (the common case), this returns `""` with zero allocation —
-/// the RwLock read is uncontended and costs only nanoseconds.
-pub async fn workspace_registry_cache_suffix(w_id: &str) -> String {
-    let registries = WORKSPACE_REGISTRIES.read().await;
-    let has_overrides = registries
-        .as_ref()
-        .and_then(|m| m.get(w_id))
-        .map_or(false, |ws| !ws.is_empty());
-    if has_overrides {
-        format!(":ws:{w_id}")
-    } else {
-        String::new()
-    }
+/// Returns a cache key suffix for workspace-specific registry overrides: `":ws:<w_id>"`
+/// naming the workspace the overrides belong to (see [`EffectiveRegistries::cache_scope`]),
+/// or an empty string when none apply.
+pub async fn workspace_registry_cache_suffix(w_id: &str, conn: &Connection) -> String {
+    workspace_registry_overrides(w_id, conn)
+        .await
+        .cache_scope
+        .map(|scope| format!(":ws:{scope}"))
+        .unwrap_or_default()
 }
 
-/// The registry overrides of a workspace, empty when it has none.
+/// The registry overrides in effect for a workspace, those of its fork ancestors included
+/// unless the instance turned that off.
 ///
 /// One snapshot: registry settings reload under running jobs, so a caller whose cache key
 /// has to agree with the registry values it used reads both from here rather than calling
 /// [`workspace_registry_cache_suffix`] and a `read_ee_registry_*` helper separately.
-pub async fn workspace_registry_overrides(
-    w_id: &str,
-) -> std::collections::HashMap<String, serde_json::Value> {
-    let registries = WORKSPACE_REGISTRIES.read().await;
-    registries
+///
+/// Called on every job's cache lookup path, so an instance without overrides returns before
+/// resolving any lineage.
+pub async fn workspace_registry_overrides(w_id: &str, conn: &Connection) -> EffectiveRegistries {
+    if WORKSPACE_REGISTRIES
+        .read()
+        .await
         .as_ref()
-        .and_then(|m| m.get(w_id))
-        .cloned()
-        .unwrap_or_default()
+        .map_or(true, |m| m.is_empty())
+    {
+        return EffectiveRegistries::default();
+    }
+
+    let mut chain = vec![w_id.to_string()];
+    let mut unresolved = false;
+    if FORKS_INHERIT_WORKSPACE_REGISTRIES.load(Ordering::Relaxed) {
+        match windmill_common::workspaces::fork_ancestor_chain_from_conn(conn, w_id).await {
+            Ok(ancestors) => chain.extend(ancestors),
+            Err(e) => {
+                tracing::warn!("could not resolve the registries {w_id} inherits: {e:#}");
+                unresolved = true;
+            }
+        }
+    }
+
+    let mut effective = WORKSPACE_REGISTRIES
+        .read()
+        .await
+        .as_ref()
+        .map(|m| effective_registries(m, &chain))
+        .unwrap_or_default();
+    // A later lookup of the same job may resolve the lineage, so what it installs from an
+    // inherited registry must not land in the caches shared by the whole instance.
+    if unresolved {
+        effective.cache_scope = Some(w_id.to_string());
+    }
+    effective
 }
 
 /// The name a build artifact is cached under, derived from `base` — the runnable's own

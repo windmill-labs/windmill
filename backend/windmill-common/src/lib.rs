@@ -175,6 +175,7 @@ pub mod variables;
 pub mod wac;
 pub mod webhook;
 pub mod worker;
+pub mod workspace_registries;
 pub mod worker_group_job_stats;
 pub mod worker_job_stats;
 pub mod workspace_crypt;

@@ -14,7 +14,8 @@ use monitor::{
     reload_maven_settings_xml_setting, reload_no_default_maven_setting,
     reload_nuget_config_setting, reload_powershell_repo_pat_setting,
     reload_powershell_repo_url_setting, reload_ruby_repos_setting,
-    reload_timeout_wait_result_setting, reload_workspace_registries_setting,
+    reload_forks_inherit_workspace_registries_setting, reload_timeout_wait_result_setting,
+    reload_workspace_registries_setting,
     send_logs_to_object_store, WORKERS_NAMES,
 };
 use rand::Rng;
@@ -51,7 +52,8 @@ use windmill_common::{
         DEV_WORKSPACE_ISOLATION_SKIP_NON_DEV_FORKS_SETTING, DEV_WORKSPACE_TAG_SUFFIX_SETTING,
         DISABLE_PASSWORD_LOGIN_SETTING, EMAIL_DOMAIN_SETTING, ENV_SETTINGS,
         EXPOSE_DEBUG_METRICS_SETTING, EXPOSE_METRICS_SETTING, EXTRA_PIP_INDEX_URL_SETTING,
-        FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING, HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
+        FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING, FORK_WORKSPACE_TAG_APPEND_FORK_SUFFIX_SETTING,
+        HTTP_ROUTE_DEFAULT_ALLOWED_ORIGINS_SETTING,
         HTTP_ROUTE_WORKSPACED_ROUTE_SETTING, HUB_API_SECRET_SETTING, HUB_BASE_URL_SETTING,
         STATIC_WEBSITES_ON_INSTANCE_ORIGIN_SETTING,
         INDEXER_SETTING, INSTANCE_EVENTS_WEBHOOK_SETTING, INSTANCE_PYTHON_VERSION_SETTING,
@@ -2164,6 +2166,9 @@ async fn process_notify_event(
                 }
                 CARGO_REGISTRIES_SETTING => reload_cargo_registries_setting(conn).await,
                 WORKSPACE_REGISTRIES_SETTING => reload_workspace_registries_setting(conn).await,
+                FORKS_INHERIT_WORKSPACE_REGISTRIES_SETTING => {
+                    reload_forks_inherit_workspace_registries_setting(conn).await
+                }
                 HUB_API_SECRET_SETTING => reload_hub_api_secret_setting(conn).await,
                 KEEP_JOB_DIR_SETTING => {
                     load_keep_job_dir(conn).await;
