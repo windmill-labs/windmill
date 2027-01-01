@@ -724,22 +724,10 @@ fn check_route_host(trigger: &TriggerRoute) -> Result<bool> {
     Ok(open && !on_public_domain)
 }
 
-/// Off until open routes have had time to move to the public app domain: meanwhile, each page
-/// served on the main host is only logged, so that their owners can be found.
-const REFUSE_PAGES_ON_MAIN_HOST: bool = false;
-
 /// Keeps pages anyone can publish off the main host. Only the response says what a route serves,
 /// so the job has run by the time it is refused.
 fn refuse_page_on_main_host(workspace_id: &str, route: &str, response: Response) -> Response {
     if !crate::jobs::serves_more_than_data(&response) {
-        return response;
-    }
-    if !REFUSE_PAGES_ON_MAIN_HOST {
-        tracing::warn!(
-            workspace_id,
-            route,
-            "an open HTTP route served a page, redirect or download on the main host"
-        );
         return response;
     }
     tracing::warn!(
