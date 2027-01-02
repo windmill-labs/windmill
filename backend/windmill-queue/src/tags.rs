@@ -301,6 +301,7 @@ pub async fn check_inline_run_allowed(
     workspace_id: &str,
     db: &Pool<Postgres>,
 ) -> Result<(), Error> {
+    windmill_common::workspaces::check_free_jobs_not_paused(db, workspace_id).await?;
     if dev_workspace_suffix_for(workspace_id, db).await?.is_some()
         && !WORKER_SERVES_DEV_WORKSPACES.load(std::sync::atomic::Ordering::Relaxed)
     {

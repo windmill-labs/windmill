@@ -7263,6 +7263,12 @@ async fn push_inner<'c, 'd>(
         }
     }
 
+    // A refused schedule tick would disable the schedule, so those are pushed and the worker
+    // refuses them before running anything.
+    if schedule_path.is_none() {
+        windmill_common::workspaces::check_free_jobs_not_paused(db, workspace_id).await?;
+    }
+
     #[cfg(feature = "cloud")]
     if *CLOUD_HOSTED {
         // A fork/dev workspace draws its plan and usage from the root (billing) workspace, so its

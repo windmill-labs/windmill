@@ -8151,6 +8151,8 @@ async fn batch_rerun_jobs(
     Json(body): Json<BatchReRunJobsBodyArgs>,
 ) -> error::Result<Response> {
     check_scopes(&authed, || format!("jobs:run"))?;
+    // The rerun evaluates the caller's expressions in this process before pushing anything.
+    windmill_common::workspaces::check_free_jobs_not_paused(&db, &w_id).await?;
     let stream = batch_rerun_jobs_inner(authed, db, user_db, w_id, body);
 
     let body = axum::body::Body::from_stream(stream.map(Result::<_, std::convert::Infallible>::Ok));

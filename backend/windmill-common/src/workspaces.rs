@@ -1416,6 +1416,36 @@ pub async fn paid_features_allowed(_db: &crate::DB, _w_id: &str) -> Result<bool>
 }
 
 #[cfg(feature = "cloud")]
+lazy_static::lazy_static! {
+    /// Refuses to run anything in workspaces without a paid plan. Read once at startup, and needed
+    /// on servers and workers alike: both push jobs and run users' code.
+    static ref PAUSE_FREE_WORKSPACE_JOBS: bool = std::env::var("PAUSE_FREE_WORKSPACE_JOBS")
+        .is_ok_and(|x| x == "1" || x == "true");
+    /// Comma-separated workspace ids the pause does not apply to.
+    static ref PAUSE_FREE_WORKSPACE_JOBS_EXCEPT: Vec<String> =
+        std::env::var("PAUSE_FREE_WORKSPACE_JOBS_EXCEPT")
+            .map(|x| x.split(',').map(|w| w.trim().to_string()).collect())
+            .unwrap_or_default();
+}
+
+/// Refuses running code of `w_id` while the free plan is paused. A fork follows its root's plan.
+pub async fn check_free_jobs_not_paused(_db: &crate::DB, _w_id: &str) -> Result<()> {
+    #[cfg(feature = "cloud")]
+    if *PAUSE_FREE_WORKSPACE_JOBS
+        && _w_id != "admins"
+        && !PAUSE_FREE_WORKSPACE_JOBS_EXCEPT.iter().any(|w| w == _w_id)
+        && !paid_features_allowed(_db, _w_id).await?
+    {
+        return Err(Error::QuotaExceeded(
+            "Running jobs is temporarily paused on the free plan. Your scripts, flows and \
+             schedules are kept. Contact support@windmill.dev if this blocks you."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cloud")]
 pub async fn get_team_plan_status(_db: &crate::DB, _w_id: &str) -> Result<TeamPlanStatus> {
     // A fork/dev workspace draws its plan from the root (billing) workspace. Resolve to the root and
     // key the cache by it: the premium-change NOTIFY is keyed by the workspace whose premium row
