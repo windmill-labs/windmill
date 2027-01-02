@@ -116,10 +116,19 @@ jobs:
         run: |
           # A fork's diff is written by someone outside the org and is read by the reviewer,
           # so private EE sources are never placed beside it. Fails closed on an API error.
-          IS_FORK=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.head.repo.fork | if . == null then true else . end' 2>/dev/null || echo true)
+          PR=$(gh api "repos/$REPO/pulls/$PR_NUMBER" 2>/dev/null || echo '{}')
+          IS_FORK=$(jq -r '.head.repo.fork | if . == null then true else . end' <<<"$PR")
+          EE_REF=''
           if [ -n "$EE_TOKEN" ] && [ "$IS_FORK" = "false" ]; then
+            # Read from the PR head, not the checkout: a comment-triggered run checks out main.
+            HEAD_SHA=$(jq -r '.head.sha' <<<"$PR")
+            EE_REF=$(gh api -H 'Accept: application/vnd.github.raw' \
+              "repos/$REPO/contents/backend/ee-repo-ref.txt?ref=$HEAD_SHA" | tr -d '[:space:]')
+            [[ "$EE_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::warning::No EE commit found at $HEAD_SHA"; EE_REF=''; }
+          fi
+          if [ -n "$EE_REF" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
-            echo "ee_repo_ref=$(cat ./backend/ee-repo-ref.txt)" >> "$GITHUB_OUTPUT"
+            echo "ee_repo_ref=$EE_REF" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
           fi
