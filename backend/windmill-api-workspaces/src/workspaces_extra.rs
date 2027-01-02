@@ -25,7 +25,7 @@ use windmill_common::{
     db::UserDB,
     error::{Error, Result},
     utils::require_admin,
-    workspaces::{DataTable, DEV_WORKSPACE_LOCK_RULE_NAME},
+    workspaces::{DataTable, PaidPlan, DEV_WORKSPACE_LOCK_RULE_NAME},
 };
 use windmill_queue::schedule::{get_schedule_opt, push_scheduled_job};
 
@@ -2449,7 +2449,7 @@ async fn require_cloud_self_serve_deletion(db: &DB, authed: &ApiAuthed, w_id: &s
     windmill_api_auth::require_unrestricted_credentials(db, authed, "Deleting a workspace").await?;
     // The Stripe customer is only known from the workspace's settings: deleting them under a live
     // subscription leaves it invoicing with no billing portal to cancel it from. An enterprise
-    // arrangement sets `premium` with no plan, and is not for one admin to end.
+    // arrangement is not for one admin to end.
     let (premium, plan) = sqlx::query_as::<_, (bool, Option<String>)>(
         "SELECT workspace.premium, workspace_settings.plan FROM workspace
          LEFT JOIN workspace_settings ON workspace_settings.workspace_id = workspace.id
@@ -2458,12 +2458,11 @@ async fn require_cloud_self_serve_deletion(db: &DB, authed: &ApiAuthed, w_id: &s
     .bind(w_id)
     .fetch_one(db)
     .await?;
-    match plan.as_deref() {
-        Some("team_canceled") => Ok(()),
-        Some(_) => Err(Error::BadRequest(format!(
+    match PaidPlan::of(premium, plan.as_deref()) {
+        Some(PaidPlan::Subscription) => Err(Error::BadRequest(format!(
             "Workspace {w_id} is on a paid plan. Cancel its subscription from its billing settings before deleting it, or contact support@windmill.dev if it is archived."
         ))),
-        None if premium => Err(Error::BadRequest(format!(
+        Some(PaidPlan::Enterprise) => Err(Error::BadRequest(format!(
             "Workspace {w_id} is on an enterprise plan. Contact support@windmill.dev to delete it."
         ))),
         None => Ok(()),

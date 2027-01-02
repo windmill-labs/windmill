@@ -10,7 +10,10 @@
 		setDarkModeVariant,
 		type DarkModeVariant
 	} from '$lib/darkModeVariant'
+	import { isCloudHosted } from '$lib/cloud'
+	import { devopsRole, superadmin } from '$lib/stores'
 	import { ACCOUNT_SETTINGS_LINKS } from './accountSettingsLinks'
+	import DeleteAccount from './DeleteAccount.svelte'
 
 	let { open = $bindable() }: { open?: boolean } = $props()
 
@@ -56,6 +59,11 @@
 					</ListRow>
 				{/each}
 			</div>
+
+			<!-- The server has a superadmin or devops account give up its role first. -->
+			{#if isCloudHosted() && !$superadmin && !$devopsRole}
+				<DeleteAccount />
+			{/if}
 
 			<div class="flex items-center gap-1 text-xs text-secondary">Windmill <Version /></div>
 		</div>

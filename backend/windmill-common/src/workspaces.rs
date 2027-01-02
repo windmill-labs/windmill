@@ -4725,6 +4725,27 @@ const EMAIL_COLUMNS: [(&str, &str); 4] = [
     ("usage", "id"),
 ];
 const EMAIL_COLUMN_WIDTH: i32 = 255;
+/// What a workspace is paying under, from `workspace.premium` and `workspace_settings.plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaidPlan {
+    /// A Stripe subscription that is not canceled.
+    Subscription,
+    /// An enterprise arrangement, which sets `premium` with no plan.
+    Enterprise,
+}
+
+impl PaidPlan {
+    pub fn of(premium: bool, plan: Option<&str>) -> Option<Self> {
+        match plan {
+            Some("team_canceled") => None,
+            Some(_) => Some(Self::Subscription),
+            None if premium => Some(Self::Enterprise),
+            None => None,
+        }
+    }
+}
+
 static EMAIL_COLUMNS_WIDENED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
