@@ -110,6 +110,8 @@ if [ "$MOVE_NEW_FILES" == "NO" ]; then
   ce_file="${ee_file/${EE_CODE_DIR}/}"
   ce_file="${root_dirpath}/backend/${ce_file}"
     if [ "$COPY" == "YES" ]; then
+      # The EE commit may have a directory this checkout lacks (a review of a PR runs from main).
+      mkdir -p "$(dirname "${ce_file}")"
       cp "${ee_file}" "${ce_file}"
       echo "File copied '${ee_file}' -->> '${ce_file}'"
     else
