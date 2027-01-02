@@ -1110,10 +1110,6 @@ pub(crate) struct DeleteWorkspaceQuery {
     pub(crate) only_delete_forks: Option<bool>,
 }
 
-/// How long the request waits for the deletion before answering that it continues without it.
-/// Under the idle timeouts proxies commonly default to.
-const DELETE_WORKSPACE_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
-
 /// Runs the deletion detached from the request: it takes time proportional to the workspace's
 /// jobs, and a client or proxy giving up would otherwise roll it back, on every attempt alike.
 pub(crate) async fn delete_workspace(
@@ -1123,10 +1119,7 @@ pub(crate) async fn delete_workspace(
     Query(dwq): Query<DeleteWorkspaceQuery>,
 ) -> Result<String> {
     let origin = windmill_common::request_origin::current();
-    let id = w_id.clone();
-    // Tracked so a shutdown waits for it: one between the commit and the cleanup after it would
-    // leave a fork's storage behind.
-    let task = crate::workspaces::BACKGROUND_FORKS.track_future(async move {
+    windmill_common::log_context::spawn_with_log_context(async move {
         let run = delete_workspace_inner(&db, &w_id, authed, dwq);
         let result = match origin {
             Some(o) => windmill_common::request_origin::scope((*o).clone(), run).await,
@@ -1137,17 +1130,9 @@ pub(crate) async fn delete_workspace(
             tracing::warn!("deleting workspace {w_id} failed: {e:#}");
         }
         result
-    });
-    let mut deletion = windmill_common::log_context::spawn_with_log_context(task);
-    match tokio::time::timeout(DELETE_WORKSPACE_WAIT, &mut deletion).await {
-        Ok(done) => {
-            done.map_err(|e| Error::internal_err(format!("deleting workspace {id}: {e}")))?
-        }
-        Err(_) => Ok(format!(
-            "Workspace {id} is large: its deletion continues in the background, and it stays \
-             listed until that is done."
-        )),
-    }
+    })
+    .await
+    .map_err(|e| Error::internal_err(format!("deleting a workspace: {e}")))?
 }
 
 async fn delete_workspace_inner(
@@ -1364,6 +1349,9 @@ async fn delete_workspace_inner(
     )
     .execute(&mut *tx)
     .await?;
+    // Has a shutdown wait for the cleanup below, which nothing retries once this commits. The
+    // deletion up to here is left out: it can be long, and rolls back whole.
+    let _cleanup = crate::workspaces::BACKGROUND_FORKS.token();
     tx.commit().await?;
     windmill_api_auth::auth::invalidate_workspace_from_cache(w_id);
 

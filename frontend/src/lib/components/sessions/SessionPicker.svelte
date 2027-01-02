@@ -96,8 +96,7 @@
 		workspaceStore
 	} from '$lib/stores'
 	import { workspaceIsFork } from '$lib/utils/workspaceHierarchy'
-	import { AiService } from '$lib/gen'
-	import { deleteWorkspaceAndWait } from '$lib/utils/deleteWorkspace'
+	import { AiService, WorkspaceService } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
 	import { currentWorkspaceRootId, workspaceRootId } from './sessionScope.svelte'
 	import { page } from '$app/state'
@@ -866,7 +865,7 @@
 			removeSession(session.id)
 			if (forkToDelete) {
 				try {
-					await deleteWorkspaceAndWait(forkToDelete)
+					await WorkspaceService.deleteWorkspace({ workspace: forkToDelete })
 					await deleteSessionsForWorkspace(forkToDelete)
 					sendUserToast(`Deleted forked workspace ${forkToDelete}`)
 					await reconcileAfterWorkspaceChange()

@@ -29,7 +29,6 @@
 	import { userWorkspaces, workspaceStore } from '$lib/stores'
 	import { workspaceIsFork } from '$lib/utils/workspaceHierarchy'
 	import { DraftService, WorkspaceService, type DraftItemRef } from '$lib/gen'
-	import { deleteWorkspaceAndWait } from '$lib/utils/deleteWorkspace'
 	import WorkspaceFamilyPicker from './WorkspaceFamilyPicker.svelte'
 	import SessionMoveModal from './SessionMoveModal.svelte'
 	import { flushPendingSaves, moveSessionToFork, type MoveTarget } from './moveSessionToFork'
@@ -267,7 +266,7 @@
 			removeSession(sessionId)
 			if (forkToDelete) {
 				try {
-					await deleteWorkspaceAndWait(forkToDelete)
+					await WorkspaceService.deleteWorkspace({ workspace: forkToDelete })
 					await deleteSessionsForWorkspace(forkToDelete)
 					sendUserToast(`Deleted forked workspace ${forkToDelete}`)
 					await reconcileAfterWorkspaceChange()

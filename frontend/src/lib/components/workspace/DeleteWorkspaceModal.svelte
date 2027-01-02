@@ -7,8 +7,7 @@
 		deleteSessionsForWorkspace,
 		reconcileAfterWorkspaceChange
 	} from '$lib/components/sessions/sessionState.svelte'
-	import { WorkspaceService } from '$lib/gen'
-	import { isDeletionPending } from '$lib/utils/deleteWorkspace'
+	import { ApiError, WorkspaceService } from '$lib/gen'
 	import { sendUserToast } from '$lib/toast'
 
 	interface Props {
@@ -39,12 +38,23 @@
 		if (!target) return
 		const ws = target.id
 		target = undefined
-		const result = await WorkspaceService.deleteWorkspace({ workspace: ws })
+		let result: string
+		try {
+			result = await WorkspaceService.deleteWorkspace({ workspace: ws })
+		} catch (e) {
+			// A proxy gave up waiting; the server finishes the deletion on its own.
+			if (!(e instanceof ApiError && (e.status === 504 || e.status === 524))) throw e
+			sendUserToast(
+				`Workspace ${ws} is large: its deletion continues in the background, and it stays listed until that is done.`
+			)
+			await onDeleted(ws)
+			return
+		}
 		// The server names any data table in another workspace that this left governed by nothing.
 		if (result.includes('no longer resolve')) {
 			sendUserToast(result, 'warning', [], undefined, 20000)
 		}
-		sendUserToast(isDeletionPending(result) ? result : `Deleted workspace ${ws}`)
+		sendUserToast(`Deleted workspace ${ws}`)
 		// Best-effort client cleanup: a local IndexedDB failure must not keep the caller on the
 		// deleted workspace.
 		try {

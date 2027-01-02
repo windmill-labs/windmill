@@ -14,7 +14,6 @@ import {
 } from "../../utils/git.ts";
 import process from "node:process";
 import { apiErrorMessage } from "../../utils/utils.ts";
-import { deleteWorkspaceAndWait } from "../../utils/delete_workspace.ts";
 import { WM_FORK_PREFIX } from "../../core/constants.ts";
 import { tryResolveBranchWorkspace } from "../../core/context.ts";
 import {
@@ -669,7 +668,9 @@ async function deleteWorkspaceFork(
     remote.endsWith("/") ? remote.substring(0, remote.length - 1) : remote
   );
 
-  const result = await deleteWorkspaceAndWait(forkWorkspaceId);
+  const result = await wmill.deleteWorkspace({
+    workspace: forkWorkspaceId
+  });
   log.info(
     colors.green(`✅ Forked workspace '${forkWorkspaceId}' deleted successfully!\n${result}`),
   );

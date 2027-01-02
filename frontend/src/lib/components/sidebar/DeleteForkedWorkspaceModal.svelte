@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { GitSyncService, WorkspaceService, type BranchPullRequest } from '$lib/gen'
-	import { deleteWorkspaceAndWait, isDeletionPending } from '$lib/utils/deleteWorkspace'
 	import { logForkGit, pickPullRequest } from '$lib/forkPullRequests'
 	import { sendUserToast } from '$lib/toast'
 	import { clearStores, switchWorkspace } from '$lib/storeUtils'
@@ -221,7 +220,7 @@
 						(err) =>
 							sendUserToast(`Failed to drop fork ducklake namespaces of ${child.id}: ${err}`, true)
 					)
-					await deleteWorkspaceAndWait(child.id)
+					await WorkspaceService.deleteWorkspace({ workspace: child.id })
 				} catch (err) {
 					sendUserToast(`Failed to delete forked child ${child.id}: ${err}`, true)
 					return
@@ -243,7 +242,7 @@
 		await deleteSessionsForWorkspace(workspace).catch((e) =>
 			console.error('Session cleanup after workspace delete failed', e)
 		)
-		sendUserToast(isDeletionPending(result) ? result : 'You deleted the workspace')
+		sendUserToast('You deleted the workspace')
 		if (parentStillAccessible && parentId) {
 			// Refresh the workspace list AND reconcile session lifecycle before
 			// landing on the parent. The refresh keeps the sidebar's
