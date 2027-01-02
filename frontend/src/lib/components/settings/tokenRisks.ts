@@ -49,6 +49,16 @@ export const TOKEN_RISK_INFO: Record<
 			n === 1
 				? `1 token has not been used in over ${STALE_TOKEN_DAYS} days`
 				: `${n} tokens have not been used in over ${STALE_TOKEN_DAYS} days`
+	},
+	unbounded_mint_expiry: {
+		badge: 'Mints longer-lived tokens',
+		color: 'orange',
+		tooltip:
+			'Can create tokens that expire later than itself: a leaked copy can mint a new token that keeps working after this one expires or is deleted',
+		summary: (n) =>
+			n === 1
+				? '1 token can create tokens that outlive it'
+				: `${n} tokens can create tokens that outlive them`
 	}
 }
 

@@ -116,6 +116,7 @@
 
 	let pickedScopes = $state<string[] | null>(null)
 	let readOnly = $state(false)
+	let unboundedMintExpiry = $state(false)
 	let allowedIpsText = $state('')
 	let allowedIps = $derived(
 		allowedIpsText
@@ -289,7 +290,8 @@
 					super_admin: mcpMode ? mcpSuperAdmin : carrySuperAdmin,
 					admin: carryAdmin,
 					allowed_ips:
-						$enterpriseLicense && !mcpMode && allowedIps.length > 0 ? allowedIps : undefined
+						$enterpriseLicense && !mcpMode && allowedIps.length > 0 ? allowedIps : undefined,
+					unbounded_mint_expiry: !mcpMode && unboundedMintExpiry ? true : undefined
 				} as NewToken
 			})
 
@@ -827,6 +829,24 @@
 					{/if}
 				</div>
 			{/if}
+
+			<div class="mt-4 flex flex-col gap-2">
+				<Toggle
+					bind:checked={unboundedMintExpiry}
+					options={{
+						right: 'Can create tokens that outlive it',
+						rightTooltip:
+							'Off, tokens this token creates expire no later than it does. On, it can create longer-lived ones, as your browser session can. Turn it on only for automation that creates its own tokens.'
+					}}
+					size="xs"
+				/>
+				{#if unboundedMintExpiry}
+					<Alert type="warning" size="xs" title="A leaked copy can outlive this token">
+						Anyone holding it can create a token that stays valid after this one expires or is
+						deleted. Tokens it creates cannot carry this setting.
+					</Alert>
+				{/if}
+			</div>
 
 			{#if $enterpriseLicense}
 				<div class="mt-4 flex flex-col gap-1">

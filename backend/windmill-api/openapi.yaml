@@ -8231,10 +8231,23 @@ paths:
       responses:
         "201":
           description: token created
+          headers:
+            x-windmill-token-expiration:
+              description: |
+                The expiration the token was given, absent when it does not expire. It can be
+                earlier than the one asked for when the instance limits token lifetimes.
+              schema:
+                type: string
+                format: date-time
           content:
             text/plain:
               schema:
                 type: string
+        "400":
+          description: |
+            Refused, for instance when the expiration asked for is later than the calling
+            token's own (only a browser session, or a token with unbounded_mint_expiry, may
+            create tokens outliving it).
 
   /users/tokens/impersonate:
     post:
@@ -8617,7 +8630,7 @@ paths:
           in: query
           schema:
             type: string
-            enum: [all, superadmin, admin, all_workspaces, never_expires, unused]
+            enum: [all, superadmin, admin, all_workspaces, never_expires, unused, unbounded_mint_expiry]
         - name: search
           description: case-insensitive substring of the owner's email or the token's label
           in: query
@@ -36325,8 +36338,9 @@ components:
       description: >
         superadmin / admin: minted with those rights (and the owner still an admin where the token
         reaches), not narrowed by scopes or read-only mode. all_workspaces: not bound to a workspace.
-        never_expires: no expiration. unused: not used in over 90 days.
-      enum: [superadmin, admin, all_workspaces, never_expires, unused]
+        never_expires: no expiration. unused: not used in over 90 days. unbounded_mint_expiry:
+        may create tokens that expire later than itself.
+      enum: [superadmin, admin, all_workspaces, never_expires, unused, unbounded_mint_expiry]
 
     TokenRiskCounts:
       type: object
@@ -36341,12 +36355,15 @@ components:
           type: integer
         unused:
           type: integer
+        unbounded_mint_expiry:
+          type: integer
       required:
         - superadmin
         - admin
         - all_workspaces
         - never_expires
         - unused
+        - unbounded_mint_expiry
 
     TokenForReview:
       type: object
@@ -36533,6 +36550,13 @@ components:
             restricted to them when this is omitted.
           items:
             type: string
+        unbounded_mint_expiry:
+          type: boolean
+          description: |
+            Let the token create tokens that expire later than itself, as a browser session
+            can. Only a browser session may set it, and a token carrying it cannot pass it on.
+            Without it, a token's tokens expire no later than it does, and asking for a later
+            expiration is refused. Defaults to false.
 
     NewTokenImpersonate:
       type: object

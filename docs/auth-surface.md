@@ -154,7 +154,8 @@ Symbols, not line numbers, are cited: they drift less.
   setting, and CLIs already installed never will. The CLI authorization page (`/user/cli`) reads
   it only to offer the lifetimes that would be kept (30 days by default). The CLI signs in again
   on its own when its token expires, which is why the authorization page labels it
-  `cli-login:<username>`, reserved in `is_user_token` so its expiry does not email the user.
+  `cli-login:<username>` (kept out of `is_user_token` so its expiry does not email the user) and
+  creates it with `unbounded_mint_expiry` by default (see the next item).
   `wmill workspace login` replaces a profile's token before it expires, and revokes the previous
   one only when that label shows the browser login minted it. A token
   owned by a service account is exempt: one in the workspace the token names, or in any workspace
@@ -171,6 +172,17 @@ Symbols, not line numbers, are cited: they drift less.
   settings API and config sync reject any value `parse_max_token_expiration_days` cannot read, since
   the token routes would read it as no ceiling; `parseMaxTokenExpirationDays` in the frontend must
   accept exactly the same values.
+- **A token's own tokens expire no later than it does** (`minted_token_expiry_limit`), in
+  `tokens/create` and when a token's expiration is changed. Exempt: a browser session, and a token
+  carrying `unbounded_mint_expiry`, which only a session can set (`create_token` refuses it from
+  any other caller, and `create_token_internal` drops it) and which is never passed on. It is the
+  `unbounded_mint_expiry` risk in `token_risk`, reported even on a `self_managed` token, and the
+  `users.token.create` audit entry records it. Past that ceiling an expiration the request names
+  is refused with a 400 when the caller is a token a person holds; a job token or an
+  `impersonation:` token is shortened instead, since the SDK's `create_token` in a job and the
+  editor's language-server token ask for a fixed lifetime longer than theirs. The stored expiration
+  comes back in the `x-windmill-token-expiration` header. The expiry sweep audits each user token it
+  deletes as `users.token.expire`, under `global`.
 - **A token's label decides whether its expiry raises alerts.** When `delete_expired_items` removes
   an expired `token` row, the monitor emails the owner and raises a critical alert (if enabled);
   rows registered by `register_token_expiry_notification` also get an "expiring soon" warning first,

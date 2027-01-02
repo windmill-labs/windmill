@@ -1972,6 +1972,9 @@ async fn report_token_expiration(db: &DB, token: &TokenRow, expired: bool) {
     };
 
     tracing::info!("{}", alert_message);
+    if expired {
+        audit_token_expiry_deletion(db, token, prefix).await;
+    }
     if CRITICAL_ALERTS_ON_TOKEN_EXPIRY.load(Ordering::Relaxed) {
         report_critical_error(
             alert_message,
@@ -1983,6 +1986,42 @@ async fn report_token_expiration(db: &DB, token: &TokenRow, expired: bool) {
     }
     if let Some(email) = &token.email {
         send_email_if_possible(email_subject, &email_body, email);
+    }
+}
+
+/// Records the sweep deleting an expired user token in the audit log, under `global` like the
+/// token's `users.token.create` and `delete`: without it the token just stops appearing, and only
+/// the server log says why. Attributed to a reserved internal identity no user can hold; the
+/// owner, label and workspace go in the parameters.
+async fn audit_token_expiry_deletion(db: &DB, token: &TokenRow, prefix: &str) {
+    let author = windmill_common::audit::AuditAuthor {
+        username: windmill_common::users::SUPERADMIN_NOTIFICATION_EMAIL.to_string(),
+        email: windmill_common::users::SUPERADMIN_NOTIFICATION_EMAIL.to_string(),
+        username_override: None,
+        token_prefix: None,
+    };
+    let mut parameters = std::collections::HashMap::new();
+    if let Some(email) = token.email.as_deref() {
+        parameters.insert("owner", email);
+    }
+    if let Some(label) = token.label.as_deref() {
+        parameters.insert("label", label);
+    }
+    if let Some(workspace_id) = token.workspace_id.as_deref() {
+        parameters.insert("workspace", workspace_id);
+    }
+    if let Err(e) = windmill_audit::audit_oss::audit_log(
+        db,
+        &author,
+        "users.token.expire",
+        windmill_audit::ActionKind::Delete,
+        "global",
+        Some(prefix),
+        Some(parameters),
+    )
+    .await
+    {
+        tracing::error!("could not audit the deletion of expired token {prefix}****: {e}");
     }
 }
 

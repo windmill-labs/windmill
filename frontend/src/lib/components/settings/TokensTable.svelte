@@ -110,7 +110,9 @@
 
 	// The access column already shows a token's workspace and rights.
 	function rowBadgeRisks(risks: TokenRisk[]): TokenRisk[] {
-		return risks.filter((r) => r === 'never_expires' || r === 'unused')
+		return risks.filter(
+			(r) => r === 'never_expires' || r === 'unused' || r === 'unbounded_mint_expiry'
+		)
 	}
 
 	function handleTokenCreated(token: string) {

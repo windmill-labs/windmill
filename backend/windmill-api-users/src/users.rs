@@ -3896,7 +3896,7 @@ async fn create_token(
     OptJobAuthed { job_id, .. }: OptJobAuthed,
     Tokened { token }: Tokened,
     Json(mut token_config): Json<NewToken>,
-) -> Result<(StatusCode, String)> {
+) -> Result<(StatusCode, http::HeaderMap, String)> {
     forbid_elevated_job_token(&db, &authed.email, job_id).await?;
     check_token_create_rate_limit(&authed.username)?;
 
@@ -3912,6 +3912,13 @@ async fn create_token(
     {
         return Err(Error::BadRequest(
             "label collides with a reserved system-token namespace".to_string(),
+        ));
+    }
+    // Only a session may let a token mint tokens outliving it: it is a power a session holds,
+    // and a token granting it to another would let one leaked token renew itself forever.
+    if token_config.unbounded_mint_expiry == Some(true) && !authed.is_session_token {
+        return Err(Error::BadRequest(
+            "only a browser session can create a token with unbounded_mint_expiry".to_string(),
         ));
     }
 
@@ -3934,13 +3941,27 @@ async fn create_token(
         ));
     }
 
-    // A session acts as its user, who may create tokens outliving it; any other token's
-    // tokens expire no later than it does.
-    let caller_expiry = if authed.is_session_token {
-        None
-    } else {
-        windmill_api_auth::caller_credential_expiry(&db, &authed, &token).await?
-    };
+    // A session, or a token a session created with `unbounded_mint_expiry`, may create tokens
+    // outliving it; any other credential's tokens expire no later than it does. For a token a
+    // person holds, an expiration the request names past that point is refused rather than
+    // shortened: the caller asked for a lifetime it would not get, and a token that quietly dies
+    // weeks early fails far from its cause. A job or impersonation token is still shortened (see
+    // `MintedTokenExpiryLimit::refuse_beyond`), and so is an expiration left unset.
+    let limit = windmill_api_auth::minted_token_expiry_limit(&db, &authed, &token).await?;
+    let ceiling = limit.ceiling;
+    if let (true, Some(requested), Some(ceiling)) =
+        (limit.refuse_beyond, token_config.expiration, ceiling)
+    {
+        if requested > ceiling {
+            return Err(Error::BadRequest(format!(
+                "the token making this request expires at {}, so it cannot create one expiring \
+                 later ({}): ask for an expiration no later than that, or create the token from \
+                 a browser session",
+                ceiling.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                requested.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            )));
+        }
+    }
     token_config.expiration = windmill_api_auth::expiry_within(
         cap_token_expiration(
             &db,
@@ -3949,16 +3970,39 @@ async fn create_token(
             token_config.expiration,
         )
         .await?,
-        caller_expiry,
+        ceiling,
     );
+    let granted = token_config.expiration;
 
     let mut tx = db.begin().await?;
 
     let token = create_token_internal(&mut *tx, &db, &authed, token_config).await?;
 
     tx.commit().await?;
-    Ok((StatusCode::CREATED, token))
+    Ok((
+        StatusCode::CREATED,
+        granted_expiration_header(granted),
+        token,
+    ))
 }
+
+/// The expiration a new token was given, for callers to check against the one they asked for:
+/// the instance-wide ceiling still shortens it without an error (see `cap_token_expiration`).
+/// Microsecond precision, as Postgres stores it. Absent when the token does not expire.
+fn granted_expiration_header(granted: Option<chrono::DateTime<chrono::Utc>>) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    if let Some(granted) = granted {
+        if let Ok(value) = http::HeaderValue::from_str(
+            &granted.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        ) {
+            headers.insert(GRANTED_TOKEN_EXPIRATION_HEADER, value);
+        }
+    }
+    headers
+}
+
+/// Response header of `POST /users/tokens/create` naming the expiration the token was given.
+const GRANTED_TOKEN_EXPIRATION_HEADER: &str = "x-windmill-token-expiration";
 
 async fn impersonate(
     Extension(db): Extension<DB>,
@@ -4701,6 +4745,7 @@ pub struct TokenRiskCounts {
     pub all_workspaces: i64,
     pub never_expires: i64,
     pub unused: i64,
+    pub unbounded_mint_expiry: i64,
 }
 
 impl TokenRiskCounts {
@@ -4714,6 +4759,7 @@ impl TokenRiskCounts {
                 Some("all_workspaces") => c.all_workspaces = n,
                 Some("never_expires") => c.never_expires = n,
                 Some("unused") => c.unused = n,
+                Some("unbounded_mint_expiry") => c.unbounded_mint_expiry = n,
                 _ => {}
             }
         }
@@ -5117,17 +5163,16 @@ async fn update_token_limits(
                     requested,
                 )
                 .await?;
-                // As on create, only a session gives a token a life longer than its own. Refused
-                // rather than shortened: the caller's expiry may be earlier than the stored one.
-                if !authed.is_session_token {
-                    let caller_expiry =
-                        windmill_api_auth::caller_credential_expiry(&db, &authed, &caller_token)
-                            .await?;
-                    if windmill_api_auth::expiry_within(capped, caller_expiry) != capped {
-                        return Err(Error::BadRequest(
-                            "a token cannot extend a token's expiration beyond its own".to_string(),
-                        ));
-                    }
+                // As on create, only a session (or a token with `unbounded_mint_expiry`) gives a
+                // token a life longer than its own. Refused rather than shortened: the caller's expiry may be earlier than
+                // the stored one.
+                let caller_expiry =
+                    windmill_api_auth::minted_token_expiry_ceiling(&db, &authed, &caller_token)
+                        .await?;
+                if windmill_api_auth::expiry_within(capped, caller_expiry) != capped {
+                    return Err(Error::BadRequest(
+                        "a token cannot extend a token's expiration beyond its own".to_string(),
+                    ));
                 }
                 capped
             } else {
