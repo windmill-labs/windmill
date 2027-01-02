@@ -93,5 +93,27 @@ async fn a_workspace_admin_deletes_an_unsubscribed_workspace(
             .fetch_one(&db)
             .await?;
     assert!(!left);
+
+    #[cfg(all(feature = "enterprise", feature = "private"))]
+    {
+        let (email, parameters): (Option<String>, serde_json::Value) = sqlx::query_as(
+            "SELECT email, parameters FROM audit_partitioned
+             WHERE workspace_id = 'admins' AND operation = 'workspaces.delete'
+               AND resource = 'test-workspace'",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(email.as_deref(), Some("test2@windmill.dev"));
+        for (key, value) in [
+            ("name", "test-workspace"),
+            ("owner", "test-user"),
+            ("archived", "true"),
+            ("plan", "team_canceled"),
+            ("members", "3"),
+            ("as_workspace_admin", "true"),
+        ] {
+            assert_eq!(parameters[key], value, "{key} in {parameters}");
+        }
+    }
     Ok(())
 }

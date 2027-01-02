@@ -1130,9 +1130,9 @@ pub(crate) async fn delete_workspace(
     }
 
     let mut tx = db.begin().await?;
-    if !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
-        && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?
-    {
+    let as_workspace_admin = !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
+        && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?;
+    if as_workspace_admin {
         // `only_delete_forks` is how the MCP `delete_fork` tool calls, with a token minted without
         // its caller's restrictions: it stays with the fork's owner.
         if !*CLOUD_HOSTED || dwq.only_delete_forks.unwrap_or(false) {
@@ -1226,6 +1226,24 @@ pub(crate) async fn delete_workspace(
             vec![]
         });
 
+    // For the audit entry: nothing else says what the workspace was once its rows are gone.
+    let details = sqlx::query_scalar::<_, sqlx::types::Json<HashMap<String, String>>>(
+        "SELECT jsonb_strip_nulls(jsonb_build_object(
+             'name', w.name, 'owner', w.owner, 'created_at', w.created_at::text,
+             'archived', w.deleted::text, 'parent_workspace_id', w.parent_workspace_id,
+             'premium', w.premium::text, 'plan', ws.plan, 'customer_id', ws.customer_id,
+             'members', (SELECT count(*) FROM usr WHERE workspace_id = w.id)::text,
+             'as_workspace_admin', $2::bool::text))
+         FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+         WHERE w.id = $1",
+    )
+    .bind(&w_id)
+    .bind(as_workspace_admin)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|d| d.0)
+    .unwrap_or_default();
+
     delete_workspace_rows(&mut tx, &w_id).await?;
 
     // If this workspace is itself a dev workspace, deleting it dissolves the pairing, so also drop
@@ -1283,7 +1301,12 @@ pub(crate) async fn delete_workspace(
         ActionKind::Delete,
         "admins",
         Some(&w_id),
-        None,
+        Some(
+            details
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+        ),
     )
     .await?;
     // The id is free once this commits, and a workspace created under it next must not inherit
