@@ -2,7 +2,10 @@
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import { GitForkIcon } from 'lucide-svelte'
 	import CreateWorkspaceInner from './CreateWorkspaceInner.svelte'
-	import { workspaceStore } from '$lib/stores'
+	import { Alert, Button } from '$lib/components/common'
+	import { untrack } from 'svelte'
+	import { superadmin, workspaceStore } from '$lib/stores'
+	import { workspaceCreationAccess, type WorkspaceCreationAccess } from '$lib/workspaceCreation'
 	import { goto } from '$app/navigation'
 	import { page } from '$app/state'
 	import { toSameOriginRelativePath } from '$lib/logoutRedirect'
@@ -13,6 +16,11 @@
 
 	let { isFork = false }: Props = $props()
 	const rd = toSameOriginRelativePath(page.url.searchParams.get('rd'))
+
+	// Forks stay possible while new workspaces are disabled.
+	const access: Promise<WorkspaceCreationAccess> = untrack(() => isFork)
+		? Promise.resolve({ allowed: true })
+		: workspaceCreationAccess(!!$superadmin)
 </script>
 
 <CenteredModal title="{isFork ? 'Forking' : 'New'} Workspace" centerVertically={false}>
@@ -25,5 +33,18 @@
 			</span>
 		</div>
 	{/if}
-	<CreateWorkspaceInner {isFork} onFinish={() => goto(rd ?? '/')} />
+	{#await access then { reason }}
+		{#if reason}
+			<Alert type="info" title="New workspaces are disabled">
+				<span class="whitespace-pre-line">{reason}</span>
+			</Alert>
+			<div class="mt-6 flex justify-end">
+				<Button variant="default" unifiedSize="md" href="/user/workspaces"
+					>Back to workspaces</Button
+				>
+			</div>
+		{:else}
+			<CreateWorkspaceInner {isFork} onFinish={() => goto(rd ?? '/')} />
+		{/if}
+	{/await}
 </CenteredModal>

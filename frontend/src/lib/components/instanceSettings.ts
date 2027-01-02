@@ -889,6 +889,26 @@ export const settings: Record<string, Setting[]> = {
 	],
 	'Auth/OAuth/SAML': [
 		{
+			label: 'Disable new sign-ups and workspaces',
+			description:
+				'Refuse logins that would create an account, and new workspaces. Existing accounts, workspaces and forks keep working, and superadmins can still create users and workspaces.',
+			tooltip: 'People invited to a workspace who have no account yet are refused too.',
+			key: 'disable_signups',
+			fieldType: 'boolean',
+			storage: 'setting',
+			cloudonly: true
+		},
+		{
+			label: 'Message shown while sign-ups are disabled',
+			description:
+				'Explains why, on the public login page and wherever a workspace would be created. Plain text. Leave empty for a generic message.',
+			key: 'disable_signups_message',
+			fieldType: 'textarea',
+			placeholder: 'New sign-ups are paused while we investigate an incident.',
+			storage: 'setting',
+			cloudonly: true
+		},
+		{
 			label: 'Disable password login',
 			description:
 				'Hide the email/password form on the login page and reject password login requests. Use when you only want OAuth/SAML logins.',

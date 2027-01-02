@@ -112,6 +112,13 @@ pub const AUTOMATE_USERNAME_CREATION_SETTING: &str = "automate_username_creation
 pub const DISABLE_WORKSPACE_INVITE_EMAILS_SETTING: &str = "disable_workspace_invite_emails";
 pub const DISABLE_PASSWORD_LOGIN_SETTING: &str = "disable_password_login";
 pub const REQUIRE_TOTP_SETTING: &str = "require_totp";
+/// Cloud only: refuse self sign-ups and new workspaces, except a superadmin's. Read through
+/// [`signups_disabled_message`].
+pub const DISABLE_SIGNUPS_SETTING: &str = "disable_signups";
+/// What a refused visitor is told, shown to anonymous visitors on the login page.
+pub const DISABLE_SIGNUPS_MESSAGE_SETTING: &str = "disable_signups_message";
+const DEFAULT_SIGNUPS_DISABLED_MESSAGE: &str =
+    "New sign-ups and new workspaces are temporarily disabled. Existing accounts are not affected.";
 /// Refuse `?token=` on the MCP endpoints, leaving the `Authorization` header as the only way
 /// in. A URL-borne credential ends up in browser history, proxy logs and referrers, so an
 /// instance that cares sends MCP clients through the OAuth flow instead.
@@ -1053,6 +1060,30 @@ pub async fn load_values_from_global_settings(
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(|r| (r.name, r.value)).collect())
+}
+
+/// Why sign-ups and new workspaces are refused, or `None` while they are open. Always `None`
+/// off the managed cloud. Read from the database on each call, so that turning it on holds on
+/// every server at once.
+pub async fn signups_disabled_message(db: &Pool<Postgres>) -> error::Result<Option<String>> {
+    if !*crate::worker::CLOUD_HOSTED {
+        return Ok(None);
+    }
+    let settings = load_values_from_global_settings(
+        db,
+        &[DISABLE_SIGNUPS_SETTING, DISABLE_SIGNUPS_MESSAGE_SETTING],
+    )
+    .await?;
+    if settings.get(DISABLE_SIGNUPS_SETTING) != Some(&serde_json::Value::Bool(true)) {
+        return Ok(None);
+    }
+    let message = settings
+        .get(DISABLE_SIGNUPS_MESSAGE_SETTING)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(DEFAULT_SIGNUPS_DISABLED_MESSAGE);
+    Ok(Some(message.to_string()))
 }
 
 /// Return the instance's JWT secret, generating one only if the row holds nothing usable.

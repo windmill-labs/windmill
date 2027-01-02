@@ -8230,6 +8230,13 @@ async fn create_workspace(
     _check_nb_of_workspaces(&db).await?;
 
     if *CLOUD_HOSTED {
+        if let Some(message) =
+            windmill_common::global_settings::signups_disabled_message(&db).await?
+        {
+            if !windmill_api_auth::is_super_admin_authed(&db, &authed).await? {
+                return Err(Error::BadRequest(message));
+            }
+        }
         let nb_workspaces = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM workspace WHERE owner = $1",
             authed.email

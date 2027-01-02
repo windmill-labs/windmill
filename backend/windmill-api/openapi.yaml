@@ -611,6 +611,29 @@ paths:
               schema:
                 type: boolean
 
+  /auth/signup_status:
+    get:
+      security: []
+      summary: check if new sign-ups and new workspaces are disabled (cloud only)
+      operationId: getSignupStatus
+      tags:
+        - user
+      responses:
+        "200":
+          description: whether sign-ups are disabled, and why
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  disabled:
+                    type: boolean
+                  message:
+                    type: string
+                    description: the reason to show, set when disabled
+                required:
+                  - disabled
+
   /auth/request_password_reset:
     post:
       security: []

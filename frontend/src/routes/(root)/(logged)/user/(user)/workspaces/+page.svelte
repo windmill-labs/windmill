@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { tick, untrack } from 'svelte'
+	import { tick } from 'svelte'
 	import { run } from 'svelte/legacy'
 
 	import { goto } from '$lib/navigation'
@@ -18,7 +18,7 @@
 		getWorkspaceFromStorage,
 		roleCapabilities
 	} from '$lib/stores'
-	import { Button, Skeleton } from '$lib/components/common'
+	import { Alert, Button, Skeleton } from '$lib/components/common'
 	import Toggle from '$lib/components/Toggle.svelte'
 	import type AccountSettingsDrawers from '$lib/components/account/AccountSettingsDrawers.svelte'
 	import type SuperadminSettings from '$lib/components/SuperadminSettings.svelte'
@@ -42,9 +42,8 @@
 		Logs,
 		ServerCog
 	} from 'lucide-svelte'
-	import { isCloudHosted } from '$lib/cloud'
 	import { toRedirectTarget } from '$lib/logoutRedirect'
-	import { canCreateWorkspace } from '$lib/workspaceCreation'
+	import { workspaceCreationAccess, type WorkspaceCreationAccess } from '$lib/workspaceCreation'
 	import SimpleCreateWorkspace from '$lib/components/workspaceSettings/SimpleCreateWorkspace.svelte'
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
 	import { getUserExt } from '$lib/user'
@@ -167,21 +166,9 @@
 
 	let onlyAdminsWorkspace = $derived(allWorkspaces.length === 1 && allWorkspaces[0].id === 'admins')
 
-	async function getCreateWorkspaceRequireSuperadmin() {
-		createWorkspace = await canCreateWorkspace(false)
-	}
-
-	let createWorkspace = $state($superadmin || isCloudHosted())
-
-	run(() => {
-		if ($superadmin) {
-			createWorkspace = true
-		}
-	})
-
-	if (!untrack(() => createWorkspace)) {
-		getCreateWorkspaceRequireSuperadmin()
-	}
+	let creationAccess = $state<WorkspaceCreationAccess | undefined>(undefined)
+	void workspaceCreationAccess(!!$superadmin).then((access) => (creationAccess = access))
+	let createWorkspace = $derived(!!$superadmin || !!creationAccess?.allowed)
 
 	// Forced: this page hands the superadmin their instance settings and the list-all toggle,
 	// and stands the picker down entirely for a user who has nothing to pick — so a `false`
@@ -380,9 +367,9 @@
 			{#if workspaces && $usersWorkspaceStore}
 				{#if workspaces.length == 0}
 					<p class="text-xs text-secondary mt-2">
-						You are not a member of any workspace yet. Accept an invitation {#if createWorkspace}or
-							create your own{/if}
-						workspace.
+						You are not a member of any workspace yet. Accept an invitation{createWorkspace
+							? ' or create your own workspace'
+							: ''}.
 					</p>
 				{:else}
 					<WorkspaceTreeView
@@ -425,6 +412,10 @@
 						</Button>
 					</AnimatedButton>
 				</div>
+			{:else if creationAccess?.reason}
+				<Alert type="info" title="New workspaces are disabled" class="mt-4">
+					<span class="whitespace-pre-line">{creationAccess.reason}</span>
+				</Alert>
 			{/if}
 
 			{#if invites.length > 0}

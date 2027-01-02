@@ -26,6 +26,7 @@
 	} from 'lucide-svelte'
 	import { sendUserToast } from '$lib/toast'
 	import { onboardingProfile } from '$lib/onboardingProfile'
+	import { workspaceCreationAccess } from '$lib/workspaceCreation'
 
 	// Define step names as constants for better maintainability
 	const STEP_SOURCE = 'source'
@@ -70,13 +71,16 @@
 	/** Loads `alreadyPlaced`; true only when the account is known to have somewhere to go. */
 	async function loadWorkspaceStep(): Promise<boolean> {
 		try {
-			const [workspaces, invites] = await Promise.all([
+			const [workspaces, invites, creation] = await Promise.all([
 				WorkspaceService.listUserWorkspaces(),
-				UserService.listWorkspaceInvites()
+				UserService.listWorkspaceInvites(),
+				workspaceCreationAccess(false)
 			])
 			usersWorkspaceStore.set(workspaces)
-			alreadyPlaced = workspaces.workspaces.some((w) => w.id !== 'admins') || invites.length > 0
-			return alreadyPlaced
+			const placed = workspaces.workspaces.some((w) => w.id !== 'admins') || invites.length > 0
+			// Someone who may not create one goes to the picker too, which says why.
+			alreadyPlaced = placed || !creation.allowed
+			return placed
 		} catch (error) {
 			console.error('Could not prepare the workspace step:', error)
 			// Still asks the survey: a failed load says nothing about why they came.

@@ -463,6 +463,13 @@ Symbols, not line numbers, are cited: they drift less.
   profile routes are cloud-gated; for the rest, cloud only adds quotas.
 - **`CREATE_WORKSPACE_REQUIRE_SUPERADMIN`** defaults to `true` when unset; only the literal
   `"true"` enables it when set.
+- **`disable_signups`** (instance setting, cloud only, inert elsewhere) refuses the account a first
+  OAuth or SAML login would create (`login_externally`) and `POST /workspaces/create`, with
+  `disable_signups_message` as the error; `signups_disabled_message` (`global_settings.rs`) is the
+  one reader, and `GET /auth/signup_status` serves it unauthenticated to the login page. An
+  invited address without an account is refused too. Still allowed: existing accounts, accounts
+  and workspaces a superadmin creates (a `pending_oauth` account included), SCIM, guest sessions
+  and forks.
 - **The client IP** (`windmill-common/src/client_ip.rs`) is the TCP peer unless that peer is a
   trusted proxy. With `TRUSTED_PROXIES` unset, loopback and the private ranges are trusted, where
   the ingress or reverse proxy of a Helm or compose deployment sits, so audit entries, the login
