@@ -3677,7 +3677,7 @@ paths:
                       description: enabled members besides the account, service accounts excluded
                     other_admins:
                       type: integer
-                      description: enabled admins besides the account, service accounts excluded
+                      description: admins besides the account who can log in, service accounts excluded
                     paid_plan:
                       type: string
                       enum: [subscription, enterprise]

@@ -1445,6 +1445,9 @@ async fn leave_instance(Extension(db): Extension<DB>, authed: ApiAuthed) -> Resu
 /// The account and everything keyed on its address alone. Its memberships are
 /// [`delete_workspace_user_internal`]'s. `usage` and `ai_free_token_usage` are kept: signing up
 /// again with the same address must not renew the free quotas.
+///
+/// No authorization of its own: the caller must have established that the request comes from the
+/// account's holder under unrestricted credentials, or from a superadmin.
 pub async fn delete_account_rows(tx: &mut Transaction<'_, Postgres>, email: &str) -> Result<()> {
     revoke_mcp_oauth_grants(&mut **tx, email, None).await?;
     sqlx::query!("DELETE FROM token WHERE email = $1", email)
@@ -1505,7 +1508,11 @@ async fn administered_workspaces(
          JOIN workspace w ON w.id = usr.workspace_id
          LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
          CROSS JOIN LATERAL (
-             SELECT count(*) AS members, count(*) FILTER (WHERE o.is_admin) AS admins
+             SELECT count(*) AS members,
+                    -- One without an enabled account cannot log in to take over.
+                    count(*) FILTER (WHERE o.is_admin AND EXISTS (
+                        SELECT 1 FROM password p WHERE p.email = o.email AND NOT p.disabled
+                    )) AS admins
              FROM usr o
              WHERE o.workspace_id = w.id AND o.email <> $1
                AND NOT o.disabled AND NOT o.is_service_account
