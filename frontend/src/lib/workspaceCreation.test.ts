@@ -1,22 +1,33 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The module reaches the API for the username policy and the workspace list; the name
 // helper touches neither. `getGlobal` is a spy so the policy's failure path can be driven.
 const getGlobal = vi.fn()
+const getSignupStatus = vi.fn()
+const globalWhoami = vi.fn()
+const isCloudHosted = vi.fn(() => false)
 vi.mock('./gen', () => ({
 	SettingService: {
 		get getGlobal() {
 			return getGlobal
 		}
 	},
-	UserService: {},
+	UserService: {
+		getSignupStatus: () => getSignupStatus(),
+		globalWhoami: () => globalWhoami()
+	},
 	WorkspaceService: {}
 }))
 vi.mock('./stores', () => ({ usersWorkspaceStore: { set: () => {} } }))
 vi.mock('./storeUtils', () => ({ switchWorkspace: () => {} }))
-vi.mock('./cloud', () => ({ isCloudHosted: () => false }))
+vi.mock('./cloud', () => ({ isCloudHosted: () => isCloudHosted() }))
 
-import { defaultWorkspaceName, loadUsernamePolicy, usernameFromName } from './workspaceCreation'
+import {
+	defaultWorkspaceName,
+	loadUsernamePolicy,
+	usernameFromName,
+	workspaceCreationAccess
+} from './workspaceCreation'
 
 describe('defaultWorkspaceName', () => {
 	it('names the workspace after the person, not the address', () => {
@@ -84,5 +95,33 @@ describe('loadUsernamePolicy', () => {
 		expect(await loadUsernamePolicy()).toEqual({ automate: true })
 		getGlobal.mockResolvedValueOnce(null)
 		expect(await loadUsernamePolicy()).toEqual({ automate: true })
+	})
+})
+
+describe('workspaceCreationAccess on the cloud', () => {
+	beforeEach(() => {
+		isCloudHosted.mockReturnValue(true)
+		getSignupStatus.mockResolvedValue({ disabled: true, message: 'Back on Monday' })
+		globalWhoami.mockResolvedValue({ super_admin: false })
+	})
+	afterEach(() => isCloudHosted.mockReturnValue(false))
+
+	it('refuses with the reason while new workspaces are disabled', async () => {
+		expect(await workspaceCreationAccess(false)).toEqual({
+			allowed: false,
+			reason: 'Back on Monday'
+		})
+	})
+
+	it('lets a superadmin through even when the caller does not know it yet', async () => {
+		globalWhoami.mockResolvedValue({ super_admin: true })
+		expect(await workspaceCreationAccess(false)).toEqual({ allowed: true })
+	})
+
+	it('allows creation when enabled, or when the status cannot be read', async () => {
+		getSignupStatus.mockResolvedValueOnce({ disabled: false })
+		expect(await workspaceCreationAccess(false)).toEqual({ allowed: true })
+		getSignupStatus.mockRejectedValueOnce(new Error('502'))
+		expect(await workspaceCreationAccess(false)).toEqual({ allowed: true })
 	})
 })

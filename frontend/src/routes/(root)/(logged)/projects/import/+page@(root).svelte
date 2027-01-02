@@ -106,8 +106,10 @@
 	// The plan is consulted before the default so coming back from step 2 shows the
 	// choice that was made there. `canCreate` starts false and only turns true once
 	// the superadmin refresh or the settings fetch lands, so the fallback is derived
-	// rather than written at init.
-	const choice = $derived(chosen ?? plan.destination?.kind ?? (canCreate ? 'new' : 'existing'))
+	// rather than written at init. It also outranks the plan: a URL can carry `new` for
+	// someone who may not create.
+	const choice = $derived(canCreate ? (chosen ?? plan.destination?.kind ?? 'new') : 'existing')
+	const accessKnown = $derived(!!$superadmin || !!creationAccess)
 
 	// --------------------------------------------------------------------- step 2
 	let name = $state(plan.destination?.kind === 'new' ? plan.destination.name : '')
@@ -352,7 +354,14 @@
 					{/if}
 
 					<div class="mt-2 flex items-center justify-end">
-						<Button unifiedSize="sm" variant="accent" onClick={step1Continue}>Continue →</Button>
+						<Button
+							unifiedSize="sm"
+							variant="accent"
+							disabled={!accessKnown}
+							onClick={step1Continue}
+						>
+							Continue →
+						</Button>
 					</div>
 				</div>
 			</div>
