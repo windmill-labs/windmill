@@ -168,10 +168,10 @@ jobs:
         with:
           ref: refs/pull/${{ steps.pr.outputs.pr_number }}/merge
           fetch-depth: 1
-          # Don't persist github.token in .git/config: the review agent can read
-          # the checkout, and on the fork path that token (issue/PR write) would
-          # otherwise be exfiltratable. All later git ops target the public origin
-          # and need no auth; EE checkout and gh use their own explicit tokens.
+          # Don't persist github.token in .git/config: the review agent can read the
+          # checkout, and on the fork path it is steered by untrusted code. All later
+          # git ops target the public origin and need no auth; EE checkout and gh use
+          # their own explicit tokens.
           persist-credentials: false
 
       # Never expose the EE private-repo token to untrusted fork code. Skipping
@@ -349,7 +349,10 @@ jobs:
           effort: xhigh
           sandbox: ${{ steps.prompt.outputs.sandbox }}
           prompt-file: /tmp/codex-prompt.md
-          # The action admits only users with write access; these bots open PRs here.
+          # The action admits only users with write access. Commenters were already
+          # authorized by pr-review-commands.yml, which also accepts org members
+          # without it; empty on automatic runs. The bots open PRs here.
+          allow-users: ${{ inputs.triggered_by }}
           allow-bot-users: windmill-internal-app,windmill-release
 
   # Separate job: Codex can alter the machine it ran on, so the token that can
