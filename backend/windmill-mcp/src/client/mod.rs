@@ -13,8 +13,8 @@ use redacting::UrlRedactingClient;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rmcp::{
     model::{
-        CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation,
-        InitializeRequestParams, Tool as McpTool,
+        CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation,
+        InitializeRequestParams, ProtocolVersion, Tool as McpTool,
     },
     service::RunningService,
     transport::{
@@ -104,11 +104,13 @@ impl McpClient {
             StreamableHttpClientTransport::with_client(UrlRedactingClient(reqwest_client), config);
 
         // Set up client info
-        let client_info = ClientInfo::new(
+        let client_info = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("windmill-ai-agent", env!("CARGO_PKG_VERSION"))
                 .with_title("Windmill AI Agent"),
-        );
+        )
+        // The default names a version whose lifecycle has no `initialize`, which this sends.
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
 
         // Initialize the connection
         let client = client_info

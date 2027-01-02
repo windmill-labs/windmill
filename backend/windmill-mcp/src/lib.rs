@@ -38,12 +38,63 @@ pub mod client_registration;
 pub mod oauth {
     //! Re-exports of rmcp auth and oauth2 types for MCP OAuth implementations
 
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
-    use rmcp::transport::auth::AuthorizationMetadataSource;
-    pub use rmcp::transport::auth::{AuthorizationManager, AuthorizationMetadata};
+    use oauth2::{http, HttpRequest, HttpResponse};
+    pub use rmcp::transport::auth::AuthorizationMetadata;
+    use rmcp::transport::auth::{
+        AuthorizationManager, AuthorizationMetadataSource, OAuthHttpClient, OAuthHttpClientFuture,
+        OAuthHttpRequest,
+    };
+    use windmill_common::ssrf::{
+        mcp_server_allowance, mcp_ssrf_error_message, validate_url_for_ssrf_allowing,
+        PrivateHostAllowance,
+    };
 
     const DEFAULT_OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+    const MAX_DISCOVERY_RESPONSE_BYTES: usize = 1024 * 1024;
+
+    /// Checks and pins every discovery request, not only those to the MCP server: its
+    /// metadata names further URLs to fetch, on hosts of its choosing. rmcp checks only
+    /// the host strings of those, and its own resolver filter ignores
+    /// `ALLOW_PRIVATE_MCP_SERVER_URLS`.
+    struct DiscoveryHttpClient {
+        allowance: PrivateHostAllowance,
+    }
+
+    impl DiscoveryHttpClient {
+        async fn send(&self, request: HttpRequest) -> anyhow::Result<HttpResponse> {
+            let target =
+                validate_url_for_ssrf_allowing(&request.uri().to_string(), &self.allowance)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(mcp_ssrf_error_message(&e)))?;
+            let mut response = no_redirect_http_client_pinned(&target)?
+                .execute(request.try_into()?)
+                .await?;
+
+            let mut builder = http::Response::builder()
+                .status(response.status())
+                .version(response.version());
+            for (name, value) in response.headers() {
+                builder = builder.header(name, value);
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if body.len() + chunk.len() > MAX_DISCOVERY_RESPONSE_BYTES {
+                    anyhow::bail!("response exceeds {MAX_DISCOVERY_RESPONSE_BYTES} bytes");
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(builder.body(body)?)
+        }
+    }
+
+    impl OAuthHttpClient for DiscoveryHttpClient {
+        /// Never follows a redirect, whatever the request's policy: its target is unchecked.
+        fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+            Box::pin(async move { self.send(request.request).await.map_err(Into::into) })
+        }
+    }
 
     /// Discover the MCP server's OAuth metadata, refusing endpoints the server
     /// never advertised.
@@ -55,8 +106,20 @@ pub mod oauth {
     /// actually published — a guessed path would send them somewhere the
     /// operator never designated as an authorization server.
     pub async fn discover_authorization_metadata(
-        manager: &AuthorizationManager,
+        mcp_server_url: &str,
     ) -> anyhow::Result<AuthorizationMetadata> {
+        discover_allowing(mcp_server_url, mcp_server_allowance()).await
+    }
+
+    async fn discover_allowing(
+        mcp_server_url: &str,
+        allowance: PrivateHostAllowance,
+    ) -> anyhow::Result<AuthorizationMetadata> {
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            mcp_server_url,
+            Arc::new(DiscoveryHttpClient { allowance }),
+        )
+        .await?;
         let resolution = manager.resolve_metadata().await?;
         if resolution.source == AuthorizationMetadataSource::LegacyEndpointFallback {
             anyhow::bail!("MCP server does not publish OAuth authorization metadata");
@@ -143,6 +206,26 @@ pub mod oauth {
             handle.join().unwrap();
         }
 
+        /// Allowing the MCP server's private host must not allow the others its metadata names.
+        #[tokio::test]
+        async fn discovery_request_to_another_private_host_is_not_sent() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let (allowance, _) = PrivateHostAllowance::parse("mcp.internal");
+            let request = http::Request::get(format!("http://localhost:{port}/any?path=1"))
+                .body(Vec::new())
+                .unwrap();
+            let err = DiscoveryHttpClient { allowance }
+                .send(request)
+                .await
+                .expect_err("a host resolving to loopback must be refused");
+
+            assert!(err.to_string().contains("private"), "unexpected: {err}");
+            assert!(listener.accept().is_err(), "the request reached the host");
+        }
+
         /// A server publishing no OAuth metadata must be rejected, not have its
         /// endpoints guessed: rmcp's own fallback would invent `/authorize`,
         /// `/token` and `/register` on that host, and DCR and the token exchange
@@ -165,10 +248,8 @@ pub mod oauth {
                 }
             });
 
-            let manager = AuthorizationManager::new(format!("http://{addr}/mcp"))
-                .await
-                .expect("manager should construct");
-            let err = discover_authorization_metadata(&manager)
+            let (allowance, _) = PrivateHostAllowance::parse(&addr.to_string());
+            let err = discover_allowing(&format!("http://{addr}/mcp"), allowance)
                 .await
                 .expect_err("must not fall back to guessed endpoints");
             assert!(

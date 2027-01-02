@@ -26,7 +26,7 @@ use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     DiscoverResult, Implementation, InitializeRequestParams, InitializeResult, ListPromptsResult,
     ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ServerCapabilities, ServerInfo, SubscriptionFilter,
+    ProtocolVersion, ServerCapabilities, ServerConfig, SubscriptionFilter,
 };
 use rmcp::service::{RequestContext, RoleServer, SubscriptionContext};
 use rmcp::ErrorData;
@@ -556,7 +556,7 @@ impl<B: McpBackend> Runner<B> {
     async fn info_for(
         &self,
         context: &RequestContext<RoleServer>,
-    ) -> Result<ServerInfo, ErrorData> {
+    ) -> Result<ServerConfig, ErrorData> {
         let mut info = self.get_info();
         let McpContext { auth, mode, toolset, .. } = Self::extract_context(context)?;
         if let Some(ts) = toolset {
@@ -581,7 +581,7 @@ impl<B: McpBackend> Runner<B> {
 }
 
 impl<B: McpBackend> ServerHandler for Runner<B> {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         // Not `Implementation::from_build_env()`: its `env!` expands inside rmcp, so it
         // would name the SDK crate rather than this server.
         let server_info = Implementation::new("windmill", env!("CARGO_PKG_VERSION"))

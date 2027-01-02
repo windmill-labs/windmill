@@ -319,6 +319,11 @@ pub async fn validate_guest_jwks_url(url: &str) -> Result<ValidatedTarget, SsrfV
 /// Check an MCP server URL, allowing the private hosts `ALLOW_PRIVATE_MCP_SERVER_URLS` names
 /// (`true`/`1` for all of them, or a [`PrivateHostAllowance`] list).
 pub async fn validate_mcp_server_url(url: &str) -> Result<ValidatedTarget, SsrfValidationError> {
+    validate_url_for_ssrf_allowing(url, &mcp_server_allowance()).await
+}
+
+/// The private hosts `ALLOW_PRIVATE_MCP_SERVER_URLS` names.
+pub fn mcp_server_allowance() -> PrivateHostAllowance {
     // Read per call rather than cached, so warn about bad entries once, not on every connect.
     static WARN_INVALID: std::sync::Once = std::sync::Once::new();
     let value = std::env::var(ALLOW_PRIVATE_MCP_SERVER_URLS_ENV).unwrap_or_default();
@@ -331,7 +336,7 @@ pub async fn validate_mcp_server_url(url: &str) -> Result<ValidatedTarget, SsrfV
             )
         });
     }
-    validate_url_for_ssrf_allowing(url, &allowance).await
+    allowance
 }
 
 /// Save-time check only: the webhook is sent later from another task that resolves

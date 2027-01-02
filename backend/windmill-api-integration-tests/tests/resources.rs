@@ -1201,7 +1201,7 @@ async fn insert_completed_job_with_logs(db: &Pool<Postgres>) -> Uuid {
 #[sqlx::test(migrations = "../migrations", fixtures("base"))]
 async fn test_mcp_client_get_job_and_logs(db: Pool<Postgres>) -> anyhow::Result<()> {
     use rmcp::model::{
-        CallToolRequestParams, ClientCapabilities, ClientInfo, Implementation,
+        CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation,
         InitializeRequestParams,
     };
     use rmcp::service::{RoleClient, RunningService};
@@ -1232,7 +1232,7 @@ async fn test_mcp_client_get_job_and_logs(db: Pool<Postgres>) -> anyhow::Result<
     .auth_header("MCP_TOKEN");
     let transport = StreamableHttpClientTransport::from_config(config);
 
-    let client_info = ClientInfo::new(
+    let client_info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("test-client", "0.0.1"),
     );
