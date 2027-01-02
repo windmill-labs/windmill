@@ -19,7 +19,7 @@ use rmcp::model::{
     DiscoverResult, Implementation, InitializeRequestParams, InitializeResult, ListResourcesResult,
     ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
+    ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData;
@@ -247,7 +247,7 @@ impl<B: McpBackend> SessionRunner<B> {
     async fn info_for(
         &self,
         context: &RequestContext<RoleServer>,
-    ) -> Result<ServerInfo, ErrorData> {
+    ) -> Result<ServerConfig, ErrorData> {
         let caller = Self::caller(context)?;
         let workspaces = self.workspaces(&caller).await?;
         let instructions = match workspaces.as_slice() {
@@ -306,7 +306,7 @@ impl<B: McpBackend> SessionRunner<B> {
 
 impl<B: McpBackend> ServerHandler for SessionRunner<B> {
     /// Without instructions: those are built per caller, in `initialize` and `discover`.
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let server_info = Implementation::new("windmill", env!("CARGO_PKG_VERSION"))
             .with_title("Windmill")
             .with_website_url("https://windmill.dev");

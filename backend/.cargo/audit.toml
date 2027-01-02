@@ -4,7 +4,6 @@
 [advisories]
 ignore = [
     "RUSTSEC-2026-0442", # arrow-data
-    "RUSTSEC-2026-0661", # aws-smithy-json
     "RUSTSEC-2026-0387", # crypto-bigint
     "RUSTSEC-2026-0733", # eventsource-stream
     "RUSTSEC-2026-0258", # h2
@@ -37,9 +36,6 @@ ignore = [
     "RUSTSEC-2026-0097", # rand
     "RUSTSEC-2025-0009", # ring
     "RUSTSEC-2026-0235", # rkyv
-    "RUSTSEC-2026-0457", # rmcp
-    "RUSTSEC-2026-0461", # rmcp
-    "RUSTSEC-2026-0462", # rmcp
     "RUSTSEC-2023-0071", # rsa
     "RUSTSEC-2026-0486", # rustix
     "RUSTSEC-2026-0285", # rustls
