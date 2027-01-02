@@ -1,5 +1,4 @@
-//! What a helper gives up between fork and exec. Everything here runs in the forked child, so it
-//! may only make async-signal-safe calls.
+//! What a helper gives up before it reads a request.
 
 use crate::config::Config;
 
@@ -36,6 +35,7 @@ impl Limits {
 #[cfg(target_os = "linux")]
 const BASE_ADDRESS_SPACE: u64 = 8 * 1024 * 1024 * 1024;
 
+/// Runs in the forked child, between fork and exec, so it may only make async-signal-safe calls.
 pub(crate) fn in_child(_parent: libc::pid_t, _limits: &Limits) -> std::io::Result<()> {
     // SAFETY: plain system calls on values owned by this frame.
     unsafe {
@@ -74,4 +74,68 @@ pub(crate) fn in_child(_parent: libc::pid_t, _limits: &Limits) -> std::io::Resul
         libc::setrlimit(libc::RLIMIT_CORE, &no_core);
     }
     Ok(())
+}
+
+/// The user and group a helper started by root runs as: `nobody`.
+#[cfg(target_os = "linux")]
+const UNPRIVILEGED_ID: libc::uid_t = 65534;
+
+/// Whether `pid` may stop a process of another user. Only its effective set answers that: the
+/// bounding set, or what a child of it holds after exec, may still list a capability it gave up.
+#[cfg(target_os = "linux")]
+fn can_kill_other_users(pid: libc::pid_t) -> bool {
+    // From `linux/capability.h`; `libc` does not define them.
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    const CAP_KILL: u32 = 5;
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: libc::c_int,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let mut header = Header { version: LINUX_CAPABILITY_VERSION_3, pid };
+    let mut data = [Data::default(); 2];
+    // SAFETY: version 3 writes two `Data`, and both pointers outlive the call.
+    let read = unsafe { libc::syscall(libc::SYS_capget, &mut header, data.as_mut_ptr()) };
+    read == 0 && data[0].effective & (1 << CAP_KILL) != 0
+}
+
+/// Gives up root in a helper started by it. Called once the helper's binary is loaded, before it
+/// reads a request. A helper that is not root, that may not change user, or whose parent could no
+/// longer stop it, runs as it is.
+pub(crate) fn drop_root() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: plain system calls, made before any other thread is started.
+    unsafe {
+        if libc::geteuid() != 0 {
+            return;
+        }
+        let parent = libc::getppid();
+        if !can_kill_other_users(parent) {
+            eprintln!("parse helper: no CAP_KILL to stop it with, it keeps its parent's user");
+            return;
+        }
+        // Leaving uid 0 for good also clears every capability.
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setresgid(UNPRIVILEGED_ID, UNPRIVILEGED_ID, UNPRIVILEGED_ID) != 0
+            || libc::setresuid(UNPRIVILEGED_ID, UNPRIVILEGED_ID, UNPRIVILEGED_ID) != 0
+        {
+            eprintln!(
+                "parse helper: cannot give up root, it keeps its parent's user: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        // The kernel forgets the death signal when a process changes user.
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+        if libc::getppid() != parent {
+            libc::_exit(0);
+        }
+    }
 }
