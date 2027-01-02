@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.925.1](https://github.com/windmill-labs/windmill/compare/v1.925.0...v1.925.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* restore missing cloud import on the workspace picker ([#13588](https://github.com/windmill-labs/windmill/issues/13588)) ([c79cee4](https://github.com/windmill-labs/windmill/commit/c79cee46ce0647b7914975cf36055965b7202513))
+
 ## [1.925.0](https://github.com/windmill-labs/windmill/compare/v1.924.3...v1.925.0) (2027-01-02)
 
 
