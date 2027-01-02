@@ -1124,7 +1124,9 @@ pub(crate) async fn delete_workspace(
 ) -> Result<String> {
     let origin = windmill_common::request_origin::current();
     let id = w_id.clone();
-    let mut deletion = windmill_common::log_context::spawn_with_log_context(async move {
+    // Tracked so a shutdown waits for it: one between the commit and the cleanup after it would
+    // leave a fork's storage behind.
+    let task = crate::workspaces::BACKGROUND_FORKS.track_future(async move {
         let run = delete_workspace_inner(&db, &w_id, authed, dwq);
         let result = match origin {
             Some(o) => windmill_common::request_origin::scope((*o).clone(), run).await,
@@ -1136,6 +1138,7 @@ pub(crate) async fn delete_workspace(
         }
         result
     });
+    let mut deletion = windmill_common::log_context::spawn_with_log_context(task);
     match tokio::time::timeout(DELETE_WORKSPACE_WAIT, &mut deletion).await {
         Ok(done) => {
             done.map_err(|e| Error::internal_err(format!("deleting workspace {id}: {e}")))?
@@ -1238,6 +1241,11 @@ async fn delete_workspace_inner(
     // child sharing the storage writes into it: deleting this link would destroy the child's
     // data, or leave its chain without the isolating fork, writing the root's own keys. Under the
     // lock forking this workspace takes, so no child can commit between the check and the delete.
+    // The pool's statement limit is sized for requests: one statement below covers all the
+    // workspace's jobs, and this lock waits for a concurrent deletion doing the same.
+    sqlx::query("SET LOCAL statement_timeout = '1h'")
+        .execute(&mut *tx)
+        .await?;
     windmill_common::workspaces::lock_fork_datatables(&mut tx, w_id).await?;
     let chain = windmill_common::workspaces::workspace_with_fork_ancestors(db, w_id).await?;
     let isolating_with_children = sqlx::query_scalar!(
@@ -1282,10 +1290,6 @@ async fn delete_workspace_inner(
     .ok_or_else(|| Error::NotFound(format!("Workspace {w_id} not found")))?
     .0;
 
-    // The pool's limit is sized for requests; one statement here covers all the workspace's jobs.
-    sqlx::query("SET LOCAL statement_timeout = '1h'")
-        .execute(&mut *tx)
-        .await?;
     delete_workspace_rows(&mut tx, w_id).await?;
 
     // If this workspace is itself a dev workspace, deleting it dissolves the pairing, so also drop
@@ -1441,6 +1445,7 @@ async fn delete_workspace_inner(
             .map(|(workspace_id, datatable)| format!("{workspace_id}/{datatable}"))
             .collect::<Vec<_>>()
             .join(", ");
+        tracing::warn!("deleted workspace {w_id}: data tables left unresolved: {stranded}");
         Ok(format!(
             concat!(
                 "Deleted workspace {}. These data tables were governed by it and no longer ",

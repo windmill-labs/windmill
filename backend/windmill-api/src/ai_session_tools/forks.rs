@@ -194,6 +194,9 @@ async fn delete_fork(ctx: &Ctx<'_>) -> ToolResult {
         ))
         .await?;
     let answer = js_str(&answer);
+    if answer.contains("continues in the background") {
+        return Ok(answer);
+    }
     Ok(format!(
         "Deleted fork \"{}\".{}",
         ctx.w_id,

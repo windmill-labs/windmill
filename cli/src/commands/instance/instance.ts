@@ -42,6 +42,7 @@ import {
   type SimplifiedSettings,
 } from "../../core/settings.ts";
 import { deepEqual, readTextFile } from "../../utils/utils.ts";
+import { deleteWorkspaceAndWait } from "../../utils/delete_workspace.ts";
 import { getActiveWorkspace } from "../workspace/workspace.ts";
 
 export interface Instance {
@@ -580,7 +581,7 @@ async function instancePush(opts: InstanceSyncOptions) {
 
       if (confirmDelete) {
         for (const workspace of workspacesToDelete) {
-          await wmill.deleteWorkspace({ workspace: workspace.id });
+          await deleteWorkspaceAndWait(workspace.id);
           log.info(colors.green.underline("Deleted workspace " + workspace.id));
         }
       }

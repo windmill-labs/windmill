@@ -1499,7 +1499,7 @@ pub async fn run_server(
     forks.close();
     if !forks.is_empty() {
         tracing::info!(
-            "server off. waiting for {} fork(s) being created",
+            "server off. waiting for {} workspace(s) being forked or deleted",
             forks.len()
         );
         forks.wait().await;

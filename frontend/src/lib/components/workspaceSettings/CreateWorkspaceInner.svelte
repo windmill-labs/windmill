@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { run } from 'svelte/legacy'
+	import { deleteWorkspaceAndWait } from '$lib/utils/deleteWorkspace'
 
 	import {
 		JobService,
@@ -426,7 +427,7 @@
 		const prefixedId = `${WM_FORK_PREFIX}${id}`
 		deletingExistingFork = true
 		try {
-			await WorkspaceService.deleteWorkspace({ workspace: prefixedId })
+			await deleteWorkspaceAndWait(prefixedId)
 			// Drop local sessions bound to this id so they don't resurface (or
 			// auto-unarchive) against a new fork recreated under the same id.
 			// Fire-and-forget: neither a slow nor a failing IndexedDB op should

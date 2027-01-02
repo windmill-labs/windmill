@@ -3,6 +3,7 @@
 	import CompareWorkspaces from '$lib/components/CompareWorkspaces.svelte'
 	import CompareDrafts from '$lib/components/CompareDrafts.svelte'
 	import { WorkspaceService, type WorkspaceComparison } from '$lib/gen'
+	import { deleteWorkspaceAndWait } from '$lib/utils/deleteWorkspace'
 	import { fetchWorkspaceComparison, invalidateWorkspaceComparison } from '$lib/workspaceComparison'
 	import CompareTargetPicker from '$lib/components/CompareTargetPicker.svelte'
 	import {
@@ -424,7 +425,7 @@
 		if (!currentWorkspaceId) return
 		acting = true
 		try {
-			await WorkspaceService.deleteWorkspace({ workspace: currentWorkspaceId })
+			await deleteWorkspaceAndWait(currentWorkspaceId)
 			sendUserToast(`Deleted fork ${currentWorkspaceId}`)
 			// Client session cleanup is best-effort: a local IndexedDB failure must
 			// not abort the redirect after a successful delete, leaving the user on

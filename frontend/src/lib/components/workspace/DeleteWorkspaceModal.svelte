@@ -8,6 +8,7 @@
 		reconcileAfterWorkspaceChange
 	} from '$lib/components/sessions/sessionState.svelte'
 	import { WorkspaceService } from '$lib/gen'
+	import { isDeletionPending } from '$lib/utils/deleteWorkspace'
 	import { sendUserToast } from '$lib/toast'
 
 	interface Props {
@@ -43,9 +44,7 @@
 		if (result.includes('no longer resolve')) {
 			sendUserToast(result, 'warning', [], undefined, 20000)
 		}
-		// A large workspace is still being deleted when the server answers.
-		const pending = result.includes('continues in the background')
-		sendUserToast(pending ? result : `Deleted workspace ${ws}`)
+		sendUserToast(isDeletionPending(result) ? result : `Deleted workspace ${ws}`)
 		// Best-effort client cleanup: a local IndexedDB failure must not keep the caller on the
 		// deleted workspace.
 		try {

@@ -1,5 +1,6 @@
 import { apiPath } from '$lib/apiPathParams'
 import { UserService, WorkspaceService } from '$lib/gen'
+import { deleteWorkspaceAndWait } from '$lib/utils/deleteWorkspace'
 import { switchWorkspace } from '$lib/storeUtils'
 import { userStore, workspaceStore } from '$lib/stores'
 import { getUserExt } from '$lib/user'
@@ -523,7 +524,7 @@ export class ImportExecution {
 	async deleteCreatedWorkspace(): Promise<void> {
 		const d = this.#plan.destination
 		if (!this.#workspaceCreated || d?.kind !== 'new') return
-		await WorkspaceService.deleteWorkspace({ workspace: d.id })
+		await deleteWorkspaceAndWait(d.id)
 		// Leave the app pointing somewhere that exists. The run switched into the
 		// workspace it created; without this the store keeps the deleted id, the
 		// layout persists it to local/sessionStorage, and the next full page load
