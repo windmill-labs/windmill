@@ -1,8 +1,9 @@
 name: Cargo audit
 
-# Fails when a RustSec advisory outside the baseline in backend/.cargo/audit.toml affects
-# backend/Cargo.lock. Not run on every Cargo.lock change: a newly published advisory would fail
-# pull requests that have nothing to do with it.
+# Fails when a RustSec vulnerability or unsoundness advisory outside the baseline in
+# backend/.cargo/audit.toml affects a lockfile whose binary ships in the image. Not run on every
+# Cargo.lock change: a newly published advisory would fail pull requests that have nothing to do
+# with it.
 on:
   schedule:
     - cron: "0 6 * * *"
@@ -18,6 +19,8 @@ permissions:
 env:
   CARGO_AUDIT_VERSION: 0.23.0
   CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+  # Relative to backend/.
+  LOCKFILES: Cargo.lock windmill-duckdb-ffi-internal/Cargo.lock
 
 jobs:
   audit:
@@ -38,15 +41,23 @@ jobs:
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
       # Run outside backend/ so that the baseline does not apply.
-      - name: List all advisories, baseline included
+      - name: List all vulnerable and unsound crates, baseline included
         working-directory: ${{ runner.temp }}
         run: |
-          cargo-audit audit --json --file "$GITHUB_WORKSPACE/backend/Cargo.lock" > audit.json || true
-          jq -r '
-            "| Advisory | Crate | Version | Patched | Title |", "|---|---|---|---|---|",
-            (.vulnerabilities.list[] | "| [\(.advisory.id)](https://rustsec.org/advisories/\(.advisory.id)) | \(.package.name) | \(.package.version) | \(.versions.patched | join(", ") | if . == "" then "none" else . end) | \(.advisory.title | gsub("\\|"; "\\|")) |")
-          ' audit.json >> "$GITHUB_STEP_SUMMARY"
+          for lock in $LOCKFILES; do
+            cargo-audit audit --json --file "$GITHUB_WORKSPACE/backend/$lock" > audit.json || true
+            jq -r --arg lock "$lock" '
+              "### backend/\($lock)", "", "| Advisory | Crate | Version | Patched | Title |", "|---|---|---|---|---|",
+              ((.vulnerabilities.list + (.warnings.unsound // []))[] | "| [\(.advisory.id)](https://rustsec.org/advisories/\(.advisory.id)) | \(.package.name) | \(.package.version) | \(.versions.patched | join(", ") | if . == "" then "none" else . end) | \(.advisory.title | gsub("\\|"; "\\|")) |"),
+              ""
+            ' audit.json >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Fail on advisories outside the baseline
         working-directory: backend
-        run: cargo-audit audit
+        run: |
+          status=0
+          for lock in $LOCKFILES; do
+            cargo-audit audit --deny unsound --file "$lock" || status=1
+          done
+          exit $status
