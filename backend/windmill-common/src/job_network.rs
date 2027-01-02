@@ -219,8 +219,11 @@ pub fn init(runs_jobs: bool) -> Result<(), String> {
     if POLICY.get().is_some() {
         return Ok(());
     }
-    let var = |name| std::env::var(name).unwrap_or_default();
-    let parsed = JobNetworkPolicy::parse(&var(DENY_ENV), &var(ALLOW_ENV), &nameservers())?;
+    let var = |name| match std::env::var(name) {
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name}: not valid UTF-8")),
+        value => Ok(value.unwrap_or_default()),
+    };
+    let parsed = JobNetworkPolicy::parse(&var(DENY_ENV)?, &var(ALLOW_ENV)?, &nameservers())?;
     if let Some(policy) = &parsed {
         #[cfg(target_os = "linux")]
         let installed = linux::install(policy);
