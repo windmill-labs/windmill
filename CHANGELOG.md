@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.927.0](https://github.com/windmill-labs/windmill/compare/v1.926.0...v1.927.0) (2027-01-02)
+
+
+### Features
+
+* limit which addresses jobs can connect to ([#13598](https://github.com/windmill-labs/windmill/issues/13598)) ([8e8e08b](https://github.com/windmill-labs/windmill/commit/8e8e08bbcc5d7e08c0546a2b1a0e6a66b03aa10e))
+
 ## [1.926.0](https://github.com/windmill-labs/windmill/compare/v1.925.1...v1.926.0) (2027-01-02)
 
 
