@@ -75,7 +75,8 @@ use deno_core::{
 };
 use deno_error::JsErrorBox;
 use deno_permissions::{
-    Permissions, PermissionsContainer, PermissionsOptions, RuntimePermissionDescriptorParser,
+    Host, NetDescriptor, Permissions, PermissionsContainer, PermissionsOptions,
+    RuntimePermissionDescriptorParser,
 };
 use deno_tls::{rustls::pki_types::CertificateDer, rustls::RootCertStore, RootCertStoreProvider};
 use deno_web::{BlobStore, InMemoryBroadcastChannel};
@@ -137,8 +138,18 @@ fn isolate_permissions(no_network: bool) -> anyhow::Result<PermissionsContainer>
         prompt: false,
         ..Default::default()
     };
-    let permissions = Permissions::from_options(parser.as_ref(), &options)
+    let mut permissions = Permissions::from_options(parser.as_ref(), &options)
         .map_err(|e| anyhow::anyhow!("invalid isolate permissions: {e}"))?;
+    let refused = windmill_common::job_network::policy().map(|p| p.refused_ranges());
+    if let Some(refused) = refused.filter(|r| !no_network && !r.is_empty()) {
+        // Not through the options, whose parser takes no IPv6 range. Deno checks these against
+        // resolved addresses too.
+        let refused = refused
+            .into_iter()
+            .map(|net| NetDescriptor(Host::IpSubnet(net), None))
+            .collect();
+        permissions.net = Permissions::new_unary(Some(vec![]), Some(refused), false);
+    }
     Ok(PermissionsContainer::new(parser, permissions))
 }
 

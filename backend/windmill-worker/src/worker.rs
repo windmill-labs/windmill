@@ -1568,7 +1568,7 @@ async fn get_otel_tracing_proxy_envs(
     {
         Some(p) => p,
         None => {
-            let reason = "OTEL tracing proxy is enabled but not available (not initialized yet, or NUM_WORKERS > 1). \
+            let reason = "OTEL tracing proxy is enabled but not available (not initialized yet, NUM_WORKERS > 1, or JOB_NETWORK_DENY is set). \
                 This job's HTTP requests will not be traced.";
             tracing::warn!("{}", reason);
             append_logs(job_id, w_id, format!("\n[warning] {reason}\n"), conn).await;

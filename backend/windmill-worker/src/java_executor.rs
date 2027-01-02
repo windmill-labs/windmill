@@ -378,6 +378,7 @@ pub async fn resolve<'a>(
         // wedged registry connection cannot park the job in `running` forever.
         let (timeout, ..) = resolve_job_timeout(conn, w_id, *job_id, None).await;
         let _heartbeat = JobPingHeartbeat::start(conn, *job_id, "java lockfile resolution");
+        crate::common::restrict_network(cmd.as_std_mut());
         let output = windmill_common::child_process::output_with_timeout(cmd, timeout)
             .await?
             .ok_or_else(|| {

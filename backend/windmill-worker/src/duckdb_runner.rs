@@ -521,6 +521,7 @@ async fn spawn_runner(
         }
     }
     crate::common::apply_nsjail_gvisor_compat(&cmd)?;
+    crate::common::restrict_network(cmd.as_std_mut());
     let mut child = cmd.spawn().map_err(|e| {
         Error::InternalErr(format!("Could not start the DuckDB runner ({mode:?}): {e}"))
     })?;

@@ -12,6 +12,7 @@ use windmill_api_auth::{
 };
 use windmill_api_users::users::WorkspaceInvite;
 use windmill_common::email_oss::send_email_if_possible;
+use windmill_common::job_network::restrict_pg_cli;
 use windmill_common::pg_params::typed;
 use windmill_common::runnable_ref::RunnableRef;
 use windmill_common::ssrf::{validate_webhook_url, webhook_ssrf_error_message};
@@ -3888,6 +3889,7 @@ pub(crate) async fn pg_dump_database(
     let dump_file = DumpFile::new()?;
 
     let (mut cmd, _root_cert) = pg_dump_command(pg_db, opts, &dump_file.path)?;
+    restrict_pg_cli(&mut cmd, &pg_db.host, pg_db.port.unwrap_or(5432) as u16).await?;
 
     let output = cmd
         .output()
@@ -4286,6 +4288,7 @@ mod restricted_replay_tests {
 /// plaintext socket and fail before the import ever starts.
 async fn server_setting_names(pg_db: &PgDatabase) -> Result<HashSet<String>> {
     let (mut cmd, _root_cert) = psql_command(pg_db)?;
+    restrict_pg_cli(&mut cmd, &pg_db.host, pg_db.port.unwrap_or(5432) as u16).await?;
     let output = cmd
         .arg("--tuples-only")
         .arg("--no-align")
@@ -4383,6 +4386,12 @@ pub(crate) async fn pg_import_dump(target_db: &PgDatabase, dump_file: &DumpFile)
     comment_out_unsupported_settings(dump_file, &supported_settings).await?;
 
     let (mut cmd, _root_cert) = psql_command(target_db)?;
+    restrict_pg_cli(
+        &mut cmd,
+        &target_db.host,
+        target_db.port.unwrap_or(5432) as u16,
+    )
+    .await?;
     let output = cmd
         .arg("--set")
         .arg("ON_ERROR_STOP=1")

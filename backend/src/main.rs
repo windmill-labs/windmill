@@ -901,6 +901,13 @@ async fn windmill_main() -> anyhow::Result<()> {
 
     let _guard = windmill_common::tracing_init::initialize_tracing(&hostname, &mode, &environment);
 
+    let runs_jobs = matches!(mode, Mode::Worker | Mode::Agent | Mode::Standalone);
+    windmill_common::job_network::init(runs_jobs).map_err(anyhow::Error::msg)?;
+    #[cfg(target_os = "linux")]
+    if windmill_common::job_network::is_restricted() {
+        windmill_parse_helper::set_child_setup(windmill_common::job_network::enter);
+    }
+
     match windmill_parse_helper::enable_current_exe() {
         Ok(()) => windmill_parse_helper::warm(1),
         Err(e) => tracing::warn!("parsing in this process, cannot locate its binary: {e}"),

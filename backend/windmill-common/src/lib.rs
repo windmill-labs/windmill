@@ -101,6 +101,7 @@ pub mod workspace_dependencies;
 pub mod git_sync_ee;
 pub mod git_sync_oss;
 pub mod item_digest;
+pub mod job_network;
 pub mod job_provenance;
 pub mod jobs;
 pub mod jwt;
@@ -1307,9 +1308,11 @@ impl PgDatabase {
         self.options.as_deref().filter(|o| !o.is_empty())
     }
 
-    fn uri_config(&self) -> Result<tokio_postgres::Config, error::Error> {
+    async fn uri_config(&self) -> Result<tokio_postgres::Config, error::Error> {
         let mut config: tokio_postgres::Config = self.to_uri().parse().map_err(to_anyhow)?;
         set_pg_keepalive(&mut config);
+        let port = self.port.unwrap_or(5432) as u16;
+        job_network::restrict_pg_config(&mut config, &self.host, port).await?;
         Ok(config)
     }
 
@@ -1603,25 +1606,25 @@ impl PgDatabase {
                 );
             }
 
-            let (client, connection) = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                self.uri_config()?
-                    .connect(MakeTlsConnector::new(connector.build().map_err(to_anyhow)?)),
-            )
-            .await
-            .map_err(to_anyhow)?
-            .map_err(to_anyhow)?;
+            let tls = MakeTlsConnector::new(connector.build().map_err(to_anyhow)?);
+            let (client, connection) =
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    let config = self.uri_config().await?;
+                    Ok::<_, error::Error>(config.connect(tls).await.map_err(to_anyhow)?)
+                })
+                .await
+                .map_err(to_anyhow)??;
 
             Ok((client, TokioPgConnection::Tls(connection)))
         } else {
             tracing::info!("Creating new connection");
-            let (client, connection) = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                self.uri_config()?.connect(NoTls),
-            )
-            .await
-            .map_err(to_anyhow)?
-            .map_err(to_anyhow)?;
+            let (client, connection) =
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    let config = self.uri_config().await?;
+                    Ok::<_, error::Error>(config.connect(NoTls).await.map_err(to_anyhow)?)
+                })
+                .await
+                .map_err(to_anyhow)??;
 
             Ok((client, TokioPgConnection::NoTls(connection)))
         }
@@ -1770,13 +1773,14 @@ impl PgDatabase {
         }
         set_pg_keepalive(&mut config);
 
-        let (client, connection) = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            config.connect(MakeTlsConnector::new(connector.build().map_err(to_anyhow)?)),
-        )
-        .await
-        .map_err(to_anyhow)?
-        .map_err(to_anyhow)?;
+        let tls = MakeTlsConnector::new(connector.build().map_err(to_anyhow)?);
+        let (client, connection) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                job_network::restrict_pg_config(&mut config, &self.host, port as u16).await?;
+                Ok::<_, error::Error>(config.connect(tls).await.map_err(to_anyhow)?)
+            })
+            .await
+            .map_err(to_anyhow)??;
 
         Ok((client, TokioPgConnection::Tls(connection)))
     }

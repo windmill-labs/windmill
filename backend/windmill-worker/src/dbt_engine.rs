@@ -879,6 +879,7 @@ async fn run_tool(
     conn: &Connection,
     ctx: &mut JobCtx<'_>,
 ) -> error::Result<()> {
+    crate::common::restrict_network(cmd.as_std_mut());
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

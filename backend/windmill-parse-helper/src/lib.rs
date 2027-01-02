@@ -116,6 +116,12 @@ pub fn enable(exe: PathBuf) {
     pool::enable(exe);
 }
 
+/// Runs `setup` in every helper between fork and exec, so it must be async-signal-safe; a helper
+/// whose setup fails does not start. To be called before [`enable`]. Unix only.
+pub fn set_child_setup(setup: fn() -> std::io::Result<()>) {
+    let _ = pool::CHILD_SETUP.set(setup);
+}
+
 /// [`enable`] with the binary this process runs.
 pub fn enable_current_exe() -> std::io::Result<()> {
     // `/proc/self/exe` still opens the running binary after it was replaced on disk.
