@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.926.0](https://github.com/windmill-labs/windmill/compare/v1.925.1...v1.926.0) (2027-01-02)
+
+
+### Features
+
+* let cloud users delete their account and workspaces ([#13592](https://github.com/windmill-labs/windmill/issues/13592)) ([18ef2d8](https://github.com/windmill-labs/windmill/commit/18ef2d81ed1f320675acf2fa0729d0c6425754a8))
+
+
+### Bug Fixes
+
+* **deps:** upgrade rmcp and the aws sdk ([#13591](https://github.com/windmill-labs/windmill/issues/13591)) ([c91d348](https://github.com/windmill-labs/windmill/commit/c91d348b95831609645982ab1dbd80500ad21dac))
+
 ## [1.925.1](https://github.com/windmill-labs/windmill/compare/v1.925.0...v1.925.1) (2027-01-02)
 
 
