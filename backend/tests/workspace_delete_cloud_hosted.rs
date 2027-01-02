@@ -14,12 +14,12 @@ async fn a_workspace_admin_deletes_an_unsubscribed_workspace(
     unsafe { std::env::set_var("CLOUD_HOSTED", "true") };
     initialize_tracing().await;
     let server = ApiServer::start(db.clone()).await?;
-    let url = format!(
-        "http://localhost:{}/api/workspaces/delete/test-workspace",
-        server.addr.port()
-    );
-    let delete = |token: &'static str| {
-        let req = reqwest::Client::new().delete(&url).bearer_auth(token);
+    let api = format!("http://localhost:{}/api/workspaces", server.addr.port());
+    let url = format!("{api}/delete/test-workspace");
+    let delete = |token: &'static str, query: &'static str| {
+        let req = reqwest::Client::new()
+            .delete(format!("{url}{query}"))
+            .bearer_auth(token);
         async move {
             let resp = req.send().await?;
             anyhow::Ok((resp.status().as_u16(), resp.text().await?))
@@ -40,21 +40,47 @@ async fn a_workspace_admin_deletes_an_unsubscribed_workspace(
     .execute(&db)
     .await?;
 
-    let (status, body) = delete("SECRET_TOKEN_3").await?;
+    let (status, body) = delete("SECRET_TOKEN_3", "").await?;
     assert_eq!(status, 403, "a member who is no admin: {body}");
-    let (status, body) = delete("SCOPED_TOKEN").await?;
-    assert!(
-        status == 401 || status == 403,
-        "a scoped token of an admin: {status} {body}"
-    );
-    let (status, body) = delete("SECRET_TOKEN_2").await?;
+    let (_, body) = delete("SCOPED_TOKEN", "").await?;
+    assert!(body.contains("unscoped token"), "{body}");
+    let (status, body) = delete("SECRET_TOKEN_2", "").await?;
     assert_eq!(status, 400, "a live subscription: {body}");
     assert!(body.contains("Cancel its subscription"), "{body}");
+
+    sqlx::query("UPDATE workspace_settings SET plan = NULL")
+        .execute(&db)
+        .await?;
+    sqlx::query("UPDATE workspace SET premium = true, is_fork = true WHERE id = 'test-workspace'")
+        .execute(&db)
+        .await?;
+    let (status, body) = delete("SECRET_TOKEN_2", "").await?;
+    assert_eq!(status, 400, "an enterprise plan: {body}");
+    assert!(body.contains("enterprise plan"), "{body}");
 
     sqlx::query("UPDATE workspace_settings SET plan = 'team_canceled'")
         .execute(&db)
         .await?;
-    let (status, body) = delete("SECRET_TOKEN_2").await?;
+    // What the MCP `delete_fork` tool sends.
+    let (status, body) = delete("SECRET_TOKEN_2", "?only_delete_forks=true").await?;
+    assert_eq!(status, 403, "a fork's admin who is not its owner: {body}");
+
+    // An archived workspace stays listed for its admins, and deletable by them.
+    sqlx::query("UPDATE workspace SET deleted = true WHERE id = 'test-workspace'")
+        .execute(&db)
+        .await?;
+    for (token, listed) in [("SECRET_TOKEN_2", 1), ("SECRET_TOKEN_3", 0)] {
+        let archived: Vec<serde_json::Value> = reqwest::Client::new()
+            .get(format!("{api}/list_archived"))
+            .bearer_auth(token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(archived.len(), listed, "{token}: {archived:?}");
+    }
+    let (status, body) = delete("SECRET_TOKEN_2", "").await?;
     assert_eq!(status, 200, "{body}");
     let left: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace WHERE id = 'test-workspace')")

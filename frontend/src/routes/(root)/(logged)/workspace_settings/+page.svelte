@@ -117,10 +117,10 @@
 	} from '$lib/components/workspaceSettings/DucklakeSettings.svelte'
 	import UnsavedConfirmationModal from '$lib/components/common/confirmationModal/UnsavedConfirmationModal.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
+	import DeleteWorkspaceModal from '$lib/components/workspace/DeleteWorkspaceModal.svelte'
 	import {
 		archiveSessionsForWorkspace,
 		countSessionsForWorkspace,
-		deleteSessionsForWorkspace,
 		reconcileAfterWorkspaceChange
 	} from '$lib/components/sessions/sessionState.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
@@ -157,7 +157,7 @@
 	// (archive → archive, delete → delete) via reconcileSessionsLifecycle. The
 	// confirmation modals warn how many sessions are affected first.
 	let archiveConfirmOpen = $state(false)
-	let deleteConfirmOpen = $state(false)
+	let deleteWorkspaceModal: DeleteWorkspaceModal | undefined = $state()
 	let affectedSessionCount = $state(0)
 	// A root workspace has no parent to fall back on, so archiving or deleting it asks for its
 	// ID typed out; a fork is disposable and keeps the one-click confirm.
@@ -167,11 +167,6 @@
 		affectedSessionCount = await countSessionsForWorkspace($workspaceStore ?? '')
 		typedWorkspaceId = ''
 		archiveConfirmOpen = true
-	}
-	async function openDeleteConfirm() {
-		affectedSessionCount = await countSessionsForWorkspace($workspaceStore ?? '')
-		typedWorkspaceId = ''
-		deleteConfirmOpen = true
 	}
 	async function doArchiveWorkspace() {
 		const ws = $workspaceStore ?? ''
@@ -200,18 +195,7 @@
 			await goto('/user/workspaces')
 		}
 	}
-	async function doDeleteWorkspace() {
-		const ws = $workspaceStore ?? ''
-		await WorkspaceService.deleteWorkspace({ workspace: ws })
-		sendUserToast(`Deleted workspace ${ws}`)
-		// Best-effort client cleanup — must not block navigation off the deleted
-		// workspace if a local IndexedDB op throws.
-		try {
-			await deleteSessionsForWorkspace(ws)
-			await reconcileAfterWorkspaceChange()
-		} catch (e) {
-			console.error('Session cleanup after workspace delete failed', e)
-		}
+	async function leaveDeletedWorkspace() {
 		workspaceStore.set(undefined)
 		usersWorkspaceStore.set(undefined)
 		await goto('/user/workspaces')
@@ -2426,7 +2410,11 @@
 											variant="default"
 											unifiedSize="md"
 											disabled={isSpecialWorkspace || !canDeleteWorkspace}
-											onClick={() => void openDeleteConfirm()}
+											onClick={() =>
+												void deleteWorkspaceModal?.open(
+													$workspaceStore ?? '',
+													requiresTypedWorkspaceId
+												)}
 										>
 											Delete workspace
 										</Button>
@@ -2474,33 +2462,10 @@
 								</div>
 							</ConfirmationModal>
 
-							<ConfirmationModal
-								open={deleteConfirmOpen}
-								title="Delete workspace"
-								confirmationText="Delete"
-								confirmDisabled={!typedWorkspaceIdMatches}
-								onConfirmed={async () => {
-									deleteConfirmOpen = false
-									await doDeleteWorkspace()
-								}}
-								onCanceled={() => (deleteConfirmOpen = false)}
-							>
-								<div class="flex flex-col gap-2">
-									<span>
-										Permanently deleting this workspace also permanently deletes its AI sessions{affectedSessionCount >
-										0
-											? ` (${affectedSessionCount})`
-											: ''}. This cannot be undone.
-									</span>
-									{#if isCloudHosted()}
-										<span>
-											We take regular backups, so a copy of the data remains in them until it is
-											permanently purged in 14 days.
-										</span>
-									{/if}
-									{@render typeWorkspaceIdToConfirm()}
-								</div>
-							</ConfirmationModal>
+							<DeleteWorkspaceModal
+								bind:this={deleteWorkspaceModal}
+								onDeleted={leaveDeletedWorkspace}
+							/>
 						{:else if tab == 'webhook'}
 							<SettingsPageHeader {...sectionHeaderProps('webhook')} />
 

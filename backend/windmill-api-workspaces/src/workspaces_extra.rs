@@ -1133,7 +1133,9 @@ pub(crate) async fn delete_workspace(
     if !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
         && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?
     {
-        if !*CLOUD_HOSTED {
+        // `only_delete_forks` is how the MCP `delete_fork` tool calls, with a token minted without
+        // its caller's restrictions: it stays with the fork's owner.
+        if !*CLOUD_HOSTED || dwq.only_delete_forks.unwrap_or(false) {
             return Err(Error::PermissionDenied(
                 "Deleting this workspace requires being the fork's owner or a superadmin"
                     .to_string(),
@@ -1391,7 +1393,7 @@ pub struct DropForkedDatatableDatabasesRequest {
 }
 
 /// Drop forked datatable databases. Returns errors per datatable that failed.
-/// Same permission as delete_workspace: fork owner or super admin.
+/// Requires being the fork's owner or a super admin.
 pub async fn drop_forked_datatable_databases(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -1399,7 +1401,6 @@ pub async fn drop_forked_datatable_databases(
     Path(w_id): Path<String>,
     Json(req): Json<DropForkedDatatableDatabasesRequest>,
 ) -> Result<Json<Vec<String>>> {
-    // Same permission check as delete_workspace: fork owner or super admin
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     let mut tx = db.begin().await?;
     if !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
@@ -1745,7 +1746,7 @@ async fn drop_database_with_sessions(
 /// the workspace storage. Driven by the `fork_ducklake_namespace` registry written at first
 /// fork attach, so it works even after settings drift. Returns errors per lake that failed;
 /// the registry row is only deleted once both cleanups succeeded, so a retry resumes.
-/// Same permission as delete_workspace: fork owner or super admin. `delete_workspace` also
+/// Requires being the fork's owner or a super admin. `delete_workspace` also
 /// runs this inline (the UI calls this endpoint first for error visibility; the inline run
 /// covers every other delete path — CLI, force-delete dialogs, direct API — whose row delete
 /// would otherwise CASCADE the registry away while orphaning the physical namespaces, which a
@@ -2389,20 +2390,26 @@ async fn require_cloud_self_serve_deletion(db: &DB, authed: &ApiAuthed, w_id: &s
     }
     windmill_api_auth::require_unrestricted_credentials(db, authed, "Deleting a workspace").await?;
     // The Stripe customer is only known from the workspace's settings: deleting them under a live
-    // subscription leaves it invoicing with no billing portal to cancel it from.
-    let plan = sqlx::query_scalar!(
-        "SELECT plan FROM workspace_settings WHERE workspace_id = $1",
-        w_id
+    // subscription leaves it invoicing with no billing portal to cancel it from. An enterprise
+    // arrangement sets `premium` with no plan, and is not for one admin to end.
+    let (premium, plan) = sqlx::query_as::<_, (bool, Option<String>)>(
+        "SELECT workspace.premium, workspace_settings.plan FROM workspace
+         LEFT JOIN workspace_settings ON workspace_settings.workspace_id = workspace.id
+         WHERE workspace.id = $1",
     )
-    .fetch_optional(db)
-    .await?
-    .flatten();
-    if plan.is_some_and(|p| p != "team_canceled") {
-        return Err(Error::BadRequest(format!(
-            "Workspace {w_id} is on a paid plan. Cancel its subscription from its billing settings before deleting it."
-        )));
+    .bind(w_id)
+    .fetch_one(db)
+    .await?;
+    match plan.as_deref() {
+        Some("team_canceled") => Ok(()),
+        Some(_) => Err(Error::BadRequest(format!(
+            "Workspace {w_id} is on a paid plan. Cancel its subscription from its billing settings before deleting it, or contact support@windmill.dev if it is archived."
+        ))),
+        None if premium => Err(Error::BadRequest(format!(
+            "Workspace {w_id} is on an enterprise plan. Contact support@windmill.dev to delete it."
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Destroying an ATTACHED dev workspace (or its data environments) must be a prod-admin
