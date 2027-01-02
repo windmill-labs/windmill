@@ -63,7 +63,7 @@
 {#snippet control()}
 	<label
 		for={id}
-		class="{className || ''} z-auto flex flex-row items-center duration-50 {disabled
+		class="{className || ''} z-auto flex w-fit flex-row items-center duration-50 {disabled
 			? 'grayscale opacity-50 cursor-not-allowed'
 			: 'cursor-pointer'}"
 		title={options?.title}
