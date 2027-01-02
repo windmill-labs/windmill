@@ -97,6 +97,8 @@ workflows:
         - 'actions-rust-lang/setup-rust-toolchain@v1.17.0'
         - 'actions/checkout@v4.4.0'
         - 'actions/upload-artifact@v4.6.2'
+    '.github/workflows/cargo-audit.yml':
+        - 'actions/checkout@v4.4.0'
     '.github/workflows/change-versions.yml':
         - 'actions-rs/toolchain@v1.0.7'
         - 'actions/checkout@v4.4.0'
