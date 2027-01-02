@@ -42,6 +42,7 @@
 		Logs,
 		ServerCog
 	} from 'lucide-svelte'
+	import { isCloudHosted } from '$lib/cloud'
 	import { toRedirectTarget } from '$lib/logoutRedirect'
 	import { workspaceCreationAccess, type WorkspaceCreationAccess } from '$lib/workspaceCreation'
 	import SimpleCreateWorkspace from '$lib/components/workspaceSettings/SimpleCreateWorkspace.svelte'
