@@ -575,7 +575,12 @@
 						variant="subtle"
 						unifiedSize="xs"
 						destructive
-						onClick={() => void deleteWorkspaceModal?.open(archived.id, true)}
+						onClick={() =>
+							void deleteWorkspaceModal?.open({
+								id: archived.id,
+								typeId: true,
+								isFork: !!archived.parent_workspace_id || archived.id.startsWith('wm-fork-')
+							})}
 					>
 						Delete
 					</Button>

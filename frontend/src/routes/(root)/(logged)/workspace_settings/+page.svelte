@@ -2411,10 +2411,11 @@
 											unifiedSize="md"
 											disabled={isSpecialWorkspace || !canDeleteWorkspace}
 											onClick={() =>
-												void deleteWorkspaceModal?.open(
-													$workspaceStore ?? '',
-													requiresTypedWorkspaceId
-												)}
+												void deleteWorkspaceModal?.open({
+													id: $workspaceStore ?? '',
+													typeId: requiresTypedWorkspaceId,
+													isFork: workspaceIsFork($workspaceStore, $userWorkspaces)
+												})}
 										>
 											Delete workspace
 										</Button>

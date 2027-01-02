@@ -16,23 +16,33 @@
 
 	let { onDeleted }: Props = $props()
 
-	let target: { id: string; typeId: boolean } | undefined = $state()
+	interface Target {
+		id: string
+		/** Ask for the workspace ID typed out before deleting. */
+		typeId: boolean
+		isFork: boolean
+	}
+
+	let target: Target | undefined = $state()
 	let sessionCount = $state(0)
 	let typedId = $state('')
 	const confirmDisabled = $derived(!!target?.typeId && typedId.trim() !== target.id)
 
-	/** `typeId`: ask for the workspace ID typed out before deleting. */
-	export async function open(workspaceId: string, typeId: boolean) {
-		sessionCount = await countSessionsForWorkspace(workspaceId)
+	export async function open(workspace: Target) {
+		sessionCount = await countSessionsForWorkspace(workspace.id)
 		typedId = ''
-		target = { id: workspaceId, typeId }
+		target = workspace
 	}
 
 	async function deleteTarget() {
 		if (!target) return
 		const ws = target.id
 		target = undefined
-		await WorkspaceService.deleteWorkspace({ workspace: ws })
+		const result = await WorkspaceService.deleteWorkspace({ workspace: ws })
+		// The server names any data table in another workspace that this left governed by nothing.
+		if (result.includes('no longer resolve')) {
+			sendUserToast(result, 'warning', [], undefined, 20000)
+		}
 		sendUserToast(`Deleted workspace ${ws}`)
 		// Best-effort client cleanup: a local IndexedDB failure must not keep the caller on the
 		// deleted workspace.
@@ -60,6 +70,9 @@
 				? ` (${sessionCount})`
 				: ''}. This cannot be undone.
 		</span>
+		{#if target?.isFork}
+			<span>Databases cloned for this fork's data tables are not dropped.</span>
+		{/if}
 		{#if isCloudHosted()}
 			<span>
 				We take regular backups, so a copy of the data remains in them until it is permanently
