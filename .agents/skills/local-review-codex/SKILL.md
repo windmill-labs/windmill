@@ -22,7 +22,7 @@ before the PR exists. Use this before `git push` on a non-trivial change.
 
 ## Prerequisites
 
-- `codex` CLI **>= 0.159.3** installed and authed via `codex login` or an `OPENAI_API_KEY` in the environment (which takes priority). Older CLIs reject the model with "requires a newer version of Codex"; `run.sh` checks the version up front. Upgrade with `npm install --global @openai/codex@0.159.3` (may need `sudo` for a global install). This matches the pin in `.github/workflows/codex-pr-review.yml` — the CLI version is the same on both sides.
+- `codex` CLI **>= 0.159.3** installed and authed via `codex login` or an `OPENAI_API_KEY` in the environment (which takes priority). Older CLIs reject the model with "requires a newer version of Codex"; `run.sh` checks the version up front. Upgrade with `npm install --global @openai/codex@0.159.3` (may need `sudo` for a global install). CI pins its own, newer version in `.github/workflows/codex-pr-review.yml`, which its keyless login needs.
 - `git fetch` the base ref if it's stale, so the merge-base is accurate.
 
 ## Run

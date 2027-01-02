@@ -254,14 +254,13 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
+      id-token: write
     uses: ./.github/workflows/codex-pr-review.yml
     with:
       pr_number: ${{ github.event.issue.number }}
       extra_prompt: ${{ needs.parse.outputs.extra_prompt }}
       triggered_by: ${{ github.event.comment.user.login }}
     secrets:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
       WINDMILL_EE_PRIVATE_ACCESS: ${{ secrets.WINDMILL_EE_PRIVATE_ACCESS }}
 
   pi:
