@@ -1549,13 +1549,27 @@ pub fn apply_nsjail_gvisor_compat(cmd: &Command) -> Result<(), Error> {
     Ok(())
 }
 
+/// Starts `cmd` under the network restrictions of jobs (`windmill_common::job_network`), if any. A
+/// spawn that bypasses `start_child_process` must call this itself.
+pub fn restrict_network(_cmd: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    if windmill_common::job_network::is_restricted() {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `enter` is async-signal-safe.
+        unsafe {
+            _cmd.pre_exec(windmill_common::job_network::enter);
+        }
+    }
+}
+
 pub async fn start_child_process(
-    cmd: Command,
+    mut cmd: Command,
     executable: &str,
     disable_process_group: bool,
 ) -> Result<Box<dyn TokioChildWrapper>, Error> {
     use process_wrap::tokio::*;
     apply_nsjail_gvisor_compat(&cmd)?;
+    restrict_network(cmd.as_std_mut());
     let mut cmd = TokioCommandWrap::from(cmd);
 
     // On Windows, put the child in its own console process group so a CTRL_BREAK_EVENT

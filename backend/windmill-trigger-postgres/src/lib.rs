@@ -346,9 +346,8 @@ pub async fn get_raw_postgres_connection(
         config.replication_mode(rust_postgres::config::ReplicationMode::Logical);
     }
 
-    if let Some(port) = database.port {
-        config.port(port);
-    };
+    let port = database.port.unwrap_or(5432);
+    config.port(port);
 
     if !database.password.is_empty() {
         config.password(&database.password);
@@ -359,6 +358,7 @@ pub async fn get_raw_postgres_connection(
     }
 
     windmill_common::set_pg_keepalive(&mut config);
+    windmill_common::job_network::restrict_pg_config(&mut config, &database.host, port).await?;
 
     let connector = build_tls_connector(ssl_mode, database.root_certificate_pem.as_ref())?;
     let client = if let Some(connector) = connector {

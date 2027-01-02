@@ -4262,6 +4262,7 @@ pub(crate) async fn run_captured(
     use tokio::io::AsyncReadExt;
 
     crate::common::apply_nsjail_gvisor_compat(&cmd)?;
+    crate::common::restrict_network(cmd.as_std_mut());
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

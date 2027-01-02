@@ -101,6 +101,7 @@ pub mod workspace_dependencies;
 pub mod git_sync_ee;
 pub mod git_sync_oss;
 pub mod item_digest;
+pub mod job_network;
 pub mod job_provenance;
 pub mod jobs;
 pub mod jwt;
@@ -1307,9 +1308,11 @@ impl PgDatabase {
         self.options.as_deref().filter(|o| !o.is_empty())
     }
 
-    fn uri_config(&self) -> Result<tokio_postgres::Config, error::Error> {
+    async fn uri_config(&self) -> Result<tokio_postgres::Config, error::Error> {
         let mut config: tokio_postgres::Config = self.to_uri().parse().map_err(to_anyhow)?;
         set_pg_keepalive(&mut config);
+        let port = self.port.unwrap_or(5432) as u16;
+        job_network::restrict_pg_config(&mut config, &self.host, port).await?;
         Ok(config)
     }
 
@@ -1605,7 +1608,8 @@ impl PgDatabase {
 
             let (client, connection) = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                self.uri_config()?
+                self.uri_config()
+                    .await?
                     .connect(MakeTlsConnector::new(connector.build().map_err(to_anyhow)?)),
             )
             .await
@@ -1617,7 +1621,7 @@ impl PgDatabase {
             tracing::info!("Creating new connection");
             let (client, connection) = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                self.uri_config()?.connect(NoTls),
+                self.uri_config().await?.connect(NoTls),
             )
             .await
             .map_err(to_anyhow)?
@@ -1769,6 +1773,7 @@ impl PgDatabase {
             config.options(options);
         }
         set_pg_keepalive(&mut config);
+        job_network::restrict_pg_config(&mut config, &self.host, port as u16).await?;
 
         let (client, connection) = tokio::time::timeout(
             std::time::Duration::from_secs(20),

@@ -4390,6 +4390,7 @@ connect_timeout = 30
 
 /// `Command::output`, keeping a bounded part of each stream.
 async fn capped_command_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    crate::common::restrict_network(cmd.as_std_mut());
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

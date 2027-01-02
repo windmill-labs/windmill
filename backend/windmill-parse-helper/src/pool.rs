@@ -67,6 +67,8 @@ pub(crate) fn enable(exe: PathBuf) {
     let _ = EXE.set(exe);
 }
 
+pub(crate) static CHILD_SETUP: OnceLock<fn() -> std::io::Result<()>> = OnceLock::new();
+
 pub(crate) fn isolated() -> bool {
     EXE.get().is_some() && config().pool_size > 0
 }
@@ -1195,6 +1197,9 @@ fn command() -> std::io::Result<Command> {
         // SAFETY: only async-signal-safe calls between fork and exec.
         unsafe {
             cmd.pre_exec(move || crate::sandbox::in_child(parent, &limits));
+            if let Some(setup) = CHILD_SETUP.get() {
+                cmd.pre_exec(setup);
+            }
         }
     }
     #[cfg(windows)]

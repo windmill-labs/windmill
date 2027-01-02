@@ -401,6 +401,7 @@ fn crane_command(args: &[&str], auth_dir: Option<&str>) -> std::process::Command
             );
     }
     cmd.args(args).stdin(Stdio::null());
+    crate::common::restrict_network(&mut cmd);
     cmd
 }
 
