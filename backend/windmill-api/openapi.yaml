@@ -4548,7 +4548,7 @@ paths:
 
   /workspaces/delete/{workspace}:
     delete:
-      summary: delete workspace (require super admin)
+      summary: delete workspace (require super admin, being the owner of a fork, or on the cloud being a workspace admin)
       operationId: deleteWorkspace
       tags:
         - workspace

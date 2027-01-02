@@ -558,6 +558,9 @@
 		!requiresTypedWorkspaceId || typedWorkspaceId.trim() === ($workspaceStore ?? '')
 	)
 	const isSpecialWorkspace = $derived($workspaceStore === 'admins')
+	const canDeleteWorkspace = $derived(
+		!!$superadmin || (isCloudHosted() && ($userStore?.is_admin ?? false))
+	)
 
 	// The deploy filters configure what may be promoted into the parent, so they only mean
 	// something for a fork. A root workspace deploys nowhere by lineage.
@@ -2412,15 +2415,17 @@
 											<span class="text-xs text-secondary">
 												Permanently deletes <span class="font-mono">{$workspaceStore}</span> with
 												its scripts, flows, apps, resources, variables, schedules, run history and
-												AI sessions. This cannot be undone.{#if !$superadmin}
-													Only instance superadmins can delete a workspace.{/if}
+												AI sessions. This cannot be undone.{#if !canDeleteWorkspace}
+													{isCloudHosted()
+														? 'Only workspace admins can delete a workspace.'
+														: 'Only instance superadmins can delete a workspace.'}{/if}
 											</span>
 										</div>
 										<Button
 											destructive
 											variant="default"
 											unifiedSize="md"
-											disabled={isSpecialWorkspace || !$superadmin}
+											disabled={isSpecialWorkspace || !canDeleteWorkspace}
 											onClick={() => void openDeleteConfirm()}
 										>
 											Delete workspace
@@ -2487,6 +2492,12 @@
 											? ` (${affectedSessionCount})`
 											: ''}. This cannot be undone.
 									</span>
+									{#if isCloudHosted()}
+										<span>
+											We take regular backups, so a copy of the data remains in them until it is
+											permanently purged in 14 days.
+										</span>
+									{/if}
 									{@render typeWorkspaceIdToConfirm()}
 								</div>
 							</ConfirmationModal>

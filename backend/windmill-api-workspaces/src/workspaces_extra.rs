@@ -1133,9 +1133,13 @@ pub(crate) async fn delete_workspace(
     if !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
         && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?
     {
-        return Err(Error::PermissionDenied(
-            "Deleting this workspace requires being the fork's owner or a superadmin".to_string(),
-        ));
+        if !*CLOUD_HOSTED {
+            return Err(Error::PermissionDenied(
+                "Deleting this workspace requires being the fork's owner or a superadmin"
+                    .to_string(),
+            ));
+        }
+        require_cloud_self_serve_deletion(&db, &authed, &w_id).await?;
     }
 
     // Don't hard-delete a workspace that still has a dev workspace paired to it: the FK is
@@ -2374,6 +2378,31 @@ async fn purge_fork_storages(
     }
     windmill_common::fork_storage::invalidate_fork_storage_keys_cache(w_id);
     errors
+}
+
+/// On the cloud no customer is a superadmin, so a workspace's own admins may delete it.
+async fn require_cloud_self_serve_deletion(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<()> {
+    if !windmill_api_auth::is_own_admin_of_other_workspace(db, authed, w_id).await? {
+        return Err(Error::PermissionDenied(
+            "Deleting this workspace requires being one of its admins".to_string(),
+        ));
+    }
+    windmill_api_auth::require_unrestricted_credentials(db, authed, "Deleting a workspace").await?;
+    // The Stripe customer is only known from the workspace's settings: deleting them under a live
+    // subscription leaves it invoicing with no billing portal to cancel it from.
+    let plan = sqlx::query_scalar!(
+        "SELECT plan FROM workspace_settings WHERE workspace_id = $1",
+        w_id
+    )
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    if plan.is_some_and(|p| p != "team_canceled") {
+        return Err(Error::BadRequest(format!(
+            "Workspace {w_id} is on a paid plan. Cancel its subscription from its billing settings before deleting it."
+        )));
+    }
+    Ok(())
 }
 
 /// Destroying an ATTACHED dev workspace (or its data environments) must be a prod-admin
