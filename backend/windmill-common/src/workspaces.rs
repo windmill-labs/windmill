@@ -919,6 +919,27 @@ impl Default for GitSyncSettings {
     }
 }
 
+/// What a workspace is paying under, from `workspace.premium` and `workspace_settings.plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaidPlan {
+    /// A Stripe subscription that is not canceled.
+    Subscription,
+    /// An enterprise arrangement, which sets `premium` with no plan.
+    Enterprise,
+}
+
+impl PaidPlan {
+    pub fn of(premium: bool, plan: Option<&str>) -> Option<Self> {
+        match plan {
+            Some("team_canceled") => None,
+            Some(_) => Some(Self::Subscription),
+            None if premium => Some(Self::Enterprise),
+            None => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TeamPlanStatus {
     pub premium: bool,

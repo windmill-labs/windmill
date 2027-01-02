@@ -219,6 +219,7 @@ export const AUDIT_OPERATIONS: string[] = [
 	'users.create_service_account',
 	'users.decline_invite',
 	'users.delete',
+	'users.delete_account',
 	'users.export_export',
 	'users.git_sync_fork_add',
 	'users.impersonate',

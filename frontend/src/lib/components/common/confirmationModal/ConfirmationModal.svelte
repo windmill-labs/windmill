@@ -16,6 +16,9 @@
 		title: string
 		confirmationText: string
 		keyListen?: boolean
+		/** Turn off when `children` holds controls that take Enter themselves, which would
+		 * otherwise confirm. Escape still cancels. */
+		confirmOnEnter?: boolean
 		loading?: boolean
 		/** Blocks confirming (button and Enter) while a required choice in `children` is unmade. */
 		confirmDisabled?: boolean
@@ -49,6 +52,7 @@
 		title,
 		confirmationText,
 		keyListen = true,
+		confirmOnEnter = true,
 		loading = false,
 		confirmDisabled = false,
 		open = false,
@@ -105,6 +109,7 @@
 				// in-flight confirm and Escape dismisses the modal out from under one — leaving the
 				// action to finish against a caller that believes it was cancelled.
 				case 'Enter':
+					if (!confirmOnEnter) return
 					// A popover needs Enter both to open from its trigger and to choose from its
 					// content, so leave it alone whether or not it is open.
 					if (popover) return
@@ -236,7 +241,11 @@
 								disabled={loading || confirmDisabled}
 								on:click={() => (dispatch('confirmed'), onConfirmed?.())}
 								unifiedSize="sm"
-								shortCut={{ Icon: CornerDownLeft, hide: !keyListen, withoutModifier: true }}
+								shortCut={{
+									Icon: CornerDownLeft,
+									hide: !keyListen || !confirmOnEnter,
+									withoutModifier: true
+								}}
 								variant="accent"
 								destructive={type === 'danger'}
 								startIcon={confirmIcon && !loading ? { icon: confirmIcon } : undefined}

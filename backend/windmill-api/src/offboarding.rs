@@ -653,20 +653,7 @@ pub(crate) async fn offboard_global_user(
     }
 
     if req.delete_user {
-        windmill_api_users::users::revoke_mcp_oauth_grants(&mut *tx, &email, None).await?;
-        sqlx::query!("DELETE FROM token WHERE email = $1", &email)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query!("DELETE FROM password WHERE email = $1", &email)
-            .execute(&mut *tx)
-            .await?;
-        windmill_common::user_drafts::delete_drafts_of_email(&mut *tx, &email).await?;
-        sqlx::query!("DELETE FROM workspace_invite WHERE email = $1", &email)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query!("DELETE FROM email_to_igroup WHERE email = $1", &email)
-            .execute(&mut *tx)
-            .await?;
+        windmill_api_users::users::delete_account_rows(&mut tx, &email).await?;
     }
 
     audit_log(

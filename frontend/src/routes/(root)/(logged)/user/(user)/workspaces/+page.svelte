@@ -313,6 +313,13 @@
 			<!-- A bare <button> for a link inside the sentence, signed off by design: <Button>
 			     cannot sit inline in running text. Inline links take `text-accent`. -->
 			<button class="text-accent hover:underline" onclick={() => logout()}>Log out</button>
+			{#if showCreate && isCloudHosted()}
+				<!-- The settings menu is hidden here, and the profile is where an account is deleted. -->
+				·
+				<button class="text-accent hover:underline" onclick={() => openUserSettings('profile')}
+					>Account</button
+				>
+			{/if}
 		</span>
 	{/snippet}
 	{@const nonForkInvites = invites.filter((invite) => invite.parent_workspace_id == undefined)}

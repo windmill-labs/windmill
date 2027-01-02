@@ -3648,6 +3648,61 @@ paths:
               schema:
                 type: string
 
+  /users/account_deletion_preview:
+    get:
+      summary: list the workspaces I am an admin of, to delete along with my account (cloud only)
+      operationId: getAccountDeletionPreview
+      tags:
+        - user
+      responses:
+        "200":
+          description: workspaces the account is an admin of, archived ones included
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                    name:
+                      type: string
+                    archived:
+                      type: boolean
+                    parent_workspace_id:
+                      type: string
+                    other_members:
+                      type: integer
+                      description: enabled members besides the account, service accounts excluded
+                    other_admins:
+                      type: integer
+                      description: admins besides the account who can log in, service accounts excluded
+                    paid_plan:
+                      type: string
+                      enum: [subscription, enterprise]
+                      description: what the workspace is paying under, which has to end before it is deleted
+                  required:
+                    - id
+                    - name
+                    - archived
+                    - other_members
+                    - other_admins
+
+  /users/delete_account:
+    post:
+      summary: delete my account and its workspace memberships (cloud only)
+      operationId: deleteAccount
+      tags:
+        - user
+      responses:
+        "200":
+          description: status
+          content:
+            text/plain:
+              schema:
+                type: string
+
   /users/usage:
     get:
       summary: get current usage outside of premium workspaces

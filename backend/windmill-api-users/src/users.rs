@@ -30,7 +30,7 @@ use axum::{
 use hyper::{header::LOCATION, StatusCode};
 use windmill_api_auth::{
     forbid_elevated_job_token, forbid_job_token_account_destruction, forbid_superadmin_job_token,
-    require_super_admin, OptJobAuthed,
+    require_super_admin, require_unrestricted_credentials, OptJobAuthed,
 };
 use windmill_common::usernames::{
     generate_instance_wide_unique_username, get_instance_username_or_create_pending,
@@ -64,6 +64,7 @@ use windmill_common::users::{
 };
 use windmill_common::utils::paginate;
 use windmill_common::worker::CLOUD_HOSTED;
+use windmill_common::workspaces::PaidPlan;
 use windmill_common::{
     auth::{get_folders_for_user, get_groups_for_user},
     db::UserDB,
@@ -182,6 +183,8 @@ pub fn global_service() -> Router {
             post(update_tutorial_progress).get(get_tutorial_progress),
         )
         .route("/leave_instance", post(leave_instance))
+        .route("/account_deletion_preview", get(account_deletion_preview))
+        .route("/delete_account", post(delete_account))
         .route("/export", get(export_global_users))
         .route("/overwrite", post(overwrite_global_users))
 }
@@ -1437,6 +1440,184 @@ async fn leave_instance(Extension(db): Extension<DB>, authed: ApiAuthed) -> Resu
     tx.commit().await?;
 
     Ok(format!("Left instance",))
+}
+
+/// The account and everything keyed on its address alone. Its memberships are
+/// [`delete_workspace_user_internal`]'s. `usage` and `ai_free_token_usage` are kept: signing up
+/// again with the same address must not renew the free quotas.
+///
+/// No authorization of its own: the caller must have established that the request comes from the
+/// account's holder under unrestricted credentials, or from a superadmin.
+pub async fn delete_account_rows(tx: &mut Transaction<'_, Postgres>, email: &str) -> Result<()> {
+    revoke_mcp_oauth_grants(&mut **tx, email, None).await?;
+    sqlx::query!("DELETE FROM token WHERE email = $1", email)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query!("DELETE FROM password WHERE email = $1", email)
+        .execute(&mut **tx)
+        .await?;
+    windmill_common::user_drafts::delete_drafts_of_email(&mut **tx, email).await?;
+    sqlx::query!("DELETE FROM workspace_invite WHERE email = $1", email)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query!("DELETE FROM email_to_igroup WHERE email = $1", email)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query!("DELETE FROM magic_link WHERE email = $1", email)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query!("DELETE FROM tutorial_progress WHERE email = $1", email)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// A workspace the account deleting itself is an admin of.
+#[derive(FromRow, Serialize)]
+struct AdministeredWorkspace {
+    id: String,
+    name: String,
+    archived: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_workspace_id: Option<String>,
+    /// Members and admins besides the account itself.
+    other_members: i64,
+    other_admins: i64,
+    /// What keeps the workspace from being deleted, and the account with it when it has no other
+    /// admin.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paid_plan: Option<PaidPlan>,
+    #[serde(skip)]
+    premium: bool,
+    #[serde(skip)]
+    plan: Option<String>,
+}
+
+async fn administered_workspaces(
+    conn: &mut sqlx::PgConnection,
+    email: &str,
+) -> Result<Vec<AdministeredWorkspace>> {
+    let mut workspaces = sqlx::query_as::<_, AdministeredWorkspace>(
+        "SELECT w.id, w.name, w.deleted AS archived, w.parent_workspace_id, w.premium, ws.plan,
+                others.members AS other_members, others.admins AS other_admins
+         FROM usr
+         JOIN workspace w ON w.id = usr.workspace_id
+         LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+         CROSS JOIN LATERAL (
+             SELECT count(*) AS members,
+                    -- One without an enabled account cannot log in to take over.
+                    count(*) FILTER (WHERE o.is_admin AND EXISTS (
+                        SELECT 1 FROM password p WHERE p.email = o.email AND NOT p.disabled
+                    )) AS admins
+             FROM usr o
+             WHERE o.workspace_id = w.id AND o.email <> $1
+               AND NOT o.disabled AND NOT o.is_service_account
+         ) others
+         WHERE usr.email = $1 AND usr.is_admin AND NOT usr.disabled AND w.id <> 'admins'
+         ORDER BY w.name, w.id",
+    )
+    .bind(email)
+    .fetch_all(conn)
+    .await?;
+    for w in &mut workspaces {
+        // Forks included: one whose parent is gone can hold a subscription of its own.
+        w.paid_plan = PaidPlan::of(w.premium, w.plan.as_deref());
+    }
+    Ok(workspaces)
+}
+
+async fn require_cloud_account_deletion(db: &DB, authed: &ApiAuthed) -> Result<()> {
+    if !*CLOUD_HOSTED {
+        return Err(Error::NotFound("cloud only".to_string()));
+    }
+    forbid_job_token_account_destruction(authed)?;
+    require_unrestricted_credentials(db, authed, "Deleting an account").await
+}
+
+/// The workspaces to offer deleting along with the account, each through `workspaces/delete`.
+async fn account_deletion_preview(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<Vec<AdministeredWorkspace>> {
+    require_cloud_account_deletion(&db, &authed).await?;
+    let mut conn = db.acquire().await?;
+    Ok(Json(
+        administered_workspaces(&mut conn, &authed.email).await?,
+    ))
+}
+
+/// Deletes the caller's account and memberships. Workspaces are deleted beforehand, one request
+/// each: a deletion can take long, and one that fails must leave an account to retry it from.
+async fn delete_account(Extension(db): Extension<DB>, authed: ApiAuthed) -> Result<String> {
+    require_cloud_account_deletion(&db, &authed).await?;
+    let email = &authed.email;
+    let mut tx = db.begin().await?;
+
+    // The account row before the memberships and tokens (see `lock_mcp_oauth_grants`).
+    let privileged = sqlx::query_scalar::<_, bool>(
+        "SELECT super_admin OR devops FROM password WHERE email = $1 FOR UPDATE",
+    )
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| Error::NotFound(format!("no account for {email}")))?;
+    if privileged {
+        return Err(Error::BadRequest(
+            "A superadmin or devops account cannot delete itself: another superadmin has to \
+             remove the role first"
+                .to_string(),
+        ));
+    }
+
+    // Two last admins leaving at once must not each count on the other staying: the second waits
+    // here, and its count below is a later statement, so it sees the first one gone.
+    sqlx::query(
+        "SELECT 1 FROM workspace_settings
+         WHERE workspace_id IN (SELECT workspace_id FROM usr WHERE email = $1 AND is_admin)
+         ORDER BY workspace_id FOR UPDATE",
+    )
+    .bind(email)
+    .execute(&mut *tx)
+    .await?;
+    // Nobody could reach the billing settings of these anymore.
+    let paid = administered_workspaces(&mut *tx, email)
+        .await?
+        .into_iter()
+        .filter(|w| w.paid_plan.is_some() && w.other_admins == 0)
+        .map(|w| w.id)
+        .collect::<Vec<_>>();
+    if !paid.is_empty() {
+        return Err(Error::BadRequest(format!(
+            "You are the only admin of workspaces on a paid plan: {}. Name another admin or cancel \
+             the subscription first, or contact support@windmill.dev.",
+            paid.join(", ")
+        )));
+    }
+
+    let memberships = sqlx::query_as::<_, (String, String)>(
+        "SELECT workspace_id, username FROM usr WHERE email = $1 ORDER BY workspace_id",
+    )
+    .bind(email)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (w_id, username) in &memberships {
+        delete_workspace_user_internal(w_id, username, email, &mut tx, Some(&authed)).await?;
+    }
+    delete_account_rows(&mut tx, email).await?;
+
+    audit_log(
+        &mut *tx,
+        &authed,
+        "users.delete_account",
+        ActionKind::Delete,
+        "global",
+        Some(email),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(format!("Deleted account {email}"))
 }
 
 async fn get_workspace_user(
