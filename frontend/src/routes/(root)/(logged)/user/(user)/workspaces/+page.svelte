@@ -7,7 +7,7 @@
 	import { page } from '$app/stores'
 	import { sendUserToast } from '$lib/toast'
 	import { logout, logoutWithRedirect } from '$lib/logoutKit'
-	import { UserService, type WorkspaceInvite, WorkspaceService } from '$lib/gen'
+	import { UserService, type Workspace, type WorkspaceInvite, WorkspaceService } from '$lib/gen'
 	import {
 		superadmin,
 		devopsRole,
@@ -49,6 +49,7 @@
 	import AnimatedButton from '$lib/components/common/button/AnimatedButton.svelte'
 	import { getUserExt } from '$lib/user'
 	import { refreshSuperadmin } from '$lib/refreshUser'
+	import DeleteWorkspaceModal from '$lib/components/workspace/DeleteWorkspaceModal.svelte'
 	import WorkspaceTreeView from '$lib/components/workspace/WorkspaceTreeView.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import type { UserWorkspace } from '$lib/stores'
@@ -111,6 +112,18 @@
 			invites = await UserService.listWorkspaceInvites()
 			invitesLoaded = true
 		} catch {}
+	}
+
+	// Only the cloud lets a workspace's own admins delete it.
+	let archivedWorkspaces: Workspace[] = $state([])
+	let deleteWorkspaceModal: DeleteWorkspaceModal | undefined = $state()
+	async function loadArchivedWorkspaces() {
+		if (!isCloudHosted()) return
+		try {
+			archivedWorkspaces = await WorkspaceService.listArchivedWorkspaces()
+		} catch (e) {
+			console.error('Could not list archived workspaces', e)
+		}
 	}
 
 	async function loadWorkspaces() {
@@ -177,6 +190,7 @@
 	refreshSuperadmin({ force: true })
 	loadInvites()
 	loadWorkspaces()
+	loadArchivedWorkspaces()
 
 	let loading = $state(false)
 
@@ -544,6 +558,36 @@
 			{/if}
 		{/if}
 
+		<!-- Outside the picker: a user whose only workspaces are archived gets the create state. -->
+		{#if archivedWorkspaces.length > 0}
+			<h2 class="text-sm font-semibold text-emphasis mt-8 mb-2">Archived workspaces</h2>
+			<!-- Always asks for the ID: archiving clears the flag telling a long-lived dev workspace
+			     from a throwaway fork. -->
+			{#each archivedWorkspaces as archived (archived.id)}
+				<div
+					class="w-full py-1 px-2 rounded-md border border-border-light text-xs mt-1 flex flex-row justify-between items-center gap-2"
+				>
+					<div class="min-w-0 truncate">
+						<span class="font-semibold text-emphasis">{archived.name}</span>
+						<span class="font-mono text-2xs text-secondary">{archived.id}</span>
+					</div>
+					<Button
+						variant="subtle"
+						unifiedSize="xs"
+						destructive
+						onClick={() =>
+							void deleteWorkspaceModal?.open({
+								id: archived.id,
+								typeId: true,
+								isFork: !!archived.parent_workspace_id || archived.id.startsWith('wm-fork-')
+							})}
+					>
+						Delete
+					</Button>
+				</div>
+			{/each}
+		{/if}
+
 		<!-- A superadmin reaches these from the `admins` workspace; devops alone grants no
 		     workspace, so without this row the role's pages have no way in. -->
 		{#if !showCreate && $devopsRole && !$superadmin}
@@ -597,6 +641,7 @@
 		{/if}
 	</div>
 </CenteredModal>
+<DeleteWorkspaceModal bind:this={deleteWorkspaceModal} onDeleted={loadArchivedWorkspaces} />
 <!-- <div class="center-center min-h-screen p-4">
 	<div
 		class="border rounded-md shadow-md bg-white w-full max-w-[640px] p-4 sm:py-8 sm:px-10 mb-6 md:mb-20"

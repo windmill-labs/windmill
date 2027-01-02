@@ -269,6 +269,7 @@ pub fn global_service() -> Router {
         .route("/exists_username", post(exists_username))
         .route("/allowed_domain_auto_invite", get(is_allowed_auto_domain))
         .route("/unarchive/{workspace}", post(unarchive_workspace))
+        .route("/list_archived", get(list_archived_workspaces))
         .route(
             "/delete/{workspace}",
             delete(crate::workspaces_extra::delete_workspace),
@@ -7747,6 +7748,34 @@ async fn list_workspaces_as_super_admin(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(Json(workspaces))
+}
+
+/// The archived workspaces the caller is an admin of, which `user_workspaces` leaves out. Listed
+/// to be deleted, so for the credentials `delete_workspace` takes from a workspace admin.
+async fn list_archived_workspaces(
+    Extension(db): Extension<DB>,
+    authed: ApiAuthed,
+) -> JsonResult<Vec<Workspace>> {
+    windmill_api_auth::require_unrestricted_credentials(
+        &db,
+        &authed,
+        "Listing archived workspaces",
+    )
+    .await?;
+    let workspaces = sqlx::query_as::<_, Workspace>(
+        "SELECT workspace.id, workspace.name, workspace.owner::text AS owner, workspace.deleted,
+                workspace.premium, workspace_settings.color, workspace.parent_workspace_id,
+                workspace.is_dev_workspace, workspace.dev_workspace_label
+         FROM workspace
+         JOIN usr ON usr.workspace_id = workspace.id
+         LEFT JOIN workspace_settings ON workspace_settings.workspace_id = workspace.id
+         WHERE usr.email = $1 AND usr.is_admin AND NOT usr.disabled AND workspace.deleted
+         ORDER BY workspace.name",
+    )
+    .bind(&authed.email)
+    .fetch_all(&db)
+    .await?;
     Ok(Json(workspaces))
 }
 

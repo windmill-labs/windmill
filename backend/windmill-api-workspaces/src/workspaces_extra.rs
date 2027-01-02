@@ -1130,12 +1130,18 @@ pub(crate) async fn delete_workspace(
     }
 
     let mut tx = db.begin().await?;
-    if !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
-        && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?
-    {
-        return Err(Error::PermissionDenied(
-            "Deleting this workspace requires being the fork's owner or a superadmin".to_string(),
-        ));
+    let as_workspace_admin = !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
+        && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?;
+    if as_workspace_admin {
+        // `only_delete_forks` is how the MCP `delete_fork` tool calls, with a token minted without
+        // its caller's restrictions: it stays with the fork's owner.
+        if !*CLOUD_HOSTED || dwq.only_delete_forks.unwrap_or(false) {
+            return Err(Error::PermissionDenied(
+                "Deleting this workspace requires being the fork's owner or a superadmin"
+                    .to_string(),
+            ));
+        }
+        require_cloud_self_serve_deletion(&db, &authed, &w_id).await?;
     }
 
     // Don't hard-delete a workspace that still has a dev workspace paired to it: the FK is
@@ -1220,6 +1226,24 @@ pub(crate) async fn delete_workspace(
             vec![]
         });
 
+    // For the audit entry: nothing else says what the workspace was once its rows are gone.
+    let details = sqlx::query_scalar::<_, sqlx::types::Json<HashMap<String, String>>>(
+        "SELECT jsonb_strip_nulls(jsonb_build_object(
+             'name', w.name, 'owner', w.owner, 'created_at', w.created_at::text,
+             'archived', w.deleted::text, 'parent_workspace_id', w.parent_workspace_id,
+             'premium', w.premium::text, 'plan', ws.plan, 'customer_id', ws.customer_id,
+             'members', (SELECT count(*) FROM usr WHERE workspace_id = w.id)::text,
+             'as_workspace_admin', $2::bool::text))
+         FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
+         WHERE w.id = $1",
+    )
+    .bind(&w_id)
+    .bind(as_workspace_admin)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|d| d.0)
+    .unwrap_or_default();
+
     delete_workspace_rows(&mut tx, &w_id).await?;
 
     // If this workspace is itself a dev workspace, deleting it dissolves the pairing, so also drop
@@ -1277,7 +1301,12 @@ pub(crate) async fn delete_workspace(
         ActionKind::Delete,
         "admins",
         Some(&w_id),
-        None,
+        Some(
+            details
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+        ),
     )
     .await?;
     // The id is free once this commits, and a workspace created under it next must not inherit
@@ -1387,7 +1416,7 @@ pub struct DropForkedDatatableDatabasesRequest {
 }
 
 /// Drop forked datatable databases. Returns errors per datatable that failed.
-/// Same permission as delete_workspace: fork owner or super admin.
+/// Requires being the fork's owner or a super admin.
 pub async fn drop_forked_datatable_databases(
     authed: ApiAuthed,
     Extension(user_db): Extension<UserDB>,
@@ -1395,7 +1424,6 @@ pub async fn drop_forked_datatable_databases(
     Path(w_id): Path<String>,
     Json(req): Json<DropForkedDatatableDatabasesRequest>,
 ) -> Result<Json<Vec<String>>> {
-    // Same permission check as delete_workspace: fork owner or super admin
     let is_fork = workspace_is_fork(&db, &w_id).await?;
     let mut tx = db.begin().await?;
     if !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
@@ -1741,7 +1769,7 @@ async fn drop_database_with_sessions(
 /// the workspace storage. Driven by the `fork_ducklake_namespace` registry written at first
 /// fork attach, so it works even after settings drift. Returns errors per lake that failed;
 /// the registry row is only deleted once both cleanups succeeded, so a retry resumes.
-/// Same permission as delete_workspace: fork owner or super admin. `delete_workspace` also
+/// Requires being the fork's owner or a super admin. `delete_workspace` also
 /// runs this inline (the UI calls this endpoint first for error visibility; the inline run
 /// covers every other delete path — CLI, force-delete dialogs, direct API — whose row delete
 /// would otherwise CASCADE the registry away while orphaning the physical namespaces, which a
@@ -2374,6 +2402,37 @@ async fn purge_fork_storages(
     }
     windmill_common::fork_storage::invalidate_fork_storage_keys_cache(w_id);
     errors
+}
+
+/// On the cloud no customer is a superadmin, so a workspace's own admins may delete it.
+async fn require_cloud_self_serve_deletion(db: &DB, authed: &ApiAuthed, w_id: &str) -> Result<()> {
+    if !windmill_api_auth::is_own_admin_of_other_workspace(db, authed, w_id).await? {
+        return Err(Error::PermissionDenied(
+            "Deleting this workspace requires being one of its admins".to_string(),
+        ));
+    }
+    windmill_api_auth::require_unrestricted_credentials(db, authed, "Deleting a workspace").await?;
+    // The Stripe customer is only known from the workspace's settings: deleting them under a live
+    // subscription leaves it invoicing with no billing portal to cancel it from. An enterprise
+    // arrangement sets `premium` with no plan, and is not for one admin to end.
+    let (premium, plan) = sqlx::query_as::<_, (bool, Option<String>)>(
+        "SELECT workspace.premium, workspace_settings.plan FROM workspace
+         LEFT JOIN workspace_settings ON workspace_settings.workspace_id = workspace.id
+         WHERE workspace.id = $1",
+    )
+    .bind(w_id)
+    .fetch_one(db)
+    .await?;
+    match plan.as_deref() {
+        Some("team_canceled") => Ok(()),
+        Some(_) => Err(Error::BadRequest(format!(
+            "Workspace {w_id} is on a paid plan. Cancel its subscription from its billing settings before deleting it, or contact support@windmill.dev if it is archived."
+        ))),
+        None if premium => Err(Error::BadRequest(format!(
+            "Workspace {w_id} is on an enterprise plan. Contact support@windmill.dev to delete it."
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Destroying an ATTACHED dev workspace (or its data environments) must be a prod-admin

@@ -1669,6 +1669,22 @@ paths:
                 items:
                   $ref: "#/components/schemas/Workspace"
 
+  /workspaces/list_archived:
+    get:
+      summary: list the archived workspaces I am an admin of
+      operationId: listArchivedWorkspaces
+      tags:
+        - workspace
+      responses:
+        "200":
+          description: archived workspaces
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Workspace"
+
   /workspaces/create:
     post:
       summary: create workspace
@@ -4548,7 +4564,7 @@ paths:
 
   /workspaces/delete/{workspace}:
     delete:
-      summary: delete workspace (require super admin)
+      summary: delete workspace (require super admin, being the owner of a fork, or on the cloud being a workspace admin)
       operationId: deleteWorkspace
       tags:
         - workspace

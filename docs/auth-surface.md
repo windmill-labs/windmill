@@ -131,7 +131,9 @@ Symbols, not line numbers, are cited: they drift less.
   one with `workspace_id`/`workspace_ids`) is held there to
   `check_workspace_bound_token_for_global_route` (`scopes.rs`): the job-token list plus
   `workspaces/users` and `workers/list`, which the session and MCP tools read, and `DELETE
-  workspaces/delete/{id}` for a workspace the token names (`delete_fork`). `jwt_workspace_binding`
+  workspaces/delete/{id}` for a workspace the token names (`delete_fork`, whose
+  `only_delete_forks` keeps it to the fork's owner or a superadmin: the cloud also lets a workspace
+  admin delete, under unrestricted credentials only). `jwt_workspace_binding`
   (`auth.rs`) reads the binding by stripping prefixes exactly as the auth arms do, repeats
   included, and holds a payload it cannot read as bound: a mismatch would let a token past the
   list. A workspace-bound

@@ -1160,7 +1160,8 @@ pub fn check_workspace_bound_token_for_global_route(
 ) -> Result<()> {
     let is_read = map_http_method_to_action(http_method, route_path) == ScopeAction::Read;
     // Deleting a workspace the token names is how the session tools' `delete_fork` removes the
-    // fork it runs in; the handler still decides from the account (fork owner or superadmin).
+    // fork it runs in; the handler still decides from the account (fork owner or superadmin, for
+    // the `only_delete_forks` that tool sends).
     let deletes_a_bound_workspace = http_method.eq_ignore_ascii_case("DELETE")
         && route_path
             .strip_prefix("/api/workspaces/delete/")
