@@ -561,6 +561,8 @@
 		<!-- Outside the picker: a user whose only workspaces are archived gets the create state. -->
 		{#if archivedWorkspaces.length > 0}
 			<h2 class="text-sm font-semibold text-emphasis mt-8 mb-2">Archived workspaces</h2>
+			<!-- Always asks for the ID: archiving clears the flag telling a long-lived dev workspace
+			     from a throwaway fork. -->
 			{#each archivedWorkspaces as archived (archived.id)}
 				<div
 					class="w-full py-1 px-2 rounded-md border border-border-light text-xs mt-1 flex flex-row justify-between items-center gap-2"
@@ -573,11 +575,7 @@
 						variant="subtle"
 						unifiedSize="xs"
 						destructive
-						onClick={() =>
-							void deleteWorkspaceModal?.open(
-								archived.id,
-								!archived.parent_workspace_id && !archived.id.startsWith('wm-fork-')
-							)}
+						onClick={() => void deleteWorkspaceModal?.open(archived.id, true)}
 					>
 						Delete
 					</Button>

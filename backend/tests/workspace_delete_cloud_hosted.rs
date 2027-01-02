@@ -69,6 +69,12 @@ async fn a_workspace_admin_deletes_an_unsubscribed_workspace(
     sqlx::query("UPDATE workspace SET deleted = true WHERE id = 'test-workspace'")
         .execute(&db)
         .await?;
+    let resp = reqwest::Client::new()
+        .get(format!("{api}/list_archived"))
+        .bearer_auth("SCOPED_TOKEN")
+        .send()
+        .await?;
+    assert!(!resp.status().is_success(), "a scoped token lists nothing");
     for (token, listed) in [("SECRET_TOKEN_2", 1), ("SECRET_TOKEN_3", 0)] {
         let archived: Vec<serde_json::Value> = reqwest::Client::new()
             .get(format!("{api}/list_archived"))
