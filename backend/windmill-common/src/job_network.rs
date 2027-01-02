@@ -99,8 +99,8 @@ fn subtract(net: &IpNet, hole: &IpNet) -> Vec<IpNet> {
 
 impl JobNetworkPolicy {
     /// `None` when nothing is refused. A malformed entry is an error: skipping it would leave
-    /// reachable an address the operator meant to refuse. Loopback, where jobs find the Windmill
-    /// API, is always an exception, so refusing it on its own is an error too.
+    /// reachable an address the operator meant to refuse. Loopback, where the jobs of a worker other
+    /// than an agent find the Windmill API, is always an exception: refusing it is an error too.
     pub fn parse(deny: &str, allow: &str, nameservers: &[IpAddr]) -> Result<Option<Self>, String> {
         let deny = entries(deny)
             .map(|e| parse_net(e).ok_or_else(|| format!("{DENY_ENV}: invalid range {e:?}")))
@@ -278,6 +278,7 @@ pub async fn restrict_pg_config(
 }
 
 /// [`restrict_pg_config`] for a libpq program (`psql`, `pg_dump`) told to connect to `host`.
+/// libpq wants one host per address, so the `--host` added here replaces the command's own.
 pub async fn restrict_pg_cli(
     cmd: &mut tokio::process::Command,
     host: &str,
@@ -288,9 +289,9 @@ pub async fn restrict_pg_cli(
             .resolve(host, port)
             .await
             .map_err(crate::error::Error::BadRequest)?;
-        if let Some(addr) = addrs.first() {
-            cmd.env("PGHOSTADDR", addr.ip().to_string());
-        }
+        let ips: Vec<String> = addrs.iter().map(|a| a.ip().to_string()).collect();
+        cmd.env("PGHOSTADDR", ips.join(","));
+        cmd.arg("--host").arg(vec![host; ips.len()].join(","));
     }
     Ok(())
 }

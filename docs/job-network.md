@@ -6,7 +6,8 @@ Jobs share the network of the worker that runs them. Where a worker can reach mo
 - `JOB_NETWORK_DENY`: comma-separated ranges jobs may not reach, e.g. `10.0.0.0/8,172.16.0.0/12`.
 - `JOB_NETWORK_ALLOW`: exceptions, each `range`, `range:port` or `[v6 range]:port`. The nameservers
   of `/etc/resolv.conf` are always reachable on port 53, and loopback, where jobs find the Windmill
-  API, on every port.
+  API, on every port. Jobs of an agent worker call the server at its `BASE_INTERNAL_URL` instead: if
+  that address is refused, add it, without a port where native TypeScript jobs run.
 
 To allow only some addresses, refuse `0.0.0.0/0,::/0` and list them as exceptions. Installing
 dependencies and language runtimes is held to the rules too, so include the registries jobs need.
@@ -37,9 +38,10 @@ that its parser processes are not filtered.
 
 ## Limits
 
-- MySQL, SQL Server, Oracle, BigQuery, Snowflake, GraphQL and AI steps, and reads of object storage
-  for SQL inputs, connect from the worker process and are not limited. Neither are an API server's
-  other connections to what users configure: git repositories, object storage, non-Postgres triggers.
+- MySQL, SQL Server, Oracle, BigQuery, Snowflake, GraphQL and AI steps, and any object storage the
+  worker accesses for a job (SQL inputs, volumes, cache keys of S3 arguments), connect from the
+  worker process and are not limited. Neither are an API server's other connections to what users
+  configure: git repositories, object storage, non-Postgres triggers.
 - HTTP request tracing for languages other than native TypeScript is off while rules are set, since
   its proxy would connect from the worker process.
 - The filter sees a packet after local NAT. Where a service mesh sidecar redirects the pod's
