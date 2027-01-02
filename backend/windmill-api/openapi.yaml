@@ -3681,7 +3681,7 @@ paths:
                     paid_plan:
                       type: string
                       enum: [subscription, enterprise]
-                      description: set when the plan keeps the workspace from being deleted
+                      description: what the workspace is paying under, which has to end before it is deleted
                   required:
                     - id
                     - name

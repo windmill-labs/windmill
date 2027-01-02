@@ -151,6 +151,7 @@ only: the server refuses it elsewhere.
 			unifiedSize="sm"
 			destructive
 			loading={loadingPreview}
+			disabled={open}
 			onClick={() => void openModal()}
 		>
 			Delete account
@@ -161,6 +162,7 @@ only: the server refuses it elsewhere.
 <ConfirmationModal
 	{open}
 	alwaysPortal
+	confirmOnEnter={false}
 	title="Delete account"
 	confirmationText={selected.length > 0
 		? `Delete account and ${pluralize(selected.length, 'workspace')}`

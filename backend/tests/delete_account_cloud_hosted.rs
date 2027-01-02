@@ -66,6 +66,18 @@ async fn an_account_deletes_itself(db: Pool<Postgres>) -> anyhow::Result<()> {
     assert_eq!(status, 400, "the only admin of a paying workspace: {body}");
     assert!(body.contains("test-workspace"), "{body}");
 
+    sqlx::query(
+        "UPDATE workspace SET is_fork = true, owner = 'test2@windmill.dev'
+         WHERE id = 'test-workspace'",
+    )
+    .execute(&db)
+    .await?;
+    let (status, body) = delete("SECRET_TOKEN_2").await?;
+    assert_eq!(
+        status, 400,
+        "an owned fork with its own subscription: {body}"
+    );
+
     for statement in [
         "UPDATE usr SET is_admin = true WHERE username = 'test-user'",
         "UPDATE password SET disabled = true WHERE email = 'test@windmill.dev'",

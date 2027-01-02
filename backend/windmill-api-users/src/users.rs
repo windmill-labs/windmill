@@ -1492,8 +1492,6 @@ struct AdministeredWorkspace {
     premium: bool,
     #[serde(skip)]
     plan: Option<String>,
-    #[serde(skip)]
-    owns_fork: bool,
 }
 
 async fn administered_workspaces(
@@ -1502,7 +1500,6 @@ async fn administered_workspaces(
 ) -> Result<Vec<AdministeredWorkspace>> {
     let mut workspaces = sqlx::query_as::<_, AdministeredWorkspace>(
         "SELECT w.id, w.name, w.deleted AS archived, w.parent_workspace_id, w.premium, ws.plan,
-                (w.parent_workspace_id IS NOT NULL OR w.is_fork) AND w.owner = $1 AS owns_fork,
                 others.members AS other_members, others.admins AS other_admins
          FROM usr
          JOIN workspace w ON w.id = usr.workspace_id
@@ -1524,10 +1521,8 @@ async fn administered_workspaces(
     .fetch_all(conn)
     .await?;
     for w in &mut workspaces {
-        // A fork's owner deletes it whatever its plan, which is its parent's.
-        if !w.owns_fork {
-            w.paid_plan = PaidPlan::of(w.premium, w.plan.as_deref());
-        }
+        // Forks included: one whose parent is gone can hold a subscription of its own.
+        w.paid_plan = PaidPlan::of(w.premium, w.plan.as_deref());
     }
     Ok(workspaces)
 }
