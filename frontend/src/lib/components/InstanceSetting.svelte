@@ -423,7 +423,7 @@
 				{:else if setting.fieldType == 'textarea'}
 					<textarea
 						id={setting.key}
-						disabled={!$enterpriseLicense}
+						disabled={setting.ee_only != undefined && !$enterpriseLicense}
 						rows="2"
 						placeholder={setting.placeholder}
 						bind:value={$values[setting.key]}

@@ -27,6 +27,8 @@
 	import { confirmPendingLoginMethod } from '$lib/lastLoginMethod'
 	import { usePreloadHome } from '$lib/preloadHome'
 	import { parseAccountSettingsHash } from '$lib/components/sidebar/settings'
+	import { signupsDisabledReason } from '$lib/workspaceCreation'
+	import { Alert } from '$lib/components/common'
 
 	const email = page.url.searchParams.get('email') ?? ''
 	const password = page.url.searchParams.get('password') ?? ''
@@ -49,6 +51,10 @@
 	// A third-party login creates the account on first use, so the page only offers sign-up
 	// once the instance has one configured. undefined until the card reports what it loaded.
 	let hasThirdParty = $state<boolean | undefined>(undefined)
+
+	// null while sign-ups are open, undefined until known.
+	let signupsDisabled = $state<string | null | undefined>(undefined)
+	void signupsDisabledReason().then((reason) => (signupsDisabled = reason ?? null))
 
 	function clearWindmillCloudCookies() {
 		const domain = window.location.hostname
@@ -166,8 +172,16 @@
 			{/if}
 		</div>
 		<div class="mt-6">
-			<LoginHeading {hasThirdParty} />
+			<LoginHeading
+				hasThirdParty={signupsDisabled === undefined ? undefined : hasThirdParty}
+				signupsDisabled={!!signupsDisabled}
+			/>
 		</div>
+		{#if signupsDisabled}
+			<Alert type="info" title="New sign-ups are disabled" class="mt-6">
+				<span class="whitespace-pre-line">{signupsDisabled}</span>
+			</Alert>
+		{/if}
 	</div>
 
 	<div class="mt-6 sm:mx-auto sm:w-full sm:max-w-sm">

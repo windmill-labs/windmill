@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/stores'
 	import { goto } from '$lib/navigation'
-	import { Button } from '$lib/components/common'
+	import { Alert, Button } from '$lib/components/common'
 	import CenteredModal from '$lib/components/CenteredModal.svelte'
 	import TextInput from '$lib/components/text_input/TextInput.svelte'
 	import RadioCard from '$lib/components/common/radioCard/RadioCard.svelte'
@@ -18,9 +18,12 @@
 	import { superadmin, usersWorkspaceStore } from '$lib/stores'
 	import { get } from 'svelte/store'
 	import { resource } from 'runed'
-	import { isCloudHosted } from '$lib/cloud'
 	import { WorkspaceService, type UserWorkspaceList } from '$lib/gen'
-	import { canCreateWorkspace, loadUsernamePolicy } from '$lib/workspaceCreation'
+	import {
+		loadUsernamePolicy,
+		workspaceCreationAccess,
+		type WorkspaceCreationAccess
+	} from '$lib/workspaceCreation'
 	import { toWorkspaceId, validateWorkspaceId } from '$lib/utils/workspaceId'
 	import { validateUsername } from '$lib/utils'
 	import {
@@ -63,13 +66,9 @@
 	}
 
 	// ---------------------------------------------------------------- permissions
-	let canCreate = $state($superadmin || isCloudHosted())
-	$effect(() => {
-		if ($superadmin) canCreate = true
-	})
-	if (!canCreate) {
-		void canCreateWorkspace(false).then((c) => (canCreate = c))
-	}
+	let creationAccess = $state<WorkspaceCreationAccess | undefined>(undefined)
+	void workspaceCreationAccess(!!$superadmin).then((access) => (creationAccess = access))
+	const canCreate = $derived(!!$superadmin || !!creationAccess?.allowed)
 
 	let automateUsername = $state(true)
 	let username = $state('')
@@ -346,6 +345,11 @@
 							{/snippet}
 						</RadioCard>
 					</div>
+					{#if !canCreate && creationAccess?.reason}
+						<Alert type="info" title="New workspaces are disabled">
+							<span class="whitespace-pre-line">{creationAccess.reason}</span>
+						</Alert>
+					{/if}
 
 					<div class="mt-2 flex items-center justify-end">
 						<Button unifiedSize="sm" variant="accent" onClick={step1Continue}>Continue →</Button>

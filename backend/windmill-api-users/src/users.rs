@@ -200,6 +200,7 @@ pub fn make_unauthed_service() -> Router {
             "/is_password_login_disabled",
             get(is_password_login_disabled),
         )
+        .route("/signup_status", get(signup_status))
 }
 
 pub use windmill_api_auth::{
@@ -5571,6 +5572,18 @@ async fn is_password_login_disabled() -> JsonResult<bool> {
         windmill_common::global_settings::DISABLE_PASSWORD_LOGIN
             .load(std::sync::atomic::Ordering::Relaxed),
     ))
+}
+
+#[derive(Serialize)]
+struct SignupStatus {
+    disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+async fn signup_status(Extension(db): Extension<DB>) -> JsonResult<SignupStatus> {
+    let message = windmill_common::global_settings::signups_disabled_message(&db).await?;
+    Ok(Json(SignupStatus { disabled: message.is_some(), message }))
 }
 
 /// Seconds during which an account that was just sent a reset link is sent no other, so a

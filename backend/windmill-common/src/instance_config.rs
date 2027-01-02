@@ -249,6 +249,8 @@ pub struct GlobalSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub require_preexisting_user_for_oauth: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_signups: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_instance: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub critical_alert_mute_ui: Option<bool>,
@@ -286,6 +288,8 @@ pub struct GlobalSettings {
     pub trust_cloudflare: Option<bool>,
 
     // String settings
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_signups_message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_build_binary_tag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

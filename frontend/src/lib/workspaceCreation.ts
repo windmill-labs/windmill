@@ -16,9 +16,29 @@ import { isCloudHosted } from '$lib/cloud'
 import { WORKSPACE_NAME_MAX_LENGTH } from '$lib/utils/workspaceId'
 
 /**
+ * Why the cloud currently refuses sign-ups and new workspaces, or undefined while it does not.
+ * Undefined too when the status cannot be read: the server enforces it either way.
+ */
+export async function signupsDisabledReason(): Promise<string | undefined> {
+	if (!isCloudHosted()) return undefined
+	try {
+		return (await UserService.getSignupStatus()).message
+	} catch (error) {
+		console.error('Could not read the sign-up status:', error)
+		return undefined
+	}
+}
+
+export interface WorkspaceCreationAccess {
+	allowed: boolean
+	/** Why not, when the instance gives a reason to show. */
+	reason?: string
+}
+
+/**
  * Whether this user may create a workspace at all. Self-hosted instances default
  * `CREATE_WORKSPACE_REQUIRE_SUPERADMIN` to true, so offering the choice to
- * everyone ends in a 403 at the last step.
+ * everyone ends in a 403 at the last step, and the cloud can disable new workspaces.
  *
  * Superadmin arrives asynchronously in most callers, so pass the current value and
  * call again when it flips. When the gate is on, the server is asked directly
@@ -26,15 +46,20 @@ import { WORKSPACE_NAME_MAX_LENGTH } from '$lib/utils/workspaceId'
  * store holds anything, so a page loaded logged out leaves it `false` for the rest
  * of the session — including right after signing in.
  */
-export async function canCreateWorkspace(isSuperadmin: boolean): Promise<boolean> {
-	if (isSuperadmin || isCloudHosted()) return true
+export async function workspaceCreationAccess(
+	isSuperadmin: boolean
+): Promise<WorkspaceCreationAccess> {
+	if (isSuperadmin) return { allowed: true }
+	const reason = await signupsDisabledReason()
+	if (isCloudHosted() && !reason) return { allowed: true }
 	try {
-		const r = await fetch('/api/workspaces/create_workspace_require_superadmin')
-		if ((await r.text()) != 'true') return true
-		return !!(await UserService.globalWhoami()).super_admin
-	} catch {
-		return false
-	}
+		if (!reason) {
+			const r = await fetch('/api/workspaces/create_workspace_require_superadmin')
+			if ((await r.text()) != 'true') return { allowed: true }
+		}
+		if ((await UserService.globalWhoami()).super_admin) return { allowed: true }
+	} catch {}
+	return { allowed: false, reason }
 }
 
 export interface UsernamePolicy {
