@@ -579,3 +579,47 @@ async fn test_jobs_export_delete_is_workspace_scoped(db: Pool<Postgres>) -> anyh
     }
     Ok(())
 }
+
+/// A large workspace takes longer to delete than a proxy keeps the request open: the deletion
+/// must not be rolled back with it.
+#[sqlx::test(fixtures("base"))]
+async fn test_delete_workspace_outlives_its_request(db: Pool<Postgres>) -> anyhow::Result<()> {
+    initialize_tracing().await;
+    let server = ApiServer::start(db.clone()).await?;
+    let delete = || {
+        reqwest::Client::new()
+            .delete(format!(
+                "http://localhost:{}/api/workspaces/delete/{WS}",
+                server.addr.port()
+            ))
+            .bearer_auth("SECRET_TOKEN")
+    };
+    let exists = || {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM workspace WHERE id = $1)")
+            .bind(WS)
+            .fetch_one(&db)
+    };
+
+    let mut blocker = db.begin().await?;
+    sqlx::query("SELECT 1 FROM usr WHERE workspace_id = $1 FOR UPDATE")
+        .bind(WS)
+        .execute(&mut *blocker)
+        .await?;
+    let gave_up = delete()
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await;
+    assert!(gave_up.is_err_and(|e| e.is_timeout()));
+    assert!(exists().await?, "the deletion waits on the blocker");
+    blocker.rollback().await?;
+
+    for _ in 0..100 {
+        if !exists().await? {
+            let again = delete().send().await?;
+            assert_eq!(again.status().as_u16(), 404, "nothing left to delete");
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the deletion was dropped with its request");
+}

@@ -43,7 +43,9 @@
 		if (result.includes('no longer resolve')) {
 			sendUserToast(result, 'warning', [], undefined, 20000)
 		}
-		sendUserToast(`Deleted workspace ${ws}`)
+		// A large workspace is still being deleted when the server answers.
+		const pending = result.includes('continues in the background')
+		sendUserToast(pending ? result : `Deleted workspace ${ws}`)
 		// Best-effort client cleanup: a local IndexedDB failure must not keep the caller on the
 		// deleted workspace.
 		try {

@@ -4565,6 +4565,9 @@ paths:
   /workspaces/delete/{workspace}:
     delete:
       summary: delete workspace (require super admin, being the owner of a fork, or on the cloud being a workspace admin)
+      description: >-
+        A deletion that outlasts the request continues in the background, and the response says so.
+        The workspace stays listed until it is done.
       operationId: deleteWorkspace
       tags:
         - workspace

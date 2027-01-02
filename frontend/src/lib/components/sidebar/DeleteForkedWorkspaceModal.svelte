@@ -242,7 +242,9 @@
 		await deleteSessionsForWorkspace(workspace).catch((e) =>
 			console.error('Session cleanup after workspace delete failed', e)
 		)
-		sendUserToast('You deleted the workspace')
+		sendUserToast(
+			result.includes('continues in the background') ? result : 'You deleted the workspace'
+		)
 		if (parentStillAccessible && parentId) {
 			// Refresh the workspace list AND reconcile session lifecycle before
 			// landing on the parent. The refresh keeps the sidebar's

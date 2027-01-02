@@ -1110,11 +1110,48 @@ pub(crate) struct DeleteWorkspaceQuery {
     pub(crate) only_delete_forks: Option<bool>,
 }
 
+/// How long the request waits for the deletion before answering that it continues without it.
+/// Under the idle timeouts proxies commonly default to.
+const DELETE_WORKSPACE_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// Runs the deletion detached from the request: it takes time proportional to the workspace's
+/// jobs, and a client or proxy giving up would otherwise roll it back, on every attempt alike.
 pub(crate) async fn delete_workspace(
     Extension(db): Extension<DB>,
     Path(w_id): Path<String>,
     authed: ApiAuthed,
     Query(dwq): Query<DeleteWorkspaceQuery>,
+) -> Result<String> {
+    let origin = windmill_common::request_origin::current();
+    let id = w_id.clone();
+    let mut deletion = windmill_common::log_context::spawn_with_log_context(async move {
+        let run = delete_workspace_inner(&db, &w_id, authed, dwq);
+        let result = match origin {
+            Some(o) => windmill_common::request_origin::scope((*o).clone(), run).await,
+            None => run.await,
+        };
+        // The request may be gone, and with it the only other place this is reported.
+        if let Err(e) = &result {
+            tracing::warn!("deleting workspace {w_id} failed: {e:#}");
+        }
+        result
+    });
+    match tokio::time::timeout(DELETE_WORKSPACE_WAIT, &mut deletion).await {
+        Ok(done) => {
+            done.map_err(|e| Error::internal_err(format!("deleting workspace {id}: {e}")))?
+        }
+        Err(_) => Ok(format!(
+            "Workspace {id} is large: its deletion continues in the background, and it stays \
+             listed until that is done."
+        )),
+    }
+}
+
+async fn delete_workspace_inner(
+    db: &DB,
+    w_id: &str,
+    authed: ApiAuthed,
+    dwq: DeleteWorkspaceQuery,
 ) -> Result<String> {
     if w_id == "admins" {
         return Err(Error::BadRequest(
@@ -1122,7 +1159,7 @@ pub(crate) async fn delete_workspace(
         ));
     }
 
-    let is_fork = workspace_is_fork(&db, &w_id).await?;
+    let is_fork = workspace_is_fork(db, w_id).await?;
     if dwq.only_delete_forks.unwrap_or(false) && !is_fork {
         return Err(Error::BadRequest(
             "Cannot delete this workspace because it is not a workspace fork.".to_string(),
@@ -1130,8 +1167,8 @@ pub(crate) async fn delete_workspace(
     }
 
     let mut tx = db.begin().await?;
-    let as_workspace_admin = !(is_fork && is_workspace_owner(&authed, &w_id, &mut tx).await?)
-        && !windmill_api_auth::is_super_admin_authed(&db, &authed).await?;
+    let as_workspace_admin = !(is_fork && is_workspace_owner(&authed, w_id, &mut tx).await?)
+        && !windmill_api_auth::is_super_admin_authed(db, &authed).await?;
     if as_workspace_admin {
         // `only_delete_forks` is how the MCP `delete_fork` tool calls, with a token minted without
         // its caller's restrictions: it stays with the fork's owner.
@@ -1141,7 +1178,7 @@ pub(crate) async fn delete_workspace(
                     .to_string(),
             ));
         }
-        require_cloud_self_serve_deletion(&db, &authed, &w_id).await?;
+        require_cloud_self_serve_deletion(db, &authed, w_id).await?;
     }
 
     // Don't hard-delete a workspace that still has a dev workspace paired to it: the FK is
@@ -1152,7 +1189,7 @@ pub(crate) async fn delete_workspace(
     // their parent would violate the `is_dev ⇒ has parent` CHECK and fail the whole delete with a 500.
     if let Some(dev_id) = sqlx::query_scalar!(
         "SELECT id FROM workspace WHERE parent_workspace_id = $1 AND is_dev_workspace",
-        &w_id
+        w_id
     )
     .fetch_optional(&mut *tx)
     .await?
@@ -1166,7 +1203,7 @@ pub(crate) async fn delete_workspace(
     // Deleting an attached dev workspace removes the parent prod's dev_workspace_lock (below), so it
     // must be a prod-admin action, not just the dev's own owner (dev ownership can diverge from
     // prod's) — mirrors detach_dev_workspace, which is prod-admin gated.
-    require_prod_admin_for_dev_workspace(&db, &authed, &w_id).await?;
+    require_prod_admin_for_dev_workspace(db, &authed, w_id).await?;
 
     // Snapshot the fork's ducklake namespaces + RESOLVE their connection material NOW — the
     // registry rows and the fork's `$res:` resources both CASCADE with the workspace row —
@@ -1186,12 +1223,12 @@ pub(crate) async fn delete_workspace(
               OR dt.value->'governed_by'->>'workspace_id' = $1
            ORDER BY ws.workspace_id, dt.key"#,
     )
-    .bind(&w_id)
-    .fetch_all(&db)
+    .bind(w_id)
+    .fetch_all(db)
     .await
     .unwrap_or_default();
 
-    let fork_ducklake_cleanups = prepare_fork_ducklake_cleanups(&db, &w_id, None)
+    let fork_ducklake_cleanups = prepare_fork_ducklake_cleanups(db, w_id, None)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("deleting workspace {w_id}: preparing ducklake cleanup: {e:#}");
@@ -1201,13 +1238,13 @@ pub(crate) async fn delete_workspace(
     // child sharing the storage writes into it: deleting this link would destroy the child's
     // data, or leave its chain without the isolating fork, writing the root's own keys. Under the
     // lock forking this workspace takes, so no child can commit between the check and the delete.
-    windmill_common::workspaces::lock_fork_datatables(&mut tx, &w_id).await?;
-    let chain = windmill_common::workspaces::workspace_with_fork_ancestors(&db, &w_id).await?;
+    windmill_common::workspaces::lock_fork_datatables(&mut tx, w_id).await?;
+    let chain = windmill_common::workspaces::workspace_with_fork_ancestors(db, w_id).await?;
     let isolating_with_children = sqlx::query_scalar!(
         "SELECT EXISTS (SELECT 1 FROM fork_storage_namespace WHERE workspace_id = ANY($1))
             AND EXISTS (SELECT 1 FROM workspace WHERE parent_workspace_id = $2)",
         &chain,
-        &w_id
+        w_id
     )
     .fetch_one(&mut *tx)
     .await?
@@ -1219,7 +1256,7 @@ pub(crate) async fn delete_workspace(
         )));
     }
     // Nothing can reach a deleted fork's prefix once it is gone, so it is always purged.
-    let fork_storage_purges = prepare_fork_storage_purges(&db, &w_id, None)
+    let fork_storage_purges = prepare_fork_storage_purges(db, w_id, None)
         .await
         .unwrap_or_else(|e| {
             tracing::warn!("deleting workspace {w_id}: preparing storage purge: {e:#}");
@@ -1237,21 +1274,26 @@ pub(crate) async fn delete_workspace(
          FROM workspace w LEFT JOIN workspace_settings ws ON ws.workspace_id = w.id
          WHERE w.id = $1",
     )
-    .bind(&w_id)
+    .bind(w_id)
     .bind(as_workspace_admin)
     .fetch_optional(&mut *tx)
     .await?
-    .map(|d| d.0)
-    .unwrap_or_default();
+    // A concurrent deletion held the lock above and has committed since.
+    .ok_or_else(|| Error::NotFound(format!("Workspace {w_id} not found")))?
+    .0;
 
-    delete_workspace_rows(&mut tx, &w_id).await?;
+    // The pool's limit is sized for requests; one statement here covers all the workspace's jobs.
+    sqlx::query("SET LOCAL statement_timeout = '1h'")
+        .execute(&mut *tx)
+        .await?;
+    delete_workspace_rows(&mut tx, w_id).await?;
 
     // If this workspace is itself a dev workspace, deleting it dissolves the pairing, so also drop
     // the parent prod's reserved dev_workspace_lock (mirrors detach_dev_workspace) — otherwise prod
     // stays locked against direct deploy/forking with no dev workspace left to make changes in.
     let dev_lock_parent: Option<String> = sqlx::query_scalar!(
         "SELECT parent_workspace_id FROM workspace WHERE id = $1 AND is_dev_workspace",
-        &w_id
+        w_id
     )
     .fetch_optional(&mut *tx)
     .await?
@@ -1262,7 +1304,7 @@ pub(crate) async fn delete_workspace(
     // cached mappings after commit alongside the deleted id itself.
     let orphaned_children: Vec<String> = sqlx::query_scalar!(
         "SELECT id FROM workspace WHERE parent_workspace_id = $1",
-        &w_id
+        w_id
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -1273,11 +1315,11 @@ pub(crate) async fn delete_workspace(
          ON CONFLICT (workspace_id) DO UPDATE SET owner = EXCLUDED.owner,
              parent_workspace_id = EXCLUDED.parent_workspace_id, released_at = now()",
     )
-    .bind(&w_id)
+    .bind(w_id)
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query!("DELETE FROM workspace WHERE id = $1", &w_id)
+    sqlx::query!("DELETE FROM workspace WHERE id = $1", w_id)
         .execute(&mut *tx)
         .await?;
 
@@ -1300,7 +1342,7 @@ pub(crate) async fn delete_workspace(
         "workspaces.delete",
         ActionKind::Delete,
         "admins",
-        Some(&w_id),
+        Some(w_id),
         Some(
             details
                 .iter()
@@ -1314,12 +1356,12 @@ pub(crate) async fn delete_workspace(
     // free the old id, which stays archived until deleted here.
     sqlx::query!(
         "INSERT INTO notify_event (channel, payload) VALUES ('notify_workspace_auth_reset', $1)",
-        &w_id
+        w_id
     )
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    windmill_api_auth::auth::invalidate_workspace_from_cache(&w_id);
+    windmill_api_auth::auth::invalidate_workspace_from_cache(w_id);
 
     // Physical ducklake-namespace cleanup, post-commit, from the pre-read snapshot: fork
     // namespaces are deterministic from (id, lake), so an orphan would silently REATTACH to a
@@ -1328,13 +1370,13 @@ pub(crate) async fn delete_workspace(
     // endpoint first for per-lake error toasts; the rerun is an idempotent no-op). Best
     // effort: failures are logged — the workspace row is already gone, and broken storage
     // credentials must not have made it undeletable.
-    for e in cleanup_fork_ducklake_namespaces(&db, &w_id, fork_ducklake_cleanups).await {
+    for e in cleanup_fork_ducklake_namespaces(db, w_id, fork_ducklake_cleanups).await {
         tracing::warn!(
             "deleted workspace {w_id}: ducklake namespace cleanup: {}",
             e.msg
         );
     }
-    match purge_fork_storages_unless_live(&db, &w_id, fork_storage_purges).await {
+    match purge_fork_storages_unless_live(db, w_id, fork_storage_purges).await {
         Ok(errors) => {
             for e in errors {
                 tracing::warn!("deleted workspace {w_id}: storage purge: {e}");
@@ -1354,7 +1396,7 @@ pub(crate) async fn delete_workspace(
     // evicted by the premium-change NOTIFY, so without this a reused id would keep the old workspace's
     // premium indefinitely (free forks/usage). Deeper (grandchild) descendants self-heal via the 60s
     // billing TTL.
-    for id in std::iter::once(&w_id).chain(orphaned_children.iter()) {
+    for id in std::iter::once(w_id).chain(orphaned_children.iter().map(String::as_str)) {
         windmill_queue::tags::invalidate_fork_parent_cache(id);
         windmill_common::workspaces::invalidate_fork_ancestor_chain_cache(id);
         #[cfg(feature = "cloud")]
@@ -1370,7 +1412,7 @@ pub(crate) async fn delete_workspace(
     // children: the deleted row is gone, but their subtrees are intact.
     for child in orphaned_children.iter() {
         windmill_queue::tags::invalidate_fork_parent_cache(child);
-        for id in windmill_common::workspaces::list_fork_descendants(&db, child)
+        for id in windmill_common::workspaces::list_fork_descendants(db, child)
             .await
             .unwrap_or_default()
         {
@@ -1383,16 +1425,16 @@ pub(crate) async fn delete_workspace(
     // the ephemeral fork churn this endpoint sees. Orphaning descendants reshapes the tree instead,
     // which no single id identifies.
     let broadcast = if orphaned_children.is_empty() {
-        windmill_queue::tags::notify_fork_lineage_change(&db, &w_id).await
+        windmill_queue::tags::notify_fork_lineage_change(db, w_id).await
     } else {
-        windmill_queue::tags::notify_fork_lineage_reset(&db).await
+        windmill_queue::tags::notify_fork_lineage_reset(db).await
     };
     if let Err(e) = broadcast {
         tracing::warn!("failed to broadcast fork lineage change: {e:#}");
     }
 
     if stranded_pointers.is_empty() {
-        Ok(format!("Deleted workspace {}", &w_id))
+        Ok(format!("Deleted workspace {}", w_id))
     } else {
         let stranded = stranded_pointers
             .iter()
@@ -1405,7 +1447,7 @@ pub(crate) async fn delete_workspace(
                 "resolve: {}. Their databases still exist; a superadmin can point them at ",
                 "another workspace's data table."
             ),
-            &w_id, stranded
+            w_id, stranded
         ))
     }
 }
