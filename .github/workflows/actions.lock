@@ -124,6 +124,7 @@ workflows:
         - 'actions/checkout@v5.1.0'
         - 'actions/github-script@v7.1.0'
         - 'actions/setup-node@v7.1.0'
+        - 'openai/codex-action@v1.16'
     '.github/workflows/discord-notification.yml': []
     '.github/workflows/docker-image-rpi4.yml':
         - 'actions/checkout@v4.4.0'
@@ -306,6 +307,11 @@ dependencies:
         commit: 'sha1-b7ad1dad31e06c5925ef5d2fc7ad053ef454303e'
         owner_id: 44036562
         repo_id: 192624594
+    'actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f':
+        ref: 'v6.3.0'
+        commit: 'sha1-53b83947a5a98c8d113130e565377fae1a50d02f'
+        owner_id: 44036562
+        repo_id: 189476904
     'actions/setup-node@v4.4.0':
         ref: 'v4.4.0'
         commit: 'sha1-49933ea5288caeca8642d1e84afbd3f7d6820020'
@@ -418,6 +424,13 @@ dependencies:
         commit: 'sha1-31b88efe9de28ae0ffa220711af4b60be9435f6e'
         owner_id: 210737
         repo_id: 388840211
+    'openai/codex-action@v1.16':
+        ref: 'v1.16'
+        commit: 'sha1-72a8252ca7bc8723ad872daa57b92783c378dc11'
+        owner_id: 14957082
+        repo_id: 1068091251
+        uses:
+            - 'actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f'
     'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6':
         ref: 'v2.2.0'
         commit: 'sha1-0c5077e51419868618aeaa5fe8019c62421857d6'
