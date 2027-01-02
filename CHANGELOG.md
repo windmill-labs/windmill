@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.925.0](https://github.com/windmill-labs/windmill/compare/v1.924.3...v1.925.0) (2027-01-02)
+
+
+### Features
+
+* add cloud setting to disable sign-ups and new workspaces ([#13585](https://github.com/windmill-labs/windmill/issues/13585)) ([c37ca97](https://github.com/windmill-labs/windmill/commit/c37ca97b9b0472ff39f21978c9b30b16cd8148af))
+* let workspace admins delete their workspace on cloud ([#13584](https://github.com/windmill-labs/windmill/issues/13584)) ([17a7976](https://github.com/windmill-labs/windmill/commit/17a7976237f049e9ea34ac3fcf3472674d8ac89e))
+
+
+### Bug Fixes
+
+* finish large workspace deletions after the request ends ([#13587](https://github.com/windmill-labs/windmill/issues/13587)) ([082a6e1](https://github.com/windmill-labs/windmill/commit/082a6e15331261c43706807c4baa558a8d10419f))
+* run parse helpers as an unprivileged user ([#13583](https://github.com/windmill-labs/windmill/issues/13583)) ([623b73a](https://github.com/windmill-labs/windmill/commit/623b73aebdc74d22fdbc35d6e1db224fa46f6da4))
+
 ## [1.924.3](https://github.com/windmill-labs/windmill/compare/v1.924.2...v1.924.3) (2027-01-01)
 
 
