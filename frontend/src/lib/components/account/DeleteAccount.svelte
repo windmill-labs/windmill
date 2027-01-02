@@ -4,6 +4,7 @@ Deletes the signed-in account, and the workspaces it is an admin of that the use
 only: the server refuses it elsewhere.
 -->
 <script lang="ts">
+	import { base } from '$app/paths'
 	import { Alert, Badge, Button } from '$lib/components/common'
 	import Checkbox from '$lib/components/common/checkbox/Checkbox.svelte'
 	import ConfirmationModal from '$lib/components/common/confirmationModal/ConfirmationModal.svelte'
@@ -110,13 +111,22 @@ only: the server refuses it elsewhere.
 		} catch (e) {
 			const message = e instanceof ApiError ? String(e.body ?? e.message) : String(e)
 			error = `Your account was not deleted. ${message}`
-			if (openWorkspace && ids.includes(openWorkspace) && !selected.includes(openWorkspace)) {
-				// The page underneath is of a workspace that is gone.
-				open = false
-				sendUserToast(error, true)
+			const deleted = ids.filter((id) => !selected.includes(id))
+			if (deleted.length > 0) {
+				// Replaced rather than cleared: the email confirming a retry is read from it.
+				await WorkspaceService.listUserWorkspaces().then(
+					(list) => usersWorkspaceStore.set(list),
+					(e) => console.error('Could not refresh the workspace list', e)
+				)
+			}
+			if (openWorkspace && deleted.includes(openWorkspace)) {
 				workspaceStore.set(undefined)
-				usersWorkspaceStore.set(undefined)
-				await goto('/user/workspaces')
+				if (window.location.pathname !== `${base}/user/workspaces`) {
+					// The page underneath is of a workspace that is gone.
+					open = false
+					sendUserToast(error, true)
+					await goto('/user/workspaces')
+				}
 			}
 			return
 		} finally {

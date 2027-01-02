@@ -1568,6 +1568,16 @@ async fn delete_account(Extension(db): Extension<DB>, authed: ApiAuthed) -> Resu
         ));
     }
 
+    // Two last admins leaving at once must not each count on the other staying: the second waits
+    // here, and its count below is a later statement, so it sees the first one gone.
+    sqlx::query(
+        "SELECT 1 FROM workspace_settings
+         WHERE workspace_id IN (SELECT workspace_id FROM usr WHERE email = $1 AND is_admin)
+         ORDER BY workspace_id FOR UPDATE",
+    )
+    .bind(email)
+    .execute(&mut *tx)
+    .await?;
     // Nobody could reach the billing settings of these anymore.
     let paid = administered_workspaces(&mut *tx, email)
         .await?

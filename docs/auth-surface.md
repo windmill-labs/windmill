@@ -60,8 +60,8 @@ Symbols, not line numbers, are cited: they drift less.
   and revokes nothing; `leave_instance` deletes every token of the account, as `delete_user` does.
 - **Deleting one's own account** (`POST /users/delete_account`, `users.rs`) is cloud-only, needs
   unrestricted credentials and refuses a superadmin or devops account. `leave_instance` keeps the
-  `usr` rows; this one removes each membership as `delete_workspace_user` does. It deletes no
-  workspace: the client deletes the picked ones first, one `workspaces/delete` each, so a failure
+  `usr` rows; this one removes each membership through `delete_workspace_user_internal`, without
+  the git sync commit `delete_workspace_user` also makes. It deletes no workspace: the client deletes the picked ones first, one `workspaces/delete` each, so a failure
   leaves an account to retry from. It refuses while the account is the only admin of a workspace on
   a paid plan, whose billing settings nobody could reach afterwards.
 - **Two-factor (TOTP) guards `POST /auth/login` only** (`windmill-api-users/src/totp_ee.rs`,
